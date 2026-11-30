@@ -1,0 +1,17 @@
+{
+  "seed": 1337,
+  "tcp_delay_ms": 2,
+  "max_rounds": 10000,
+  "nodes": [
+    {
+      "id": 0,
+      "component": "target/wasm32-wasip2/release/wasip2-tokio-cluster.wasm",
+      "args": ["server", "127.0.0.1:8181"]
+    },
+    {
+      "id": 1,
+      "component": "target/wasm32-wasip2/release/wasip2-tokio-cluster.wasm",
+      "args": ["client", "127.0.0.1:8181"]
+    }
+  ]
+}

@@ -6,3 +6,4 @@
 *.wasm
 !guests/kv_raft.wasm
 Blueprint.md
+guests/*/target/

@@ -698,3 +698,62 @@ fn test_cluster_test_harness_determinism_and_multi_seed_api() {
         })
         .expect("all 3 seeds pass");
 }
+
+#[test]
+fn test_wasip2_unmodified_tokio_cluster_determinism() {
+    use detwasm_runtime::harness::ClusterTestHarness;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let manifest = root.join("guests/wasip2_tokio_cluster/Cargo.toml");
+    let status = Command::new("cargo")
+        .env("RUSTFLAGS", "--cfg tokio_unstable")
+        .args([
+            "build",
+            "--manifest-path",
+            manifest.to_str().unwrap(),
+            "--target",
+            "wasm32-wasip2",
+            "--release",
+        ])
+        .status()
+        .expect("build wasip2_tokio_cluster");
+    assert!(status.success(), "cargo build wasip2_tokio_cluster failed");
+
+    let wasm_path = root
+        .join("guests/wasip2_tokio_cluster/target/wasm32-wasip2/release/wasip2-tokio-cluster.wasm");
+    let wasm_bytes = std::fs::read(&wasm_path).expect("read compiled tokio wasm");
+
+    for (addr, expected_peer) in [("127.0.0.1:8181", "127.0.0.1"), ("[::1]:8182", "::1")] {
+        let rep = ClusterTestHarness::new(Seed64(1337))
+            .tcp_delay_ms(2)
+            .node(
+                NodeId(0),
+                wasm_bytes.clone(),
+                vec!["server".into(), addr.into()],
+            )
+            .node(
+                NodeId(1),
+                wasm_bytes.clone(),
+                vec!["client".into(), addr.into()],
+            )
+            .assert_deterministic()
+            .expect("deterministic tokio cluster run");
+
+        let srv_out = String::from_utf8_lossy(&rep.outcomes[0].stdout);
+        let cli_out = String::from_utf8_lossy(&rep.outcomes[1].stdout);
+        assert!(
+            srv_out.contains(&format!(
+                "TOKIO_SERVER_OK msg=HELLO-TOKIO-WASI peer={expected_peer} elapsed_ms=62"
+            )),
+            "unexpected tokio server stdout ({addr}): {srv_out}"
+        );
+        assert!(
+            cli_out.contains("TOKIO_CLIENT_OK reply=TOKIO_ECHO:HELLO-TOKIO-WASI elapsed_ms=64"),
+            "unexpected tokio client stdout ({addr}): {cli_out}"
+        );
+    }
+}
