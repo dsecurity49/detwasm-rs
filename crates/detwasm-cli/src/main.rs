@@ -8,9 +8,9 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use detwasm_runtime::sockets::DetSocketHub;
-use detwasm_runtime::vfs::DetVfs;
+use detwasm_runtime::vfs::{DetVfs, DiskFaultConfig};
 use detwasm_runtime::wasi_p2::{
-    run_wasip2_bytes, run_wasip2_manifest, DetWasiP2Config, WasiClusterManifest,
+    run_wasip2_bytes, run_wasip2_manifest, DetWasiP2Config, WasiClusterFault, WasiClusterManifest,
 };
 use detwasm_runtime::{build_deterministic_engine, DetEngineOptions, WasmActorNode};
 use detwasm_sim::{ChaosConfig, FaultTapeMode, SimCluster};
@@ -125,6 +125,12 @@ enum Command {
         check_determinism: bool,
         #[arg(long)]
         shrink_out: Option<PathBuf>,
+        /// Deterministically synthesize N random faults per seed from Seed64::derive_fault_rng
+        #[arg(long, default_value_t = 0)]
+        fuzz_faults: usize,
+        /// Virtual time window (ms) over which --fuzz-faults are scheduled
+        #[arg(long, default_value_t = 120)]
+        fuzz_window_ms: u64,
     },
 }
 
@@ -224,11 +230,24 @@ fn parse_kv_history_from_outcomes(
     history
 }
 
+/// Run a manifest and classify guest panics, non-zero exits, and linearizability
+/// failures as shrinkable violations rather than fatal harness errors.
 fn check_manifest_violation(
     base_dir: &std::path::Path,
     manifest: &WasiClusterManifest,
 ) -> Result<(detwasm_runtime::wasi_p2::WasiClusterReport, Option<String>), DetError> {
-    let report = run_wasip2_manifest(base_dir, manifest)?;
+    let report = match run_wasip2_manifest(base_dir, manifest) {
+        Ok(rep) => rep,
+        Err(DetError::Runtime(msg)) if msg.contains("wasi p2 trap") => {
+            let summary = msg.lines().next().unwrap_or(&msg).to_string();
+            let empty = detwasm_runtime::wasi_p2::WasiClusterReport {
+                outcomes: Vec::new(),
+                final_sockets_merkle: PageHash::ZERO,
+            };
+            return Ok((empty, Some(format!("GUEST TRAP: {summary}"))));
+        }
+        Err(e) => return Err(e),
+    };
     if manifest.check_kv_linearizability {
         let hist = parse_kv_history_from_outcomes(&report.outcomes);
         if let LinearizabilityResult::NonLinearizable { reason, .. } =
@@ -269,6 +288,76 @@ fn check_manifest_determinism(
     Ok(same_nodes && rep1.final_sockets_merkle == rep2.final_sockets_merkle && *viol1 == viol2)
 }
 
+/// Deterministically derive `count` cluster faults from `spec.seed` using the isolated
+/// fault PRNG stream so generated faults never perturb guest-internal RNG draws.
+fn apply_fuzz_faults(spec: &mut WasiClusterManifest, count: usize, window_ms: u64) {
+    if count == 0 || spec.nodes.is_empty() {
+        return;
+    }
+    let mut rng = Seed64(spec.seed).derive_fault_rng();
+    let max_ms = window_ms.max(2);
+    let n = spec.nodes.len() as u64;
+    for _ in 0..count {
+        let at_ms = rng.gen_range_u64(1, max_ms);
+        let idx = rng.gen_range_u64(0, n.saturating_sub(1)) as usize;
+        let node = &spec.nodes[idx];
+        let kind = if n >= 2 {
+            rng.gen_range_u64(0, 2)
+        } else {
+            rng.gen_range_u64(0, 1)
+        };
+        match kind {
+            0 => spec.faults.push(WasiClusterFault::PowerLossCrash {
+                at_ms,
+                node: NodeId(node.id),
+                disk_cfg: DiskFaultConfig::default(),
+                restart_args: Some(node.args.clone()),
+            }),
+            1 => {
+                spec.faults.push(WasiClusterFault::PartitionNode {
+                    at_ms,
+                    node: NodeId(node.id),
+                    isolated: true,
+                });
+                let heal_ms = at_ms.saturating_add(rng.gen_range_u64(5, 25));
+                if heal_ms <= max_ms {
+                    spec.faults.push(WasiClusterFault::PartitionNode {
+                        at_ms: heal_ms,
+                        node: NodeId(node.id),
+                        isolated: false,
+                    });
+                }
+            }
+            _ => {
+                let peer_offset = rng.gen_range_u64(1, n.saturating_sub(1)) as usize;
+                let dst = NodeId(spec.nodes[(idx + peer_offset) % spec.nodes.len()].id);
+                spec.faults.push(WasiClusterFault::LinkPartition {
+                    at_ms,
+                    src: NodeId(node.id),
+                    dst,
+                    partitioned: true,
+                });
+                let heal_ms = at_ms.saturating_add(rng.gen_range_u64(5, 25));
+                if heal_ms <= max_ms {
+                    spec.faults.push(WasiClusterFault::LinkPartition {
+                        at_ms: heal_ms,
+                        src: NodeId(node.id),
+                        dst,
+                        partitioned: false,
+                    });
+                }
+            }
+        }
+    }
+    spec.faults.sort_by_key(|f| match f {
+        WasiClusterFault::PartitionNode { at_ms, .. }
+        | WasiClusterFault::LinkPartition { at_ms, .. }
+        | WasiClusterFault::PowerLossCrash { at_ms, .. } => *at_ms,
+    });
+}
+
+/// Resolve relative component paths against `base_dir` before writing a shrunk manifest
+/// so the output file can be replayed directly from any working directory.
 fn save_shrunk_manifest(
     base_dir: &std::path::Path,
     out_path: &std::path::Path,
@@ -698,6 +787,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             stop_on_first,
             check_determinism,
             shrink_out,
+            fuzz_faults,
+            fuzz_window_ms,
         } => {
             if seeds == 0 {
                 return Err(DetError::Simulation("--seeds must be >= 1".to_string()));
@@ -714,6 +805,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             }
 
             if seeds == 1 {
+                apply_fuzz_faults(&mut spec, fuzz_faults, fuzz_window_ms);
                 let t0 = Instant::now();
                 let (rep1, viol1) = check_manifest_violation(base_dir, &spec)?;
                 let dt = t0.elapsed().as_secs_f64() * 1000.0;
@@ -796,6 +888,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                         }
                         let mut seed_spec = spec.clone();
                         seed_spec.seed = base_seed.wrapping_add(offset);
+                        apply_fuzz_faults(&mut seed_spec, fuzz_faults, fuzz_window_ms);
                         match check_manifest_violation(base_dir, &seed_spec) {
                             Ok((rep, viol)) => {
                                 executed.fetch_add(1, Ordering::Relaxed);

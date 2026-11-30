@@ -97,6 +97,8 @@ pub enum EventKind {
     PartitionNode { isolated: bool },
 }
 
+/// Discrete event ordered strictly by `(deliver_at, seq_id)` in the min-heap.
+/// `target_incarnation` fences out stale packets/timers after a node crash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledEvent {
     pub deliver_at: SimTimeNs,
@@ -188,6 +190,7 @@ pub struct HostOutbox {
     pub commits: Vec<(i32, i32, i32)>,
 }
 
+/// Deterministic guest actor interface decoupled from any specific Wasm runtime.
 pub trait SimNode {
     fn node_id(&self) -> NodeId;
     fn incarnation(&self) -> IncarnationId;
@@ -257,6 +260,9 @@ pub struct RunReport {
     pub trace_hash: PageHash,
 }
 
+/// Single-threaded discrete-event cluster simulator.
+/// Keeps `fault_rng` isolated from `net_rng` and per-node RNGs so ddmin fault
+/// removal does not perturb unrelated random draws.
 pub struct SimCluster<N: SimNode> {
     pub seed: Seed64,
     pub chaos: ChaosConfig,

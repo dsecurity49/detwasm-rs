@@ -1,10 +1,8 @@
 # DetWasm Technical Specification
 
-**Version**: 0.2.0  
+**Version**: 0.1.0  
 **Runtime Engine**: `wasmtime 50.0.3` (Cranelift backend, NaN canonicalization enabled, threads/shared-memory/relaxed-SIMD disabled)  
 **Supported Platforms**: Linux x86_64, Linux AArch64, macOS Apple Silicon
-
----
 
 ## 1. Determinism Invariants
 
@@ -24,12 +22,12 @@ Given an identical tuple `(Seed64, wasm_bytes, workload, fault_config)`, DetWasm
 3. **Total Event Ordering (`detwasm-sim`)**:
    - Discrete events execute in a single-threaded `BinaryHeap<Reverse<ScheduledEvent>>` strictly ordered by `(deliver_at: SimTimeNs, seq_id: SeqId)`.
    - Every node-targeted event carries `Option<IncarnationId>`; events targeting a prior incarnation after a crash are deterministically dropped and logged (`trace_kind::STALE_DROPPED`).
+   - Guest-supplied node targets (`msg.dst`, `ev.target`) are bounds-checked and return `DetError::Simulation` rather than panicking the host.
+   - `trace_hash` folds event metadata, `DeliverMsg.key`, and full payload bytes; each `TraceEntry` records the latest cluster Merkle root.
 4. **Post-Trap Fuel Sealing**:
    - On any Wasm trap, residual store fuel is immediately zeroed (`store.set_fuel(0)`) to seal architecture-specific post-trap fuel variance between x86_64 and AArch64.
 5. **Canonical 4 KiB Merkle Normalization (`detwasm-snap`)**:
    - Regardless of host OS page size (4 KiB x86_64, 16 KiB Apple Silicon, 64 KiB ARM64), all linear memory snapshots normalize into canonical 4 KiB (`SNAP_PAGE_SIZE = 4096`) leaves inside a fixed-depth 4-level 64-ary BLAKE3 `PageTree` (addressing up to 64 GiB with static zero-subtree elision).
-
----
 
 ## 2. CoW Snapshot & Time-Travel Engine (`detwasm-snap` + `detwasm-runtime`)
 
@@ -48,10 +46,8 @@ Compiled Wasm modules keep compiler-private state (such as `__stack_pointer`, al
 
 ### 2.3 Shrink-on-Restore (Linear Memory & Tables)
 Wasm linear memories and tables grow monotonically inside a live Wasmtime `Store`. On `restore_snapshot(snap)`:
-- If `live_len <= snap.memory.byte_len` and no live table exceeds `snap.tables[name].size`: fast $O(D_{\text{diff}})$ in-place restore using `Arc::ptr_eq` pruning, plus global and table slot restoration.
+- If `live_len <= snap.memory.byte_len` and no live table exceeds `snap.tables[name].size`: fast O(D_diff) in-place restore using `Arc::ptr_eq` pruning, plus global and table slot restoration.
 - If `live_len > snap.memory.byte_len` or any live table grew past its snapshot size: fast re-instantiation from the cached compiled `Module`, followed by `PageTree`, global, and `funcref` table restoration.
-
----
 
 ## 3. Wasmtime Deterministic Engine Configuration
 
@@ -67,8 +63,6 @@ Both Core Actor (`build_deterministic_engine`) and WASI Preview 2 (`build_wasip2
 - Per-store `StoreLimitsBuilder` attached via `Store::limiter` (sealing host-RAM-dependent `memory.grow`)
 - Wasm threads compiled out completely (`wasmtime` `default-features = false`, omitting `threads`)
 
----
-
 ## 4. WASI Preview 2 Virtual Host (`detwasm-runtime::wasi_p2`, `vfs`, `sockets`)
 
 DetWasm vendors the WASI 0.2.12 WIT definitions (`wasi:cli/command@0.2.12`) directly and generates host bindings with `wasmtime::component::bindgen!`, avoiding `wasmtime-wasi`, `tokio`, `cap-std`, `mio`, and `socket2`.
@@ -81,21 +75,26 @@ DetWasm vendors the WASI 0.2.12 WIT definitions (`wasi:cli/command@0.2.12`) dire
 
 ### 4.2 Two-Tier Crash-Consistent Virtual Filesystem (`DetVfs`)
 - **Tiers**: `durable_files` / `durable_dirs` (persisted state) and volatile `cache_files` (with per-file 512-byte `dirty_sectors: BTreeSet<usize>`).
-- **Durability Boundary**: `wasi:filesystem/types.sync` and `sync-data` flush `cache_files` to `durable_files` (or commit directory mutations via `sync_dir`).
-- **Crash Model (`crash_power_loss`)**: Drops un-fsynced creates (when configured) and either rolls back all dirty sectors (`torn_write_prob_ppm == 0`) or deterministically persists a `disk_rng`-sampled subset of dirty 512-byte sectors (modeling SSD/NVMe power-loss torn writes), then remounts `cache_files` from `durable_files`.
-- Supports full `snapshot()`, `restore()`, and canonical BLAKE3 `merkle_root()`.
+- **Descriptor Permissions**: `wasi:filesystem/types` enforces `DescriptorFlags::{READ, WRITE, MUTATE_DIRECTORY}` on read, write, append, set-size, create, unlink, and rename operations, attenuating child descriptor flags against the parent directory descriptor.
+- **Durability Boundary & Faults**:
+  - `sync` and `sync-data` flush `cache_files` to `durable_files`; `sync_dir` commits pending directory mutations (`pending_dirs`).
+  - Strict parent-directory `fsync` (`require_parent_dir_sync`): newly created or renamed directory entries are dropped on power loss unless the parent directory was synced (ALICE/CrashMonkey model).
+  - Space quota (`max_bytes`): returns `VfsError::NoSpace` (`ErrorCode::InsufficientSpace`) when exceeded.
+  - `errseq_t` clean-page `EIO` trap (`inject_next_sync_eio`): fails the next `sync` with `ErrorCode::Io` while clearing dirty bits so a naive retry reports `Ok(())` without persisting the lost data.
+- **Crash Model (`crash_power_loss`)**: Drops un-fsynced creates/pending dir entries and either rolls back all dirty sectors (`torn_write_prob_ppm == 0`) or deterministically persists a `disk_rng`-sampled subset of dirty 512-byte sectors, then remounts `cache_files` from `durable_files`.
+- **Verification**: Full `snapshot()`, `restore()`, canonical BLAKE3 `merkle_root()` (covering durable + cache inodes and pending dirs), and a differential conformance test (`guests/wasip2_fs_conformance`) asserting byte-for-byte parity with the native host OS filesystem when fault injection is disabled.
 
 ### 4.3 Virtual TCP & UDP Hub (`DetSocketHub`)
 - **TCP State Machine**: `Unbound -> Binding -> Bound -> ListenPending -> Listening | Connecting -> Connected -> Closed` matching WASI 0.2 multi-step `start-bind`/`finish-bind`, `start-listen`/`finish-listen`, `start-connect`/`finish-connect`, `accept`, `send`/`recv`, and `shutdown`.
+- **Backpressure & Virtual Latency**: Bounded per-connection receive buffer (`max_recv_buf_bytes`) enforces partial writes and `WouldBlock` backpressure. Optional virtual TCP delivery latency (`in_flight` queue with `send_at`/`deliver_ready`/`next_delivery_ns`) preserves FIFO ordering and gates `peer_closed` EOF (`FIN`) until all in-flight data is delivered.
 - **UDP State Machine**: `Unbound -> Binding -> Bound -> Closed` supporting `start-bind`/`finish-bind`, `stream`, and datagram `send`/`receive`.
-- **Fault Injection**: Supports `set_node_isolated(node, bool)`, directional `set_link_partition(src, dst, bool)` (blocks TCP with `WouldBlock`/`ConnectionRefused`; drops UDP datagrams), and `crash_node(node)` (wipes volatile TCBs and notifies connected peers with `ConnectionReset`).
+- **Fault Injection & Hashing**: Supports `set_node_isolated(node, bool)`, directional `set_link_partition(src, dst, bool)`, `crash_node(node)` (wipes volatile TCBs and notifies peers with `ConnectionReset`), and canonical `merkle_root()` over all socket states, queues, listeners, and partition matrices.
 
 ### 4.4 Multi-Node Cooperative Fiber Scheduler (`DetWasiP2Cluster`)
 - Only blocking WASI 0.2 poll/stream hostcalls (`wasi:io/poll.poll`, `pollable.block`, `blocking-read`, `blocking-skip`, `blocking-write-and-flush`) are marked `async` in `bindgen!`.
-- All $N$ nodes execute inside a single OS thread via Wasmtime lightweight fibers polled in deterministic `NodeId` order (`0..N-1`) using a static no-op `Waker`.
-- When all active nodes yield with no socket I/O progress, the scheduler advances the shared virtual clock `ClusterShared::now` to the earliest pending timer deadline (or returns an explicit deadlock error if no timers remain).
-
----
+- All N nodes execute inside a single OS thread via Wasmtime lightweight fibers polled in deterministic `NodeId` order (`0..N-1`) using a static no-op `Waker`.
+- When all active nodes yield with no socket I/O progress, the scheduler advances `ClusterShared::now` to the earliest pending timer, in-flight TCP delivery, or scheduled `WasiClusterFault` (`PartitionNode`, `LinkPartition`, `PowerLossCrash` with full Store/fiber wipe, socket reset, `DetVfs` crash, and `incarnation + 1` restart).
+- Declarative `WasiClusterManifest` JSON files can be run directly via `detwasm cluster` with Porcupine KV linearizability checks, parallel multi-seed swarm mode (`--seeds`, `-j`, `--stop-on-first`), seed-derived random fault injection (`--fuzz-faults`, `--fuzz-window-ms`), and portable fault shrinking (`--shrink-out`).
 
 ## 5. Trace & Artifact Formats (`detwasm-verify`)
 
@@ -107,25 +106,26 @@ DetWasm vendors the WASI 0.2.12 WIT definitions (`wasi:cli/command@0.2.12`) dire
   - `[20..52]`: Guest Wasm BLAKE3 digest (`[u8; 32]`)
   - `[52..60]`: `entry_count` (`u64` LE)
   - `[60..128]`: Reserved zero padding
-- **Entries (`entry_count × 80` bytes)**: `#[repr(C)]` `bytemuck::Pod` `TraceEntry`:
+- **Entries (`entry_count * 80` bytes)**: `#[repr(C)]` `bytemuck::Pod` `TraceEntry`:
   - `sim_time_ns: u64`, `seq_id: u64`, `node_id: u16`, `event_kind: u16`, `flags: u32`, `payload_ref: u64`, `payload_hash: [u8; 16]`, `state_merkle_root: [u8; 32]`.
+- **Parser Bounds**: Rejects malformed headers, `entry_count > MAX_TRACE_ENTRIES`, integer overflows (`checked_mul`), and mismatched exact file lengths before allocating.
 
 ### 5.2 `.dettrace.zst` Compressed Payload Sidecar
 - Zstd-compressed stream beginning with magic `b"DETSIDE1"` + `record_count: u64` LE, followed by length-prefixed (`u32` LE + bytes) records indexed by uncompressed byte offset (`TraceEntry::payload_ref`) and verified against the 128-bit BLAKE3 prefix (`TraceEntry::payload_hash`).
 
 ### 5.3 `.detrepro` Portable Failure Artifact
 - Pretty-printed JSON containing `wasm_path`, `wasm_blake3`, `seed`, `num_nodes`, `bug_mode`, `max_steps`, `chaos`, `fault_tape`, `original_fault_count`, `violation`, and `merkle_root`.
-
----
+- `Replay` and `Shrink` verify `wasm_blake3` via `ReproArtifact::verify_wasm_bytes` before executing and accept `--wasm <path>` to override the stored path.
 
 ## 6. Verification Oracles, Shrinker & CLI Exit Codes
 
 - **Safety (`always`) & Linearizability**: `LinearizabilityOracle::check<M>` implements Porcupine-style interval DFS over `HistoryOp` invoke/return intervals with deterministic `BTreeSet<(Vec<bool>, M::State)>` memoization (includes reference `KvRegisterModel` supporting `Get`/`Put`/`Cas`).
 - **Bounded Virtual-Time Liveness (`EventuallyOracle`)**: Accumulates healthy virtual time when a predicate is false, pausing while `fault_active == true` (`pause_during_active_faults`), and emitting `LivenessViolation` if `healthy_unmet_ns > bound_ns`.
 - **Reachability Coverage (`SometimesSummary`)**: Aggregates rare-branch hit counts across parallel swarm workers and fails with exit code `2` if any required assertion was never reached (`missing_sometimes`).
+- **Deterministic Parallel Swarm (`run_swarm` & `detwasm cluster --seeds`)**: Uses `earliest_fail_offset: AtomicU64` (`fetch_min`) so `--stop-on-first` deterministically returns the lowest failing seed regardless of OS thread scheduling.
 - **3-Phase Fault Shrinker (`shrink_fault_tape`)**:
   1. Prefix truncation (drops faults after the failure step).
-  2. Zeller `ddmin` chunk removal + 1-minimal single-fault pass, jumping to the latest cached CoW checkpoint `<= first_divergence_step(base_tape, candidate)`.
+  2. Zeller `ddmin` chunk removal + 1-minimal single-fault pass matching `FailureSignature` (`kind`, `node`, `key`), jumping to the latest cached CoW checkpoint `<= first_divergence_step(base_tape, candidate)`.
   3. Binary-search parameter minimization over `FaultOp::CrashNode { restart_delay_ms }`.
 - **CLI Exit Codes (`detwasm`)**:
   - `0`: Pass
