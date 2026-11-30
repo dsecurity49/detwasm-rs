@@ -80,7 +80,7 @@ The workspace is split into six crates. Only `detwasm-runtime` depends on `wasmt
 - `detwasm-sim`: single-threaded `BinaryHeap` event loop, `VirtualNetwork`, incarnation fencing, fault tape recording/replay, and `SometimesSummary`.
 - `detwasm-runtime`: Wasmtime 50 deterministic engine configuration, load-time global/table instrumentation, `DetVfs`, `DetSocketHub` (IPv4/IPv6 TCP/UDP), and `DetWasiP2Cluster`.
 - `detwasm-verify`: `.dettrace` and `.dettrace.zst` readers/writers, Porcupine `LinearizabilityOracle`, `EventuallyOracle`, parallel `run_swarm`, and 3-phase `ddmin` shrinker.
-- `detwasm-cli`: `detwasm` CLI (`run`, `swarm`, `replay`, `shrink`, `diff`, `wasip2`, `cluster`) with CI exit codes (`0` pass, `1` violation/divergence, `2` vacuous `sometimes` property, `3` non-determinism).
+- `detwasm-cli`: `detwasm` CLI (`run`, `swarm`, `replay`, `shrink`, `diff`, `wasip2`, `wasip3`, `cluster`) with CI exit codes (`0` pass, `1` violation/divergence, `2` vacuous `sometimes` property, `3` non-determinism).
 
 Workspace `clippy.toml` and `#![deny(clippy::disallowed_types)]` ban `HashMap`, `HashSet`, `SystemTime`, `Instant`, and `thread_rng` in the simulation and runtime crates.
 
@@ -100,7 +100,7 @@ The test suite includes a differential filesystem conformance test (`guests/wasi
 
 - **Actor mode** supports discrete-event scheduling, `mprotect` CoW snapshots (including shrink-on-restore for linear memory and `funcref` tables), deterministic parallel swarm exploration, `.detrepro` replay, and CoW-accelerated `ddmin` shrinking.
 - **WASI Preview 2 mode** supports single-node and multi-node cooperative clusters, descriptor permission enforcement, two-tier crash-consistent storage (512-byte torn writes, parent-dir `fsync`, `ENOSPC`, `errseq_t` `EIO`), bounded TCP backpressure, virtual TCP latency, declarative JSON manifests, Porcupine linearizability checks, parallel multi-seed swarm mode, and manifest fault shrinking.
-- **Not yet implemented**: a parallel WASI 0.3 Component Model native-async adapter (see [`COMPATIBILITY.md`](COMPATIBILITY.md)).
+- **WASI 0.3 mode** (`wasip3`, `wasi_p3.rs`): runs unmodified `wasm32-wasip3` components over `wasi_core` and `DetVfs` using Wasmtime 50 Component Model native async (`Store::run_concurrent`, zero Tokio) for clocks, virtual sleep, RNG, CLI streams, and crash-consistent storage. WASI 0.3 sockets and multi-node WASI 0.3 cluster scheduling are next.
 
 ## Documentation
 

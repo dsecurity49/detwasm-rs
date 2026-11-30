@@ -136,6 +136,7 @@ pub type WasiP2RunOutcome = WasiRunOutcome;
 pub fn build_wasi_component_engine() -> Result<Engine, DetError> {
     let mut cfg = Config::new();
     cfg.wasm_component_model(true);
+    cfg.wasm_component_model_async(true);
     cfg.cranelift_nan_canonicalization(true);
     cfg.wasm_relaxed_simd(false);
     cfg.consume_fuel(true);

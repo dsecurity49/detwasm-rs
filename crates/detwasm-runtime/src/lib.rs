@@ -7,6 +7,7 @@ pub mod sockets;
 pub mod vfs;
 pub mod wasi_core;
 pub mod wasi_p2;
+pub mod wasi_p3;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

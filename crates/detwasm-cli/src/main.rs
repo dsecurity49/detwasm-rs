@@ -9,10 +9,11 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use detwasm_runtime::sockets::DetSocketHub;
 use detwasm_runtime::vfs::DetVfs;
-use detwasm_runtime::wasi_core::{sort_cluster_faults, synthesize_fuzz_faults};
+use detwasm_runtime::wasi_core::{sort_cluster_faults, synthesize_fuzz_faults, DetWasiConfig};
 use detwasm_runtime::wasi_p2::{
     run_wasip2_bytes, run_wasip2_manifest, DetWasiP2Config, WasiClusterManifest,
 };
+use detwasm_runtime::wasi_p3::run_wasip3_bytes;
 use detwasm_runtime::{build_deterministic_engine, DetEngineOptions, WasmActorNode};
 use detwasm_sim::{ChaosConfig, FaultTapeMode, SimCluster};
 use detwasm_types::{DetError, IncarnationId, NodeId, PageHash, Seed64, SimTimeNs};
@@ -132,6 +133,22 @@ enum Command {
         /// Virtual time window (ms) over which --fuzz-faults are scheduled
         #[arg(long, default_value_t = 120)]
         fuzz_window_ms: u64,
+    },
+    /// Run an unmodified wasm32-wasip3 component under deterministic virtual clocks, RNG, and VFS
+    Wasip3 {
+        component: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 50_000_000)]
+        fuel: u64,
+        #[arg(long)]
+        check_determinism: bool,
+        /// Additional guest CLI arguments (repeatable)
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        /// Environment variables in KEY=VALUE form (repeatable)
+        #[arg(long = "env")]
+        env: Vec<String>,
     },
 }
 
@@ -926,6 +943,78 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     eprintln!("NON-DETERMINISM DETECTED on cluster seed={}", spec.seed);
                     return Ok(ExitCode::from(3));
                 }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Wasip3 {
+            component,
+            seed,
+            fuel,
+            check_determinism,
+            args,
+            env,
+        } => {
+            let wasm_bytes = std::fs::read(&component)?;
+            let mut full_args = vec![component
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "guest.wasm".to_string())];
+            full_args.extend(args);
+
+            let mut parsed_env = Vec::with_capacity(env.len());
+            for item in env {
+                let Some((k, v)) = item.split_once('=') else {
+                    return Err(DetError::Simulation(format!(
+                        "invalid --env `{item}` (expected KEY=VALUE)"
+                    )));
+                };
+                parsed_env.push((k.to_string(), v.to_string()));
+            }
+
+            let cfg = DetWasiConfig {
+                seed: Seed64(seed),
+                args: full_args,
+                env: parsed_env,
+                fuel_budget: fuel,
+                ..Default::default()
+            };
+
+            let t0 = Instant::now();
+            let mut vfs1 = DetVfs::new();
+            let r1 = run_wasip3_bytes(&wasm_bytes, cfg.clone(), &mut vfs1)?;
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+
+            if check_determinism {
+                let mut vfs2 = DetVfs::new();
+                let r2 = run_wasip3_bytes(&wasm_bytes, cfg, &mut vfs2)?;
+                if r1.exit_code != r2.exit_code
+                    || r1.final_time != r2.final_time
+                    || r1.stdout != r2.stdout
+                    || r1.stderr != r2.stderr
+                    || r1.vfs_merkle_root != r2.vfs_merkle_root
+                {
+                    eprintln!("NON-DETERMINISM DETECTED on wasip3 seed={seed}");
+                    return Ok(ExitCode::from(3));
+                }
+            }
+
+            if !r1.stdout.is_empty() {
+                print!("{}", String::from_utf8_lossy(&r1.stdout));
+            }
+            if !r1.stderr.is_empty() {
+                eprint!("{}", String::from_utf8_lossy(&r1.stderr));
+            }
+            println!(
+                "wasip3 seed={seed} exit={} virtual_t={}ms sleeps={} fuel={} elapsed={:.2}ms vfs_merkle={}",
+                r1.exit_code,
+                r1.final_time.as_ms(),
+                r1.virtual_sleeps,
+                r1.fuel_consumed,
+                dt,
+                &r1.vfs_merkle_root.to_hex()[..16],
+            );
+            if r1.exit_code != 0 {
+                return Ok(ExitCode::from(1));
             }
             Ok(ExitCode::SUCCESS)
         }
