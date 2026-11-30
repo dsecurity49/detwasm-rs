@@ -18,6 +18,8 @@ pub enum VfsError {
     InvalidPath,
     NotPermitted,
     InvalidArgument,
+    NoSpace,
+    Io,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +49,9 @@ pub struct DiskFaultConfig {
     pub torn_write_prob_ppm: u32,
     /// When true, files created without `sync_file`/`sync_dir` vanish on power loss.
     pub drop_unfsynced_creates: bool,
+    /// ALICE/ext4 strict durability mode: newly created or renamed directory entries vanish on
+    /// power loss unless `sync_dir(parent)` was explicitly called — even if `sync_file()` ran.
+    pub require_parent_dir_sync: bool,
 }
 
 impl Default for DiskFaultConfig {
@@ -54,6 +59,7 @@ impl Default for DiskFaultConfig {
         Self {
             torn_write_prob_ppm: 500_000,
             drop_unfsynced_creates: true,
+            require_parent_dir_sync: false,
         }
     }
 }
@@ -70,6 +76,7 @@ struct CachedFile {
     data: Vec<u8>,
     dirty_sectors: BTreeSet<usize>,
     created_unfsynced: bool,
+    dir_entry_synced: bool,
     unlinked_unfsynced: bool,
     size_dirty: bool,
 }
@@ -83,6 +90,8 @@ pub struct DetVfsSnapshot {
     pending_rmdirs: BTreeSet<String>,
     inodes: BTreeMap<String, u64>,
     next_ino: u64,
+    max_disk_bytes: Option<u64>,
+    fail_next_sync_eio: bool,
 }
 
 /// Two-tier crash-consistent virtual filesystem (`durable_disk` + `page_cache`).
@@ -99,6 +108,8 @@ pub struct DetVfs {
     pending_rmdirs: BTreeSet<String>,
     inodes: BTreeMap<String, u64>,
     next_ino: u64,
+    max_disk_bytes: Option<u64>,
+    fail_next_sync_eio: bool,
 }
 
 impl Default for DetVfs {
@@ -121,7 +132,27 @@ impl DetVfs {
             pending_rmdirs: BTreeSet::new(),
             inodes,
             next_ino: 2,
+            max_disk_bytes: None,
+            fail_next_sync_eio: false,
         }
+    }
+
+    /// Enforce a deterministic capacity ceiling (`VfsError::NoSpace` on overflow).
+    pub fn set_max_disk_bytes(&mut self, limit: Option<u64>) {
+        self.max_disk_bytes = limit;
+    }
+
+    /// Inject a one-shot `EIO` on the next `sync_file` call (modeling Linux `errseq_t` clean-page trap).
+    pub fn inject_next_sync_eio(&mut self) {
+        self.fail_next_sync_eio = true;
+    }
+
+    fn total_cached_bytes(&self) -> u64 {
+        self.cache_files
+            .values()
+            .filter(|f| !f.unlinked_unfsynced)
+            .map(|f| f.data.len() as u64)
+            .sum()
     }
 
     pub fn snapshot(&self) -> DetVfsSnapshot {
@@ -133,6 +164,8 @@ impl DetVfs {
             pending_rmdirs: self.pending_rmdirs.clone(),
             inodes: self.inodes.clone(),
             next_ino: self.next_ino,
+            max_disk_bytes: self.max_disk_bytes,
+            fail_next_sync_eio: self.fail_next_sync_eio,
         }
     }
 
@@ -144,6 +177,8 @@ impl DetVfs {
         self.pending_rmdirs = snap.pending_rmdirs.clone();
         self.inodes = snap.inodes.clone();
         self.next_ino = snap.next_ino;
+        self.max_disk_bytes = snap.max_disk_bytes;
+        self.fail_next_sync_eio = snap.fail_next_sync_eio;
     }
 
     /// Canonical BLAKE3 hash over all durable and cached VFS state (order-invariant via BTreeMap).
@@ -330,6 +365,7 @@ impl DetVfs {
                 data: Vec::new(),
                 dirty_sectors: BTreeSet::new(),
                 created_unfsynced: true,
+                dir_entry_synced: false,
                 unlinked_unfsynced: false,
                 size_dirty: true,
             },
@@ -360,11 +396,6 @@ impl DetVfs {
         if self.dir_exists(&p) {
             return Err(VfsError::IsDirectory);
         }
-        let f = self
-            .cache_files
-            .get_mut(&p)
-            .filter(|f| !f.unlinked_unfsynced)
-            .ok_or(VfsError::NotFound)?;
         let off = usize::try_from(offset).map_err(|_| VfsError::InvalidArgument)?;
         if bytes.is_empty() {
             return Ok(0);
@@ -372,7 +403,28 @@ impl DetVfs {
         let end = off
             .checked_add(bytes.len())
             .ok_or(VfsError::InvalidArgument)?;
-        let old_len = f.data.len();
+        let old_len = self
+            .cache_files
+            .get(&p)
+            .filter(|f| !f.unlinked_unfsynced)
+            .ok_or(VfsError::NotFound)?
+            .data
+            .len();
+        if end > old_len {
+            if let Some(limit) = self.max_disk_bytes {
+                let needed = self
+                    .total_cached_bytes()
+                    .saturating_add((end - old_len) as u64);
+                if needed > limit {
+                    return Err(VfsError::NoSpace);
+                }
+            }
+        }
+        let f = self
+            .cache_files
+            .get_mut(&p)
+            .filter(|f| !f.unlinked_unfsynced)
+            .ok_or(VfsError::NotFound)?;
         if end > old_len {
             f.data.resize(end, 0);
             f.size_dirty = true;
@@ -526,6 +578,7 @@ impl DetVfs {
         self.unlink(&old_p)?;
         let mut moved = cf;
         moved.created_unfsynced = true;
+        moved.dir_entry_synced = false;
         moved.unlinked_unfsynced = false;
         moved.size_dirty = true;
         let num_secs = moved.data.len().div_ceil(SECTOR_SIZE);
@@ -548,6 +601,12 @@ impl DetVfs {
             .get_mut(&p)
             .filter(|f| !f.unlinked_unfsynced)
             .ok_or(VfsError::NotFound)?;
+        if self.fail_next_sync_eio {
+            self.fail_next_sync_eio = false;
+            // Model Linux errseq_t trap: pages marked clean in cache despite failed durable flush.
+            f.dirty_sectors.clear();
+            return Err(VfsError::Io);
+        }
         self.durable_files.insert(p.clone(), f.data.clone());
         f.dirty_sectors.clear();
         f.created_unfsynced = false;
@@ -599,6 +658,11 @@ impl DetVfs {
             self.cache_files.remove(&p);
             self.durable_files.remove(&p);
         }
+        for (p, cf) in &mut self.cache_files {
+            if !cf.unlinked_unfsynced && Self::parent_dir(p) == dir {
+                cf.dir_entry_synced = true;
+            }
+        }
         Ok(())
     }
 
@@ -616,6 +680,14 @@ impl DetVfs {
         for (path, cf) in &self.cache_files {
             if cf.unlinked_unfsynced {
                 // Un-synced unlink reverts to the durable file on crash.
+                continue;
+            }
+            if cfg.require_parent_dir_sync && !cf.dir_entry_synced {
+                // ALICE/ext4 crash model: directory entry was never fsynced, so file vanishes
+                // on power loss even if `sync_file()` flushed its data blocks!
+                self.durable_files.remove(path);
+                report.files_dropped += 1;
+                report.dirty_sectors_lost += cf.dirty_sectors.len();
                 continue;
             }
             if cf.created_unfsynced
@@ -663,6 +735,7 @@ impl DetVfs {
                     data: bytes.clone(),
                     dirty_sectors: BTreeSet::new(),
                     created_unfsynced: false,
+                    dir_entry_synced: true,
                     unlinked_unfsynced: false,
                     size_dirty: false,
                 },
@@ -699,6 +772,7 @@ mod tests {
             &DiskFaultConfig {
                 torn_write_prob_ppm: 0,
                 drop_unfsynced_creates: true,
+                require_parent_dir_sync: false,
             },
         );
         assert_eq!(rep_clean.dirty_sectors_lost, 4);
@@ -720,5 +794,57 @@ mod tests {
         // Snapshot restore returns exact pre-crash state.
         vfs1.restore(&snap_after_sync);
         assert_eq!(vfs1.read_at("/wal.log", 0, 4096).unwrap(), rec_a);
+    }
+
+    #[test]
+    fn alice_parent_dir_sync_enospc_and_eio_errseq_semantics() {
+        // 1. ALICE parent-dir sync: sync_file() without sync_dir() loses file under strict mode.
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/new_wal.log", true, false, true).unwrap();
+        vfs.write_at("/new_wal.log", 0, b"committed-data").unwrap();
+        vfs.sync_file("/new_wal.log").unwrap();
+
+        let strict_cfg = DiskFaultConfig {
+            torn_write_prob_ppm: 0,
+            drop_unfsynced_creates: true,
+            require_parent_dir_sync: true,
+        };
+        let mut vfs_unsynced_dir = vfs.clone();
+        let mut rng = Seed64(7).derive_disk_rng(NodeId(0));
+        let rep = vfs_unsynced_dir.crash_power_loss(&mut rng, &strict_cfg);
+        assert_eq!(rep.files_dropped, 1);
+        assert_eq!(
+            vfs_unsynced_dir.stat("/new_wal.log"),
+            Err(VfsError::NotFound)
+        );
+
+        // Calling sync_dir("/") persists the directory entry so the file survives power loss.
+        vfs.sync_dir("/").unwrap();
+        let mut rng2 = Seed64(7).derive_disk_rng(NodeId(0));
+        let rep2 = vfs.crash_power_loss(&mut rng2, &strict_cfg);
+        assert_eq!(rep2.files_dropped, 0);
+        assert_eq!(
+            vfs.read_at("/new_wal.log", 0, 64).unwrap(),
+            b"committed-data"
+        );
+
+        // 2. ENOSPC capacity enforcement.
+        vfs.set_max_disk_bytes(Some(32));
+        assert_eq!(
+            vfs.write_at("/new_wal.log", 0, &[b'X'; 64]),
+            Err(VfsError::NoSpace)
+        );
+        vfs.set_max_disk_bytes(None);
+
+        // 3. Injected EIO on sync_file (errseq_t clean-page trap: fails without persisting).
+        vfs.write_at("/new_wal.log", 0, b"after-eio-data").unwrap();
+        vfs.inject_next_sync_eio();
+        assert_eq!(vfs.sync_file("/new_wal.log"), Err(VfsError::Io));
+        let mut rng3 = Seed64(7).derive_disk_rng(NodeId(0));
+        vfs.crash_power_loss(&mut rng3, &strict_cfg);
+        assert_eq!(
+            vfs.read_at("/new_wal.log", 0, 64).unwrap(),
+            b"committed-data"
+        );
     }
 }

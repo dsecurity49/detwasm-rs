@@ -439,6 +439,7 @@ fn test_wasip2_kv_service_power_loss_caught_by_porcupine_linearizability_oracle(
             disk_cfg: DiskFaultConfig {
                 torn_write_prob_ppm: 0,
                 drop_unfsynced_creates: true,
+                require_parent_dir_sync: false,
             },
             restart_args: Some(server_args),
         });

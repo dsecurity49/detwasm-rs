@@ -374,6 +374,8 @@ fn map_vfs_err(e: VfsError) -> filesystem::types::ErrorCode {
         VfsError::NotEmpty => ErrorCode::NotEmpty,
         VfsError::InvalidPath | VfsError::InvalidArgument => ErrorCode::Invalid,
         VfsError::NotPermitted => ErrorCode::NotPermitted,
+        VfsError::NoSpace => ErrorCode::InsufficientSpace,
+        VfsError::Io => ErrorCode::Io,
     }
 }
 
@@ -689,7 +691,8 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
             OutputStreamBacking::Socket { sock } => {
                 let res = {
                     let mut sh = self.shared.lock().unwrap();
-                    let r = sh.sockets.send(sock, &contents);
+                    let now = sh.now;
+                    let r = sh.sockets.send_at(sock, &contents, now);
                     if r.is_ok() {
                         sh.io_progress = true;
                     }
@@ -2545,7 +2548,14 @@ impl DetWasiP2Cluster {
             }
 
             // Fire any scheduled faults whose timestamp <= current virtual time.
-            let now_ns = self.shared.lock().unwrap().now.0;
+            let now_ns = {
+                let mut sh = self.shared.lock().unwrap();
+                let now = sh.now;
+                if sh.sockets.deliver_ready(now) {
+                    sh.io_progress = true;
+                }
+                now.0
+            };
             while fault_cursor < self.faults.len() && self.faults[fault_cursor].at_ns() <= now_ns {
                 let fault = self.faults[fault_cursor].clone();
                 fault_cursor += 1;
@@ -2679,6 +2689,9 @@ impl DetWasiP2Cluster {
             }
             if fault_cursor < self.faults.len() {
                 earliest = earliest.min(self.faults[fault_cursor].at_ns());
+            }
+            if let Some(net_at) = self.shared.lock().unwrap().sockets.next_delivery_ns() {
+                earliest = earliest.min(net_at);
             }
             if earliest == NO_DEADLINE {
                 return Err(DetError::Simulation(

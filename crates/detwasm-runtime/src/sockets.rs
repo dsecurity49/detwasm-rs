@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use detwasm_types::{NodeId, PageHash};
+use detwasm_types::{NodeId, PageHash, SimTimeNs};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -62,6 +62,7 @@ struct TcpSocketState {
     phase: TcpPhase,
     accept_queue: VecDeque<SocketId>,
     recv_buf: VecDeque<u8>,
+    in_flight: VecDeque<(SimTimeNs, Vec<u8>)>,
     read_shutdown: bool,
     write_shutdown: bool,
     peer_closed: bool,
@@ -100,6 +101,7 @@ pub struct DetSocketHubSnapshot {
     next_id: u32,
     next_ephemeral_port: u16,
     max_recv_buf_bytes: usize,
+    default_delay_ns: u64,
     sockets: BTreeMap<SocketId, TcpSocketState>,
     listeners: BTreeMap<VirtAddr, SocketId>,
     bound_addrs: BTreeMap<VirtAddr, SocketId>,
@@ -119,6 +121,7 @@ pub struct DetSocketHub {
     next_id: u32,
     next_ephemeral_port: u16,
     max_recv_buf_bytes: usize,
+    default_delay_ns: u64,
     sockets: BTreeMap<SocketId, TcpSocketState>,
     listeners: BTreeMap<VirtAddr, SocketId>,
     bound_addrs: BTreeMap<VirtAddr, SocketId>,
@@ -140,6 +143,7 @@ impl DetSocketHub {
             next_id: 1,
             next_ephemeral_port: 49152,
             max_recv_buf_bytes: 65536,
+            default_delay_ns: 0,
             sockets: BTreeMap::new(),
             listeners: BTreeMap::new(),
             bound_addrs: BTreeMap::new(),
@@ -155,6 +159,7 @@ impl DetSocketHub {
             next_id: self.next_id,
             next_ephemeral_port: self.next_ephemeral_port,
             max_recv_buf_bytes: self.max_recv_buf_bytes,
+            default_delay_ns: self.default_delay_ns,
             sockets: self.sockets.clone(),
             listeners: self.listeners.clone(),
             bound_addrs: self.bound_addrs.clone(),
@@ -169,6 +174,7 @@ impl DetSocketHub {
         self.next_id = snap.next_id;
         self.next_ephemeral_port = snap.next_ephemeral_port;
         self.max_recv_buf_bytes = snap.max_recv_buf_bytes;
+        self.default_delay_ns = snap.default_delay_ns;
         self.sockets = snap.sockets.clone();
         self.listeners = snap.listeners.clone();
         self.bound_addrs = snap.bound_addrs.clone();
@@ -236,6 +242,12 @@ impl DetSocketHub {
             h.update(&(st.accept_queue.len() as u64).to_le_bytes());
             for acc in &st.accept_queue {
                 h.update(&acc.0.to_le_bytes());
+            }
+            h.update(&(st.in_flight.len() as u64).to_le_bytes());
+            for (at, seg) in &st.in_flight {
+                h.update(&at.0.to_le_bytes());
+                h.update(&(seg.len() as u64).to_le_bytes());
+                h.update(seg);
             }
             h.update(&(st.recv_buf.len() as u64).to_le_bytes());
             for &b in &st.recv_buf {
@@ -319,6 +331,36 @@ impl DetSocketHub {
         self.max_recv_buf_bytes = cap.max(1);
     }
 
+    /// Configure virtual TCP propagation delay (nanoseconds) while preserving strict contiguous FIFO order.
+    pub fn set_default_delay_ns(&mut self, delay_ns: u64) {
+        self.default_delay_ns = delay_ns;
+    }
+
+    /// Promote all in-flight TCP segments with `deliver_at <= now` into peer `recv_buf` in strict FIFO order.
+    pub fn deliver_ready(&mut self, now: SimTimeNs) -> bool {
+        let mut delivered_any = false;
+        for st in self.sockets.values_mut() {
+            while let Some((at, _)) = st.in_flight.front() {
+                if *at <= now {
+                    let (_, bytes) = st.in_flight.pop_front().unwrap();
+                    st.recv_buf.extend(bytes);
+                    delivered_any = true;
+                } else {
+                    break;
+                }
+            }
+        }
+        delivered_any
+    }
+
+    /// Earliest pending in-flight TCP segment delivery timestamp across all sockets.
+    pub fn next_delivery_ns(&self) -> Option<u64> {
+        self.sockets
+            .values()
+            .filter_map(|st| st.in_flight.front().map(|(t, _)| t.0))
+            .min()
+    }
+
     /// Isolate or heal a node across all virtual TCP & UDP links.
     pub fn set_node_isolated(&mut self, node: NodeId, isolated: bool) {
         if isolated {
@@ -376,6 +418,7 @@ impl DetSocketHub {
                 phase: TcpPhase::Unbound,
                 accept_queue: VecDeque::new(),
                 recv_buf: VecDeque::new(),
+                in_flight: VecDeque::new(),
                 read_shutdown: false,
                 write_shutdown: false,
                 peer_closed: false,
@@ -516,6 +559,15 @@ impl DetSocketHub {
     }
 
     pub fn send(&mut self, id: SocketId, data: &[u8]) -> Result<usize, SocketErr> {
+        self.send_at(id, data, SimTimeNs::ZERO)
+    }
+
+    pub fn send_at(
+        &mut self,
+        id: SocketId,
+        data: &[u8],
+        now: SimTimeNs,
+    ) -> Result<usize, SocketErr> {
         let (src_owner, peer, write_shutdown, peer_reset) = {
             let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
             match st.phase {
@@ -549,14 +601,22 @@ impl DetSocketHub {
         if data.is_empty() {
             return Ok(0);
         }
+        let inflight_bytes: usize = peer_st.in_flight.iter().map(|(_, b)| b.len()).sum();
         let avail = self
             .max_recv_buf_bytes
-            .saturating_sub(peer_st.recv_buf.len());
+            .saturating_sub(peer_st.recv_buf.len() + inflight_bytes);
         if avail == 0 {
             return Err(SocketErr::WouldBlock);
         }
         let to_write = data.len().min(avail);
-        peer_st.recv_buf.extend(&data[..to_write]);
+        if self.default_delay_ns == 0 {
+            peer_st.recv_buf.extend(&data[..to_write]);
+        } else {
+            let deliver_at = now.saturating_add(self.default_delay_ns);
+            peer_st
+                .in_flight
+                .push_back((deliver_at, data[..to_write].to_vec()));
+        }
         Ok(to_write)
     }
 
@@ -982,6 +1042,26 @@ mod tests {
         assert_eq!(bp_hub.recv(ac, 2).unwrap(), b"ab");
         assert_eq!(bp_hub.send(cl, b"ef").unwrap(), 2);
         assert_eq!(bp_hub.recv(ac, 16).unwrap(), b"cdef");
+
+        // Virtual TCP latency queue preserves contiguous FIFO stream ordering.
+        bp_hub.set_max_recv_buf_bytes(64);
+        bp_hub.set_default_delay_ns(15_000_000);
+        assert_eq!(
+            bp_hub
+                .send_at(cl, b"part1-", SimTimeNs::from_ms(0))
+                .unwrap(),
+            6
+        );
+        assert_eq!(
+            bp_hub.send_at(cl, b"part2", SimTimeNs::from_ms(5)).unwrap(),
+            5
+        );
+        assert!(!bp_hub.deliver_ready(SimTimeNs::from_ms(10)));
+        assert_eq!(bp_hub.recv(ac, 16), Err(SocketErr::WouldBlock));
+        assert!(bp_hub.deliver_ready(SimTimeNs::from_ms(15)));
+        assert_eq!(bp_hub.recv(ac, 16).unwrap(), b"part1-");
+        assert!(bp_hub.deliver_ready(SimTimeNs::from_ms(20)));
+        assert_eq!(bp_hub.recv(ac, 16).unwrap(), b"part2");
 
         // Under partition, UDP datagrams are deterministically dropped.
         hub.set_link_partition(NodeId(0), NodeId(1), true);
