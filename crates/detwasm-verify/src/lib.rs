@@ -187,6 +187,39 @@ where
     })
 }
 
+/// Structured failure identity used by the fault shrinker so reductions preserve
+/// the same failure class and target property rather than drifting to an unrelated bug.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureSignature {
+    pub kind: String,
+    pub key_clause: Option<String>,
+}
+
+impl FailureSignature {
+    pub fn from_violation(v: &InvariantViolation) -> Self {
+        // Extract normalized `key=<N>` clause when present so KV/Raft bugs stay bound to the same key.
+        let key_clause = v
+            .message
+            .split_whitespace()
+            .find(|tok| tok.starts_with("key="))
+            .map(ToString::to_string);
+        Self {
+            kind: v.kind.clone(),
+            key_clause,
+        }
+    }
+
+    pub fn matches(&self, v: &InvariantViolation) -> bool {
+        if v.kind != self.kind {
+            return false;
+        }
+        match &self.key_clause {
+            Some(kc) => v.message.contains(kc.as_str()),
+            None => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ShrinkConfig {
     pub snap_interval: u64,
@@ -244,7 +277,7 @@ struct ShrinkEvalState {
 fn eval_candidate<N: SimNode>(
     cand: &[ScheduledFault],
     base_tape: &[ScheduledFault],
-    target_kind: &str,
+    sig: &FailureSignature,
     cluster: &mut SimCluster<N>,
     checkpoints: &BTreeMap<u64, SnapshotId>,
     state: &mut ShrinkEvalState,
@@ -268,7 +301,7 @@ fn eval_candidate<N: SimNode>(
         if !cluster.step_once()? {
             break;
         }
-        if let Some(v) = cluster.violations.iter().find(|v| v.kind == target_kind) {
+        if let Some(v) = cluster.violations.iter().find(|v| sig.matches(v)) {
             return Ok(Some(v.clone()));
         }
     }
@@ -321,6 +354,8 @@ where
         ))
     })?;
 
+    let target_sig = FailureSignature::from_violation(&best_violation);
+
     // Phase 1: Prefix truncation (drop faults scheduled after failure step).
     let mut current: Vec<ScheduledFault> = full_tape
         .iter()
@@ -339,7 +374,7 @@ where
         if let Some(v) = eval_candidate(
             &[],
             full_tape,
-            target_kind,
+            &target_sig,
             &mut cluster,
             &checkpoints,
             &mut state,
@@ -378,7 +413,7 @@ where
             if let Some(v) = eval_candidate(
                 &cand,
                 full_tape,
-                target_kind,
+                &target_sig,
                 &mut cluster,
                 &checkpoints,
                 &mut state,
@@ -409,7 +444,7 @@ where
         if let Some(v) = eval_candidate(
             &cand,
             full_tape,
-            target_kind,
+            &target_sig,
             &mut cluster,
             &checkpoints,
             &mut state,
@@ -443,7 +478,7 @@ where
             if let Some(v) = eval_candidate(
                 &cand,
                 full_tape,
-                target_kind,
+                &target_sig,
                 &mut cluster,
                 &checkpoints,
                 &mut state,

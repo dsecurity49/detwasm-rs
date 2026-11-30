@@ -149,7 +149,24 @@ impl DetVfs {
     /// Canonical BLAKE3 hash over all durable and cached VFS state (order-invariant via BTreeMap).
     pub fn merkle_root(&self) -> PageHash {
         let mut h = blake3::Hasher::new();
-        h.update(b"detwasm-vfs-v1");
+        h.update(b"detwasm-vfs-v2");
+        h.update(&self.next_ino.to_le_bytes());
+        h.update(&(self.inodes.len() as u64).to_le_bytes());
+        for (p, &ino) in &self.inodes {
+            h.update(&(p.len() as u64).to_le_bytes());
+            h.update(p.as_bytes());
+            h.update(&ino.to_le_bytes());
+        }
+        h.update(&(self.pending_dirs.len() as u64).to_le_bytes());
+        for d in &self.pending_dirs {
+            h.update(&(d.len() as u64).to_le_bytes());
+            h.update(d.as_bytes());
+        }
+        h.update(&(self.pending_rmdirs.len() as u64).to_le_bytes());
+        for d in &self.pending_rmdirs {
+            h.update(&(d.len() as u64).to_le_bytes());
+            h.update(d.as_bytes());
+        }
         h.update(&(self.durable_dirs.len() as u64).to_le_bytes());
         for d in &self.durable_dirs {
             h.update(&(d.len() as u64).to_le_bytes());

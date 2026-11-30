@@ -174,13 +174,64 @@ impl DetSocketHub {
     }
 
     pub fn merkle_root(&self) -> PageHash {
+        fn hash_addr(h: &mut blake3::Hasher, a: &VirtAddr) {
+            h.update(&a.ip);
+            h.update(&a.port.to_le_bytes());
+        }
         let mut h = blake3::Hasher::new();
-        h.update(b"detwasm-sockets-v2");
+        h.update(b"detwasm-sockets-v3");
         h.update(&self.next_id.to_le_bytes());
         h.update(&self.next_ephemeral_port.to_le_bytes());
+
+        h.update(&(self.sockets.len() as u64).to_le_bytes());
         for (id, st) in &self.sockets {
             h.update(&id.0.to_le_bytes());
             h.update(&st.owner.0.to_le_bytes());
+            match &st.phase {
+                TcpPhase::Unbound => {
+                    h.update(&[0]);
+                }
+                TcpPhase::Binding { local } => {
+                    h.update(&[1]);
+                    hash_addr(&mut h, local);
+                }
+                TcpPhase::Bound { local } => {
+                    h.update(&[2]);
+                    hash_addr(&mut h, local);
+                }
+                TcpPhase::ListenPending { local, backlog } => {
+                    h.update(&[3]);
+                    hash_addr(&mut h, local);
+                    h.update(&(*backlog as u64).to_le_bytes());
+                }
+                TcpPhase::Listening { local, backlog } => {
+                    h.update(&[4]);
+                    hash_addr(&mut h, local);
+                    h.update(&(*backlog as u64).to_le_bytes());
+                }
+                TcpPhase::Connecting { local, remote } => {
+                    h.update(&[5]);
+                    hash_addr(&mut h, local);
+                    hash_addr(&mut h, remote);
+                }
+                TcpPhase::Connected {
+                    local,
+                    remote,
+                    peer,
+                } => {
+                    h.update(&[6]);
+                    hash_addr(&mut h, local);
+                    hash_addr(&mut h, remote);
+                    h.update(&peer.0.to_le_bytes());
+                }
+                TcpPhase::Closed => {
+                    h.update(&[7]);
+                }
+            }
+            h.update(&(st.accept_queue.len() as u64).to_le_bytes());
+            for acc in &st.accept_queue {
+                h.update(&acc.0.to_le_bytes());
+            }
             h.update(&(st.recv_buf.len() as u64).to_le_bytes());
             for &b in &st.recv_buf {
                 h.update(&[b]);
@@ -192,15 +243,68 @@ impl DetSocketHub {
                 u8::from(st.peer_reset),
             ]);
         }
+
+        h.update(&(self.listeners.len() as u64).to_le_bytes());
+        for (addr, sid) in &self.listeners {
+            hash_addr(&mut h, addr);
+            h.update(&sid.0.to_le_bytes());
+        }
+        h.update(&(self.bound_addrs.len() as u64).to_le_bytes());
+        for (addr, sid) in &self.bound_addrs {
+            hash_addr(&mut h, addr);
+            h.update(&sid.0.to_le_bytes());
+        }
+
+        h.update(&(self.udp_sockets.len() as u64).to_le_bytes());
         for (id, st) in &self.udp_sockets {
             h.update(&id.0.to_le_bytes());
             h.update(&st.owner.0.to_le_bytes());
+            match &st.phase {
+                UdpPhase::Unbound => {
+                    h.update(&[0]);
+                }
+                UdpPhase::Binding { local } => {
+                    h.update(&[1]);
+                    hash_addr(&mut h, local);
+                }
+                UdpPhase::Bound { local, remote } => {
+                    h.update(&[2]);
+                    hash_addr(&mut h, local);
+                    match remote {
+                        None => {
+                            h.update(&[0]);
+                        }
+                        Some(r) => {
+                            h.update(&[1]);
+                            hash_addr(&mut h, r);
+                        }
+                    }
+                }
+                UdpPhase::Closed => {
+                    h.update(&[3]);
+                }
+            }
             h.update(&(st.recv_queue.len() as u64).to_le_bytes());
             for d in &st.recv_queue {
-                h.update(&d.remote.ip);
-                h.update(&d.remote.port.to_le_bytes());
+                hash_addr(&mut h, &d.remote);
+                h.update(&(d.data.len() as u64).to_le_bytes());
                 h.update(&d.data);
             }
+        }
+        h.update(&(self.udp_bound.len() as u64).to_le_bytes());
+        for (addr, sid) in &self.udp_bound {
+            hash_addr(&mut h, addr);
+            h.update(&sid.0.to_le_bytes());
+        }
+
+        h.update(&(self.isolated_nodes.len() as u64).to_le_bytes());
+        for n in &self.isolated_nodes {
+            h.update(&n.0.to_le_bytes());
+        }
+        h.update(&(self.partitioned_links.len() as u64).to_le_bytes());
+        for (a, b) in &self.partitioned_links {
+            h.update(&a.0.to_le_bytes());
+            h.update(&b.0.to_le_bytes());
         }
         PageHash(*h.finalize().as_bytes())
     }
@@ -794,7 +898,13 @@ mod tests {
         assert_eq!(hub.recv(cli, 64).unwrap(), b"pong");
 
         // Partition blocks delivery until healed.
+        let h_before_iso = hub.merkle_root();
         hub.set_node_isolated(NodeId(1), true);
+        assert_ne!(
+            h_before_iso,
+            hub.merkle_root(),
+            "isolation state must change socket merkle root"
+        );
         assert_eq!(hub.send(cli, b"blocked"), Err(SocketErr::WouldBlock));
         hub.set_node_isolated(NodeId(1), false);
         assert_eq!(hub.send(cli, b"healed").unwrap(), 6);

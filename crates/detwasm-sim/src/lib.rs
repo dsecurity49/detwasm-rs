@@ -402,7 +402,12 @@ impl<N: SimNode> SimCluster<N> {
     }
 
     fn drain_outbox(&mut self, src: NodeId, seq: SeqId, outbox: HostOutbox) {
+        let num_nodes = self.nodes.len() as u32;
         for msg in outbox.sent_msgs {
+            // Isolate malformed guest destinations: never allow out-of-range NodeId to panic host.
+            if msg.dst.0 >= num_nodes {
+                continue;
+            }
             if !self.matrix.is_open(src, msg.dst) {
                 continue;
             }
@@ -502,6 +507,13 @@ impl<N: SimNode> SimCluster<N> {
         debug_assert!(ev.deliver_at >= self.now);
         self.now = ev.deliver_at;
         let idx = ev.target.0 as usize;
+        if idx >= self.nodes.len() {
+            return Err(DetError::Simulation(format!(
+                "invalid event target NodeId({}) for cluster of {} nodes",
+                ev.target.0,
+                self.nodes.len()
+            )));
+        }
         let current_step = self.steps_executed;
         self.steps_executed += 1;
 
@@ -997,5 +1009,32 @@ mod tests {
                 .any(|e| e.event_kind == trace_kind::STALE_DROPPED),
             "stale incarnation event must be dropped and traced"
         );
+    }
+
+    #[test]
+    fn invalid_guest_target_returns_error_instead_of_host_panic() {
+        let chaos = ChaosConfig {
+            drop_prob_ppm: 0,
+            partition_prob_ppm: 0,
+            crash_prob_ppm: 0,
+            client_write_prob_ppm: 0,
+            ..ChaosConfig::default()
+        };
+        let seed = Seed64(33);
+        let mut c = SimCluster::new(
+            seed,
+            vec![
+                MockNode::new(NodeId(0), seed, 1),
+                MockNode::new(NodeId(1), seed, 1),
+            ],
+            chaos,
+            0,
+        )
+        .unwrap();
+        c.push_event(SimTimeNs::from_ms(1), NodeId(999), None, EventKind::Tick);
+        let err = c
+            .step_once()
+            .expect_err("out-of-bounds target must return DetError, not panic");
+        assert!(err.to_string().contains("invalid event target"));
     }
 }

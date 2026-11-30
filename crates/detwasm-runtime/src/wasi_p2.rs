@@ -166,6 +166,7 @@ struct DescriptorBacking {
     is_dir: bool,
     readable: bool,
     writable: bool,
+    mutate_directory: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -975,6 +976,7 @@ impl filesystem::preopens::Host for DetWasiP2Host {
             is_dir: true,
             readable: true,
             writable: true,
+            mutate_directory: true,
         });
         Ok(vec![(root, "/".to_string())])
     }
@@ -1032,6 +1034,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if d.is_dir {
             return Ok(Err(filesystem::types::ErrorCode::IsDirectory));
         }
+        if !d.readable {
+            return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
+        }
         Ok(Ok(self.push_in_stream(InputStreamBacking::File {
             path: d.path,
             offset,
@@ -1049,6 +1054,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if d.is_dir {
             return Ok(Err(filesystem::types::ErrorCode::IsDirectory));
         }
+        if !d.writable {
+            return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
+        }
         Ok(Ok(self.push_out_stream(OutputStreamBacking::File {
             path: d.path,
             offset,
@@ -1065,6 +1073,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         };
         if d.is_dir {
             return Ok(Err(filesystem::types::ErrorCode::IsDirectory));
+        }
+        if !d.writable {
+            return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
         Ok(Ok(self.push_out_stream(OutputStreamBacking::File {
             path: d.path,
@@ -1107,9 +1118,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         }
         if d.writable {
             flags |= filesystem::types::DescriptorFlags::WRITE;
-            if d.is_dir {
-                flags |= filesystem::types::DescriptorFlags::MUTATE_DIRECTORY;
-            }
+        }
+        if d.mutate_directory {
+            flags |= filesystem::types::DescriptorFlags::MUTATE_DIRECTORY;
         }
         Ok(Ok(flags))
     }
@@ -1137,6 +1148,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.writable {
+            return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
+        }
         Ok(self.vfs.set_size(&d.path, size).map_err(map_vfs_err))
     }
 
@@ -1158,6 +1172,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.readable {
+            return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
+        }
         let max_len = usize::try_from(length)
             .unwrap_or(65536)
             .min(4 * 1024 * 1024);
@@ -1179,6 +1196,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.writable {
+            return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
+        }
         match self.vfs.write_at(&d.path, offset, &buffer) {
             Ok(n) => Ok(Ok(n as u64)),
             Err(e) => Ok(Err(map_vfs_err(e))),
@@ -1192,6 +1212,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.readable {
+            return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
+        }
         match self.vfs.readdir(&d.path) {
             Ok(entries) => {
                 let r = self.alloc_rep();
@@ -1225,6 +1248,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.mutate_directory {
+            return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
+        }
         let full = match DetVfs::resolve_path(&d.path, &path) {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
@@ -1339,6 +1365,21 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
+        let req_read = flags.contains(filesystem::types::DescriptorFlags::READ);
+        let req_write = flags.contains(filesystem::types::DescriptorFlags::WRITE);
+        let req_mutate_dir = flags.contains(filesystem::types::DescriptorFlags::MUTATE_DIRECTORY);
+        let create = open_flags.contains(filesystem::types::OpenFlags::CREATE);
+        let exclusive = open_flags.contains(filesystem::types::OpenFlags::EXCLUSIVE);
+        let truncate = open_flags.contains(filesystem::types::OpenFlags::TRUNCATE);
+
+        // Capability attenuation: child descriptor cannot exceed parent directory authority.
+        if (req_write && !d.writable)
+            || (req_mutate_dir && !d.mutate_directory)
+            || ((create || truncate) && !d.mutate_directory)
+        {
+            return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
+        }
+
         let want_dir = open_flags.contains(filesystem::types::OpenFlags::DIRECTORY);
         if want_dir {
             match self.vfs.stat(&full) {
@@ -1346,8 +1387,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
                     return Ok(Ok(self.push_descriptor(DescriptorBacking {
                         path: full,
                         is_dir: true,
-                        readable: true,
-                        writable: true,
+                        readable: req_read && d.readable,
+                        writable: req_write && d.writable,
+                        mutate_directory: req_mutate_dir && d.mutate_directory,
                     })));
                 }
                 Ok(_) => return Ok(Err(filesystem::types::ErrorCode::NotDirectory)),
@@ -1359,20 +1401,19 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
                 return Ok(Ok(self.push_descriptor(DescriptorBacking {
                     path: full,
                     is_dir: true,
-                    readable: true,
-                    writable: true,
+                    readable: req_read && d.readable,
+                    writable: req_write && d.writable,
+                    mutate_directory: req_mutate_dir && d.mutate_directory,
                 })));
             }
         }
-        let create = open_flags.contains(filesystem::types::OpenFlags::CREATE);
-        let exclusive = open_flags.contains(filesystem::types::OpenFlags::EXCLUSIVE);
-        let truncate = open_flags.contains(filesystem::types::OpenFlags::TRUNCATE);
         match self.vfs.open_file(&full, create, exclusive, truncate) {
             Ok(resolved) => Ok(Ok(self.push_descriptor(DescriptorBacking {
                 path: resolved,
                 is_dir: false,
-                readable: flags.contains(filesystem::types::DescriptorFlags::READ),
-                writable: flags.contains(filesystem::types::DescriptorFlags::WRITE),
+                readable: req_read && d.readable,
+                writable: req_write && d.writable,
+                mutate_directory: false,
             }))),
             Err(e) => Ok(Err(map_vfs_err(e))),
         }
@@ -1394,6 +1435,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.mutate_directory {
+            return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
+        }
         let full = match DetVfs::resolve_path(&d.path, &path) {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
@@ -1414,6 +1458,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d_new) = self.descriptors.get(&new_descriptor.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d_old.mutate_directory || !d_new.mutate_directory {
+            return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
+        }
         let old_full = match DetVfs::resolve_path(&d_old.path, &old_path) {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
@@ -1442,6 +1489,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.mutate_directory {
+            return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
+        }
         let full = match DetVfs::resolve_path(&d.path, &path) {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
@@ -2481,4 +2531,127 @@ pub fn run_wasip2_bytes(
     let component = Component::new(&engine, wasm_bytes)
         .map_err(|e| DetError::Runtime(format!("compile wasi p2 component: {e}")))?;
     run_wasip2_component(&engine, &component, cfg, vfs, sockets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bindings::wasi::filesystem::preopens::Host as PreopensHost;
+    use bindings::wasi::filesystem::types::{
+        DescriptorFlags, ErrorCode, HostDescriptor, OpenFlags, PathFlags,
+    };
+
+    #[test]
+    fn wasi_filesystem_enforces_read_only_write_only_and_dir_permissions() {
+        let mut vfs = DetVfs::new();
+        vfs.mkdir("/sub").unwrap();
+        vfs.open_file("/sub/data.txt", true, false, true).unwrap();
+        vfs.write_at("/sub/data.txt", 0, b"hello").unwrap();
+
+        let shared = Arc::new(Mutex::new(ClusterShared::new(
+            SimTimeNs::ZERO,
+            DetSocketHub::new(),
+        )));
+        let wh = Arc::new(NodeWaitHandle::default());
+        let mut host = DetWasiP2Host::new(DetWasiP2Config::default(), vfs, shared, wh);
+
+        let root = host.get_directories().unwrap().remove(0).0;
+
+        // 1. Open file READ-only -> writes & set_size MUST fail with NotPermitted.
+        let ro = host
+            .open_at(
+                Resource::new_borrow(root.rep()),
+                PathFlags::empty(),
+                "sub/data.txt".into(),
+                OpenFlags::empty(),
+                DescriptorFlags::READ,
+            )
+            .unwrap()
+            .expect("open ro");
+        assert_eq!(
+            host.read(Resource::new_borrow(ro.rep()), 16, 0)
+                .unwrap()
+                .unwrap()
+                .0,
+            b"hello"
+        );
+        assert_eq!(
+            host.write(Resource::new_borrow(ro.rep()), b"x".to_vec(), 0)
+                .unwrap(),
+            Err(ErrorCode::NotPermitted)
+        );
+        assert_eq!(
+            host.set_size(Resource::new_borrow(ro.rep()), 0).unwrap(),
+            Err(ErrorCode::NotPermitted)
+        );
+        assert!(matches!(
+            host.write_via_stream(Resource::new_borrow(ro.rep()), 0)
+                .unwrap(),
+            Err(ErrorCode::NotPermitted)
+        ));
+        assert!(matches!(
+            host.append_via_stream(Resource::new_borrow(ro.rep()))
+                .unwrap(),
+            Err(ErrorCode::NotPermitted)
+        ));
+
+        // 2. Open file WRITE-only -> reads MUST fail with BadDescriptor.
+        let wo = host
+            .open_at(
+                Resource::new_borrow(root.rep()),
+                PathFlags::empty(),
+                "sub/data.txt".into(),
+                OpenFlags::empty(),
+                DescriptorFlags::WRITE,
+            )
+            .unwrap()
+            .expect("open wo");
+        assert_eq!(
+            host.read(Resource::new_borrow(wo.rep()), 16, 0).unwrap(),
+            Err(ErrorCode::BadDescriptor)
+        );
+        assert!(matches!(
+            host.read_via_stream(Resource::new_borrow(wo.rep()), 0)
+                .unwrap(),
+            Err(ErrorCode::BadDescriptor)
+        ));
+        assert_eq!(
+            host.write(Resource::new_borrow(wo.rep()), b"world".to_vec(), 0)
+                .unwrap(),
+            Ok(5)
+        );
+
+        // 3. Open directory READ-only -> mkdir/unlink/create/privilege escalation MUST fail.
+        let ro_dir = host
+            .open_at(
+                Resource::new_borrow(root.rep()),
+                PathFlags::empty(),
+                "sub".into(),
+                OpenFlags::DIRECTORY,
+                DescriptorFlags::READ,
+            )
+            .unwrap()
+            .expect("open ro dir");
+        assert_eq!(
+            host.create_directory_at(Resource::new_borrow(ro_dir.rep()), "child".into())
+                .unwrap(),
+            Err(ErrorCode::NotPermitted)
+        );
+        assert_eq!(
+            host.unlink_file_at(Resource::new_borrow(ro_dir.rep()), "data.txt".into())
+                .unwrap(),
+            Err(ErrorCode::NotPermitted)
+        );
+        assert!(matches!(
+            host.open_at(
+                Resource::new_borrow(ro_dir.rep()),
+                PathFlags::empty(),
+                "data.txt".into(),
+                OpenFlags::empty(),
+                DescriptorFlags::WRITE,
+            )
+            .unwrap(),
+            Err(ErrorCode::NotPermitted)
+        ));
+    }
 }

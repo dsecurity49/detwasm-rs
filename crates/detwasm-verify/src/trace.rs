@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 pub const DETTRACE_MAGIC: &[u8; 8] = b"DETWASM1";
 pub const DETTRACE_VERSION: u32 = 1;
 pub const DETTRACE_HEADER_LEN: usize = 128;
+pub const MAX_TRACE_ENTRIES: usize = 10_000_000;
+pub const MAX_SIDECAR_RECORDS: usize = 10_000_000;
+pub const MAX_SIDECAR_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetTraceHeader {
@@ -59,7 +62,12 @@ pub fn write_dettrace(
 }
 
 pub fn read_dettrace(path: &Path) -> Result<DetTraceFile, DetError> {
-    let mut r = BufReader::new(File::open(path)?);
+    let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < DETTRACE_HEADER_LEN as u64 {
+        return Err(DetError::Simulation("truncated .dettrace header".into()));
+    }
+    let mut r = BufReader::new(file);
     let mut header = [0u8; DETTRACE_HEADER_LEN];
     r.read_exact(&mut header)?;
     if &header[0..8] != DETTRACE_MAGIC {
@@ -74,9 +82,27 @@ pub fn read_dettrace(path: &Path) -> Result<DetTraceFile, DetError> {
     let seed = Seed64(u64::from_le_bytes(header[12..20].try_into().unwrap()));
     let mut wasm_hash = [0u8; 32];
     wasm_hash.copy_from_slice(&header[20..52]);
-    let entry_count = u64::from_le_bytes(header[52..60].try_into().unwrap()) as usize;
+    let raw_count = u64::from_le_bytes(header[52..60].try_into().unwrap());
+    let entry_count = usize::try_from(raw_count)
+        .map_err(|_| DetError::Simulation(format!("invalid .dettrace entry_count {raw_count}")))?;
+    if entry_count > MAX_TRACE_ENTRIES {
+        return Err(DetError::Simulation(format!(
+            ".dettrace entry_count {entry_count} exceeds max {MAX_TRACE_ENTRIES}"
+        )));
+    }
+    let payload_bytes = entry_count
+        .checked_mul(std::mem::size_of::<TraceEntry>())
+        .ok_or_else(|| DetError::Simulation(".dettrace byte length overflow".into()))?;
+    let expected_len = (DETTRACE_HEADER_LEN as u64)
+        .checked_add(payload_bytes as u64)
+        .ok_or_else(|| DetError::Simulation(".dettrace total size overflow".into()))?;
+    if file_len != expected_len {
+        return Err(DetError::Simulation(format!(
+            ".dettrace length mismatch: file is {file_len} bytes, header expects {expected_len} bytes"
+        )));
+    }
 
-    let mut raw = vec![0u8; entry_count * std::mem::size_of::<TraceEntry>()];
+    let mut raw = vec![0u8; payload_bytes];
     r.read_exact(&mut raw)?;
     let entries: Vec<TraceEntry> = bytemuck::cast_slice(&raw).to_vec();
 
@@ -229,7 +255,14 @@ pub fn read_sidecar_zst(path: &Path) -> Result<BTreeMap<u64, Vec<u8>>, DetError>
     }
     let mut count_bytes = [0u8; 8];
     dec.read_exact(&mut count_bytes)?;
-    let count = u64::from_le_bytes(count_bytes) as usize;
+    let raw_count = u64::from_le_bytes(count_bytes);
+    let count = usize::try_from(raw_count)
+        .map_err(|_| DetError::Simulation(format!("invalid sidecar count {raw_count}")))?;
+    if count > MAX_SIDECAR_RECORDS {
+        return Err(DetError::Simulation(format!(
+            "sidecar record count {count} exceeds max {MAX_SIDECAR_RECORDS}"
+        )));
+    }
 
     let mut map = BTreeMap::new();
     let mut offset: u64 = 16;
@@ -237,6 +270,11 @@ pub fn read_sidecar_zst(path: &Path) -> Result<BTreeMap<u64, Vec<u8>>, DetError>
         let mut len_bytes = [0u8; 4];
         dec.read_exact(&mut len_bytes)?;
         let len = u32::from_le_bytes(len_bytes) as usize;
+        if len > MAX_SIDECAR_RECORD_BYTES {
+            return Err(DetError::Simulation(format!(
+                "sidecar record size {len} exceeds max {MAX_SIDECAR_RECORD_BYTES}"
+            )));
+        }
         let mut buf = vec![0u8; len];
         dec.read_exact(&mut buf)?;
         map.insert(offset, buf);
@@ -278,5 +316,27 @@ mod tests {
         assert!(!verify_sidecar_payload(b"tampered", &refs[0].1));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn corrupt_dettrace_header_and_trailing_bytes_are_rejected_safely() {
+        let dir = std::env::temp_dir();
+        let bad_huge = dir.join(format!("detwasm_bad_huge_{}.dettrace", std::process::id()));
+        let mut hdr = [0u8; DETTRACE_HEADER_LEN];
+        hdr[0..8].copy_from_slice(DETTRACE_MAGIC);
+        hdr[8..12].copy_from_slice(&DETTRACE_VERSION.to_le_bytes());
+        hdr[52..60].copy_from_slice(&u64::MAX.to_le_bytes());
+        std::fs::write(&bad_huge, hdr).unwrap();
+        assert!(read_dettrace(&bad_huge).is_err());
+        let _ = std::fs::remove_file(&bad_huge);
+
+        // Valid 0-entry header + 1 trailing garbage byte must be rejected.
+        let bad_trail = dir.join(format!("detwasm_bad_trail_{}.dettrace", std::process::id()));
+        hdr[52..60].copy_from_slice(&0u64.to_le_bytes());
+        let mut with_trail = hdr.to_vec();
+        with_trail.push(0xFF);
+        std::fs::write(&bad_trail, with_trail).unwrap();
+        assert!(read_dettrace(&bad_trail).is_err());
+        let _ = std::fs::remove_file(&bad_trail);
     }
 }
