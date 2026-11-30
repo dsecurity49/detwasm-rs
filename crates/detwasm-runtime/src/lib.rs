@@ -1,0 +1,724 @@
+#![deny(clippy::disallowed_types)]
+
+pub mod instrument;
+pub mod memory;
+pub mod sockets;
+pub mod vfs;
+pub mod wasi_p2;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use detwasm_sim::{HostOutbox, NetMessage, SimNode};
+use detwasm_snap::{NodeSnapshot, PageTree, TableSnapshot, TrackedRegion};
+use detwasm_types::{
+    DetError, DetRng, DetVal, IncarnationId, NodeId, SimTimeNs, StepOutcome, TrapReason,
+};
+use wasmtime::unix::StoreExt;
+use wasmtime::{
+    Caller, Config, Engine, Func, Global, Instance, InstanceAllocationStrategy, Linker, Memory,
+    Module, Mutability, Ref, Store, StoreLimits, StoreLimitsBuilder, Table, Trap, Val,
+};
+
+use crate::instrument::{export_mutable_globals, DETWASM_FUNC_EXPORT_PREFIX};
+use crate::memory::{take_last_created_region, DetMemoryCreator};
+
+/// Validated deterministic Wasmtime engine configuration.
+#[derive(Debug, Clone)]
+pub struct DetEngineOptions {
+    pub memory_reservation_bytes: u64,
+    pub memory_guard_bytes: u64,
+    pub max_wasm_stack_bytes: usize,
+    pub allow_relaxed_simd: bool,
+}
+
+impl Default for DetEngineOptions {
+    fn default() -> Self {
+        Self {
+            memory_reservation_bytes: 64 * 1024 * 1024, // 64 MiB default per node
+            memory_guard_bytes: 64 * 1024,              // 64 KiB = lcm(4KiB, 16KiB, 64KiB)
+            max_wasm_stack_bytes: 1024 * 1024,          // 1 MiB
+            allow_relaxed_simd: false,
+        }
+    }
+}
+
+/// Build a canonical, deterministic `wasmtime::Engine` with `detwasm-snap`'s custom `MemoryCreator`.
+pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, DetError> {
+    let mem_creator = DetMemoryCreator::new(
+        opts.memory_reservation_bytes as usize,
+        opts.memory_guard_bytes as usize,
+    );
+
+    let mut cfg = Config::new();
+    cfg.cranelift_nan_canonicalization(true);
+    cfg.wasm_relaxed_simd(opts.allow_relaxed_simd);
+    if opts.allow_relaxed_simd {
+        cfg.relaxed_simd_deterministic(true);
+    }
+    cfg.shared_memory(false);
+    cfg.wasm_gc(false);
+    cfg.consume_fuel(true);
+    cfg.epoch_interruption(false);
+    cfg.allocation_strategy(InstanceAllocationStrategy::OnDemand);
+    cfg.memory_init_cow(false);
+    cfg.memory_reservation(opts.memory_reservation_bytes);
+    cfg.memory_reservation_for_growth(0);
+    cfg.memory_may_move(false);
+    cfg.memory_guard_size(opts.memory_guard_bytes);
+    cfg.with_host_memory(mem_creator);
+    cfg.max_wasm_stack(opts.max_wasm_stack_bytes);
+    #[cfg(target_os = "macos")]
+    cfg.macos_use_mach_ports(false);
+
+    Engine::new(&cfg).map_err(|e| DetError::Runtime(format!("Engine::new failed: {e}")))
+}
+
+/// Host state held inside `wasmtime::Store<ActorHostState>`.
+pub struct ActorHostState {
+    pub node_id: NodeId,
+    pub now: SimTimeNs,
+    pub rng: DetRng,
+    pub outbox: HostOutbox,
+    pub limits: StoreLimits,
+}
+
+/// Single-node deterministic Wasm actor runtime with `mprotect` dirty-page CoW snapshots.
+pub struct WasmActorNode {
+    engine: Engine,
+    module: Module,
+    node_id: NodeId,
+    incarnation: IncarnationId,
+    store: Store<ActorHostState>,
+    instance: Instance,
+    memory: Memory,
+    tracked: Arc<TrackedRegion>,
+    current_tree: PageTree,
+    mutable_globals: Vec<(String, Global)>,
+    funcref_tables: Vec<(String, Table)>,
+    func_by_idx: BTreeMap<u32, Func>,
+    idx_by_raw: BTreeMap<usize, u32>,
+    quiescent: bool,
+    max_memory_bytes: usize,
+    last_num_nodes: u32,
+    last_bug_mode: i32,
+}
+
+impl WasmActorNode {
+    pub fn compile_instrumented(engine: &Engine, raw_wasm: &[u8]) -> Result<Module, DetError> {
+        let instrumented = export_mutable_globals(raw_wasm)?;
+        Module::new(engine, &instrumented)
+            .map_err(|e| DetError::Runtime(format!("Module::new failed: {e}")))
+    }
+
+    pub fn new(
+        engine: Engine,
+        module: Module,
+        node_id: NodeId,
+        incarnation: IncarnationId,
+        rng: DetRng,
+        max_memory_bytes: usize,
+    ) -> Result<Self, DetError> {
+        let (
+            store,
+            instance,
+            memory,
+            tracked,
+            mutable_globals,
+            funcref_tables,
+            func_by_idx,
+            idx_by_raw,
+        ) = Self::instantiate_fresh(&engine, &module, node_id, rng, max_memory_bytes)?;
+        let initial_len = tracked.active_len();
+        let current_tree = PageTree::empty(initial_len);
+
+        Ok(Self {
+            engine,
+            module,
+            node_id,
+            incarnation,
+            store,
+            instance,
+            memory,
+            tracked,
+            current_tree,
+            mutable_globals,
+            funcref_tables,
+            func_by_idx,
+            idx_by_raw,
+            quiescent: true,
+            max_memory_bytes,
+            last_num_nodes: 0,
+            last_bug_mode: 0,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn instantiate_fresh(
+        engine: &Engine,
+        module: &Module,
+        node_id: NodeId,
+        rng: DetRng,
+        max_memory_bytes: usize,
+    ) -> Result<
+        (
+            Store<ActorHostState>,
+            Instance,
+            Memory,
+            Arc<TrackedRegion>,
+            Vec<(String, Global)>,
+            Vec<(String, Table)>,
+            BTreeMap<u32, Func>,
+            BTreeMap<usize, u32>,
+        ),
+        DetError,
+    > {
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(max_memory_bytes)
+            .tables(16)
+            .instances(4)
+            .build();
+
+        let host_state = ActorHostState {
+            node_id,
+            now: SimTimeNs::ZERO,
+            rng,
+            outbox: HostOutbox::default(),
+            limits,
+        };
+
+        let mut store = Store::new(engine, host_state);
+        store.limiter(|s| &mut s.limits);
+        store
+            .set_fuel(1_000_000)
+            .map_err(|e| DetError::Runtime(format!("set_fuel failed: {e}")))?;
+
+        let mut linker: Linker<ActorHostState> = Linker::new(engine);
+        linker
+            .func_wrap(
+                "env",
+                "clock_now",
+                |caller: Caller<'_, ActorHostState>| -> i64 { caller.data().now.as_ms() as i64 },
+            )
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "rand_u64",
+                |mut caller: Caller<'_, ActorHostState>| -> i64 {
+                    caller.data_mut().rng.next_u64() as i64
+                },
+            )
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "send_msg",
+                |mut caller: Caller<'_, ActorHostState>,
+                 dst: i32,
+                 msg_type: i32,
+                 term: i32,
+                 key: i32,
+                 val: i32|
+                 -> i32 {
+                    let src = caller.data().node_id;
+                    caller.data_mut().outbox.sent_msgs.push(NetMessage {
+                        src,
+                        dst: NodeId(dst as u32),
+                        msg_type,
+                        term,
+                        key,
+                        val,
+                    });
+                    1
+                },
+            )
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "log_commit",
+                |mut caller: Caller<'_, ActorHostState>, term: i32, key: i32, val: i32| {
+                    caller.data_mut().outbox.commits.push((term, key, val));
+                },
+            )
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+
+        let instance = linker
+            .instantiate(&mut store, module)
+            .map_err(|e| DetError::Runtime(format!("instantiate failed: {e}")))?;
+
+        let tracked = take_last_created_region().ok_or_else(|| {
+            DetError::Runtime("DetMemoryCreator did not produce a TrackedRegion".into())
+        })?;
+
+        let memory = instance
+            .get_memory(&mut store, "memory")
+            .ok_or_else(|| DetError::Runtime("guest missing exported `memory`".into()))?;
+
+        // Wire Wasmtime's per-store signal handler directly to `TrackedRegion::handle_write_fault`.
+        // SAFETY: `TrackedRegion::handle_write_fault` is strictly async-signal-safe (zero allocs, zero locks).
+        let region_for_sig = Arc::clone(&tracked);
+        unsafe {
+            store.set_signal_handler(move |signum, siginfo, _ucontext| {
+                #[cfg(target_os = "linux")]
+                let is_write_sig = signum == libc::SIGSEGV;
+                #[cfg(target_os = "macos")]
+                let is_write_sig = signum == libc::SIGBUS || signum == libc::SIGSEGV;
+
+                if !is_write_sig || siginfo.is_null() {
+                    return false;
+                }
+                let fault_addr = (*siginfo).si_addr() as usize;
+                region_for_sig.handle_write_fault(fault_addr)
+            });
+        }
+
+        // Collect all exported mutable globals in deterministic sorted name order.
+        let mut globals_map: BTreeMap<String, Global> = BTreeMap::new();
+        for exp in module.exports() {
+            if let wasmtime::ExternType::Global(gty) = exp.ty() {
+                if gty.mutability() == Mutability::Var {
+                    if let Some(g) = instance.get_global(&mut store, exp.name()) {
+                        globals_map.insert(exp.name().to_string(), g);
+                    }
+                }
+            }
+        }
+        let mutable_globals: Vec<(String, Global)> = globals_map.into_iter().collect();
+
+        // Collect all exported `funcref` tables and canonical `__detwasm_f{i}` function handles.
+        let mut tables_map: BTreeMap<String, Table> = BTreeMap::new();
+        let mut func_by_idx: BTreeMap<u32, Func> = BTreeMap::new();
+        let mut idx_by_raw: BTreeMap<usize, u32> = BTreeMap::new();
+        for exp in module.exports() {
+            match exp.ty() {
+                wasmtime::ExternType::Table(tty) => {
+                    if matches!(tty.element().heap_type(), wasmtime::HeapType::Func) {
+                        if let Some(t) = instance.get_table(&mut store, exp.name()) {
+                            tables_map.insert(exp.name().to_string(), t);
+                        }
+                    }
+                }
+                wasmtime::ExternType::Func(_) => {
+                    if let Some(suffix) = exp.name().strip_prefix(DETWASM_FUNC_EXPORT_PREFIX) {
+                        if let Ok(f_idx) = suffix.parse::<u32>() {
+                            if let Some(f) = instance.get_func(&mut store, exp.name()) {
+                                let raw = f.to_raw(&mut store) as usize;
+                                func_by_idx.insert(f_idx, f);
+                                idx_by_raw.insert(raw, f_idx);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let funcref_tables: Vec<(String, Table)> = tables_map.into_iter().collect();
+
+        Ok((
+            store,
+            instance,
+            memory,
+            tracked,
+            mutable_globals,
+            funcref_tables,
+            func_by_idx,
+            idx_by_raw,
+        ))
+    }
+
+    pub fn tracked_region(&self) -> &Arc<TrackedRegion> {
+        &self.tracked
+    }
+
+    pub fn memory_byte_len(&self) -> usize {
+        self.memory.data_size(&self.store)
+    }
+
+    pub fn call_exported_i32(&mut self, name: &str, fuel: u64) -> Result<i32, DetError> {
+        self.store
+            .set_fuel(fuel)
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+        let f = self
+            .instance
+            .get_typed_func::<(), i32>(&mut self.store, name)
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+        f.call(&mut self.store, ())
+            .map_err(|e| DetError::Runtime(e.to_string()))
+    }
+
+    pub fn call_exported_i32_arg(
+        &mut self,
+        name: &str,
+        arg: i32,
+        fuel: u64,
+    ) -> Result<i32, DetError> {
+        self.store
+            .set_fuel(fuel)
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+        let f = self
+            .instance
+            .get_typed_func::<i32, i32>(&mut self.store, name)
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+        f.call(&mut self.store, arg)
+            .map_err(|e| DetError::Runtime(e.to_string()))
+    }
+
+    pub fn call_exported_void(&mut self, name: &str, fuel: u64) -> Result<(), DetError> {
+        self.store
+            .set_fuel(fuel)
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+        let f = self
+            .instance
+            .get_typed_func::<(), ()>(&mut self.store, name)
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+        f.call(&mut self.store, ())
+            .map_err(|e| DetError::Runtime(e.to_string()))
+    }
+
+    fn run_step<F>(
+        &mut self,
+        now: SimTimeNs,
+        fuel: u64,
+        f: F,
+    ) -> Result<(StepOutcome, HostOutbox), DetError>
+    where
+        F: FnOnce(&mut Store<ActorHostState>, &Instance) -> wasmtime::Result<()>,
+    {
+        self.quiescent = false;
+        self.store.data_mut().now = now;
+        self.store.data_mut().outbox.sent_msgs.clear();
+        self.store.data_mut().outbox.commits.clear();
+        self.store
+            .set_fuel(fuel)
+            .map_err(|e| DetError::Runtime(format!("set_fuel failed: {e}")))?;
+
+        let call_res = f(&mut self.store, &self.instance);
+        let outbox = std::mem::take(&mut self.store.data_mut().outbox);
+        self.quiescent = true;
+
+        match call_res {
+            Ok(()) => {
+                let rem = self.store.get_fuel().unwrap_or(0);
+                Ok((
+                    StepOutcome::Completed {
+                        consumed_fuel: fuel.saturating_sub(rem),
+                    },
+                    outbox,
+                ))
+            }
+            Err(err) => {
+                // Seal post-trap fuel imprecision by zeroing residual store fuel.
+                let _ = self.store.set_fuel(0);
+                let reason = classify_trap(&err);
+                let outcome = if matches!(reason, TrapReason::OutOfFuel) {
+                    StepOutcome::FuelExhausted {
+                        consumed_fuel: fuel,
+                    }
+                } else {
+                    StepOutcome::Trapped {
+                        reason,
+                        consumed_fuel: fuel,
+                    }
+                };
+                Ok((outcome, outbox))
+            }
+        }
+    }
+
+    fn read_globals(&mut self) -> BTreeMap<String, DetVal> {
+        let mut map = BTreeMap::new();
+        for (name, g) in &self.mutable_globals {
+            let v = match g.get(&mut self.store) {
+                Val::I32(x) => DetVal::I32(x),
+                Val::I64(x) => DetVal::I64(x),
+                Val::F32(bits) => DetVal::F32Bits(bits),
+                Val::F64(bits) => DetVal::F64Bits(bits),
+                Val::V128(x) => DetVal::V128Bits(x.as_u128()),
+                _ => continue,
+            };
+            map.insert(name.clone(), v);
+        }
+        map
+    }
+
+    fn write_globals(&mut self, saved: &BTreeMap<String, DetVal>) -> Result<(), DetError> {
+        for (name, g) in &self.mutable_globals {
+            if let Some(dv) = saved.get(name) {
+                let val = match *dv {
+                    DetVal::I32(x) => Val::I32(x),
+                    DetVal::I64(x) => Val::I64(x),
+                    DetVal::F32Bits(bits) => Val::F32(bits),
+                    DetVal::F64Bits(bits) => Val::F64(bits),
+                    DetVal::V128Bits(bits) => Val::V128(bits.into()),
+                };
+                g.set(&mut self.store, val)
+                    .map_err(|e| DetError::Snapshot(format!("restore global `{name}`: {e}")))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_tables(&mut self) -> BTreeMap<String, TableSnapshot> {
+        let mut out = BTreeMap::new();
+        for (name, tbl) in &self.funcref_tables {
+            let size = tbl.size(&self.store) as u32;
+            let mut slots = Vec::with_capacity(size as usize);
+            for i in 0..u64::from(size) {
+                let slot = match tbl.get(&mut self.store, i) {
+                    Some(Ref::Func(Some(f))) => {
+                        let raw = f.to_raw(&mut self.store) as usize;
+                        self.idx_by_raw.get(&raw).copied()
+                    }
+                    _ => None,
+                };
+                slots.push(slot);
+            }
+            out.insert(name.clone(), TableSnapshot { size, slots });
+        }
+        out
+    }
+
+    fn any_table_exceeds(&self, saved: &BTreeMap<String, TableSnapshot>) -> bool {
+        for (name, tbl) in &self.funcref_tables {
+            if let Some(ts) = saved.get(name) {
+                if (tbl.size(&self.store) as u32) > ts.size {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn write_tables(&mut self, saved: &BTreeMap<String, TableSnapshot>) -> Result<(), DetError> {
+        for (name, tbl) in &self.funcref_tables {
+            let Some(ts) = saved.get(name) else {
+                continue;
+            };
+            let cur_size = tbl.size(&self.store) as u32;
+            if cur_size < ts.size {
+                let delta = u64::from(ts.size - cur_size);
+                tbl.grow(&mut self.store, delta, Ref::Func(None))
+                    .map_err(|e| {
+                        DetError::Snapshot(format!("grow table `{name}` on restore: {e}"))
+                    })?;
+            }
+            for (i, slot) in ts.slots.iter().enumerate() {
+                let val = match slot {
+                    None => Ref::Func(None),
+                    Some(f_idx) => {
+                        let f = self.func_by_idx.get(f_idx).copied().ok_or_else(|| {
+                            DetError::Snapshot(format!(
+                                "missing function index {f_idx} restoring table `{name}`"
+                            ))
+                        })?;
+                        Ref::Func(Some(f))
+                    }
+                };
+                tbl.set(&mut self.store, i as u64, val)
+                    .map_err(|e| DetError::Snapshot(format!("restore table `{name}`[{i}]: {e}")))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn classify_trap(err: &wasmtime::Error) -> TrapReason {
+    if let Some(trap) = err.downcast_ref::<Trap>() {
+        match trap {
+            Trap::OutOfFuel => TrapReason::OutOfFuel,
+            Trap::UnreachableCodeReached => TrapReason::UnreachableCode,
+            Trap::MemoryOutOfBounds => TrapReason::MemoryOutOfBounds,
+            Trap::StackOverflow => TrapReason::StackOverflow,
+            Trap::IntegerDivisionByZero => TrapReason::IntegerDivisionByZero,
+            Trap::IntegerOverflow => TrapReason::IntegerOverflow,
+            Trap::BadSignature => TrapReason::IndirectCallTypeMismatch,
+            _ => TrapReason::HostError(trap.to_string()),
+        }
+    } else {
+        TrapReason::HostError(err.to_string())
+    }
+}
+
+impl SimNode for WasmActorNode {
+    fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    fn incarnation(&self) -> IncarnationId {
+        self.incarnation
+    }
+
+    fn is_quiescent(&self) -> bool {
+        self.quiescent
+    }
+
+    fn call_init(&mut self, num_nodes: u32, bug_mode: i32) -> Result<StepOutcome, DetError> {
+        self.last_num_nodes = num_nodes;
+        self.last_bug_mode = bug_mode;
+        let nid = self.node_id.0 as i32;
+        let (outcome, _) = self.run_step(SimTimeNs::ZERO, 1_000_000, |store, inst| {
+            let f = inst.get_typed_func::<(i32, i32, i32), ()>(&mut *store, "init")?;
+            f.call(&mut *store, (nid, num_nodes as i32, bug_mode))
+        })?;
+        Ok(outcome)
+    }
+
+    fn call_tick(
+        &mut self,
+        now: SimTimeNs,
+        fuel: u64,
+    ) -> Result<(StepOutcome, HostOutbox), DetError> {
+        self.run_step(now, fuel, |store, inst| {
+            let f = inst.get_typed_func::<(), ()>(&mut *store, "on_tick")?;
+            f.call(&mut *store, ())
+        })
+    }
+
+    fn call_msg(
+        &mut self,
+        now: SimTimeNs,
+        msg: &NetMessage,
+        fuel: u64,
+    ) -> Result<(StepOutcome, HostOutbox), DetError> {
+        let src = msg.src.0 as i32;
+        let mt = msg.msg_type;
+        let term = msg.term;
+        let key = msg.key;
+        let val = msg.val;
+        self.run_step(now, fuel, |store, inst| {
+            let f =
+                inst.get_typed_func::<(i32, i32, i32, i32, i32), ()>(&mut *store, "on_message")?;
+            f.call(&mut *store, (src, mt, term, key, val))
+        })
+    }
+
+    fn call_client_write(
+        &mut self,
+        now: SimTimeNs,
+        key: i32,
+        val: i32,
+        fuel: u64,
+    ) -> Result<(StepOutcome, HostOutbox), DetError> {
+        self.run_step(now, fuel, |store, inst| {
+            let f = inst.get_typed_func::<(i32, i32), i32>(&mut *store, "on_client_write")?;
+            let _ = f.call(&mut *store, (key, val))?;
+            Ok(())
+        })
+    }
+
+    fn simulate_crash_and_restart(
+        &mut self,
+        next_inc: IncarnationId,
+        new_rng: DetRng,
+    ) -> Result<(), DetError> {
+        // Wipe volatile region [0x0000..0x1000) while preserving durable region [0x1000..).
+        // Pre-dirty before host write so we don't trigger a host-PC SIGSEGV.
+        let wipe_len = 0x1000usize.min(self.tracked.active_len());
+        self.tracked
+            .mark_range_writable(0, wipe_len)
+            .map_err(|e| DetError::Runtime(format!("crash mark_range_writable: {e}")))?;
+        self.memory.data_mut(&mut self.store)[..wipe_len].fill(0);
+        self.incarnation = next_inc;
+        self.store.data_mut().rng = new_rng;
+        if self.last_num_nodes > 0 {
+            let _ = self.call_init(self.last_num_nodes, self.last_bug_mode)?;
+        }
+        Ok(())
+    }
+
+    fn capture_snapshot(&mut self) -> Result<(NodeSnapshot, usize), DetError> {
+        if !self.quiescent {
+            return Err(DetError::Snapshot(
+                "cannot snapshot non-quiescent node".into(),
+            ));
+        }
+        let (new_tree, dirty_4k) = self
+            .tracked
+            .snapshot_into_tree(&self.current_tree)
+            .map_err(|e| DetError::Snapshot(format!("snapshot_into_tree: {e}")))?;
+        self.current_tree = new_tree.clone();
+        let globals = self.read_globals();
+        let tables = self.read_tables();
+        let rng = self.store.data().rng.snapshot();
+        let state_hash = NodeSnapshot::compute_hash(
+            self.node_id,
+            self.incarnation,
+            &new_tree,
+            &globals,
+            &tables,
+            &rng,
+        );
+        Ok((
+            NodeSnapshot {
+                node_id: self.node_id,
+                incarnation: self.incarnation,
+                memory: new_tree,
+                globals: Arc::new(globals),
+                tables: Arc::new(tables),
+                rng,
+                state_hash,
+            },
+            dirty_4k,
+        ))
+    }
+
+    fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError> {
+        if !self.quiescent {
+            return Err(DetError::Snapshot(
+                "cannot restore non-quiescent node".into(),
+            ));
+        }
+        let live_len = self.tracked.active_len();
+        let needs_reinstantiate =
+            live_len > snap.memory.byte_len || self.any_table_exceeds(&snap.tables);
+        let patched = if needs_reinstantiate {
+            // Hole #2 fix: Wasm linear memory & tables cannot shrink in-place without desyncing sizes.
+            // Fast re-instantiate from cached `Module`, then restore `PageTree` pages & tables directly.
+            let rng = DetRng::restore(&snap.rng);
+            let (
+                store,
+                instance,
+                memory,
+                tracked,
+                mutable_globals,
+                funcref_tables,
+                func_by_idx,
+                idx_by_raw,
+            ) = Self::instantiate_fresh(
+                &self.engine,
+                &self.module,
+                self.node_id,
+                rng,
+                self.max_memory_bytes,
+            )?;
+            self.store = store;
+            self.instance = instance;
+            self.memory = memory;
+            self.tracked = tracked;
+            self.mutable_globals = mutable_globals;
+            self.funcref_tables = funcref_tables;
+            self.func_by_idx = func_by_idx;
+            self.idx_by_raw = idx_by_raw;
+            let empty_tree = PageTree::empty(self.tracked.active_len());
+            self.tracked
+                .restore_in_place(&empty_tree, &snap.memory)
+                .map_err(|e| DetError::Snapshot(format!("re-instantiate restore: {e}")))?
+        } else {
+            self.tracked
+                .restore_in_place(&self.current_tree, &snap.memory)
+                .map_err(|e| DetError::Snapshot(format!("restore_in_place: {e}")))?
+        };
+
+        self.current_tree = snap.memory.clone();
+        self.incarnation = snap.incarnation;
+        self.store.data_mut().rng = DetRng::restore(&snap.rng);
+        self.write_globals(&snap.globals)?;
+        self.write_tables(&snap.tables)?;
+        Ok(patched)
+    }
+}

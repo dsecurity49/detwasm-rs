@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/detwasm-types",
+    "crates/detwasm-snap",
+    "crates/detwasm-sim",
+    "crates/detwasm-runtime",
+    "crates/detwasm-verify",
+    "crates/detwasm-cli",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+blake3 = "1.8"
+bytemuck = { version = "1.22", features = ["derive"] }
+clap = { version = "4.5", features = ["derive"] }
+libc = "0.2"
+rand_chacha = "0.9"
+rand_core = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+wasm-encoder = "0.240"
+wasmparser = "0.240"
+wasmtime = { version = "50.0", default-features = false, features = ["async", "component-model", "cranelift", "runtime", "std", "wat"] }
+wat = "1.240"
+zstd = "0.13"
+
+[profile.dev.package.wasmtime]
+opt-level = 2
+
+[profile.dev.package.cranelift-codegen]
+opt-level = 2

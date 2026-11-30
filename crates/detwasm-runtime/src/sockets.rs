@@ -1,0 +1,839 @@
+#![deny(clippy::disallowed_types)]
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use detwasm_types::{NodeId, PageHash};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SocketId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct VirtAddr {
+    pub ip: [u8; 4],
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SocketErr {
+    InvalidState,
+    AddressInUse,
+    ConnectionRefused,
+    ConnectionReset,
+    WouldBlock,
+    NotFound,
+    InvalidArgument,
+    Closed,
+}
+
+/// Explicit WASI 0.2 TCP socket phase FSM (Blueprint Hole #7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TcpPhase {
+    Unbound,
+    Binding {
+        local: VirtAddr,
+    },
+    Bound {
+        local: VirtAddr,
+    },
+    ListenPending {
+        local: VirtAddr,
+        backlog: usize,
+    },
+    Listening {
+        local: VirtAddr,
+        backlog: usize,
+    },
+    Connecting {
+        local: VirtAddr,
+        remote: VirtAddr,
+    },
+    Connected {
+        local: VirtAddr,
+        remote: VirtAddr,
+        peer: SocketId,
+    },
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TcpSocketState {
+    owner: NodeId,
+    phase: TcpPhase,
+    accept_queue: VecDeque<SocketId>,
+    recv_buf: VecDeque<u8>,
+    read_shutdown: bool,
+    write_shutdown: bool,
+    peer_closed: bool,
+    peer_reset: bool,
+}
+
+/// Explicit WASI 0.2 UDP socket phase FSM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UdpPhase {
+    Unbound,
+    Binding {
+        local: VirtAddr,
+    },
+    Bound {
+        local: VirtAddr,
+        remote: Option<VirtAddr>,
+    },
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdpDatagram {
+    pub data: Vec<u8>,
+    pub remote: VirtAddr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct UdpSocketState {
+    owner: NodeId,
+    phase: UdpPhase,
+    recv_queue: VecDeque<UdpDatagram>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetSocketHubSnapshot {
+    next_id: u32,
+    next_ephemeral_port: u16,
+    sockets: BTreeMap<SocketId, TcpSocketState>,
+    listeners: BTreeMap<VirtAddr, SocketId>,
+    bound_addrs: BTreeMap<VirtAddr, SocketId>,
+    udp_sockets: BTreeMap<SocketId, UdpSocketState>,
+    udp_bound: BTreeMap<VirtAddr, SocketId>,
+    isolated_nodes: BTreeSet<NodeId>,
+    partitioned_links: BTreeSet<(NodeId, NodeId)>,
+}
+
+/// Deterministic virtual TCP & UDP socket hub implementing the WASI 0.2 multi-step FSM
+/// (`start_bind -> finish_bind -> start_listen -> finish_listen`, `start_connect -> finish_connect`,
+/// and UDP `start_bind -> finish_bind -> stream -> send/receive`).
+///
+/// Uses `BTreeMap`/`BTreeSet` exclusively — zero OS sockets, zero `HashMap`, full snapshot/restore.
+#[derive(Debug, Clone)]
+pub struct DetSocketHub {
+    next_id: u32,
+    next_ephemeral_port: u16,
+    sockets: BTreeMap<SocketId, TcpSocketState>,
+    listeners: BTreeMap<VirtAddr, SocketId>,
+    bound_addrs: BTreeMap<VirtAddr, SocketId>,
+    udp_sockets: BTreeMap<SocketId, UdpSocketState>,
+    udp_bound: BTreeMap<VirtAddr, SocketId>,
+    isolated_nodes: BTreeSet<NodeId>,
+    partitioned_links: BTreeSet<(NodeId, NodeId)>,
+}
+
+impl Default for DetSocketHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DetSocketHub {
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            next_ephemeral_port: 49152,
+            sockets: BTreeMap::new(),
+            listeners: BTreeMap::new(),
+            bound_addrs: BTreeMap::new(),
+            udp_sockets: BTreeMap::new(),
+            udp_bound: BTreeMap::new(),
+            isolated_nodes: BTreeSet::new(),
+            partitioned_links: BTreeSet::new(),
+        }
+    }
+
+    pub fn snapshot(&self) -> DetSocketHubSnapshot {
+        DetSocketHubSnapshot {
+            next_id: self.next_id,
+            next_ephemeral_port: self.next_ephemeral_port,
+            sockets: self.sockets.clone(),
+            listeners: self.listeners.clone(),
+            bound_addrs: self.bound_addrs.clone(),
+            udp_sockets: self.udp_sockets.clone(),
+            udp_bound: self.udp_bound.clone(),
+            isolated_nodes: self.isolated_nodes.clone(),
+            partitioned_links: self.partitioned_links.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, snap: &DetSocketHubSnapshot) {
+        self.next_id = snap.next_id;
+        self.next_ephemeral_port = snap.next_ephemeral_port;
+        self.sockets = snap.sockets.clone();
+        self.listeners = snap.listeners.clone();
+        self.bound_addrs = snap.bound_addrs.clone();
+        self.udp_sockets = snap.udp_sockets.clone();
+        self.udp_bound = snap.udp_bound.clone();
+        self.isolated_nodes = snap.isolated_nodes.clone();
+        self.partitioned_links = snap.partitioned_links.clone();
+    }
+
+    pub fn merkle_root(&self) -> PageHash {
+        let mut h = blake3::Hasher::new();
+        h.update(b"detwasm-sockets-v2");
+        h.update(&self.next_id.to_le_bytes());
+        h.update(&self.next_ephemeral_port.to_le_bytes());
+        for (id, st) in &self.sockets {
+            h.update(&id.0.to_le_bytes());
+            h.update(&st.owner.0.to_le_bytes());
+            h.update(&(st.recv_buf.len() as u64).to_le_bytes());
+            for &b in &st.recv_buf {
+                h.update(&[b]);
+            }
+            h.update(&[
+                u8::from(st.read_shutdown),
+                u8::from(st.write_shutdown),
+                u8::from(st.peer_closed),
+                u8::from(st.peer_reset),
+            ]);
+        }
+        for (id, st) in &self.udp_sockets {
+            h.update(&id.0.to_le_bytes());
+            h.update(&st.owner.0.to_le_bytes());
+            h.update(&(st.recv_queue.len() as u64).to_le_bytes());
+            for d in &st.recv_queue {
+                h.update(&d.remote.ip);
+                h.update(&d.remote.port.to_le_bytes());
+                h.update(&d.data);
+            }
+        }
+        PageHash(*h.finalize().as_bytes())
+    }
+
+    /// Isolate or heal a node across all virtual TCP & UDP links.
+    pub fn set_node_isolated(&mut self, node: NodeId, isolated: bool) {
+        if isolated {
+            self.isolated_nodes.insert(node);
+        } else {
+            self.isolated_nodes.remove(&node);
+        }
+    }
+
+    /// Partition or heal a directional virtual link `(src -> dst)`.
+    pub fn set_link_partition(&mut self, src: NodeId, dst: NodeId, partitioned: bool) {
+        if partitioned {
+            self.partitioned_links.insert((src, dst));
+        } else {
+            self.partitioned_links.remove(&(src, dst));
+        }
+    }
+
+    pub fn is_link_blocked(&self, src: NodeId, dst: NodeId) -> bool {
+        if src == dst {
+            return false;
+        }
+        self.isolated_nodes.contains(&src)
+            || self.isolated_nodes.contains(&dst)
+            || self.partitioned_links.contains(&(src, dst))
+    }
+
+    fn alloc_ephemeral_addr(&mut self, ip: [u8; 4], is_udp: bool) -> VirtAddr {
+        loop {
+            let port = self.next_ephemeral_port;
+            self.next_ephemeral_port = if port == u16::MAX { 49152 } else { port + 1 };
+            let addr = VirtAddr { ip, port };
+            let used = if is_udp {
+                self.udp_bound.contains_key(&addr)
+            } else {
+                self.bound_addrs.contains_key(&addr)
+            };
+            if !used {
+                return addr;
+            }
+        }
+    }
+
+    // ========================================================================
+    // TCP Sockets
+    // ========================================================================
+
+    pub fn create_tcp(&mut self, owner: NodeId) -> SocketId {
+        let id = SocketId(self.next_id);
+        self.next_id += 1;
+        self.sockets.insert(
+            id,
+            TcpSocketState {
+                owner,
+                phase: TcpPhase::Unbound,
+                accept_queue: VecDeque::new(),
+                recv_buf: VecDeque::new(),
+                read_shutdown: false,
+                write_shutdown: false,
+                peer_closed: false,
+                peer_reset: false,
+            },
+        );
+        id
+    }
+
+    pub fn start_bind(&mut self, id: SocketId, addr: VirtAddr) -> Result<(), SocketErr> {
+        let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if st.phase != TcpPhase::Unbound {
+            return Err(SocketErr::InvalidState);
+        }
+        st.phase = TcpPhase::Binding { local: addr };
+        Ok(())
+    }
+
+    pub fn finish_bind(&mut self, id: SocketId) -> Result<VirtAddr, SocketErr> {
+        let req_addr = match self.sockets.get(&id).ok_or(SocketErr::NotFound)?.phase {
+            TcpPhase::Binding { local } => local,
+            _ => return Err(SocketErr::InvalidState),
+        };
+        let resolved = if req_addr.port == 0 {
+            self.alloc_ephemeral_addr(req_addr.ip, false)
+        } else {
+            if self.bound_addrs.contains_key(&req_addr) {
+                if let Some(st) = self.sockets.get_mut(&id) {
+                    st.phase = TcpPhase::Unbound;
+                }
+                return Err(SocketErr::AddressInUse);
+            }
+            req_addr
+        };
+        self.bound_addrs.insert(resolved, id);
+        if let Some(st) = self.sockets.get_mut(&id) {
+            st.phase = TcpPhase::Bound { local: resolved };
+        }
+        Ok(resolved)
+    }
+
+    pub fn start_listen(&mut self, id: SocketId, backlog: usize) -> Result<(), SocketErr> {
+        let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        let local = match st.phase {
+            TcpPhase::Bound { local } => local,
+            _ => return Err(SocketErr::InvalidState),
+        };
+        st.phase = TcpPhase::ListenPending {
+            local,
+            backlog: backlog.max(1),
+        };
+        Ok(())
+    }
+
+    pub fn finish_listen(&mut self, id: SocketId) -> Result<(), SocketErr> {
+        let (local, backlog) = match self.sockets.get(&id).ok_or(SocketErr::NotFound)?.phase {
+            TcpPhase::ListenPending { local, backlog } => (local, backlog),
+            _ => return Err(SocketErr::InvalidState),
+        };
+        self.listeners.insert(local, id);
+        if let Some(st) = self.sockets.get_mut(&id) {
+            st.phase = TcpPhase::Listening { local, backlog };
+        }
+        Ok(())
+    }
+
+    pub fn start_connect(&mut self, id: SocketId, remote: VirtAddr) -> Result<(), SocketErr> {
+        let local = match self.sockets.get(&id).ok_or(SocketErr::NotFound)?.phase {
+            TcpPhase::Unbound => {
+                let addr = self.alloc_ephemeral_addr([127, 0, 0, 1], false);
+                self.bound_addrs.insert(addr, id);
+                addr
+            }
+            TcpPhase::Bound { local } => local,
+            _ => return Err(SocketErr::InvalidState),
+        };
+        if let Some(st) = self.sockets.get_mut(&id) {
+            st.phase = TcpPhase::Connecting { local, remote };
+        }
+        Ok(())
+    }
+
+    pub fn finish_connect(&mut self, id: SocketId) -> Result<(VirtAddr, VirtAddr), SocketErr> {
+        let (local, remote) = match self.sockets.get(&id).ok_or(SocketErr::NotFound)?.phase {
+            TcpPhase::Connecting { local, remote } => (local, remote),
+            _ => return Err(SocketErr::InvalidState),
+        };
+        let Some(&listener_id) = self.listeners.get(&remote) else {
+            if let Some(st) = self.sockets.get_mut(&id) {
+                st.phase = TcpPhase::Bound { local };
+            }
+            return Err(SocketErr::ConnectionRefused);
+        };
+        let client_owner = self.sockets.get(&id).ok_or(SocketErr::NotFound)?.owner;
+        let listener_owner = self
+            .sockets
+            .get(&listener_id)
+            .ok_or(SocketErr::ConnectionRefused)?
+            .owner;
+        if self.is_link_blocked(client_owner, listener_owner)
+            || self.is_link_blocked(listener_owner, client_owner)
+        {
+            if let Some(st) = self.sockets.get_mut(&id) {
+                st.phase = TcpPhase::Bound { local };
+            }
+            return Err(SocketErr::ConnectionRefused);
+        }
+        let server_sock = self.create_tcp(listener_owner);
+        if let Some(srv) = self.sockets.get_mut(&server_sock) {
+            srv.phase = TcpPhase::Connected {
+                local: remote,
+                remote: local,
+                peer: id,
+            };
+        }
+        if let Some(cli) = self.sockets.get_mut(&id) {
+            cli.phase = TcpPhase::Connected {
+                local,
+                remote,
+                peer: server_sock,
+            };
+        }
+        if let Some(lst) = self.sockets.get_mut(&listener_id) {
+            lst.accept_queue.push_back(server_sock);
+        }
+        Ok((local, remote))
+    }
+
+    pub fn accept(&mut self, listener_id: SocketId) -> Result<SocketId, SocketErr> {
+        let st = self
+            .sockets
+            .get_mut(&listener_id)
+            .ok_or(SocketErr::NotFound)?;
+        if !matches!(st.phase, TcpPhase::Listening { .. }) {
+            return Err(SocketErr::InvalidState);
+        }
+        st.accept_queue.pop_front().ok_or(SocketErr::WouldBlock)
+    }
+
+    pub fn send(&mut self, id: SocketId, data: &[u8]) -> Result<usize, SocketErr> {
+        let (src_owner, peer, write_shutdown, peer_reset) = {
+            let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
+            match st.phase {
+                TcpPhase::Connected { peer, .. } => {
+                    (st.owner, peer, st.write_shutdown, st.peer_reset)
+                }
+                _ => return Err(SocketErr::InvalidState),
+            }
+        };
+        if peer_reset {
+            return Err(SocketErr::ConnectionReset);
+        }
+        if write_shutdown {
+            return Err(SocketErr::Closed);
+        }
+        let dst_owner = self
+            .sockets
+            .get(&peer)
+            .ok_or(SocketErr::ConnectionReset)?
+            .owner;
+        if self.is_link_blocked(src_owner, dst_owner) {
+            return Err(SocketErr::WouldBlock);
+        }
+        let peer_st = self
+            .sockets
+            .get_mut(&peer)
+            .ok_or(SocketErr::ConnectionReset)?;
+        if peer_st.read_shutdown || peer_st.phase == TcpPhase::Closed {
+            return Err(SocketErr::ConnectionReset);
+        }
+        peer_st.recv_buf.extend(data);
+        Ok(data.len())
+    }
+
+    pub fn recv(&mut self, id: SocketId, max_len: usize) -> Result<Vec<u8>, SocketErr> {
+        let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if !matches!(st.phase, TcpPhase::Connected { .. }) {
+            return Err(SocketErr::InvalidState);
+        }
+        if !st.recv_buf.is_empty() {
+            let take = max_len.min(st.recv_buf.len());
+            let mut out = Vec::with_capacity(take);
+            for _ in 0..take {
+                if let Some(b) = st.recv_buf.pop_front() {
+                    out.push(b);
+                }
+            }
+            return Ok(out);
+        }
+        if st.peer_reset {
+            return Err(SocketErr::ConnectionReset);
+        }
+        if st.peer_closed || st.read_shutdown {
+            return Ok(Vec::new()); // clean EOF
+        }
+        Err(SocketErr::WouldBlock)
+    }
+
+    pub fn shutdown(&mut self, id: SocketId, read: bool, write: bool) -> Result<(), SocketErr> {
+        let peer = {
+            let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+            if read {
+                st.read_shutdown = true;
+            }
+            if write {
+                st.write_shutdown = true;
+            }
+            match st.phase {
+                TcpPhase::Connected { peer, .. } => Some(peer),
+                _ => None,
+            }
+        };
+        if write {
+            if let Some(p) = peer {
+                if let Some(peer_st) = self.sockets.get_mut(&p) {
+                    peer_st.peer_closed = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn close(&mut self, id: SocketId) {
+        let Some(st) = self.sockets.get_mut(&id) else {
+            return;
+        };
+        let old_phase = std::mem::replace(&mut st.phase, TcpPhase::Closed);
+        match old_phase {
+            TcpPhase::Bound { local }
+            | TcpPhase::ListenPending { local, .. }
+            | TcpPhase::Connecting { local, .. } => {
+                self.bound_addrs.remove(&local);
+            }
+            TcpPhase::Listening { local, .. } => {
+                self.listeners.remove(&local);
+                self.bound_addrs.remove(&local);
+            }
+            TcpPhase::Connected { local, peer, .. } => {
+                self.bound_addrs.remove(&local);
+                if let Some(peer_st) = self.sockets.get_mut(&peer) {
+                    peer_st.peer_closed = true;
+                }
+            }
+            TcpPhase::Unbound | TcpPhase::Binding { .. } | TcpPhase::Closed => {}
+        }
+    }
+
+    pub fn is_ready(&self, id: SocketId) -> bool {
+        if let Some(st) = self.sockets.get(&id) {
+            return match st.phase {
+                TcpPhase::Binding { .. }
+                | TcpPhase::ListenPending { .. }
+                | TcpPhase::Connecting { .. }
+                | TcpPhase::Closed => true,
+                TcpPhase::Listening { .. } => !st.accept_queue.is_empty(),
+                TcpPhase::Connected { .. } => {
+                    !st.recv_buf.is_empty() || st.peer_closed || st.peer_reset || st.read_shutdown
+                }
+                TcpPhase::Unbound | TcpPhase::Bound { .. } => false,
+            };
+        }
+        if let Some(st) = self.udp_sockets.get(&id) {
+            return match st.phase {
+                UdpPhase::Binding { .. } | UdpPhase::Closed => true,
+                UdpPhase::Bound { .. } => !st.recv_queue.is_empty(),
+                UdpPhase::Unbound => false,
+            };
+        }
+        true
+    }
+
+    pub fn local_addr(&self, id: SocketId) -> Result<VirtAddr, SocketErr> {
+        let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
+        match st.phase {
+            TcpPhase::Bound { local }
+            | TcpPhase::ListenPending { local, .. }
+            | TcpPhase::Listening { local, .. }
+            | TcpPhase::Connecting { local, .. }
+            | TcpPhase::Connected { local, .. } => Ok(local),
+            _ => Err(SocketErr::InvalidState),
+        }
+    }
+
+    pub fn remote_addr(&self, id: SocketId) -> Result<VirtAddr, SocketErr> {
+        let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
+        match st.phase {
+            TcpPhase::Connected { remote, .. } => Ok(remote),
+            _ => Err(SocketErr::InvalidState),
+        }
+    }
+
+    // ========================================================================
+    // UDP Sockets
+    // ========================================================================
+
+    pub fn create_udp(&mut self, owner: NodeId) -> SocketId {
+        let id = SocketId(self.next_id);
+        self.next_id += 1;
+        self.udp_sockets.insert(
+            id,
+            UdpSocketState {
+                owner,
+                phase: UdpPhase::Unbound,
+                recv_queue: VecDeque::new(),
+            },
+        );
+        id
+    }
+
+    pub fn udp_start_bind(&mut self, id: SocketId, addr: VirtAddr) -> Result<(), SocketErr> {
+        let st = self.udp_sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if st.phase != UdpPhase::Unbound {
+            return Err(SocketErr::InvalidState);
+        }
+        st.phase = UdpPhase::Binding { local: addr };
+        Ok(())
+    }
+
+    pub fn udp_finish_bind(&mut self, id: SocketId) -> Result<VirtAddr, SocketErr> {
+        let req_addr = match self.udp_sockets.get(&id).ok_or(SocketErr::NotFound)?.phase {
+            UdpPhase::Binding { local } => local,
+            _ => return Err(SocketErr::InvalidState),
+        };
+        let resolved = if req_addr.port == 0 {
+            self.alloc_ephemeral_addr(req_addr.ip, true)
+        } else {
+            if self.udp_bound.contains_key(&req_addr) {
+                if let Some(st) = self.udp_sockets.get_mut(&id) {
+                    st.phase = UdpPhase::Unbound;
+                }
+                return Err(SocketErr::AddressInUse);
+            }
+            req_addr
+        };
+        self.udp_bound.insert(resolved, id);
+        if let Some(st) = self.udp_sockets.get_mut(&id) {
+            st.phase = UdpPhase::Bound {
+                local: resolved,
+                remote: None,
+            };
+        }
+        Ok(resolved)
+    }
+
+    pub fn udp_stream(&mut self, id: SocketId, remote: Option<VirtAddr>) -> Result<(), SocketErr> {
+        let st = self.udp_sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        match st.phase {
+            UdpPhase::Bound { local, .. } => {
+                st.phase = UdpPhase::Bound { local, remote };
+                Ok(())
+            }
+            _ => Err(SocketErr::InvalidState),
+        }
+    }
+
+    pub fn udp_local_addr(&self, id: SocketId) -> Result<VirtAddr, SocketErr> {
+        let st = self.udp_sockets.get(&id).ok_or(SocketErr::NotFound)?;
+        match st.phase {
+            UdpPhase::Bound { local, .. } => Ok(local),
+            _ => Err(SocketErr::InvalidState),
+        }
+    }
+
+    pub fn udp_remote_addr(&self, id: SocketId) -> Result<VirtAddr, SocketErr> {
+        let st = self.udp_sockets.get(&id).ok_or(SocketErr::NotFound)?;
+        match st.phase {
+            UdpPhase::Bound {
+                remote: Some(r), ..
+            } => Ok(r),
+            _ => Err(SocketErr::InvalidState),
+        }
+    }
+
+    pub fn udp_send(
+        &mut self,
+        id: SocketId,
+        data: Vec<u8>,
+        dest_override: Option<VirtAddr>,
+    ) -> Result<(), SocketErr> {
+        let (src_owner, local, default_remote) = {
+            let st = self.udp_sockets.get(&id).ok_or(SocketErr::NotFound)?;
+            match st.phase {
+                UdpPhase::Bound { local, remote } => (st.owner, local, remote),
+                _ => return Err(SocketErr::InvalidState),
+            }
+        };
+        let dst = dest_override
+            .or(default_remote)
+            .ok_or(SocketErr::InvalidArgument)?;
+        let Some(&dst_id) = self.udp_bound.get(&dst) else {
+            // UDP datagram to unbound port is silently dropped (standard UDP semantics).
+            return Ok(());
+        };
+        let dst_owner = self
+            .udp_sockets
+            .get(&dst_id)
+            .ok_or(SocketErr::NotFound)?
+            .owner;
+        if self.is_link_blocked(src_owner, dst_owner) {
+            // Partitioned UDP datagrams are deterministically dropped.
+            return Ok(());
+        }
+        if let Some(dst_st) = self.udp_sockets.get_mut(&dst_id) {
+            if let UdpPhase::Bound { remote, .. } = dst_st.phase {
+                if remote.is_none() || remote == Some(local) {
+                    dst_st.recv_queue.push_back(UdpDatagram {
+                        data,
+                        remote: local,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn udp_recv(
+        &mut self,
+        id: SocketId,
+        max_results: usize,
+    ) -> Result<Vec<UdpDatagram>, SocketErr> {
+        let st = self.udp_sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if !matches!(st.phase, UdpPhase::Bound { .. }) {
+            return Err(SocketErr::InvalidState);
+        }
+        let mut out = Vec::new();
+        while out.len() < max_results {
+            let Some(d) = st.recv_queue.pop_front() else {
+                break;
+            };
+            out.push(d);
+        }
+        Ok(out)
+    }
+
+    pub fn udp_close(&mut self, id: SocketId) {
+        if let Some(st) = self.udp_sockets.get_mut(&id) {
+            let old = std::mem::replace(&mut st.phase, UdpPhase::Closed);
+            if let UdpPhase::Bound { local, .. } = old {
+                self.udp_bound.remove(&local);
+            }
+        }
+    }
+
+    /// Wipe all volatile TCP & UDP TCBs owned by `node` on crash and notify connected peers with `ConnectionReset`.
+    pub fn crash_node(&mut self, node: NodeId) {
+        let doomed_tcp: Vec<SocketId> = self
+            .sockets
+            .iter()
+            .filter(|(_, st)| st.owner == node)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in doomed_tcp {
+            if let Some(st) = self.sockets.remove(&id) {
+                match st.phase {
+                    TcpPhase::Listening { local, .. } => {
+                        self.listeners.remove(&local);
+                        self.bound_addrs.remove(&local);
+                    }
+                    TcpPhase::Bound { local }
+                    | TcpPhase::ListenPending { local, .. }
+                    | TcpPhase::Connecting { local, .. } => {
+                        self.bound_addrs.remove(&local);
+                    }
+                    TcpPhase::Connected { local, peer, .. } => {
+                        self.bound_addrs.remove(&local);
+                        if let Some(peer_st) = self.sockets.get_mut(&peer) {
+                            peer_st.peer_reset = true;
+                        }
+                    }
+                    TcpPhase::Unbound | TcpPhase::Binding { .. } | TcpPhase::Closed => {}
+                }
+            }
+        }
+
+        let doomed_udp: Vec<SocketId> = self
+            .udp_sockets
+            .iter()
+            .filter(|(_, st)| st.owner == node)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in doomed_udp {
+            if let Some(st) = self.udp_sockets.remove(&id) {
+                if let UdpPhase::Bound { local, .. } = st.phase {
+                    self.udp_bound.remove(&local);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasi_p2_tcp_multi_step_fsm_send_recv_crash_reset_and_snapshot() {
+        let mut hub = DetSocketHub::new();
+        let srv = hub.create_tcp(NodeId(0));
+        let cli = hub.create_tcp(NodeId(1));
+        let listen_addr = VirtAddr {
+            ip: [127, 0, 0, 1],
+            port: 8080,
+        };
+
+        hub.start_bind(srv, listen_addr).unwrap();
+        assert!(hub.is_ready(srv));
+        assert_eq!(hub.finish_bind(srv).unwrap(), listen_addr);
+        hub.start_listen(srv, 16).unwrap();
+        assert!(hub.is_ready(srv));
+        hub.finish_listen(srv).unwrap();
+        assert!(!hub.is_ready(srv));
+
+        hub.start_connect(cli, listen_addr).unwrap();
+        assert!(hub.is_ready(cli));
+        hub.finish_connect(cli).unwrap();
+        assert!(hub.is_ready(srv));
+
+        let accepted = hub.accept(srv).unwrap();
+        assert_eq!(hub.send(cli, b"ping-raft").unwrap(), 9);
+        assert!(hub.is_ready(accepted));
+        assert_eq!(hub.recv(accepted, 64).unwrap(), b"ping-raft");
+
+        let snap = hub.snapshot();
+        hub.crash_node(NodeId(0));
+        assert_eq!(hub.recv(cli, 64), Err(SocketErr::ConnectionReset));
+
+        // Restoring pre-crash snapshot recovers connected state cleanly.
+        hub.restore(&snap);
+        assert_eq!(hub.send(accepted, b"pong").unwrap(), 4);
+        assert_eq!(hub.recv(cli, 64).unwrap(), b"pong");
+
+        // Partition blocks delivery until healed.
+        hub.set_node_isolated(NodeId(1), true);
+        assert_eq!(hub.send(cli, b"blocked"), Err(SocketErr::WouldBlock));
+        hub.set_node_isolated(NodeId(1), false);
+        assert_eq!(hub.send(cli, b"healed").unwrap(), 6);
+        assert_eq!(hub.recv(accepted, 64).unwrap(), b"healed");
+    }
+
+    #[test]
+    fn wasi_p2_udp_datagram_delivery_partition_drop_and_snapshot() {
+        let mut hub = DetSocketHub::new();
+        let a = hub.create_udp(NodeId(0));
+        let b = hub.create_udp(NodeId(1));
+        let addr_a = VirtAddr {
+            ip: [127, 0, 0, 1],
+            port: 9000,
+        };
+        let addr_b = VirtAddr {
+            ip: [127, 0, 0, 1],
+            port: 9001,
+        };
+
+        hub.udp_start_bind(a, addr_a).unwrap();
+        hub.udp_finish_bind(a).unwrap();
+        hub.udp_stream(a, None).unwrap();
+
+        hub.udp_start_bind(b, addr_b).unwrap();
+        hub.udp_finish_bind(b).unwrap();
+        hub.udp_stream(b, None).unwrap();
+
+        hub.udp_send(a, b"hello-udp".to_vec(), Some(addr_b))
+            .unwrap();
+        assert!(hub.is_ready(b));
+        let got = hub.udp_recv(b, 4).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].data, b"hello-udp");
+        assert_eq!(got[0].remote, addr_a);
+
+        // Under partition, UDP datagrams are deterministically dropped.
+        hub.set_link_partition(NodeId(0), NodeId(1), true);
+        hub.udp_send(a, b"dropped".to_vec(), Some(addr_b)).unwrap();
+        assert!(hub.udp_recv(b, 4).unwrap().is_empty());
+    }
+}

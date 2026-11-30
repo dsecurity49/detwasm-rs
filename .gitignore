@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.dettrace
+*.dettrace.zst
+*.detrepro
+*.wasm
+!guests/kv_raft.wasm
+Blueprint.md

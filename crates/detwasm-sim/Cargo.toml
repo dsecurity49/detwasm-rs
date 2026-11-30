@@ -1,0 +1,11 @@
+[package]
+name = "detwasm-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+detwasm-snap = { path = "../detwasm-snap" }
+detwasm-types = { path = "../detwasm-types" }
+serde.workspace = true

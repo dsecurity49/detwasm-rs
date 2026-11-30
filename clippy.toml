@@ -1,0 +1,6 @@
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Use BTreeMap or dense Vec for deterministic iteration order" },
+    { path = "std::collections::HashSet", reason = "Use BTreeSet or dense Vec for deterministic iteration order" },
+    { path = "std::time::SystemTime", reason = "Use SimTimeNs for deterministic simulation time" },
+    { path = "std::time::Instant", reason = "Use SimTimeNs inside simulation logic" },
+]

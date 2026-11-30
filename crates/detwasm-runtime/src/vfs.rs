@@ -1,0 +1,707 @@
+#![deny(clippy::disallowed_types)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use detwasm_types::{DetRng, PageHash};
+use serde::{Deserialize, Serialize};
+
+/// Canonical disk sector size (512 bytes) for deterministic torn-write modeling.
+pub const SECTOR_SIZE: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VfsError {
+    NotFound,
+    AlreadyExists,
+    IsDirectory,
+    NotDirectory,
+    NotEmpty,
+    InvalidPath,
+    NotPermitted,
+    InvalidArgument,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VfsFileType {
+    RegularFile,
+    Directory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfsStat {
+    pub ino: u64,
+    pub file_type: VfsFileType,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfsDirEntry {
+    pub name: String,
+    pub file_type: VfsFileType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskFaultConfig {
+    /// Probability (in parts-per-million) that an individual dirty 512 B sector from the
+    /// volatile page cache makes it to durable storage during an abrupt power-loss crash.
+    /// `0` means clean rollback to last `fsync`; `500_000` means 50% torn-sector persistence.
+    pub torn_write_prob_ppm: u32,
+    /// When true, files created without `sync_file`/`sync_dir` vanish on power loss.
+    pub drop_unfsynced_creates: bool,
+}
+
+impl Default for DiskFaultConfig {
+    fn default() -> Self {
+        Self {
+            torn_write_prob_ppm: 500_000,
+            drop_unfsynced_creates: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrashDiskReport {
+    pub files_dropped: usize,
+    pub dirty_sectors_lost: usize,
+    pub torn_sectors_persisted: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedFile {
+    data: Vec<u8>,
+    dirty_sectors: BTreeSet<usize>,
+    created_unfsynced: bool,
+    unlinked_unfsynced: bool,
+    size_dirty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetVfsSnapshot {
+    durable_files: BTreeMap<String, Vec<u8>>,
+    durable_dirs: BTreeSet<String>,
+    cache_files: BTreeMap<String, CachedFile>,
+    pending_dirs: BTreeSet<String>,
+    pending_rmdirs: BTreeSet<String>,
+    inodes: BTreeMap<String, u64>,
+    next_ino: u64,
+}
+
+/// Two-tier crash-consistent virtual filesystem (`durable_disk` + `page_cache`).
+///
+/// All reads/writes operate on `page_cache` until `sync_file` (`fsync`) or `sync_dir` flushes
+/// dirty 512-byte sectors to `durable_disk`. On `crash_power_loss`, un-fsynced writes are
+/// deterministically dropped or partially torn at 512-byte sector granularity using `disk_rng`.
+#[derive(Debug, Clone)]
+pub struct DetVfs {
+    durable_files: BTreeMap<String, Vec<u8>>,
+    durable_dirs: BTreeSet<String>,
+    cache_files: BTreeMap<String, CachedFile>,
+    pending_dirs: BTreeSet<String>,
+    pending_rmdirs: BTreeSet<String>,
+    inodes: BTreeMap<String, u64>,
+    next_ino: u64,
+}
+
+impl Default for DetVfs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DetVfs {
+    pub fn new() -> Self {
+        let mut durable_dirs = BTreeSet::new();
+        durable_dirs.insert("/".to_string());
+        let mut inodes = BTreeMap::new();
+        inodes.insert("/".to_string(), 1);
+        Self {
+            durable_files: BTreeMap::new(),
+            durable_dirs,
+            cache_files: BTreeMap::new(),
+            pending_dirs: BTreeSet::new(),
+            pending_rmdirs: BTreeSet::new(),
+            inodes,
+            next_ino: 2,
+        }
+    }
+
+    pub fn snapshot(&self) -> DetVfsSnapshot {
+        DetVfsSnapshot {
+            durable_files: self.durable_files.clone(),
+            durable_dirs: self.durable_dirs.clone(),
+            cache_files: self.cache_files.clone(),
+            pending_dirs: self.pending_dirs.clone(),
+            pending_rmdirs: self.pending_rmdirs.clone(),
+            inodes: self.inodes.clone(),
+            next_ino: self.next_ino,
+        }
+    }
+
+    pub fn restore(&mut self, snap: &DetVfsSnapshot) {
+        self.durable_files = snap.durable_files.clone();
+        self.durable_dirs = snap.durable_dirs.clone();
+        self.cache_files = snap.cache_files.clone();
+        self.pending_dirs = snap.pending_dirs.clone();
+        self.pending_rmdirs = snap.pending_rmdirs.clone();
+        self.inodes = snap.inodes.clone();
+        self.next_ino = snap.next_ino;
+    }
+
+    /// Canonical BLAKE3 hash over all durable and cached VFS state (order-invariant via BTreeMap).
+    pub fn merkle_root(&self) -> PageHash {
+        let mut h = blake3::Hasher::new();
+        h.update(b"detwasm-vfs-v1");
+        h.update(&(self.durable_dirs.len() as u64).to_le_bytes());
+        for d in &self.durable_dirs {
+            h.update(&(d.len() as u64).to_le_bytes());
+            h.update(d.as_bytes());
+        }
+        h.update(&(self.durable_files.len() as u64).to_le_bytes());
+        for (p, bytes) in &self.durable_files {
+            h.update(&(p.len() as u64).to_le_bytes());
+            h.update(p.as_bytes());
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        }
+        h.update(&(self.cache_files.len() as u64).to_le_bytes());
+        for (p, cf) in &self.cache_files {
+            h.update(&(p.len() as u64).to_le_bytes());
+            h.update(p.as_bytes());
+            h.update(&[
+                u8::from(cf.created_unfsynced),
+                u8::from(cf.unlinked_unfsynced),
+                u8::from(cf.size_dirty),
+            ]);
+            h.update(&(cf.data.len() as u64).to_le_bytes());
+            h.update(&cf.data);
+            h.update(&(cf.dirty_sectors.len() as u64).to_le_bytes());
+            for &sec in &cf.dirty_sectors {
+                h.update(&(sec as u64).to_le_bytes());
+            }
+        }
+        PageHash(*h.finalize().as_bytes())
+    }
+
+    /// Resolve `rel` relative to `base_dir`, preventing escapes above `/`.
+    pub fn resolve_path(base_dir: &str, rel: &str) -> Result<String, VfsError> {
+        if rel.contains('\0') {
+            return Err(VfsError::InvalidPath);
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        if !rel.starts_with('/') {
+            for seg in base_dir.split('/') {
+                if !seg.is_empty() && seg != "." {
+                    parts.push(seg);
+                }
+            }
+        }
+        for seg in rel.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    if parts.pop().is_none() {
+                        return Err(VfsError::NotPermitted);
+                    }
+                }
+                s => parts.push(s),
+            }
+        }
+        if parts.is_empty() {
+            Ok("/".to_string())
+        } else {
+            Ok(format!("/{}", parts.join("/")))
+        }
+    }
+
+    fn parent_dir(path: &str) -> &str {
+        if path == "/" {
+            return "/";
+        }
+        match path.rfind('/') {
+            Some(0) | None => "/",
+            Some(idx) => &path[..idx],
+        }
+    }
+
+    fn dir_exists(&self, path: &str) -> bool {
+        if self.pending_rmdirs.contains(path) {
+            return false;
+        }
+        self.durable_dirs.contains(path) || self.pending_dirs.contains(path)
+    }
+
+    fn file_exists(&self, path: &str) -> bool {
+        self.cache_files
+            .get(path)
+            .is_some_and(|f| !f.unlinked_unfsynced)
+    }
+
+    fn alloc_ino(&mut self, path: &str) -> u64 {
+        if let Some(&ino) = self.inodes.get(path) {
+            return ino;
+        }
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        self.inodes.insert(path.to_string(), ino);
+        ino
+    }
+
+    pub fn mkdir(&mut self, path: &str) -> Result<(), VfsError> {
+        let p = Self::resolve_path("/", path)?;
+        if self.dir_exists(&p) || self.file_exists(&p) {
+            return Err(VfsError::AlreadyExists);
+        }
+        let parent = Self::parent_dir(&p).to_string();
+        if !self.dir_exists(&parent) {
+            return Err(VfsError::NotFound);
+        }
+        self.pending_rmdirs.remove(&p);
+        self.pending_dirs.insert(p.clone());
+        self.alloc_ino(&p);
+        Ok(())
+    }
+
+    pub fn rmdir(&mut self, path: &str) -> Result<(), VfsError> {
+        let p = Self::resolve_path("/", path)?;
+        if p == "/" {
+            return Err(VfsError::NotPermitted);
+        }
+        if !self.dir_exists(&p) {
+            return Err(VfsError::NotFound);
+        }
+        if !self.readdir(&p)?.is_empty() {
+            return Err(VfsError::NotEmpty);
+        }
+        self.pending_dirs.remove(&p);
+        if self.durable_dirs.contains(&p) {
+            self.pending_rmdirs.insert(p);
+        }
+        Ok(())
+    }
+
+    pub fn open_file(
+        &mut self,
+        path: &str,
+        create: bool,
+        exclusive: bool,
+        truncate: bool,
+    ) -> Result<String, VfsError> {
+        let p = Self::resolve_path("/", path)?;
+        if self.dir_exists(&p) {
+            return Err(VfsError::IsDirectory);
+        }
+        let exists = self.file_exists(&p);
+        if exists {
+            if create && exclusive {
+                return Err(VfsError::AlreadyExists);
+            }
+            if truncate {
+                self.set_size(&p, 0)?;
+            }
+            return Ok(p);
+        }
+        if !create {
+            return Err(VfsError::NotFound);
+        }
+        let parent = Self::parent_dir(&p).to_string();
+        if !self.dir_exists(&parent) {
+            return Err(VfsError::NotFound);
+        }
+        self.alloc_ino(&p);
+        self.cache_files.insert(
+            p.clone(),
+            CachedFile {
+                data: Vec::new(),
+                dirty_sectors: BTreeSet::new(),
+                created_unfsynced: true,
+                unlinked_unfsynced: false,
+                size_dirty: true,
+            },
+        );
+        Ok(p)
+    }
+
+    pub fn read_at(&self, path: &str, offset: u64, max_len: usize) -> Result<Vec<u8>, VfsError> {
+        let p = Self::resolve_path("/", path)?;
+        if self.dir_exists(&p) {
+            return Err(VfsError::IsDirectory);
+        }
+        let f = self
+            .cache_files
+            .get(&p)
+            .filter(|f| !f.unlinked_unfsynced)
+            .ok_or(VfsError::NotFound)?;
+        let off = usize::try_from(offset).map_err(|_| VfsError::InvalidArgument)?;
+        if off >= f.data.len() || max_len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = off.saturating_add(max_len).min(f.data.len());
+        Ok(f.data[off..end].to_vec())
+    }
+
+    pub fn write_at(&mut self, path: &str, offset: u64, bytes: &[u8]) -> Result<usize, VfsError> {
+        let p = Self::resolve_path("/", path)?;
+        if self.dir_exists(&p) {
+            return Err(VfsError::IsDirectory);
+        }
+        let f = self
+            .cache_files
+            .get_mut(&p)
+            .filter(|f| !f.unlinked_unfsynced)
+            .ok_or(VfsError::NotFound)?;
+        let off = usize::try_from(offset).map_err(|_| VfsError::InvalidArgument)?;
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let end = off
+            .checked_add(bytes.len())
+            .ok_or(VfsError::InvalidArgument)?;
+        let old_len = f.data.len();
+        if end > old_len {
+            f.data.resize(end, 0);
+            f.size_dirty = true;
+            // Mark any zero-extended gap sectors dirty as well.
+            let gap_start = old_len / SECTOR_SIZE;
+            let gap_end = (end - 1) / SECTOR_SIZE;
+            for s in gap_start..=gap_end {
+                f.dirty_sectors.insert(s);
+            }
+        }
+        f.data[off..end].copy_from_slice(bytes);
+        let first_sec = off / SECTOR_SIZE;
+        let last_sec = (end - 1) / SECTOR_SIZE;
+        for s in first_sec..=last_sec {
+            f.dirty_sectors.insert(s);
+        }
+        Ok(bytes.len())
+    }
+
+    pub fn append(&mut self, path: &str, bytes: &[u8]) -> Result<usize, VfsError> {
+        let p = Self::resolve_path("/", path)?;
+        let cur_len = self.stat(&p)?.size;
+        self.write_at(&p, cur_len, bytes)
+    }
+
+    pub fn set_size(&mut self, path: &str, new_size: u64) -> Result<(), VfsError> {
+        let p = Self::resolve_path("/", path)?;
+        if self.dir_exists(&p) {
+            return Err(VfsError::IsDirectory);
+        }
+        let f = self
+            .cache_files
+            .get_mut(&p)
+            .filter(|f| !f.unlinked_unfsynced)
+            .ok_or(VfsError::NotFound)?;
+        let sz = usize::try_from(new_size).map_err(|_| VfsError::InvalidArgument)?;
+        let old_len = f.data.len();
+        f.data.resize(sz, 0);
+        f.size_dirty = true;
+        if sz > old_len {
+            let start_sec = old_len / SECTOR_SIZE;
+            let end_sec = (sz - 1) / SECTOR_SIZE;
+            for s in start_sec..=end_sec {
+                f.dirty_sectors.insert(s);
+            }
+        } else {
+            f.dirty_sectors.retain(|&s| s * SECTOR_SIZE < sz);
+        }
+        Ok(())
+    }
+
+    pub fn stat(&self, path: &str) -> Result<VfsStat, VfsError> {
+        let p = Self::resolve_path("/", path)?;
+        let ino = self.inodes.get(&p).copied().unwrap_or(1);
+        if self.dir_exists(&p) {
+            return Ok(VfsStat {
+                ino,
+                file_type: VfsFileType::Directory,
+                size: 0,
+            });
+        }
+        let f = self
+            .cache_files
+            .get(&p)
+            .filter(|f| !f.unlinked_unfsynced)
+            .ok_or(VfsError::NotFound)?;
+        Ok(VfsStat {
+            ino,
+            file_type: VfsFileType::RegularFile,
+            size: f.data.len() as u64,
+        })
+    }
+
+    pub fn readdir(&self, path: &str) -> Result<Vec<VfsDirEntry>, VfsError> {
+        let dir = Self::resolve_path("/", path)?;
+        if !self.dir_exists(&dir) {
+            return Err(if self.file_exists(&dir) {
+                VfsError::NotDirectory
+            } else {
+                VfsError::NotFound
+            });
+        }
+        let prefix = if dir == "/" {
+            "/".to_string()
+        } else {
+            format!("{dir}/")
+        };
+
+        let mut entries: BTreeMap<String, VfsFileType> = BTreeMap::new();
+        for d in self.durable_dirs.iter().chain(self.pending_dirs.iter()) {
+            if self.pending_rmdirs.contains(d) || d == "/" {
+                continue;
+            }
+            if let Some(rest) = d.strip_prefix(&prefix) {
+                if !rest.is_empty() && !rest.contains('/') {
+                    entries.insert(rest.to_string(), VfsFileType::Directory);
+                }
+            }
+        }
+        for (p, cf) in &self.cache_files {
+            if cf.unlinked_unfsynced {
+                continue;
+            }
+            if let Some(rest) = p.strip_prefix(&prefix) {
+                if !rest.is_empty() && !rest.contains('/') {
+                    entries.insert(rest.to_string(), VfsFileType::RegularFile);
+                }
+            }
+        }
+        Ok(entries
+            .into_iter()
+            .map(|(name, file_type)| VfsDirEntry { name, file_type })
+            .collect())
+    }
+
+    pub fn unlink(&mut self, path: &str) -> Result<(), VfsError> {
+        let p = Self::resolve_path("/", path)?;
+        if self.dir_exists(&p) {
+            return Err(VfsError::IsDirectory);
+        }
+        let f = self
+            .cache_files
+            .get_mut(&p)
+            .filter(|f| !f.unlinked_unfsynced)
+            .ok_or(VfsError::NotFound)?;
+        if f.created_unfsynced && !self.durable_files.contains_key(&p) {
+            self.cache_files.remove(&p);
+        } else {
+            f.unlinked_unfsynced = true;
+        }
+        Ok(())
+    }
+
+    pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), VfsError> {
+        let old_p = Self::resolve_path("/", old_path)?;
+        let new_p = Self::resolve_path("/", new_path)?;
+        if old_p == new_p {
+            return Ok(());
+        }
+        let new_parent = Self::parent_dir(&new_p).to_string();
+        if !self.dir_exists(&new_parent) {
+            return Err(VfsError::NotFound);
+        }
+        let cf = self
+            .cache_files
+            .get(&old_p)
+            .filter(|f| !f.unlinked_unfsynced)
+            .cloned()
+            .ok_or(VfsError::NotFound)?;
+        // Mark old as unlinked in cache and write new as created_unfsynced with all sectors dirty.
+        self.unlink(&old_p)?;
+        let mut moved = cf;
+        moved.created_unfsynced = true;
+        moved.unlinked_unfsynced = false;
+        moved.size_dirty = true;
+        let num_secs = moved.data.len().div_ceil(SECTOR_SIZE);
+        for s in 0..num_secs {
+            moved.dirty_sectors.insert(s);
+        }
+        self.alloc_ino(&new_p);
+        self.cache_files.insert(new_p, moved);
+        Ok(())
+    }
+
+    /// Flush file data & metadata from volatile `page_cache` to `durable_disk`.
+    pub fn sync_file(&mut self, path: &str) -> Result<(), VfsError> {
+        let p = Self::resolve_path("/", path)?;
+        if self.dir_exists(&p) {
+            return self.sync_dir(&p);
+        }
+        let f = self
+            .cache_files
+            .get_mut(&p)
+            .filter(|f| !f.unlinked_unfsynced)
+            .ok_or(VfsError::NotFound)?;
+        self.durable_files.insert(p.clone(), f.data.clone());
+        f.dirty_sectors.clear();
+        f.created_unfsynced = false;
+        f.size_dirty = false;
+        Ok(())
+    }
+
+    /// Flush directory metadata (pending mkdir/rmdir/unlink/creates under `dir`) to `durable_disk`.
+    pub fn sync_dir(&mut self, path: &str) -> Result<(), VfsError> {
+        let dir = Self::resolve_path("/", path)?;
+        if !self.dir_exists(&dir) {
+            return Err(VfsError::NotFound);
+        }
+        let prefix = if dir == "/" {
+            "/".to_string()
+        } else {
+            format!("{dir}/")
+        };
+
+        let to_add: Vec<String> = self
+            .pending_dirs
+            .iter()
+            .filter(|d| *d == &dir || d.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for d in to_add {
+            self.pending_dirs.remove(&d);
+            self.durable_dirs.insert(d);
+        }
+
+        let to_rm: Vec<String> = self
+            .pending_rmdirs
+            .iter()
+            .filter(|d| d.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for d in to_rm {
+            self.pending_rmdirs.remove(&d);
+            self.durable_dirs.remove(&d);
+        }
+
+        let unlinked: Vec<String> = self
+            .cache_files
+            .iter()
+            .filter(|(p, cf)| cf.unlinked_unfsynced && p.starts_with(&prefix))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in unlinked {
+            self.cache_files.remove(&p);
+            self.durable_files.remove(&p);
+        }
+        Ok(())
+    }
+
+    /// Simulate an abrupt power-loss crash.
+    ///
+    /// Drops volatile `page_cache` writes, deterministically injects 512-byte sector torn writes
+    /// for in-flight dirty sectors using `disk_rng`, and remounts `page_cache` from `durable_disk`.
+    pub fn crash_power_loss(
+        &mut self,
+        disk_rng: &mut DetRng,
+        cfg: &DiskFaultConfig,
+    ) -> CrashDiskReport {
+        let mut report = CrashDiskReport::default();
+
+        for (path, cf) in &self.cache_files {
+            if cf.unlinked_unfsynced {
+                // Un-synced unlink reverts to the durable file on crash.
+                continue;
+            }
+            if cf.created_unfsynced
+                && cfg.drop_unfsynced_creates
+                && !self.durable_files.contains_key(path)
+            {
+                report.files_dropped += 1;
+                report.dirty_sectors_lost += cf.dirty_sectors.len();
+                continue;
+            }
+            if cf.dirty_sectors.is_empty() {
+                continue;
+            }
+            if cfg.torn_write_prob_ppm == 0 {
+                report.dirty_sectors_lost += cf.dirty_sectors.len();
+                continue;
+            }
+            // Apply deterministic 512-byte sector-granular torn writes.
+            let durable = self.durable_files.entry(path.clone()).or_default();
+            for &sec in &cf.dirty_sectors {
+                if disk_rng.chance_ppm(cfg.torn_write_prob_ppm) {
+                    let start = sec * SECTOR_SIZE;
+                    let end = (start + SECTOR_SIZE).min(cf.data.len());
+                    if end > durable.len() {
+                        durable.resize(end, 0);
+                    }
+                    if start < end {
+                        durable[start..end].copy_from_slice(&cf.data[start..end]);
+                    }
+                    report.torn_sectors_persisted += 1;
+                } else {
+                    report.dirty_sectors_lost += 1;
+                }
+            }
+        }
+
+        // Remount clean page_cache from durable_disk; drop all un-synced dir ops.
+        self.pending_dirs.clear();
+        self.pending_rmdirs.clear();
+        self.cache_files.clear();
+        for (path, bytes) in &self.durable_files {
+            self.cache_files.insert(
+                path.clone(),
+                CachedFile {
+                    data: bytes.clone(),
+                    dirty_sectors: BTreeSet::new(),
+                    created_unfsynced: false,
+                    unlinked_unfsynced: false,
+                    size_dirty: false,
+                },
+            );
+        }
+        report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use detwasm_types::{NodeId, Seed64};
+
+    #[test]
+    fn fsynced_wal_survives_crash_while_unfsynced_is_lost_or_torn_deterministically() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/wal.log", true, false, true).unwrap();
+        let rec_a = vec![b'A'; 1024];
+        vfs.write_at("/wal.log", 0, &rec_a).unwrap();
+        vfs.sync_file("/wal.log").unwrap();
+
+        let snap_after_sync = vfs.snapshot();
+
+        // Write 4 sectors (2048 B) without fsync.
+        let rec_b = vec![b'B'; 2048];
+        vfs.write_at("/wal.log", 1024, &rec_b).unwrap();
+
+        // Clean rollback (torn_write_prob_ppm = 0)
+        let mut rng_clean = Seed64(42).derive_disk_rng(NodeId(0));
+        let mut vfs_clean = vfs.clone();
+        let rep_clean = vfs_clean.crash_power_loss(
+            &mut rng_clean,
+            &DiskFaultConfig {
+                torn_write_prob_ppm: 0,
+                drop_unfsynced_creates: true,
+            },
+        );
+        assert_eq!(rep_clean.dirty_sectors_lost, 4);
+        assert_eq!(rep_clean.torn_sectors_persisted, 0);
+        assert_eq!(vfs_clean.read_at("/wal.log", 0, 4096).unwrap(), rec_a);
+
+        // Torn-write crash: deterministic across two identical replays!
+        let mut rng1 = Seed64(42).derive_disk_rng(NodeId(0));
+        let mut rng2 = Seed64(42).derive_disk_rng(NodeId(0));
+        let mut vfs1 = vfs.clone();
+        let mut vfs2 = vfs.clone();
+        let r1 = vfs1.crash_power_loss(&mut rng1, &DiskFaultConfig::default());
+        let r2 = vfs2.crash_power_loss(&mut rng2, &DiskFaultConfig::default());
+        assert_eq!(r1, r2);
+        assert_eq!(vfs1.merkle_root(), vfs2.merkle_root());
+        // Record A (first 1024 bytes) MUST survive intact.
+        assert_eq!(vfs1.read_at("/wal.log", 0, 1024).unwrap(), rec_a);
+
+        // Snapshot restore returns exact pre-crash state.
+        vfs1.restore(&snap_after_sync);
+        assert_eq!(vfs1.read_at("/wal.log", 0, 4096).unwrap(), rec_a);
+    }
+}

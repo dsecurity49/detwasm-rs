@@ -1,0 +1,18 @@
+[package]
+name = "detwasm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "detwasm"
+path = "src/main.rs"
+
+[dependencies]
+blake3.workspace = true
+clap.workspace = true
+detwasm-runtime = { path = "../detwasm-runtime" }
+detwasm-sim = { path = "../detwasm-sim" }
+detwasm-types = { path = "../detwasm-types" }
+detwasm-verify = { path = "../detwasm-verify" }
+serde_json.workspace = true

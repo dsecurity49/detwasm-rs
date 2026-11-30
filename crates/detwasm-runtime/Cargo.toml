@@ -1,0 +1,19 @@
+[package]
+name = "detwasm-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+detwasm-sim = { path = "../detwasm-sim" }
+detwasm-snap = { path = "../detwasm-snap" }
+detwasm-types = { path = "../detwasm-types" }
+libc.workspace = true
+serde.workspace = true
+wasm-encoder.workspace = true
+wasmparser.workspace = true
+wasmtime.workspace = true
+
+[dev-dependencies]
+wat.workspace = true
