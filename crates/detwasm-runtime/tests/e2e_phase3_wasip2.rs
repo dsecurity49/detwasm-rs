@@ -757,3 +757,96 @@ fn test_wasip2_unmodified_tokio_cluster_determinism() {
         );
     }
 }
+
+#[test]
+fn test_wasip2_two_node_udp_cluster_ipv4_ipv6_and_link_partition() {
+    use detwasm_runtime::harness::ClusterTestHarness;
+    use detwasm_runtime::wasi_core::WasiClusterFault;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let src = root.join("guests/wasip2_udp_cluster/src/main.rs");
+    let out = std::env::temp_dir().join(format!("detwasm_p2_udp_{}.wasm", std::process::id()));
+    let status = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--target=wasm32-wasip2",
+            "-O",
+            src.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+        ])
+        .status()
+        .expect("compile wasip2_udp_cluster");
+    assert!(
+        status.success(),
+        "rustc wasm32-wasip2 udp compilation failed"
+    );
+    let wasm = std::fs::read(&out).expect("read p2 udp wasm");
+    let _ = std::fs::remove_file(&out);
+
+    for (addr, expected_peer) in [("127.0.0.1:8282", "127.0.0.1"), ("[::1]:8283", "::1")] {
+        // Partition client -> server at t=0ms (drops DGRAM-1 at t=10ms), heal at t=25ms
+        // so DGRAM-2 at t=40ms succeeds deterministically.
+        let rep = ClusterTestHarness::new(Seed64(909))
+            .node(NodeId(0), wasm.clone(), vec!["server".into(), addr.into()])
+            .node(NodeId(1), wasm.clone(), vec!["client".into(), addr.into()])
+            .fault(WasiClusterFault::LinkPartition {
+                at_ms: 0,
+                src: NodeId(1),
+                dst: NodeId(0),
+                partitioned: true,
+            })
+            .fault(WasiClusterFault::LinkPartition {
+                at_ms: 25,
+                src: NodeId(1),
+                dst: NodeId(0),
+                partitioned: false,
+            })
+            .assert_deterministic()
+            .expect("deterministic wasip2 udp cluster");
+
+        let srv_out = String::from_utf8_lossy(&rep.outcomes[0].stdout);
+        let cli_out = String::from_utf8_lossy(&rep.outcomes[1].stdout);
+        assert!(
+            srv_out.contains(&format!("UDP_SERVER_OK msg=DGRAM-2 peer={expected_peer}")),
+            "unexpected p2 udp server stdout ({addr}): {srv_out}"
+        );
+        assert!(
+            cli_out.contains("UDP_CLIENT_OK reply=UDP_ECHO:DGRAM-2"),
+            "unexpected p2 udp client stdout ({addr}): {cli_out}"
+        );
+    }
+}
+
+#[test]
+fn test_wasip2_scheduled_enospc_and_eio_cluster_faults() {
+    use detwasm_runtime::harness::ClusterTestHarness;
+    use detwasm_runtime::wasi_core::WasiClusterFault;
+
+    let wasm = compile_wasip2_guest().to_vec();
+
+    // SetDiskQuota(0) causes the WAL write to fail with ENOSPC (guest panics/traps).
+    let enospc = ClusterTestHarness::new(Seed64(11))
+        .node(NodeId(0), wasm.clone(), vec!["write".into()])
+        .fault(WasiClusterFault::SetDiskQuota {
+            at_ms: 0,
+            node: NodeId(0),
+            max_bytes: Some(0),
+        })
+        .run();
+    assert!(enospc.is_err(), "expected ENOSPC fault to fail WAL write");
+
+    // InjectNextSyncEio causes sync_all() to return EIO (guest panics/traps).
+    let eio = ClusterTestHarness::new(Seed64(11))
+        .node(NodeId(0), wasm, vec!["write".into()])
+        .fault(WasiClusterFault::InjectNextSyncEio {
+            at_ms: 0,
+            node: NodeId(0),
+        })
+        .run();
+    assert!(eio.is_err(), "expected EIO fault to fail sync_all");
+}

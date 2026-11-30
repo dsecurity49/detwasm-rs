@@ -2485,6 +2485,18 @@ impl DetWasiP2Cluster {
                         sh.sockets.set_link_partition(src, dst, partitioned);
                         sh.io_progress = true;
                     }
+                    WasiClusterFault::SetDiskQuota {
+                        node, max_bytes, ..
+                    } => {
+                        if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
+                            node_vfs[pos].lock().unwrap().set_max_disk_bytes(max_bytes);
+                        }
+                    }
+                    WasiClusterFault::InjectNextSyncEio { node, .. } => {
+                        if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
+                            node_vfs[pos].lock().unwrap().inject_next_sync_eio();
+                        }
+                    }
                     WasiClusterFault::PowerLossCrash {
                         node,
                         disk_cfg,

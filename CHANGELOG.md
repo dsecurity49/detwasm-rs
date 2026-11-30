@@ -20,4 +20,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Unified Cluster Runner, `cargo test` Harness & Sans-I/O SDK**:
   - `detwasm cluster` CLI supporting both WASI 0.2 and WASI 0.3 manifests (`wasi_version` / `--wasi`), parallel multi-seed swarm mode (`--seeds`, `-j`, `--stop-on-first`), seed-derived `--fuzz-faults`, Porcupine KV linearizability checks, and portable `--shrink-out`.
   - `ClusterTestHarness` in `detwasm-runtime::harness` for in-process `cargo test` determinism and multi-seed checks across WASI 0.2 and WASI 0.3.
-  - `#![no_std]`, zero-dependency `detwasm-sansio` SDK (`DetStateMachine`, `export_det_state_machine!`) for compiling protocol cores to `wasm32-unknown-unknown`.
+  - `#![no_std]`, zero-dependency `detwasm-sansio` SDK (`DetStateMachine`, `export_det_state_machine!`, plus `std`-gated `MockHost` for native unit tests) for compiling protocol cores to `wasm32-unknown-unknown`.
+  - Declarative `WasiClusterFault::{SetDiskQuota, InjectNextSyncEio}` faults wired across both `DetWasiP2Cluster` and `DetWasiP3Cluster`.
+  - Unmodified `tokio` 1.51+ (`current_thread` + `tokio::net`) and `std::net::UdpSocket` multi-node IPv4/IPv6 E2E coverage across both WASI 0.2 and WASI 0.3.

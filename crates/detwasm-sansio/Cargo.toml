@@ -4,3 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Zero-dependency Sans-I/O state-machine SDK for compiling protocol cores to detwasm-rs"
+
+[features]
+default = []
+std = []

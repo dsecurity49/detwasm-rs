@@ -4,7 +4,7 @@
 //! only their pure state machine to `wasm32-unknown-unknown` for sealed determinism,
 //! `mprotect` CoW snapshots, parallel swarm fuzzing, and 3-phase `ddmin` shrinking.
 
-#![no_std]
+#![cfg_attr(not(any(test, feature = "std")), no_std)]
 
 /// Wire message delivered between actors in `SimCluster`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,4 +164,99 @@ macro_rules! export_det_state_machine {
                 .with(|s| <$ty as $crate::DetStateMachine>::on_client_write(s, &mut host, key, val))
         }
     };
+}
+
+/// In-memory deterministic `DetHost` for native `cargo test` unit testing of a `DetStateMachine`
+/// without compiling to WebAssembly.
+#[cfg(any(test, feature = "std"))]
+#[derive(Debug, Default, Clone)]
+pub struct MockHost {
+    pub now_ms: i64,
+    pub rng_state: u64,
+    pub sent: std::vec::Vec<(i32, i32, i32, i32, i32)>,
+    pub commits: std::vec::Vec<(i32, i32, i32)>,
+}
+
+#[cfg(any(test, feature = "std"))]
+impl MockHost {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            now_ms: 0,
+            rng_state: seed.max(1),
+            sent: std::vec::Vec::new(),
+            commits: std::vec::Vec::new(),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "std"))]
+impl DetHost for MockHost {
+    fn now_ms(&mut self) -> i64 {
+        self.now_ms
+    }
+
+    fn rand_u64(&mut self) -> u64 {
+        // Simple deterministic xorshift64* for lightweight native unit tests.
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn send(&mut self, dst: i32, msg_type: i32, term: i32, key: i32, val: i32) {
+        self.sent.push((dst, msg_type, term, key, val));
+    }
+
+    fn commit(&mut self, term: i32, key: i32, val: i32) {
+        self.commits.push((term, key, val));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct EchoActor {
+        id: i32,
+        ticks: i32,
+    }
+
+    impl DetStateMachine for EchoActor {
+        fn init(&mut self, node_id: i32, _num_nodes: i32, _bug_mode: i32) {
+            self.id = node_id;
+        }
+
+        fn on_tick<H: DetHost>(&mut self, host: &mut H) {
+            self.ticks += 1;
+            let now = host.now_ms() as i32;
+            host.send(self.id + 1, 1, self.ticks, now, 0);
+        }
+
+        fn on_message<H: DetHost>(&mut self, host: &mut H, msg: Msg) {
+            host.commit(msg.term, msg.key, msg.val);
+        }
+
+        fn on_client_write<H: DetHost>(&mut self, host: &mut H, key: i32, val: i32) -> i32 {
+            host.commit(self.ticks, key, val);
+            1
+        }
+    }
+
+    #[test]
+    fn mock_host_drives_state_machine_deterministically() {
+        let mut actor = EchoActor::default();
+        actor.init(0, 3, 0);
+        let mut host = MockHost::new(42);
+        host.now_ms = 100;
+        actor.on_tick(&mut host);
+        assert_eq!(host.sent, std::vec![(1, 1, 1, 100, 0)]);
+        assert_eq!(actor.on_client_write(&mut host, 7, 99), 1);
+        assert_eq!(host.commits, std::vec![(1, 7, 99)]);
+        let r1 = host.rand_u64();
+        let mut host2 = MockHost::new(42);
+        assert_eq!(r1, host2.rand_u64());
+    }
 }

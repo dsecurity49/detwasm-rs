@@ -257,10 +257,11 @@ impl<D, T: Unpin + Send + Sync + 'static, E: Send + 'static> StreamProducer<D>
             }
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
-        let max_take = destination
-            .remaining(store)
-            .unwrap_or(self.data.len())
-            .max(1);
+        let rem = destination.remaining(store);
+        if rem == Some(0) {
+            return Poll::Ready(Ok(StreamResult::Completed));
+        }
+        let max_take = rem.unwrap_or(self.data.len()).max(1);
         let take = self.data.len().min(max_take);
         let chunk: Vec<T> = self.data.drain(..take).collect();
         destination.set_buffer(chunk.into());
@@ -324,7 +325,20 @@ impl<D> StreamConsumer<D> for VfsWriteConsumer {
         mut source: Source<'_, Self::Item>,
         _finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        let cap = source.remaining(&mut store).clamp(1, 65536);
+        let incoming = source.remaining(&mut store);
+        if incoming > 0 {
+            let quota_res = self.vfs.lock().unwrap().check_write_quota(
+                &self.path,
+                self.offset,
+                incoming,
+                self.append,
+            );
+            if let Err(e) = quota_res {
+                CompletionState::finish(&self.completion, Some(map_vfs_err(e)));
+                return Poll::Ready(Ok(StreamResult::Dropped));
+            }
+        }
+        let cap = incoming.clamp(1, 65536);
         let mut chunk = Vec::with_capacity(cap);
         source.read(&mut store, &mut chunk)?;
         if chunk.is_empty() {
@@ -1474,7 +1488,18 @@ impl StreamProducer<DetWasiP3Host> for TcpRecvProducer {
         mut destination: Destination<'a, Self::Item, Self::Buffer>,
         _finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        let max_take = destination.remaining(store).unwrap_or(4096).clamp(1, 65536);
+        let rem = destination.remaining(store);
+        // Component Model 0-length stream reads are readiness probes: wait until data/EOF
+        // is available without consuming any bytes from the socket buffer.
+        if rem == Some(0) {
+            let mut sh = self.shared.lock().unwrap();
+            if sh.sockets.is_ready(self.sock_id) {
+                return Poll::Ready(Ok(StreamResult::Completed));
+            }
+            sh.p3_wakers.push(cx.waker().clone());
+            return Poll::Pending;
+        }
+        let max_take = rem.unwrap_or(4096).clamp(1, 65536);
         let mut sh = self.shared.lock().unwrap();
         match sh.sockets.recv(self.sock_id, max_take) {
             Ok(bytes) if bytes.is_empty() => {
@@ -2353,6 +2378,18 @@ impl DetWasiP3Cluster {
                         sh.sockets.set_link_partition(src, dst, partitioned);
                         sh.io_progress = true;
                         sh.wake_all_p3();
+                    }
+                    WasiClusterFault::SetDiskQuota {
+                        node, max_bytes, ..
+                    } => {
+                        if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
+                            live_vfs[pos].lock().unwrap().set_max_disk_bytes(max_bytes);
+                        }
+                    }
+                    WasiClusterFault::InjectNextSyncEio { node, .. } => {
+                        if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
+                            live_vfs[pos].lock().unwrap().inject_next_sync_eio();
+                        }
                     }
                     WasiClusterFault::PowerLossCrash {
                         node,

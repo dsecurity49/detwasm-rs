@@ -94,7 +94,7 @@ DetWasm vendors the WASI 0.2.12 WIT definitions (`wasi:cli/command@0.2.12`) dire
 ### 4.4 Multi-Node Cooperative Fiber Scheduler (`DetWasiP2Cluster`)
 - Only blocking WASI 0.2 poll/stream hostcalls (`wasi:io/poll.poll`, `pollable.block`, `blocking-read`, `blocking-skip`, `blocking-write-and-flush`) are marked `async` in `bindgen!`.
 - All N nodes execute inside a single OS thread via Wasmtime lightweight fibers polled in deterministic `NodeId` order (`0..N-1`) using a static no-op `Waker`.
-- When all active nodes yield with no socket I/O progress, the scheduler advances `ClusterShared::now` to the earliest pending timer, in-flight TCP delivery, or scheduled `WasiClusterFault` (`PartitionNode`, `LinkPartition`, `PowerLossCrash` with full Store/fiber wipe, socket reset, `DetVfs` crash, and `incarnation + 1` restart).
+- When all active nodes yield with no socket I/O progress, the scheduler advances `ClusterShared::now` to the earliest pending timer, in-flight TCP delivery, or scheduled `WasiClusterFault` (`PartitionNode`, `LinkPartition`, `PowerLossCrash`, `SetDiskQuota`, `InjectNextSyncEio` with full Store/fiber wipe, socket reset, `DetVfs` crash, and `incarnation + 1` restart).
 - Declarative `WasiClusterManifest` JSON files can be run directly via `detwasm cluster` with Porcupine KV linearizability checks, parallel multi-seed swarm mode (`--seeds`, `-j`, `--stop-on-first`), seed-derived random fault injection (`--fuzz-faults`, `--fuzz-window-ms`), and portable fault shrinking (`--shrink-out`).
 
 ### 4.5 WASI 0.3.0 Virtual Host & Cooperative Cluster (`detwasm-runtime::wasi_p3`)

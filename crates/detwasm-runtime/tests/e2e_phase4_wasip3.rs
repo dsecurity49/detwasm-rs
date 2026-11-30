@@ -359,3 +359,159 @@ fn test_wasip3_kv_power_loss_caught_and_verified_via_cluster_harness() {
         "expected durable write to survive on fixed WASI 0.3 KV: {fixed_cli}"
     );
 }
+
+#[test]
+fn test_wasip3_two_node_udp_cluster_ipv4_ipv6_and_link_partition() {
+    use detwasm_runtime::harness::ClusterTestHarness;
+    use detwasm_runtime::wasi_core::{WasiClusterFault, WasiVersion};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let src = root.join("guests/wasip2_udp_cluster/src/main.rs");
+    let out = std::env::temp_dir().join(format!("detwasm_p3_udp_{}.wasm", std::process::id()));
+    let status = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--target=wasm32-wasip3",
+            "-O",
+            src.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+        ])
+        .status()
+        .expect("compile wasip2_udp_cluster to wasm32-wasip3");
+    assert!(
+        status.success(),
+        "rustc wasm32-wasip3 udp compilation failed"
+    );
+    let wasm = std::fs::read(&out).expect("read p3 udp wasm");
+    let _ = std::fs::remove_file(&out);
+
+    for (addr, expected_peer) in [("127.0.0.1:8284", "127.0.0.1"), ("[::1]:8285", "::1")] {
+        let rep = ClusterTestHarness::new(Seed64(909))
+            .wasi_version(WasiVersion::P3)
+            .node(NodeId(0), wasm.clone(), vec!["server".into(), addr.into()])
+            .node(NodeId(1), wasm.clone(), vec!["client".into(), addr.into()])
+            .fault(WasiClusterFault::LinkPartition {
+                at_ms: 0,
+                src: NodeId(1),
+                dst: NodeId(0),
+                partitioned: true,
+            })
+            .fault(WasiClusterFault::LinkPartition {
+                at_ms: 25,
+                src: NodeId(1),
+                dst: NodeId(0),
+                partitioned: false,
+            })
+            .assert_deterministic()
+            .expect("deterministic wasip3 udp cluster");
+
+        let srv_out = String::from_utf8_lossy(&rep.outcomes[0].stdout);
+        let cli_out = String::from_utf8_lossy(&rep.outcomes[1].stdout);
+        assert!(
+            srv_out.contains(&format!("UDP_SERVER_OK msg=DGRAM-2 peer={expected_peer}")),
+            "unexpected p3 udp server stdout ({addr}): {srv_out}"
+        );
+        assert!(
+            cli_out.contains("UDP_CLIENT_OK reply=UDP_ECHO:DGRAM-2"),
+            "unexpected p3 udp client stdout ({addr}): {cli_out}"
+        );
+    }
+}
+
+#[test]
+fn test_wasip3_unmodified_tokio_cluster_determinism() {
+    use detwasm_runtime::harness::ClusterTestHarness;
+    use detwasm_runtime::wasi_core::WasiVersion;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let manifest = root.join("guests/wasip2_tokio_cluster/Cargo.toml");
+    let status = Command::new("cargo")
+        .env("RUSTFLAGS", "--cfg tokio_unstable")
+        .args([
+            "build",
+            "--manifest-path",
+            manifest.to_str().unwrap(),
+            "--target",
+            "wasm32-wasip3",
+            "--release",
+        ])
+        .status()
+        .expect("build wasip2_tokio_cluster for wasm32-wasip3");
+    assert!(status.success(), "cargo build tokio wasm32-wasip3 failed");
+
+    let wasm_path = root
+        .join("guests/wasip2_tokio_cluster/target/wasm32-wasip3/release/wasip2-tokio-cluster.wasm");
+    let wasm_bytes = std::fs::read(&wasm_path).expect("read compiled p3 tokio wasm");
+
+    for (addr, expected_peer) in [("127.0.0.1:8183", "127.0.0.1"), ("[::1]:8184", "::1")] {
+        let rep = ClusterTestHarness::new(Seed64(1337))
+            .wasi_version(WasiVersion::P3)
+            .tcp_delay_ms(2)
+            .node(
+                NodeId(0),
+                wasm_bytes.clone(),
+                vec!["server".into(), addr.into()],
+            )
+            .node(
+                NodeId(1),
+                wasm_bytes.clone(),
+                vec!["client".into(), addr.into()],
+            )
+            .assert_deterministic()
+            .expect("deterministic p3 tokio cluster run");
+
+        let srv_out = String::from_utf8_lossy(&rep.outcomes[0].stdout);
+        let cli_out = String::from_utf8_lossy(&rep.outcomes[1].stdout);
+        assert!(
+            srv_out.contains(&format!(
+                "TOKIO_SERVER_OK msg=HELLO-TOKIO-WASI peer={expected_peer}"
+            )),
+            "unexpected p3 tokio server stdout ({addr}): {srv_out}"
+        );
+        assert!(
+            cli_out.contains("TOKIO_CLIENT_OK reply=TOKIO_ECHO:HELLO-TOKIO-WASI"),
+            "unexpected p3 tokio client stdout ({addr}): {cli_out}"
+        );
+    }
+}
+
+#[test]
+fn test_wasip3_scheduled_enospc_and_eio_cluster_faults() {
+    use detwasm_runtime::harness::ClusterTestHarness;
+    use detwasm_runtime::wasi_core::{WasiClusterFault, WasiVersion};
+
+    let wasm = compile_wasip3_guest().to_vec();
+
+    let enospc = ClusterTestHarness::new(Seed64(11))
+        .wasi_version(WasiVersion::P3)
+        .node(NodeId(0), wasm.clone(), vec![])
+        .fault(WasiClusterFault::SetDiskQuota {
+            at_ms: 0,
+            node: NodeId(0),
+            max_bytes: Some(0),
+        })
+        .run();
+    assert!(
+        enospc.is_err(),
+        "expected ENOSPC fault to fail wasip3 write"
+    );
+
+    let eio = ClusterTestHarness::new(Seed64(11))
+        .wasi_version(WasiVersion::P3)
+        .node(NodeId(0), wasm, vec![])
+        .fault(WasiClusterFault::InjectNextSyncEio {
+            at_ms: 0,
+            node: NodeId(0),
+        })
+        .run();
+    assert!(eio.is_err(), "expected EIO fault to fail wasip3 sync_all");
+}

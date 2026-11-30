@@ -391,6 +391,43 @@ impl DetVfs {
         Ok(f.data[off..end].to_vec())
     }
 
+    /// Pre-check whether writing `len` bytes at `offset` (or appending) fits within `max_disk_bytes`
+    /// without mutating VFS state (used by WASI 0.3 stream consumers before draining guest bytes).
+    pub fn check_write_quota(
+        &self,
+        path: &str,
+        offset: u64,
+        len: usize,
+        append: bool,
+    ) -> Result<(), VfsError> {
+        let Some(limit) = self.max_disk_bytes else {
+            return Ok(());
+        };
+        let p = Self::resolve_path("/", path)?;
+        let cur_len = self
+            .cache_files
+            .get(&p)
+            .filter(|f| !f.unlinked_unfsynced)
+            .map(|f| f.data.len() as u64)
+            .unwrap_or(0);
+        let new_end = if append {
+            cur_len.saturating_add(len as u64)
+        } else {
+            offset.saturating_add(len as u64).max(cur_len)
+        };
+        let delta = new_end.saturating_sub(cur_len);
+        let total_used: u64 = self
+            .cache_files
+            .values()
+            .filter(|f| !f.unlinked_unfsynced)
+            .map(|f| f.data.len() as u64)
+            .sum();
+        if total_used.saturating_add(delta) > limit {
+            return Err(VfsError::NoSpace);
+        }
+        Ok(())
+    }
+
     pub fn write_at(&mut self, path: &str, offset: u64, bytes: &[u8]) -> Result<usize, VfsError> {
         let p = Self::resolve_path("/", path)?;
         if self.dir_exists(&p) {

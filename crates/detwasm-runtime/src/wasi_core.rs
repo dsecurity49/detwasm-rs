@@ -180,6 +180,14 @@ pub enum WasiClusterFault {
         disk_cfg: DiskFaultConfig,
         restart_args: Option<Vec<String>>,
     },
+    /// Enforce or clear a virtual disk byte quota (`ENOSPC`) on `node`'s `DetVfs`.
+    SetDiskQuota {
+        at_ms: u64,
+        node: NodeId,
+        max_bytes: Option<u64>,
+    },
+    /// Arm Linux `errseq_t` clean-page `EIO` injection on the next `fsync`/`sync_all` for `node`.
+    InjectNextSyncEio { at_ms: u64, node: NodeId },
 }
 
 impl WasiClusterFault {
@@ -187,7 +195,9 @@ impl WasiClusterFault {
         let ms = match self {
             WasiClusterFault::PartitionNode { at_ms, .. }
             | WasiClusterFault::LinkPartition { at_ms, .. }
-            | WasiClusterFault::PowerLossCrash { at_ms, .. } => *at_ms,
+            | WasiClusterFault::PowerLossCrash { at_ms, .. }
+            | WasiClusterFault::SetDiskQuota { at_ms, .. }
+            | WasiClusterFault::InjectNextSyncEio { at_ms, .. } => *at_ms,
         };
         ms.saturating_mul(1_000_000)
     }
