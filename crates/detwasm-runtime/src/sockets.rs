@@ -101,6 +101,33 @@ pub enum TcpPhase {
     Closed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpSocketOptions {
+    pub keep_alive_enabled: bool,
+    pub keep_alive_idle_ns: u64,
+    pub keep_alive_interval_ns: u64,
+    pub keep_alive_count: u32,
+    pub hop_limit: u8,
+    pub recv_buf_size: u64,
+    pub send_buf_size: u64,
+    pub listen_backlog_size: u64,
+}
+
+impl Default for TcpSocketOptions {
+    fn default() -> Self {
+        Self {
+            keep_alive_enabled: false,
+            keep_alive_idle_ns: 7_200_000_000_000,
+            keep_alive_interval_ns: 75_000_000_000,
+            keep_alive_count: 9,
+            hop_limit: 64,
+            recv_buf_size: 65536,
+            send_buf_size: 65536,
+            listen_backlog_size: 128,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TcpSocketState {
     owner: NodeId,
@@ -113,6 +140,7 @@ struct TcpSocketState {
     write_shutdown: bool,
     peer_closed: bool,
     peer_reset: bool,
+    options: TcpSocketOptions,
 }
 
 /// Explicit WASI 0.2 UDP socket phase FSM.
@@ -135,12 +163,30 @@ pub struct UdpDatagram {
     pub remote: VirtAddr,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdpSocketOptions {
+    pub unicast_hop_limit: u8,
+    pub recv_buf_size: u64,
+    pub send_buf_size: u64,
+}
+
+impl Default for UdpSocketOptions {
+    fn default() -> Self {
+        Self {
+            unicast_hop_limit: 64,
+            recv_buf_size: 65536,
+            send_buf_size: 65536,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct UdpSocketState {
     owner: NodeId,
     is_v6: bool,
     phase: UdpPhase,
     recv_queue: VecDeque<UdpDatagram>,
+    options: UdpSocketOptions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,7 +294,7 @@ impl DetSocketHub {
             h.update(&a.port.to_le_bytes());
         }
         let mut h = blake3::Hasher::new();
-        h.update(b"detwasm-sockets-v4");
+        h.update(b"detwasm-sockets-v5");
         h.update(&self.next_id.to_le_bytes());
         h.update(&self.next_ephemeral_port.to_le_bytes());
 
@@ -317,7 +363,15 @@ impl DetSocketHub {
                 u8::from(st.write_shutdown),
                 u8::from(st.peer_closed),
                 u8::from(st.peer_reset),
+                u8::from(st.options.keep_alive_enabled),
+                st.options.hop_limit,
             ]);
+            h.update(&st.options.keep_alive_idle_ns.to_le_bytes());
+            h.update(&st.options.keep_alive_interval_ns.to_le_bytes());
+            h.update(&st.options.keep_alive_count.to_le_bytes());
+            h.update(&st.options.recv_buf_size.to_le_bytes());
+            h.update(&st.options.send_buf_size.to_le_bytes());
+            h.update(&st.options.listen_backlog_size.to_le_bytes());
         }
 
         h.update(&(self.listeners.len() as u64).to_le_bytes());
@@ -367,6 +421,9 @@ impl DetSocketHub {
                 h.update(&(d.data.len() as u64).to_le_bytes());
                 h.update(&d.data);
             }
+            h.update(&[st.options.unicast_hop_limit]);
+            h.update(&st.options.recv_buf_size.to_le_bytes());
+            h.update(&st.options.send_buf_size.to_le_bytes());
         }
         h.update(&(self.udp_bound.len() as u64).to_le_bytes());
         for (addr, sid) in &self.udp_bound {
@@ -488,6 +545,7 @@ impl DetSocketHub {
                 write_shutdown: false,
                 peer_closed: false,
                 peer_reset: false,
+                options: TcpSocketOptions::default(),
             },
         );
         id
@@ -851,6 +909,7 @@ impl DetSocketHub {
                 is_v6,
                 phase: UdpPhase::Unbound,
                 recv_queue: VecDeque::new(),
+                options: UdpSocketOptions::default(),
             },
         );
         id
@@ -1057,6 +1116,163 @@ impl DetSocketHub {
                 }
             }
         }
+    }
+
+    // ========================================================================
+    // Per-socket options (WASI 0.2 & 0.3)
+    // ========================================================================
+
+    pub fn tcp_options(&self, id: SocketId) -> Result<TcpSocketOptions, SocketErr> {
+        let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
+        if matches!(st.phase, TcpPhase::Closed) {
+            return Err(SocketErr::InvalidState);
+        }
+        Ok(st.options)
+    }
+
+    pub fn set_tcp_keep_alive_enabled(&mut self, id: SocketId, val: bool) -> Result<(), SocketErr> {
+        let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if matches!(st.phase, TcpPhase::Closed) {
+            return Err(SocketErr::InvalidState);
+        }
+        st.options.keep_alive_enabled = val;
+        Ok(())
+    }
+
+    pub fn set_tcp_keep_alive_idle_time(&mut self, id: SocketId, ns: u64) -> Result<(), SocketErr> {
+        if ns == 0 {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if matches!(st.phase, TcpPhase::Closed) {
+            return Err(SocketErr::InvalidState);
+        }
+        st.options.keep_alive_idle_ns = ns;
+        Ok(())
+    }
+
+    pub fn set_tcp_keep_alive_interval(&mut self, id: SocketId, ns: u64) -> Result<(), SocketErr> {
+        if ns == 0 {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if matches!(st.phase, TcpPhase::Closed) {
+            return Err(SocketErr::InvalidState);
+        }
+        st.options.keep_alive_interval_ns = ns;
+        Ok(())
+    }
+
+    pub fn set_tcp_keep_alive_count(&mut self, id: SocketId, count: u32) -> Result<(), SocketErr> {
+        if count == 0 {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if matches!(st.phase, TcpPhase::Closed) {
+            return Err(SocketErr::InvalidState);
+        }
+        st.options.keep_alive_count = count;
+        Ok(())
+    }
+
+    pub fn set_tcp_hop_limit(&mut self, id: SocketId, hop_limit: u8) -> Result<(), SocketErr> {
+        if hop_limit == 0 {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if matches!(st.phase, TcpPhase::Closed) {
+            return Err(SocketErr::InvalidState);
+        }
+        st.options.hop_limit = hop_limit;
+        Ok(())
+    }
+
+    pub fn set_tcp_recv_buf_size(&mut self, id: SocketId, size: u64) -> Result<(), SocketErr> {
+        if size == 0 {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if matches!(st.phase, TcpPhase::Closed) {
+            return Err(SocketErr::InvalidState);
+        }
+        st.options.recv_buf_size = size;
+        Ok(())
+    }
+
+    pub fn set_tcp_send_buf_size(&mut self, id: SocketId, size: u64) -> Result<(), SocketErr> {
+        if size == 0 {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if matches!(st.phase, TcpPhase::Closed) {
+            return Err(SocketErr::InvalidState);
+        }
+        st.options.send_buf_size = size;
+        Ok(())
+    }
+
+    pub fn set_tcp_listen_backlog_size(
+        &mut self,
+        id: SocketId,
+        size: u64,
+    ) -> Result<(), SocketErr> {
+        if size == 0 {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if matches!(st.phase, TcpPhase::Closed) {
+            return Err(SocketErr::InvalidState);
+        }
+        st.options.listen_backlog_size = size;
+        Ok(())
+    }
+
+    pub fn udp_options(&self, id: SocketId) -> Result<UdpSocketOptions, SocketErr> {
+        let st = self.udp_sockets.get(&id).ok_or(SocketErr::NotFound)?;
+        if matches!(st.phase, UdpPhase::Closed) {
+            return Err(SocketErr::InvalidState);
+        }
+        Ok(st.options)
+    }
+
+    pub fn set_udp_unicast_hop_limit(
+        &mut self,
+        id: SocketId,
+        hop_limit: u8,
+    ) -> Result<(), SocketErr> {
+        if hop_limit == 0 {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let st = self.udp_sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if matches!(st.phase, UdpPhase::Closed) {
+            return Err(SocketErr::InvalidState);
+        }
+        st.options.unicast_hop_limit = hop_limit;
+        Ok(())
+    }
+
+    pub fn set_udp_recv_buf_size(&mut self, id: SocketId, size: u64) -> Result<(), SocketErr> {
+        if size == 0 {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let st = self.udp_sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if matches!(st.phase, UdpPhase::Closed) {
+            return Err(SocketErr::InvalidState);
+        }
+        st.options.recv_buf_size = size;
+        Ok(())
+    }
+
+    pub fn set_udp_send_buf_size(&mut self, id: SocketId, size: u64) -> Result<(), SocketErr> {
+        if size == 0 {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let st = self.udp_sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if matches!(st.phase, UdpPhase::Closed) {
+            return Err(SocketErr::InvalidState);
+        }
+        st.options.send_buf_size = size;
+        Ok(())
     }
 }
 
@@ -1293,5 +1509,52 @@ mod tests {
         assert_eq!(hub.recv(accepted, 16).unwrap(), b"abcdef");
         // Now recv_buf is empty and in_flight is empty, so EOF is surfaced cleanly.
         assert_eq!(hub.recv(accepted, 16).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn tcp_and_udp_socket_options_validate_and_hash() {
+        let mut hub = DetSocketHub::new();
+        let tcp = hub.create_tcp(NodeId(0));
+        let udp = hub.create_udp(NodeId(0));
+
+        assert_eq!(
+            hub.set_tcp_hop_limit(tcp, 0),
+            Err(SocketErr::InvalidArgument)
+        );
+        assert_eq!(
+            hub.set_tcp_keep_alive_count(tcp, 0),
+            Err(SocketErr::InvalidArgument)
+        );
+        assert_eq!(
+            hub.set_tcp_recv_buf_size(tcp, 0),
+            Err(SocketErr::InvalidArgument)
+        );
+        assert_eq!(
+            hub.set_udp_unicast_hop_limit(udp, 0),
+            Err(SocketErr::InvalidArgument)
+        );
+
+        let h0 = hub.merkle_root();
+        hub.set_tcp_keep_alive_enabled(tcp, true).unwrap();
+        hub.set_tcp_keep_alive_idle_time(tcp, 30_000_000_000)
+            .unwrap();
+        hub.set_tcp_keep_alive_interval(tcp, 5_000_000_000).unwrap();
+        hub.set_tcp_keep_alive_count(tcp, 4).unwrap();
+        hub.set_tcp_hop_limit(tcp, 32).unwrap();
+        hub.set_tcp_recv_buf_size(tcp, 131072).unwrap();
+        hub.set_tcp_send_buf_size(tcp, 131072).unwrap();
+        hub.set_udp_unicast_hop_limit(udp, 16).unwrap();
+        hub.set_udp_recv_buf_size(udp, 32768).unwrap();
+        hub.set_udp_send_buf_size(udp, 32768).unwrap();
+        assert_ne!(h0, hub.merkle_root());
+
+        let topts = hub.tcp_options(tcp).unwrap();
+        assert!(topts.keep_alive_enabled);
+        assert_eq!(topts.hop_limit, 32);
+        assert_eq!(topts.recv_buf_size, 131072);
+
+        let uopts = hub.udp_options(udp).unwrap();
+        assert_eq!(uopts.unicast_hop_limit, 16);
+        assert_eq!(uopts.recv_buf_size, 32768);
     }
 }

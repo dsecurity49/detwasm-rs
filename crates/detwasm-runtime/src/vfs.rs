@@ -1,12 +1,18 @@
 #![deny(clippy::disallowed_types)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use detwasm_types::{DetRng, PageHash};
 use serde::{Deserialize, Serialize};
 
 /// Canonical disk sector size (512 bytes) for deterministic torn-write modeling.
 pub const SECTOR_SIZE: usize = 512;
+
+/// Default deterministic VFS epoch (matches WASI virtual wall clock `1_700_000_000` s).
+pub const DET_VFS_EPOCH_NS: u64 = 1_700_000_000_000_000_000;
+
+/// Maximum symlink indirection hops before returning `VfsError::Loop` (POSIX `SYMLOOP_MAX`).
+const MAX_SYMLINK_HOPS: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VfsError {
@@ -20,12 +26,31 @@ pub enum VfsError {
     InvalidArgument,
     NoSpace,
     Io,
+    Loop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VfsFileType {
     RegularFile,
     Directory,
+    SymbolicLink,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfsTimes {
+    pub atime_ns: u64,
+    pub mtime_ns: u64,
+    pub ctime_ns: u64,
+}
+
+impl VfsTimes {
+    pub fn at(now_ns: u64) -> Self {
+        Self {
+            atime_ns: now_ns,
+            mtime_ns: now_ns,
+            ctime_ns: now_ns,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +58,9 @@ pub struct VfsStat {
     pub ino: u64,
     pub file_type: VfsFileType,
     pub size: u64,
+    pub atime_ns: u64,
+    pub mtime_ns: u64,
+    pub ctime_ns: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,10 +113,15 @@ struct CachedFile {
 pub struct DetVfsSnapshot {
     durable_files: BTreeMap<String, Vec<u8>>,
     durable_dirs: BTreeSet<String>,
+    durable_symlinks: BTreeMap<String, String>,
     cache_files: BTreeMap<String, CachedFile>,
     pending_dirs: BTreeSet<String>,
     pending_rmdirs: BTreeSet<String>,
+    pending_symlinks: BTreeMap<String, String>,
+    pending_unlink_symlinks: BTreeSet<String>,
     inodes: BTreeMap<String, u64>,
+    times: BTreeMap<String, VfsTimes>,
+    clock_ns: u64,
     next_ino: u64,
     max_disk_bytes: Option<u64>,
     fail_next_sync_eio: bool,
@@ -103,10 +136,15 @@ pub struct DetVfsSnapshot {
 pub struct DetVfs {
     durable_files: BTreeMap<String, Vec<u8>>,
     durable_dirs: BTreeSet<String>,
+    durable_symlinks: BTreeMap<String, String>,
     cache_files: BTreeMap<String, CachedFile>,
     pending_dirs: BTreeSet<String>,
     pending_rmdirs: BTreeSet<String>,
+    pending_symlinks: BTreeMap<String, String>,
+    pending_unlink_symlinks: BTreeSet<String>,
     inodes: BTreeMap<String, u64>,
+    times: BTreeMap<String, VfsTimes>,
+    clock_ns: u64,
     next_ino: u64,
     max_disk_bytes: Option<u64>,
     fail_next_sync_eio: bool,
@@ -124,17 +162,34 @@ impl DetVfs {
         durable_dirs.insert("/".to_string());
         let mut inodes = BTreeMap::new();
         inodes.insert("/".to_string(), 1);
+        let mut times = BTreeMap::new();
+        times.insert("/".to_string(), VfsTimes::at(DET_VFS_EPOCH_NS));
         Self {
             durable_files: BTreeMap::new(),
             durable_dirs,
+            durable_symlinks: BTreeMap::new(),
             cache_files: BTreeMap::new(),
             pending_dirs: BTreeSet::new(),
             pending_rmdirs: BTreeSet::new(),
+            pending_symlinks: BTreeMap::new(),
+            pending_unlink_symlinks: BTreeSet::new(),
             inodes,
+            times,
+            clock_ns: DET_VFS_EPOCH_NS,
             next_ino: 2,
             max_disk_bytes: None,
             fail_next_sync_eio: false,
         }
+    }
+
+    /// Update the virtual wall-clock timestamp (nanoseconds) stamped on VFS mutations.
+    pub fn set_clock_ns(&mut self, wall_ns: u64) {
+        self.clock_ns = wall_ns;
+    }
+
+    /// Current deterministic wall-clock timestamp (nanoseconds).
+    pub fn clock_ns(&self) -> u64 {
+        self.clock_ns
     }
 
     /// Enforce a deterministic capacity ceiling (`VfsError::NoSpace` on overflow).
@@ -159,10 +214,15 @@ impl DetVfs {
         DetVfsSnapshot {
             durable_files: self.durable_files.clone(),
             durable_dirs: self.durable_dirs.clone(),
+            durable_symlinks: self.durable_symlinks.clone(),
             cache_files: self.cache_files.clone(),
             pending_dirs: self.pending_dirs.clone(),
             pending_rmdirs: self.pending_rmdirs.clone(),
+            pending_symlinks: self.pending_symlinks.clone(),
+            pending_unlink_symlinks: self.pending_unlink_symlinks.clone(),
             inodes: self.inodes.clone(),
+            times: self.times.clone(),
+            clock_ns: self.clock_ns,
             next_ino: self.next_ino,
             max_disk_bytes: self.max_disk_bytes,
             fail_next_sync_eio: self.fail_next_sync_eio,
@@ -172,10 +232,15 @@ impl DetVfs {
     pub fn restore(&mut self, snap: &DetVfsSnapshot) {
         self.durable_files = snap.durable_files.clone();
         self.durable_dirs = snap.durable_dirs.clone();
+        self.durable_symlinks = snap.durable_symlinks.clone();
         self.cache_files = snap.cache_files.clone();
         self.pending_dirs = snap.pending_dirs.clone();
         self.pending_rmdirs = snap.pending_rmdirs.clone();
+        self.pending_symlinks = snap.pending_symlinks.clone();
+        self.pending_unlink_symlinks = snap.pending_unlink_symlinks.clone();
         self.inodes = snap.inodes.clone();
+        self.times = snap.times.clone();
+        self.clock_ns = snap.clock_ns;
         self.next_ino = snap.next_ino;
         self.max_disk_bytes = snap.max_disk_bytes;
         self.fail_next_sync_eio = snap.fail_next_sync_eio;
@@ -184,13 +249,22 @@ impl DetVfs {
     /// Canonical BLAKE3 hash over all durable and cached VFS state (order-invariant via BTreeMap).
     pub fn merkle_root(&self) -> PageHash {
         let mut h = blake3::Hasher::new();
-        h.update(b"detwasm-vfs-v2");
+        h.update(b"detwasm-vfs-v3");
         h.update(&self.next_ino.to_le_bytes());
+        h.update(&self.clock_ns.to_le_bytes());
         h.update(&(self.inodes.len() as u64).to_le_bytes());
         for (p, &ino) in &self.inodes {
             h.update(&(p.len() as u64).to_le_bytes());
             h.update(p.as_bytes());
             h.update(&ino.to_le_bytes());
+        }
+        h.update(&(self.times.len() as u64).to_le_bytes());
+        for (p, t) in &self.times {
+            h.update(&(p.len() as u64).to_le_bytes());
+            h.update(p.as_bytes());
+            h.update(&t.atime_ns.to_le_bytes());
+            h.update(&t.mtime_ns.to_le_bytes());
+            h.update(&t.ctime_ns.to_le_bytes());
         }
         h.update(&(self.pending_dirs.len() as u64).to_le_bytes());
         for d in &self.pending_dirs {
@@ -206,6 +280,25 @@ impl DetVfs {
         for d in &self.durable_dirs {
             h.update(&(d.len() as u64).to_le_bytes());
             h.update(d.as_bytes());
+        }
+        h.update(&(self.durable_symlinks.len() as u64).to_le_bytes());
+        for (p, target) in &self.durable_symlinks {
+            h.update(&(p.len() as u64).to_le_bytes());
+            h.update(p.as_bytes());
+            h.update(&(target.len() as u64).to_le_bytes());
+            h.update(target.as_bytes());
+        }
+        h.update(&(self.pending_symlinks.len() as u64).to_le_bytes());
+        for (p, target) in &self.pending_symlinks {
+            h.update(&(p.len() as u64).to_le_bytes());
+            h.update(p.as_bytes());
+            h.update(&(target.len() as u64).to_le_bytes());
+            h.update(target.as_bytes());
+        }
+        h.update(&(self.pending_unlink_symlinks.len() as u64).to_le_bytes());
+        for p in &self.pending_unlink_symlinks {
+            h.update(&(p.len() as u64).to_le_bytes());
+            h.update(p.as_bytes());
         }
         h.update(&(self.durable_files.len() as u64).to_le_bytes());
         for (p, bytes) in &self.durable_files {
@@ -233,7 +326,7 @@ impl DetVfs {
         PageHash(*h.finalize().as_bytes())
     }
 
-    /// Resolve `rel` relative to `base_dir`, preventing escapes above `/`.
+    /// Resolve `rel` relative to `base_dir` lexically, preventing escapes above `/`.
     pub fn resolve_path(base_dir: &str, rel: &str) -> Result<String, VfsError> {
         if rel.contains('\0') {
             return Err(VfsError::InvalidPath);
@@ -255,6 +348,63 @@ impl DetVfs {
                     }
                 }
                 s => parts.push(s),
+            }
+        }
+        if parts.is_empty() {
+            Ok("/".to_string())
+        } else {
+            Ok(format!("/{}", parts.join("/")))
+        }
+    }
+
+    /// Resolve `path` component-by-component, expanding intermediate symlinks (and the final
+    /// component when `follow_final` is true) with loop detection (`VfsError::Loop`).
+    pub fn resolve_path_following(
+        &self,
+        path: &str,
+        follow_final: bool,
+    ) -> Result<String, VfsError> {
+        if path.contains('\0') {
+            return Err(VfsError::InvalidPath);
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let mut remaining: VecDeque<String> = path
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .map(ToString::to_string)
+            .collect();
+        let mut hops = 0usize;
+
+        while let Some(seg) = remaining.pop_front() {
+            if seg == ".." {
+                if parts.pop().is_none() {
+                    return Err(VfsError::NotPermitted);
+                }
+                continue;
+            }
+            parts.push(seg);
+            let cur = format!("/{}", parts.join("/"));
+            let should_follow = !remaining.is_empty() || follow_final;
+            if should_follow {
+                if let Some(target) = self.symlink_target(&cur) {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err(VfsError::Loop);
+                    }
+                    if target.starts_with('/') {
+                        parts.clear();
+                    } else {
+                        parts.pop();
+                    }
+                    let target_segs: Vec<String> = target
+                        .split('/')
+                        .filter(|s| !s.is_empty() && *s != ".")
+                        .map(ToString::to_string)
+                        .collect();
+                    for s in target_segs.into_iter().rev() {
+                        remaining.push_front(s);
+                    }
+                }
             }
         }
         if parts.is_empty() {
@@ -287,6 +437,20 @@ impl DetVfs {
             .is_some_and(|f| !f.unlinked_unfsynced)
     }
 
+    fn symlink_target(&self, path: &str) -> Option<&str> {
+        if self.pending_unlink_symlinks.contains(path) {
+            return None;
+        }
+        self.pending_symlinks
+            .get(path)
+            .or_else(|| self.durable_symlinks.get(path))
+            .map(String::as_str)
+    }
+
+    fn entry_exists(&self, path: &str) -> bool {
+        self.dir_exists(path) || self.file_exists(path) || self.symlink_target(path).is_some()
+    }
+
     fn alloc_ino(&mut self, path: &str) -> u64 {
         if let Some(&ino) = self.inodes.get(path) {
             return ino;
@@ -297,9 +461,31 @@ impl DetVfs {
         ino
     }
 
+    fn stamp_created(&mut self, path: &str) {
+        self.times
+            .insert(path.to_string(), VfsTimes::at(self.clock_ns));
+    }
+
+    fn stamp_modified(&mut self, path: &str) {
+        let now = self.clock_ns;
+        let entry = self
+            .times
+            .entry(path.to_string())
+            .or_insert_with(|| VfsTimes::at(now));
+        entry.mtime_ns = now;
+        entry.ctime_ns = now;
+    }
+
+    fn times_for(&self, path: &str) -> VfsTimes {
+        self.times
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| VfsTimes::at(DET_VFS_EPOCH_NS))
+    }
+
     pub fn mkdir(&mut self, path: &str) -> Result<(), VfsError> {
-        let p = Self::resolve_path("/", path)?;
-        if self.dir_exists(&p) || self.file_exists(&p) {
+        let p = self.resolve_path_following(path, false)?;
+        if self.entry_exists(&p) {
             return Err(VfsError::AlreadyExists);
         }
         let parent = Self::parent_dir(&p).to_string();
@@ -309,16 +495,23 @@ impl DetVfs {
         self.pending_rmdirs.remove(&p);
         self.pending_dirs.insert(p.clone());
         self.alloc_ino(&p);
+        self.stamp_created(&p);
         Ok(())
     }
 
     pub fn rmdir(&mut self, path: &str) -> Result<(), VfsError> {
-        let p = Self::resolve_path("/", path)?;
+        let p = self.resolve_path_following(path, false)?;
         if p == "/" {
             return Err(VfsError::NotPermitted);
         }
         if !self.dir_exists(&p) {
-            return Err(VfsError::NotFound);
+            return Err(
+                if self.file_exists(&p) || self.symlink_target(&p).is_some() {
+                    VfsError::NotDirectory
+                } else {
+                    VfsError::NotFound
+                },
+            );
         }
         if !self.readdir(&p)?.is_empty() {
             return Err(VfsError::NotEmpty);
@@ -330,6 +523,62 @@ impl DetVfs {
         Ok(())
     }
 
+    /// Create a symbolic link at `link_path` pointing to `target`.
+    pub fn symlink(&mut self, target: &str, link_path: &str) -> Result<(), VfsError> {
+        if target.is_empty() || target.contains('\0') {
+            return Err(VfsError::InvalidPath);
+        }
+        let p = self.resolve_path_following(link_path, false)?;
+        if self.entry_exists(&p) {
+            return Err(VfsError::AlreadyExists);
+        }
+        let parent = Self::parent_dir(&p).to_string();
+        if !self.dir_exists(&parent) {
+            return Err(VfsError::NotFound);
+        }
+        self.pending_unlink_symlinks.remove(&p);
+        self.pending_symlinks.insert(p.clone(), target.to_string());
+        self.alloc_ino(&p);
+        self.stamp_created(&p);
+        Ok(())
+    }
+
+    /// Read the raw target string of a symbolic link at `path`.
+    pub fn readlink(&self, path: &str) -> Result<String, VfsError> {
+        let p = self.resolve_path_following(path, false)?;
+        if let Some(target) = self.symlink_target(&p) {
+            return Ok(target.to_string());
+        }
+        if self.dir_exists(&p) || self.file_exists(&p) {
+            return Err(VfsError::InvalidArgument);
+        }
+        Err(VfsError::NotFound)
+    }
+
+    /// Update access and/or modification timestamps on `path`.
+    pub fn set_times(
+        &mut self,
+        path: &str,
+        atime_ns: Option<u64>,
+        mtime_ns: Option<u64>,
+        follow_symlinks: bool,
+    ) -> Result<(), VfsError> {
+        let p = self.resolve_path_following(path, follow_symlinks)?;
+        if !self.entry_exists(&p) {
+            return Err(VfsError::NotFound);
+        }
+        let now = self.clock_ns;
+        let entry = self.times.entry(p).or_insert_with(|| VfsTimes::at(now));
+        if let Some(a) = atime_ns {
+            entry.atime_ns = a;
+        }
+        if let Some(m) = mtime_ns {
+            entry.mtime_ns = m;
+        }
+        entry.ctime_ns = now;
+        Ok(())
+    }
+
     pub fn open_file(
         &mut self,
         path: &str,
@@ -337,7 +586,21 @@ impl DetVfs {
         exclusive: bool,
         truncate: bool,
     ) -> Result<String, VfsError> {
-        let p = Self::resolve_path("/", path)?;
+        self.open_file_with_follow(path, create, exclusive, truncate, true)
+    }
+
+    pub fn open_file_with_follow(
+        &mut self,
+        path: &str,
+        create: bool,
+        exclusive: bool,
+        truncate: bool,
+        follow_symlinks: bool,
+    ) -> Result<String, VfsError> {
+        let p = self.resolve_path_following(path, follow_symlinks)?;
+        if !follow_symlinks && self.symlink_target(&p).is_some() {
+            return Err(VfsError::Loop);
+        }
         if self.dir_exists(&p) {
             return Err(VfsError::IsDirectory);
         }
@@ -359,6 +622,7 @@ impl DetVfs {
             return Err(VfsError::NotFound);
         }
         self.alloc_ino(&p);
+        self.stamp_created(&p);
         self.cache_files.insert(
             p.clone(),
             CachedFile {
@@ -374,7 +638,7 @@ impl DetVfs {
     }
 
     pub fn read_at(&self, path: &str, offset: u64, max_len: usize) -> Result<Vec<u8>, VfsError> {
-        let p = Self::resolve_path("/", path)?;
+        let p = self.resolve_path_following(path, true)?;
         if self.dir_exists(&p) {
             return Err(VfsError::IsDirectory);
         }
@@ -403,7 +667,7 @@ impl DetVfs {
         let Some(limit) = self.max_disk_bytes else {
             return Ok(());
         };
-        let p = Self::resolve_path("/", path)?;
+        let p = self.resolve_path_following(path, true)?;
         let cur_len = self
             .cache_files
             .get(&p)
@@ -429,7 +693,7 @@ impl DetVfs {
     }
 
     pub fn write_at(&mut self, path: &str, offset: u64, bytes: &[u8]) -> Result<usize, VfsError> {
-        let p = Self::resolve_path("/", path)?;
+        let p = self.resolve_path_following(path, true)?;
         if self.dir_exists(&p) {
             return Err(VfsError::IsDirectory);
         }
@@ -478,17 +742,18 @@ impl DetVfs {
         for s in first_sec..=last_sec {
             f.dirty_sectors.insert(s);
         }
+        self.stamp_modified(&p);
         Ok(bytes.len())
     }
 
     pub fn append(&mut self, path: &str, bytes: &[u8]) -> Result<usize, VfsError> {
-        let p = Self::resolve_path("/", path)?;
+        let p = self.resolve_path_following(path, true)?;
         let cur_len = self.stat(&p)?.size;
         self.write_at(&p, cur_len, bytes)
     }
 
     pub fn set_size(&mut self, path: &str, new_size: u64) -> Result<(), VfsError> {
-        let p = Self::resolve_path("/", path)?;
+        let p = self.resolve_path_following(path, true)?;
         if self.dir_exists(&p) {
             return Err(VfsError::IsDirectory);
         }
@@ -510,17 +775,36 @@ impl DetVfs {
         } else {
             f.dirty_sectors.retain(|&s| s * SECTOR_SIZE < sz);
         }
+        self.stamp_modified(&p);
         Ok(())
     }
 
     pub fn stat(&self, path: &str) -> Result<VfsStat, VfsError> {
-        let p = Self::resolve_path("/", path)?;
+        self.stat_with_follow(path, true)
+    }
+
+    pub fn stat_with_follow(&self, path: &str, follow_symlinks: bool) -> Result<VfsStat, VfsError> {
+        let p = self.resolve_path_following(path, follow_symlinks)?;
         let ino = self.inodes.get(&p).copied().unwrap_or(1);
+        let t = self.times_for(&p);
+        if let Some(target) = self.symlink_target(&p) {
+            return Ok(VfsStat {
+                ino,
+                file_type: VfsFileType::SymbolicLink,
+                size: target.len() as u64,
+                atime_ns: t.atime_ns,
+                mtime_ns: t.mtime_ns,
+                ctime_ns: t.ctime_ns,
+            });
+        }
         if self.dir_exists(&p) {
             return Ok(VfsStat {
                 ino,
                 file_type: VfsFileType::Directory,
                 size: 0,
+                atime_ns: t.atime_ns,
+                mtime_ns: t.mtime_ns,
+                ctime_ns: t.ctime_ns,
             });
         }
         let f = self
@@ -532,11 +816,14 @@ impl DetVfs {
             ino,
             file_type: VfsFileType::RegularFile,
             size: f.data.len() as u64,
+            atime_ns: t.atime_ns,
+            mtime_ns: t.mtime_ns,
+            ctime_ns: t.ctime_ns,
         })
     }
 
     pub fn readdir(&self, path: &str) -> Result<Vec<VfsDirEntry>, VfsError> {
-        let dir = Self::resolve_path("/", path)?;
+        let dir = self.resolve_path_following(path, true)?;
         if !self.dir_exists(&dir) {
             return Err(if self.file_exists(&dir) {
                 VfsError::NotDirectory
@@ -571,6 +858,20 @@ impl DetVfs {
                 }
             }
         }
+        for p in self
+            .durable_symlinks
+            .keys()
+            .chain(self.pending_symlinks.keys())
+        {
+            if self.pending_unlink_symlinks.contains(p) {
+                continue;
+            }
+            if let Some(rest) = p.strip_prefix(&prefix) {
+                if !rest.is_empty() && !rest.contains('/') {
+                    entries.insert(rest.to_string(), VfsFileType::SymbolicLink);
+                }
+            }
+        }
         Ok(entries
             .into_iter()
             .map(|(name, file_type)| VfsDirEntry { name, file_type })
@@ -578,7 +879,14 @@ impl DetVfs {
     }
 
     pub fn unlink(&mut self, path: &str) -> Result<(), VfsError> {
-        let p = Self::resolve_path("/", path)?;
+        let p = self.resolve_path_following(path, false)?;
+        if self.symlink_target(&p).is_some() {
+            self.pending_symlinks.remove(&p);
+            if self.durable_symlinks.contains_key(&p) {
+                self.pending_unlink_symlinks.insert(p);
+            }
+            return Ok(());
+        }
         if self.dir_exists(&p) {
             return Err(VfsError::IsDirectory);
         }
@@ -596,8 +904,8 @@ impl DetVfs {
     }
 
     pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), VfsError> {
-        let old_p = Self::resolve_path("/", old_path)?;
-        let new_p = Self::resolve_path("/", new_path)?;
+        let old_p = self.resolve_path_following(old_path, false)?;
+        let new_p = self.resolve_path_following(new_path, false)?;
         if old_p == new_p {
             return Ok(());
         }
@@ -605,13 +913,25 @@ impl DetVfs {
         if !self.dir_exists(&new_parent) {
             return Err(VfsError::NotFound);
         }
+        if let Some(target) = self.symlink_target(&old_p).map(ToString::to_string) {
+            if self.dir_exists(&new_p) {
+                return Err(VfsError::IsDirectory);
+            }
+            let _ = self.unlink(&new_p);
+            self.unlink(&old_p)?;
+            self.pending_unlink_symlinks.remove(&new_p);
+            self.pending_symlinks.insert(new_p.clone(), target);
+            self.alloc_ino(&new_p);
+            self.stamp_modified(&new_p);
+            return Ok(());
+        }
         let cf = self
             .cache_files
             .get(&old_p)
             .filter(|f| !f.unlinked_unfsynced)
             .cloned()
             .ok_or(VfsError::NotFound)?;
-        // Mark old as unlinked in cache and write new as created_unfsynced with all sectors dirty.
+        let old_times = self.times_for(&old_p);
         self.unlink(&old_p)?;
         let mut moved = cf;
         moved.created_unfsynced = true;
@@ -623,13 +943,21 @@ impl DetVfs {
             moved.dirty_sectors.insert(s);
         }
         self.alloc_ino(&new_p);
+        self.times.insert(
+            new_p.clone(),
+            VfsTimes {
+                atime_ns: old_times.atime_ns,
+                mtime_ns: old_times.mtime_ns,
+                ctime_ns: self.clock_ns,
+            },
+        );
         self.cache_files.insert(new_p, moved);
         Ok(())
     }
 
     /// Flush file data & metadata from volatile `page_cache` to `durable_disk`.
     pub fn sync_file(&mut self, path: &str) -> Result<(), VfsError> {
-        let p = Self::resolve_path("/", path)?;
+        let p = self.resolve_path_following(path, true)?;
         if self.dir_exists(&p) {
             return self.sync_dir(&p);
         }
@@ -651,9 +979,9 @@ impl DetVfs {
         Ok(())
     }
 
-    /// Flush directory metadata (pending mkdir/rmdir/unlink/creates under `dir`) to `durable_disk`.
+    /// Flush directory metadata (pending mkdir/rmdir/unlink/symlinks/creates under `dir`) to `durable_disk`.
     pub fn sync_dir(&mut self, path: &str) -> Result<(), VfsError> {
-        let dir = Self::resolve_path("/", path)?;
+        let dir = self.resolve_path_following(path, true)?;
         if !self.dir_exists(&dir) {
             return Err(VfsError::NotFound);
         }
@@ -683,6 +1011,28 @@ impl DetVfs {
         for d in to_rm {
             self.pending_rmdirs.remove(&d);
             self.durable_dirs.remove(&d);
+        }
+
+        let sym_add: Vec<(String, String)> = self
+            .pending_symlinks
+            .iter()
+            .filter(|(p, _)| p.starts_with(&prefix))
+            .map(|(p, t)| (p.clone(), t.clone()))
+            .collect();
+        for (p, t) in sym_add {
+            self.pending_symlinks.remove(&p);
+            self.durable_symlinks.insert(p, t);
+        }
+
+        let sym_rm: Vec<String> = self
+            .pending_unlink_symlinks
+            .iter()
+            .filter(|p| p.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for p in sym_rm {
+            self.pending_unlink_symlinks.remove(&p);
+            self.durable_symlinks.remove(&p);
         }
 
         let unlinked: Vec<String> = self
@@ -720,8 +1070,6 @@ impl DetVfs {
                 continue;
             }
             if cfg.require_parent_dir_sync && !cf.dir_entry_synced {
-                // ALICE/ext4 crash model: directory entry was never fsynced, so file vanishes
-                // on power loss even if `sync_file()` flushed its data blocks!
                 self.durable_files.remove(path);
                 report.files_dropped += 1;
                 report.dirty_sectors_lost += cf.dirty_sectors.len();
@@ -742,7 +1090,6 @@ impl DetVfs {
                 report.dirty_sectors_lost += cf.dirty_sectors.len();
                 continue;
             }
-            // Apply deterministic 512-byte sector-granular torn writes.
             let durable = self.durable_files.entry(path.clone()).or_default();
             for &sec in &cf.dirty_sectors {
                 if disk_rng.chance_ppm(cfg.torn_write_prob_ppm) {
@@ -761,9 +1108,11 @@ impl DetVfs {
             }
         }
 
-        // Remount clean page_cache from durable_disk; drop all un-synced dir ops.
+        // Remount clean page_cache from durable_disk; drop all un-synced dir & symlink ops.
         self.pending_dirs.clear();
         self.pending_rmdirs.clear();
+        self.pending_symlinks.clear();
+        self.pending_unlink_symlinks.clear();
         self.cache_files.clear();
         for (path, bytes) in &self.durable_files {
             self.cache_files.insert(
@@ -797,11 +1146,9 @@ mod tests {
 
         let snap_after_sync = vfs.snapshot();
 
-        // Write 4 sectors (2048 B) without fsync.
         let rec_b = vec![b'B'; 2048];
         vfs.write_at("/wal.log", 1024, &rec_b).unwrap();
 
-        // Clean rollback (torn_write_prob_ppm = 0)
         let mut rng_clean = Seed64(42).derive_disk_rng(NodeId(0));
         let mut vfs_clean = vfs.clone();
         let rep_clean = vfs_clean.crash_power_loss(
@@ -816,7 +1163,6 @@ mod tests {
         assert_eq!(rep_clean.torn_sectors_persisted, 0);
         assert_eq!(vfs_clean.read_at("/wal.log", 0, 4096).unwrap(), rec_a);
 
-        // Torn-write crash: deterministic across two identical replays!
         let mut rng1 = Seed64(42).derive_disk_rng(NodeId(0));
         let mut rng2 = Seed64(42).derive_disk_rng(NodeId(0));
         let mut vfs1 = vfs.clone();
@@ -825,17 +1171,14 @@ mod tests {
         let r2 = vfs2.crash_power_loss(&mut rng2, &DiskFaultConfig::default());
         assert_eq!(r1, r2);
         assert_eq!(vfs1.merkle_root(), vfs2.merkle_root());
-        // Record A (first 1024 bytes) MUST survive intact.
         assert_eq!(vfs1.read_at("/wal.log", 0, 1024).unwrap(), rec_a);
 
-        // Snapshot restore returns exact pre-crash state.
         vfs1.restore(&snap_after_sync);
         assert_eq!(vfs1.read_at("/wal.log", 0, 4096).unwrap(), rec_a);
     }
 
     #[test]
     fn alice_parent_dir_sync_enospc_and_eio_errseq_semantics() {
-        // 1. ALICE parent-dir sync: sync_file() without sync_dir() loses file under strict mode.
         let mut vfs = DetVfs::new();
         vfs.open_file("/new_wal.log", true, false, true).unwrap();
         vfs.write_at("/new_wal.log", 0, b"committed-data").unwrap();
@@ -855,7 +1198,6 @@ mod tests {
             Err(VfsError::NotFound)
         );
 
-        // Calling sync_dir("/") persists the directory entry so the file survives power loss.
         vfs.sync_dir("/").unwrap();
         let mut rng2 = Seed64(7).derive_disk_rng(NodeId(0));
         let rep2 = vfs.crash_power_loss(&mut rng2, &strict_cfg);
@@ -865,7 +1207,6 @@ mod tests {
             b"committed-data"
         );
 
-        // 2. ENOSPC capacity enforcement.
         vfs.set_max_disk_bytes(Some(32));
         assert_eq!(
             vfs.write_at("/new_wal.log", 0, &[b'X'; 64]),
@@ -873,7 +1214,6 @@ mod tests {
         );
         vfs.set_max_disk_bytes(None);
 
-        // 3. Injected EIO on sync_file (errseq_t clean-page trap: fails without persisting).
         vfs.write_at("/new_wal.log", 0, b"after-eio-data").unwrap();
         vfs.inject_next_sync_eio();
         assert_eq!(vfs.sync_file("/new_wal.log"), Err(VfsError::Io));
@@ -883,5 +1223,62 @@ mod tests {
             vfs.read_at("/new_wal.log", 0, 64).unwrap(),
             b"committed-data"
         );
+    }
+
+    #[test]
+    fn symlinks_timestamps_and_loop_detection_are_deterministic() {
+        let mut vfs = DetVfs::new();
+        vfs.set_clock_ns(DET_VFS_EPOCH_NS + 1_000);
+        vfs.mkdir("/sub").unwrap();
+        vfs.open_file("/sub/target.txt", true, true, false).unwrap();
+        vfs.write_at("/sub/target.txt", 0, b"hello-symlink")
+            .unwrap();
+        vfs.sync_file("/sub/target.txt").unwrap();
+
+        // Explicit set_times persists across stat() calls and affects merkle_root.
+        let h_before = vfs.merkle_root();
+        vfs.set_clock_ns(DET_VFS_EPOCH_NS + 5_000);
+        vfs.set_times(
+            "/sub/target.txt",
+            Some(DET_VFS_EPOCH_NS + 2_000),
+            Some(DET_VFS_EPOCH_NS + 3_000),
+            true,
+        )
+        .unwrap();
+        assert_ne!(h_before, vfs.merkle_root());
+        let st = vfs.stat("/sub/target.txt").unwrap();
+        assert_eq!(st.atime_ns, DET_VFS_EPOCH_NS + 2_000);
+        assert_eq!(st.mtime_ns, DET_VFS_EPOCH_NS + 3_000);
+        assert_eq!(st.ctime_ns, DET_VFS_EPOCH_NS + 5_000);
+
+        // Relative symlink + readlink + follow vs no-follow stat + read through symlink.
+        vfs.symlink("sub/target.txt", "/link.txt").unwrap();
+        assert_eq!(vfs.readlink("/link.txt").unwrap(), "sub/target.txt");
+        assert_eq!(
+            vfs.stat_with_follow("/link.txt", false).unwrap().file_type,
+            VfsFileType::SymbolicLink
+        );
+        assert_eq!(
+            vfs.stat_with_follow("/link.txt", true).unwrap().file_type,
+            VfsFileType::RegularFile
+        );
+        assert_eq!(vfs.read_at("/link.txt", 0, 64).unwrap(), b"hello-symlink");
+        assert_eq!(
+            vfs.open_file_with_follow("/link.txt", false, false, false, false),
+            Err(VfsError::Loop)
+        );
+
+        // Symlink loop detection returns VfsError::Loop.
+        vfs.symlink("/loop_b", "/loop_a").unwrap();
+        vfs.symlink("/loop_a", "/loop_b").unwrap();
+        assert_eq!(vfs.stat("/loop_a"), Err(VfsError::Loop));
+
+        // Un-fsynced symlink vanishes on crash; synced symlink survives.
+        vfs.sync_dir("/").unwrap();
+        vfs.symlink("sub/target.txt", "/volatile_link").unwrap();
+        let mut rng = Seed64(9).derive_disk_rng(NodeId(0));
+        vfs.crash_power_loss(&mut rng, &DiskFaultConfig::default());
+        assert_eq!(vfs.readlink("/link.txt").unwrap(), "sub/target.txt");
+        assert_eq!(vfs.readlink("/volatile_link"), Err(VfsError::NotFound));
     }
 }

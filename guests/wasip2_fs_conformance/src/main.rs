@@ -1,6 +1,12 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
+
+#[allow(deprecated)]
+fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::fs::soft_link(target, link)
+}
 
 fn main() {
     let root = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "/".to_string()));
@@ -61,12 +67,36 @@ fn main() {
         .expect("read");
     let len1 = fs::metadata(&file1).expect("metadata").len();
 
-    // Truncate via set_len
+    // Truncate via set_len + explicit set_modified timestamp check
+    let fixed_mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_123);
     {
         let f = OpenOptions::new().write(true).open(&file1).expect("open for set_len");
         f.set_len(11).expect("set_len");
+        f.set_modified(fixed_mtime).expect("set_modified");
     }
-    let len2 = fs::metadata(&file1).expect("metadata2").len();
+    let meta2 = fs::metadata(&file1).expect("metadata2");
+    let len2 = meta2.len();
+    let mtime_secs = meta2
+        .modified()
+        .expect("modified")
+        .duration_since(UNIX_EPOCH)
+        .expect("since epoch")
+        .as_secs();
+
+    // Symlink creation, read_link, symlink_metadata vs metadata, and reading through link
+    let sym = dir_b.join("log_link.txt");
+    create_symlink(Path::new("../alpha/log.txt"), &sym).expect("symlink");
+    let link_target = fs::read_link(&sym)
+        .expect("read_link")
+        .to_string_lossy()
+        .to_string();
+    let sym_is_symlink = fs::symlink_metadata(&sym)
+        .expect("symlink_metadata")
+        .file_type()
+        .is_symlink();
+    let sym_follows_file = fs::metadata(&sym).expect("follow metadata").is_file();
+    let sym_content = fs::read_to_string(&sym).expect("read via symlink");
+    fs::remove_file(&sym).expect("remove symlink");
 
     // Edge case 4: rename overwriting an existing destination file atomically.
     let file2 = dir_b.join("moved.txt");
@@ -99,7 +129,11 @@ fn main() {
     let final_count = fs::read_dir(&root).expect("final read_dir").count();
 
     println!("CONTENT={:?} MOVED={:?}", content, moved_content);
-    println!("LEN1={len1} LEN2={len2} OLD={exists_old} NEW={exists_new}");
+    println!("LEN1={len1} LEN2={len2} MTIME={mtime_secs} OLD={exists_old} NEW={exists_new}");
+    println!(
+        "SYM target={:?} is_sym={sym_is_symlink} follows={sym_follows_file} data={:?}",
+        link_target, sym_content
+    );
     println!(
         "ERRS dup_dir={dup_dir_err} dup_file={dup_file_err} rmdir_ne={rmdir_nonempty_err} unlink_dir={unlink_dir_err}"
     );

@@ -289,6 +289,26 @@ fn map_vfs_err(e: VfsError) -> filesystem::types::ErrorCode {
         VfsError::NotPermitted => ErrorCode::NotPermitted,
         VfsError::NoSpace => ErrorCode::InsufficientSpace,
         VfsError::Io => ErrorCode::Io,
+        VfsError::Loop => ErrorCode::Loop,
+    }
+}
+
+fn ns_to_p2_datetime(ns: u64) -> clocks::wall_clock::Datetime {
+    clocks::wall_clock::Datetime {
+        seconds: ns / 1_000_000_000,
+        nanoseconds: (ns % 1_000_000_000) as u32,
+    }
+}
+
+fn resolve_p2_new_ts(ts: filesystem::types::NewTimestamp, wall_ns: u64) -> Option<u64> {
+    match ts {
+        filesystem::types::NewTimestamp::NoChange => None,
+        filesystem::types::NewTimestamp::Now => Some(wall_ns),
+        filesystem::types::NewTimestamp::Timestamp(dt) => Some(
+            dt.seconds
+                .saturating_mul(1_000_000_000)
+                .saturating_add(u64::from(dt.nanoseconds)),
+        ),
     }
 }
 
@@ -948,6 +968,7 @@ impl filesystem::types::HostDirectoryEntryStream for DetWasiP2Host {
         let ty = match e.file_type {
             VfsFileType::Directory => filesystem::types::DescriptorType::Directory,
             VfsFileType::RegularFile => filesystem::types::DescriptorType::RegularFile,
+            VfsFileType::SymbolicLink => filesystem::types::DescriptorType::SymbolicLink,
         };
         Ok(Ok(Some(filesystem::types::DirectoryEntry {
             type_: ty,
@@ -1105,11 +1126,24 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
 
     fn set_times(
         &mut self,
-        _self_: Resource<ResDescriptor>,
-        _data_access_timestamp: filesystem::types::NewTimestamp,
-        _data_modification_timestamp: filesystem::types::NewTimestamp,
+        self_: Resource<ResDescriptor>,
+        data_access_timestamp: filesystem::types::NewTimestamp,
+        data_modification_timestamp: filesystem::types::NewTimestamp,
     ) -> wasmtime::Result<Result<(), filesystem::types::ErrorCode>> {
-        Ok(Ok(()))
+        let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
+            return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
+        };
+        if !d.writable && !d.mutate_directory {
+            return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
+        }
+        let wall_ns = DET_WALL_EPOCH_SECS * 1_000_000_000 + self.now_ns();
+        let atime = resolve_p2_new_ts(data_access_timestamp, wall_ns);
+        let mtime = resolve_p2_new_ts(data_modification_timestamp, wall_ns);
+        let mut vfs = self.vfs.lock().unwrap();
+        vfs.set_clock_ns(wall_ns);
+        Ok(vfs
+            .set_times(&d.path, atime, mtime, true)
+            .map_err(map_vfs_err))
     }
 
     fn read(
@@ -1226,24 +1260,20 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
-        let ns = self.now_ns();
         match self.vfs.lock().unwrap().stat(&d.path) {
             Ok(st) => {
                 let ty = match st.file_type {
                     VfsFileType::Directory => filesystem::types::DescriptorType::Directory,
                     VfsFileType::RegularFile => filesystem::types::DescriptorType::RegularFile,
-                };
-                let ts = clocks::wall_clock::Datetime {
-                    seconds: DET_WALL_EPOCH_SECS + (ns / 1_000_000_000),
-                    nanoseconds: (ns % 1_000_000_000) as u32,
+                    VfsFileType::SymbolicLink => filesystem::types::DescriptorType::SymbolicLink,
                 };
                 Ok(Ok(filesystem::types::DescriptorStat {
                     type_: ty,
                     link_count: 1,
                     size: st.size,
-                    data_access_timestamp: Some(ts),
-                    data_modification_timestamp: Some(ts),
-                    status_change_timestamp: Some(ts),
+                    data_access_timestamp: Some(ns_to_p2_datetime(st.atime_ns)),
+                    data_modification_timestamp: Some(ns_to_p2_datetime(st.mtime_ns)),
+                    status_change_timestamp: Some(ns_to_p2_datetime(st.ctime_ns)),
                 }))
             }
             Err(e) => Ok(Err(map_vfs_err(e))),
@@ -1253,7 +1283,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
     fn stat_at(
         &mut self,
         self_: Resource<ResDescriptor>,
-        _path_flags: filesystem::types::PathFlags,
+        path_flags: filesystem::types::PathFlags,
         path: String,
     ) -> wasmtime::Result<Result<filesystem::types::DescriptorStat, filesystem::types::ErrorCode>>
     {
@@ -1264,25 +1294,22 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        let ns = self.now_ns();
-        let stat_res = self.vfs.lock().unwrap().stat(&full);
+        let follow = path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
+        let stat_res = self.vfs.lock().unwrap().stat_with_follow(&full, follow);
         match stat_res {
             Ok(st) => {
                 let ty = match st.file_type {
                     VfsFileType::Directory => filesystem::types::DescriptorType::Directory,
                     VfsFileType::RegularFile => filesystem::types::DescriptorType::RegularFile,
-                };
-                let ts = clocks::wall_clock::Datetime {
-                    seconds: DET_WALL_EPOCH_SECS + (ns / 1_000_000_000),
-                    nanoseconds: (ns % 1_000_000_000) as u32,
+                    VfsFileType::SymbolicLink => filesystem::types::DescriptorType::SymbolicLink,
                 };
                 Ok(Ok(filesystem::types::DescriptorStat {
                     type_: ty,
                     link_count: 1,
                     size: st.size,
-                    data_access_timestamp: Some(ts),
-                    data_modification_timestamp: Some(ts),
-                    status_change_timestamp: Some(ts),
+                    data_access_timestamp: Some(ns_to_p2_datetime(st.atime_ns)),
+                    data_modification_timestamp: Some(ns_to_p2_datetime(st.mtime_ns)),
+                    status_change_timestamp: Some(ns_to_p2_datetime(st.ctime_ns)),
                 }))
             }
             Err(e) => Ok(Err(map_vfs_err(e))),
@@ -1291,13 +1318,31 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
 
     fn set_times_at(
         &mut self,
-        _self_: Resource<ResDescriptor>,
-        _path_flags: filesystem::types::PathFlags,
-        _path: String,
-        _data_access_timestamp: filesystem::types::NewTimestamp,
-        _data_modification_timestamp: filesystem::types::NewTimestamp,
+        self_: Resource<ResDescriptor>,
+        path_flags: filesystem::types::PathFlags,
+        path: String,
+        data_access_timestamp: filesystem::types::NewTimestamp,
+        data_modification_timestamp: filesystem::types::NewTimestamp,
     ) -> wasmtime::Result<Result<(), filesystem::types::ErrorCode>> {
-        Ok(Ok(()))
+        let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
+            return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
+        };
+        if !d.mutate_directory && !d.writable {
+            return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
+        }
+        let full = match DetVfs::resolve_path(&d.path, &path) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(map_vfs_err(e))),
+        };
+        let follow = path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
+        let wall_ns = DET_WALL_EPOCH_SECS * 1_000_000_000 + self.now_ns();
+        let atime = resolve_p2_new_ts(data_access_timestamp, wall_ns);
+        let mtime = resolve_p2_new_ts(data_modification_timestamp, wall_ns);
+        let mut vfs = self.vfs.lock().unwrap();
+        vfs.set_clock_ns(wall_ns);
+        Ok(vfs
+            .set_times(&full, atime, mtime, follow)
+            .map_err(map_vfs_err))
     }
 
     fn link_at(
@@ -1314,7 +1359,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
     fn open_at(
         &mut self,
         self_: Resource<ResDescriptor>,
-        _path_flags: filesystem::types::PathFlags,
+        path_flags: filesystem::types::PathFlags,
         path: String,
         open_flags: filesystem::types::OpenFlags,
         flags: filesystem::types::DescriptorFlags,
@@ -1326,6 +1371,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
+        let follow = path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
         let req_read = flags.contains(filesystem::types::DescriptorFlags::READ);
         let req_write = flags.contains(filesystem::types::DescriptorFlags::WRITE);
         let req_mutate_dir = flags.contains(filesystem::types::DescriptorFlags::MUTATE_DIRECTORY);
@@ -1341,13 +1387,21 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
 
+        let wall_ns = DET_WALL_EPOCH_SECS * 1_000_000_000 + self.now_ns();
         let want_dir = open_flags.contains(filesystem::types::OpenFlags::DIRECTORY);
         if want_dir {
-            let stat_res = self.vfs.lock().unwrap().stat(&full);
-            match stat_res {
-                Ok(st) if st.file_type == VfsFileType::Directory => {
+            let dir_check = {
+                let vfs = self.vfs.lock().unwrap();
+                vfs.resolve_path_following(&full, follow)
+                    .and_then(|resolved| {
+                        vfs.stat_with_follow(&resolved, follow)
+                            .map(|st| (resolved, st))
+                    })
+            };
+            match dir_check {
+                Ok((resolved, st)) if st.file_type == VfsFileType::Directory => {
                     return Ok(Ok(self.push_descriptor(DescriptorBacking {
-                        path: full,
+                        path: resolved,
                         is_dir: true,
                         readable: req_read && d.readable,
                         writable: req_write && d.writable,
@@ -1358,11 +1412,18 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
                 Err(e) => return Ok(Err(map_vfs_err(e))),
             }
         }
-        let st_opt = self.vfs.lock().unwrap().stat(&full).ok();
-        if let Some(st) = st_opt {
+        let st_opt = {
+            let vfs = self.vfs.lock().unwrap();
+            vfs.stat_with_follow(&full, follow).ok().and_then(|st| {
+                vfs.resolve_path_following(&full, follow)
+                    .ok()
+                    .map(|p| (st, p))
+            })
+        };
+        if let Some((st, resolved)) = st_opt {
             if st.file_type == VfsFileType::Directory {
                 return Ok(Ok(self.push_descriptor(DescriptorBacking {
-                    path: full,
+                    path: resolved,
                     is_dir: true,
                     readable: req_read && d.readable,
                     writable: req_write && d.writable,
@@ -1370,11 +1431,11 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
                 })));
             }
         }
-        let open_res = self
-            .vfs
-            .lock()
-            .unwrap()
-            .open_file(&full, create, exclusive, truncate);
+        let open_res = {
+            let mut vfs = self.vfs.lock().unwrap();
+            vfs.set_clock_ns(wall_ns);
+            vfs.open_file_with_follow(&full, create, exclusive, truncate, follow)
+        };
         match open_res {
             Ok(resolved) => Ok(Ok(self.push_descriptor(DescriptorBacking {
                 path: resolved,
@@ -1389,10 +1450,22 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
 
     fn readlink_at(
         &mut self,
-        _self_: Resource<ResDescriptor>,
-        _path: String,
+        self_: Resource<ResDescriptor>,
+        path: String,
     ) -> wasmtime::Result<Result<String, filesystem::types::ErrorCode>> {
-        Ok(Err(filesystem::types::ErrorCode::Unsupported))
+        let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
+            return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
+        };
+        let full = match DetVfs::resolve_path(&d.path, &path) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(map_vfs_err(e))),
+        };
+        Ok(self
+            .vfs
+            .lock()
+            .unwrap()
+            .readlink(&full)
+            .map_err(map_vfs_err))
     }
 
     fn remove_directory_at(
@@ -1447,11 +1520,24 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
 
     fn symlink_at(
         &mut self,
-        _self_: Resource<ResDescriptor>,
-        _old_path: String,
-        _new_path: String,
+        self_: Resource<ResDescriptor>,
+        old_path: String,
+        new_path: String,
     ) -> wasmtime::Result<Result<(), filesystem::types::ErrorCode>> {
-        Ok(Err(filesystem::types::ErrorCode::Unsupported))
+        let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
+            return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
+        };
+        if !d.mutate_directory {
+            return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
+        }
+        let full = match DetVfs::resolve_path(&d.path, &new_path) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(map_vfs_err(e))),
+        };
+        let wall_ns = DET_WALL_EPOCH_SECS * 1_000_000_000 + self.now_ns();
+        let mut vfs = self.vfs.lock().unwrap();
+        vfs.set_clock_ns(wall_ns);
+        Ok(vfs.symlink(&old_path, &full).map_err(map_vfs_err))
     }
 
     fn unlink_file_at(
@@ -1771,117 +1857,259 @@ impl sockets::tcp::HostTcpSocket for DetWasiP2Host {
 
     fn set_listen_backlog_size(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
-        _value: u64,
+        self_: Resource<ResTcpSocket>,
+        value: u64,
     ) -> wasmtime::Result<Result<(), sockets::network::ErrorCode>> {
-        Ok(Ok(()))
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .set_tcp_listen_backlog_size(id, value)
+            .map_err(map_sock_err))
     }
 
     fn keep_alive_enabled(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
+        self_: Resource<ResTcpSocket>,
     ) -> wasmtime::Result<Result<bool, sockets::network::ErrorCode>> {
-        Ok(Ok(false))
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .tcp_options(id)
+            .map(|o| o.keep_alive_enabled)
+            .map_err(map_sock_err))
     }
 
     fn set_keep_alive_enabled(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
-        _value: bool,
+        self_: Resource<ResTcpSocket>,
+        value: bool,
     ) -> wasmtime::Result<Result<(), sockets::network::ErrorCode>> {
-        Ok(Ok(()))
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .set_tcp_keep_alive_enabled(id, value)
+            .map_err(map_sock_err))
     }
 
     fn keep_alive_idle_time(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
+        self_: Resource<ResTcpSocket>,
     ) -> wasmtime::Result<Result<clocks::monotonic_clock::Duration, sockets::network::ErrorCode>>
     {
-        Ok(Ok(60_000_000_000))
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .tcp_options(id)
+            .map(|o| o.keep_alive_idle_ns)
+            .map_err(map_sock_err))
     }
 
     fn set_keep_alive_idle_time(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
-        _value: clocks::monotonic_clock::Duration,
+        self_: Resource<ResTcpSocket>,
+        value: clocks::monotonic_clock::Duration,
     ) -> wasmtime::Result<Result<(), sockets::network::ErrorCode>> {
-        Ok(Ok(()))
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .set_tcp_keep_alive_idle_time(id, value)
+            .map_err(map_sock_err))
     }
 
     fn keep_alive_interval(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
+        self_: Resource<ResTcpSocket>,
     ) -> wasmtime::Result<Result<clocks::monotonic_clock::Duration, sockets::network::ErrorCode>>
     {
-        Ok(Ok(10_000_000_000))
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .tcp_options(id)
+            .map(|o| o.keep_alive_interval_ns)
+            .map_err(map_sock_err))
     }
 
     fn set_keep_alive_interval(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
-        _value: clocks::monotonic_clock::Duration,
+        self_: Resource<ResTcpSocket>,
+        value: clocks::monotonic_clock::Duration,
     ) -> wasmtime::Result<Result<(), sockets::network::ErrorCode>> {
-        Ok(Ok(()))
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .set_tcp_keep_alive_interval(id, value)
+            .map_err(map_sock_err))
     }
 
     fn keep_alive_count(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
+        self_: Resource<ResTcpSocket>,
     ) -> wasmtime::Result<Result<u32, sockets::network::ErrorCode>> {
-        Ok(Ok(5))
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .tcp_options(id)
+            .map(|o| o.keep_alive_count)
+            .map_err(map_sock_err))
     }
 
     fn set_keep_alive_count(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
-        _value: u32,
+        self_: Resource<ResTcpSocket>,
+        value: u32,
     ) -> wasmtime::Result<Result<(), sockets::network::ErrorCode>> {
-        Ok(Ok(()))
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .set_tcp_keep_alive_count(id, value)
+            .map_err(map_sock_err))
     }
 
     fn hop_limit(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
+        self_: Resource<ResTcpSocket>,
     ) -> wasmtime::Result<Result<u8, sockets::network::ErrorCode>> {
-        Ok(Ok(64))
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .tcp_options(id)
+            .map(|o| o.hop_limit)
+            .map_err(map_sock_err))
     }
 
     fn set_hop_limit(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
-        _value: u8,
+        self_: Resource<ResTcpSocket>,
+        value: u8,
     ) -> wasmtime::Result<Result<(), sockets::network::ErrorCode>> {
-        Ok(Ok(()))
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .set_tcp_hop_limit(id, value)
+            .map_err(map_sock_err))
     }
 
     fn receive_buffer_size(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
+        self_: Resource<ResTcpSocket>,
     ) -> wasmtime::Result<Result<u64, sockets::network::ErrorCode>> {
-        Ok(Ok(65536))
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .tcp_options(id)
+            .map(|o| o.recv_buf_size)
+            .map_err(map_sock_err))
     }
 
     fn set_receive_buffer_size(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
-        _value: u64,
+        self_: Resource<ResTcpSocket>,
+        value: u64,
     ) -> wasmtime::Result<Result<(), sockets::network::ErrorCode>> {
-        Ok(Ok(()))
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .set_tcp_recv_buf_size(id, value)
+            .map_err(map_sock_err))
     }
 
     fn send_buffer_size(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
+        self_: Resource<ResTcpSocket>,
     ) -> wasmtime::Result<Result<u64, sockets::network::ErrorCode>> {
-        Ok(Ok(65536))
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .tcp_options(id)
+            .map(|o| o.send_buf_size)
+            .map_err(map_sock_err))
     }
 
     fn set_send_buffer_size(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
-        _value: u64,
+        self_: Resource<ResTcpSocket>,
+        value: u64,
     ) -> wasmtime::Result<Result<(), sockets::network::ErrorCode>> {
-        Ok(Ok(()))
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .set_tcp_send_buf_size(id, value)
+            .map_err(map_sock_err))
     }
 
     fn subscribe(
@@ -2058,47 +2286,104 @@ impl sockets::udp::HostUdpSocket for DetWasiP2Host {
 
     fn unicast_hop_limit(
         &mut self,
-        _self_: Resource<ResUdpSocket>,
+        self_: Resource<ResUdpSocket>,
     ) -> wasmtime::Result<Result<u8, sockets::network::ErrorCode>> {
-        Ok(Ok(64))
+        let Some(&id) = self.udp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .udp_options(id)
+            .map(|o| o.unicast_hop_limit)
+            .map_err(map_sock_err))
     }
 
     fn set_unicast_hop_limit(
         &mut self,
-        _self_: Resource<ResUdpSocket>,
-        _value: u8,
+        self_: Resource<ResUdpSocket>,
+        value: u8,
     ) -> wasmtime::Result<Result<(), sockets::network::ErrorCode>> {
-        Ok(Ok(()))
+        let Some(&id) = self.udp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .set_udp_unicast_hop_limit(id, value)
+            .map_err(map_sock_err))
     }
 
     fn receive_buffer_size(
         &mut self,
-        _self_: Resource<ResUdpSocket>,
+        self_: Resource<ResUdpSocket>,
     ) -> wasmtime::Result<Result<u64, sockets::network::ErrorCode>> {
-        Ok(Ok(65536))
+        let Some(&id) = self.udp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .udp_options(id)
+            .map(|o| o.recv_buf_size)
+            .map_err(map_sock_err))
     }
 
     fn set_receive_buffer_size(
         &mut self,
-        _self_: Resource<ResUdpSocket>,
-        _value: u64,
+        self_: Resource<ResUdpSocket>,
+        value: u64,
     ) -> wasmtime::Result<Result<(), sockets::network::ErrorCode>> {
-        Ok(Ok(()))
+        let Some(&id) = self.udp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .set_udp_recv_buf_size(id, value)
+            .map_err(map_sock_err))
     }
 
     fn send_buffer_size(
         &mut self,
-        _self_: Resource<ResUdpSocket>,
+        self_: Resource<ResUdpSocket>,
     ) -> wasmtime::Result<Result<u64, sockets::network::ErrorCode>> {
-        Ok(Ok(65536))
+        let Some(&id) = self.udp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .udp_options(id)
+            .map(|o| o.send_buf_size)
+            .map_err(map_sock_err))
     }
 
     fn set_send_buffer_size(
         &mut self,
-        _self_: Resource<ResUdpSocket>,
-        _value: u64,
+        self_: Resource<ResUdpSocket>,
+        value: u64,
     ) -> wasmtime::Result<Result<(), sockets::network::ErrorCode>> {
-        Ok(Ok(()))
+        let Some(&id) = self.udp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::network::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .set_udp_send_buf_size(id, value)
+            .map_err(map_sock_err))
     }
 
     fn subscribe(
