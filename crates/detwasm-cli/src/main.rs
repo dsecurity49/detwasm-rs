@@ -12,6 +12,7 @@ use detwasm_runtime::vfs::DetVfs;
 use detwasm_runtime::wasi_core::{
     sort_cluster_faults, synthesize_fuzz_faults, DetWasiConfig, WasiVersion,
 };
+use detwasm_runtime::wasi_p1::run_wasip1_bytes;
 use detwasm_runtime::wasi_p2::{run_wasip2_bytes, DetWasiP2Config, WasiClusterManifest};
 use detwasm_runtime::wasi_p3::run_wasip3_bytes;
 use detwasm_runtime::{
@@ -99,6 +100,24 @@ enum Command {
     /// Diff two .dettrace files and pinpoint the exact first divergent seq_id
     Diff { left: PathBuf, right: PathBuf },
     /// Run an unmodified wasm32-wasip2 component under deterministic virtual clocks, RNG, VFS, and sockets
+    /// Run an unmodified WASI Preview 1 core module (Go/Zig/C/Rust wasip1) deterministically
+    Wasip1 {
+        /// Path to the wasm32-wasip1 core .wasm module
+        module: PathBuf,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 500_000_000)]
+        fuel: u64,
+        /// Re-run twice and verify bit-identical stdout, exit code, time, and VFS Merkle root
+        #[arg(long)]
+        check_determinism: bool,
+        /// Guest CLI arguments (repeatable)
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        /// Guest environment variables as KEY=VAL (repeatable)
+        #[arg(long = "env")]
+        env: Vec<String>,
+    },
     Wasip2 {
         component: PathBuf,
         #[arg(long, default_value_t = 1)]
@@ -308,6 +327,7 @@ fn check_manifest_determinism(
                 a.exit_code == b.exit_code
                     && a.final_time == b.final_time
                     && a.stdout == b.stdout
+                    && a.stderr == b.stderr
                     && a.vfs_merkle_root == b.vfs_merkle_root
             });
     Ok(same_nodes && rep1.final_sockets_merkle == rep2.final_sockets_merkle && *viol1 == viol2)
@@ -353,10 +373,16 @@ fn save_shrunk_manifest(
         .map_err(|e| DetError::Simulation(format!("write shrunk manifest: {e}")))
 }
 
+fn violation_class(msg: &str) -> &str {
+    msg.split(':').next().unwrap_or(msg).trim()
+}
+
 fn shrink_manifest_faults(
     base_dir: &std::path::Path,
     manifest: &WasiClusterManifest,
+    target_violation: &str,
 ) -> Result<(WasiClusterManifest, usize), DetError> {
+    let target_cls = violation_class(target_violation);
     let mut current = manifest.faults.clone();
     let mut evals = 0usize;
     let mut i = 0usize;
@@ -368,7 +394,10 @@ fn shrink_manifest_faults(
         cand.faults = cand_faults;
         evals += 1;
         let (_, viol) = check_manifest_violation(base_dir, &cand)?;
-        if viol.is_some() {
+        if viol
+            .as_deref()
+            .is_some_and(|v| violation_class(v) == target_cls)
+        {
             current = cand.faults;
         } else {
             i += 1;
@@ -680,6 +709,70 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             }
         }
 
+        Command::Wasip1 {
+            module,
+            seed,
+            fuel,
+            check_determinism,
+            args,
+            env,
+        } => {
+            let wasm_bytes = std::fs::read(&module)?;
+            let mut full_args = vec![module
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "guest.wasm".to_string())];
+            full_args.extend(args);
+            let parsed_env: Vec<(String, String)> = env
+                .into_iter()
+                .filter_map(|kv| {
+                    let (k, v) = kv.split_once('=')?;
+                    Some((k.to_string(), v.to_string()))
+                })
+                .collect();
+            let cfg = DetWasiConfig {
+                seed: Seed64(seed),
+                node_id: NodeId(0),
+                args: full_args,
+                env: parsed_env,
+                fuel_budget: fuel,
+                ..DetWasiConfig::default()
+            };
+            let mut vfs1 = DetVfs::new();
+            let out1 = run_wasip1_bytes(&wasm_bytes, cfg.clone(), &mut vfs1)?;
+            println!(
+                "wasip1 seed={seed} exit={} time_ms={:.3} sleeps={} fuel={} vfs={}",
+                out1.exit_code,
+                out1.final_time.0 as f64 / 1_000_000.0,
+                out1.virtual_sleeps,
+                out1.fuel_consumed,
+                &out1.vfs_merkle_root.to_hex()[..16],
+            );
+            if !out1.stdout.is_empty() {
+                print!("{}", String::from_utf8_lossy(&out1.stdout));
+            }
+            if !out1.stderr.is_empty() {
+                eprint!("{}", String::from_utf8_lossy(&out1.stderr));
+            }
+            if check_determinism {
+                let mut vfs2 = DetVfs::new();
+                let out2 = run_wasip1_bytes(&wasm_bytes, cfg, &mut vfs2)?;
+                if out1.exit_code != out2.exit_code
+                    || out1.final_time != out2.final_time
+                    || out1.stdout != out2.stdout
+                    || out1.stderr != out2.stderr
+                    || out1.vfs_merkle_root != out2.vfs_merkle_root
+                {
+                    eprintln!("NON-DETERMINISM DETECTED on wasip1 seed={seed}");
+                    return Ok(ExitCode::from(3));
+                }
+            }
+            Ok(if out1.exit_code == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
         Command::Wasip2 {
             component,
             seed,
@@ -829,7 +922,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     println!("  VIOLATION: {reason}");
                     if let Some(out_path) = shrink_out {
                         let orig_faults = spec.faults.len();
-                        let (min_spec, evals) = shrink_manifest_faults(base_dir, &spec)?;
+                        let (min_spec, evals) = shrink_manifest_faults(base_dir, &spec, &reason)?;
                         save_shrunk_manifest(base_dir, &out_path, &min_spec)?;
                         println!(
                             "  shrunk faults: {} -> {} (evals={evals}) saved={}",
@@ -944,7 +1037,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 );
                 if let Some(out_path) = shrink_out {
                     let orig_faults = fail_spec.faults.len();
-                    let (min_spec, evals) = shrink_manifest_faults(base_dir, fail_spec)?;
+                    let (min_spec, evals) = shrink_manifest_faults(base_dir, fail_spec, reason)?;
                     save_shrunk_manifest(base_dir, &out_path, &min_spec)?;
                     println!(
                         "  shrunk faults: {} -> {} (evals={evals}) saved={}",
@@ -957,9 +1050,11 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             }
 
             if check_determinism {
-                let (rep1, viol1) = check_manifest_violation(base_dir, &spec)?;
-                if !check_manifest_determinism(base_dir, &spec, &rep1, &viol1)? {
-                    eprintln!("NON-DETERMINISM DETECTED on cluster seed={}", spec.seed);
+                let mut det_spec = spec.clone();
+                apply_fuzz_faults(&mut det_spec, fuzz_faults, fuzz_window_ms);
+                let (rep1, viol1) = check_manifest_violation(base_dir, &det_spec)?;
+                if !check_manifest_determinism(base_dir, &det_spec, &rep1, &viol1)? {
+                    eprintln!("NON-DETERMINISM DETECTED on cluster seed={}", det_spec.seed);
                     return Ok(ExitCode::from(3));
                 }
             }

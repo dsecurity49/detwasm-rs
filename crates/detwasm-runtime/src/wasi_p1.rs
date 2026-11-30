@@ -1,0 +1,1694 @@
+#![deny(clippy::disallowed_types)]
+
+//! Pure-Rust, zero-Tokio deterministic WASI Preview 1 (`wasi_snapshot_preview1`) host.
+//!
+//! Enables unmodified `wasm32-wasip1` core modules (Go `GOOS=wasip1`, Zig `wasm32-wasi`,
+//! C/C++ `wasi-sdk`, TinyGo, and Rust `wasm32-wasip1`) to run deterministically over
+//! `SimTimeNs`, `DetRng` (ChaCha8), and `DetVfs` without `wasm-tools` component wrapping.
+
+use std::collections::BTreeMap;
+
+use detwasm_types::{DetError, DetRng, PageHash, SimTimeNs};
+use wasmtime::{
+    AsContext, AsContextMut, Caller, Config, Engine, Linker, Memory, Module, OptLevel, Store,
+    StoreLimits, StoreLimitsBuilder,
+};
+
+use crate::vfs::{DetVfs, VfsError, VfsFileType};
+use crate::wasi_core::{DetWasiConfig, WasiRunOutcome, DET_WALL_EPOCH_SECS};
+
+// WASI Preview 1 errno values (standard `wasi_snapshot_preview1` ABI).
+const ERRNO_SUCCESS: u16 = 0;
+const ERRNO_ACCES: u16 = 2;
+const ERRNO_BADF: u16 = 8;
+const ERRNO_EXIST: u16 = 20;
+const ERRNO_INVAL: u16 = 28;
+const ERRNO_IO: u16 = 29;
+const ERRNO_ISDIR: u16 = 31;
+const ERRNO_LOOP: u16 = 32;
+const ERRNO_NOENT: u16 = 44;
+const ERRNO_NOSPC: u16 = 51;
+const ERRNO_NOSYS: u16 = 52;
+const ERRNO_NOTDIR: u16 = 54;
+const ERRNO_NOTEMPTY: u16 = 55;
+const ERRNO_PERM: u16 = 63;
+
+// WASI Preview 1 filetypes.
+const FILETYPE_CHARACTER_DEVICE: u8 = 2;
+const FILETYPE_DIRECTORY: u8 = 3;
+const FILETYPE_REGULAR_FILE: u8 = 4;
+const FILETYPE_SYMBOLIC_LINK: u8 = 7;
+
+// Preopen root directory FD (standard WASI P1 convention: 0=stdin, 1=stdout, 2=stderr, 3=preopen "/").
+const PREOPEN_ROOT_FD: u32 = 3;
+
+#[derive(Debug)]
+struct WasiP1Exit(i32);
+
+impl std::fmt::Display for WasiP1Exit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "wasi_p1 proc_exit({})", self.0)
+    }
+}
+
+impl std::error::Error for WasiP1Exit {}
+
+#[derive(Debug, Clone)]
+struct P1Fd {
+    path: String,
+    is_dir: bool,
+    offset: u64,
+    append: bool,
+    readable: bool,
+    writable: bool,
+}
+
+pub struct DetWasiP1Host {
+    cfg: DetWasiConfig,
+    rng: DetRng,
+    now_ns: u64,
+    virtual_sleeps: u64,
+    stdin_pos: usize,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    vfs: DetVfs,
+    fds: BTreeMap<u32, P1Fd>,
+    next_fd: u32,
+    limits: StoreLimits,
+}
+
+impl DetWasiP1Host {
+    fn new(cfg: DetWasiConfig, vfs: DetVfs) -> Self {
+        let rng = cfg
+            .seed
+            .derive_node_rng(cfg.node_id, detwasm_types::IncarnationId(cfg.incarnation));
+        let mut fds = BTreeMap::new();
+        fds.insert(
+            PREOPEN_ROOT_FD,
+            P1Fd {
+                path: "/".to_string(),
+                is_dir: true,
+                offset: 0,
+                append: false,
+                readable: true,
+                writable: true,
+            },
+        );
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(cfg.max_memory_bytes)
+            .tables(32)
+            .instances(16)
+            .build();
+        Self {
+            cfg,
+            rng,
+            now_ns: 0,
+            virtual_sleeps: 0,
+            stdin_pos: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            vfs,
+            fds,
+            next_fd: PREOPEN_ROOT_FD + 1,
+            limits,
+        }
+    }
+
+    fn wall_clock_ns(&self) -> u64 {
+        DET_WALL_EPOCH_SECS
+            .saturating_mul(1_000_000_000)
+            .saturating_add(self.now_ns)
+    }
+
+    fn sync_vfs_clock(&mut self) {
+        let wall = self.wall_clock_ns();
+        self.vfs.set_clock_ns(wall);
+    }
+
+    fn alloc_fd(&mut self, fd: P1Fd) -> u32 {
+        let id = self.next_fd;
+        self.next_fd += 1;
+        self.fds.insert(id, fd);
+        id
+    }
+}
+
+fn map_vfs_err(e: VfsError) -> u16 {
+    match e {
+        VfsError::NotFound => ERRNO_NOENT,
+        VfsError::AlreadyExists => ERRNO_EXIST,
+        VfsError::IsDirectory => ERRNO_ISDIR,
+        VfsError::NotDirectory => ERRNO_NOTDIR,
+        VfsError::NotEmpty => ERRNO_NOTEMPTY,
+        VfsError::InvalidPath | VfsError::InvalidArgument => ERRNO_INVAL,
+        VfsError::NotPermitted => ERRNO_PERM,
+        VfsError::NoSpace => ERRNO_NOSPC,
+        VfsError::Io => ERRNO_IO,
+        VfsError::Loop => ERRNO_LOOP,
+    }
+}
+
+fn get_mem(caller: &mut Caller<'_, DetWasiP1Host>) -> Option<Memory> {
+    caller.get_export("memory").and_then(|e| e.into_memory())
+}
+
+fn read_u32(
+    mem: &Memory,
+    store: impl AsContext<Data = DetWasiP1Host>,
+    ptr: u32,
+) -> Result<u32, u16> {
+    let mut buf = [0u8; 4];
+    mem.read(store, ptr as usize, &mut buf)
+        .map_err(|_| ERRNO_INVAL)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_u64(
+    mem: &Memory,
+    store: impl AsContext<Data = DetWasiP1Host>,
+    ptr: u32,
+) -> Result<u64, u16> {
+    let mut buf = [0u8; 8];
+    mem.read(store, ptr as usize, &mut buf)
+        .map_err(|_| ERRNO_INVAL)?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn write_u32(
+    mem: &Memory,
+    store: impl AsContextMut<Data = DetWasiP1Host>,
+    ptr: u32,
+    v: u32,
+) -> Result<(), u16> {
+    mem.write(store, ptr as usize, &v.to_le_bytes())
+        .map_err(|_| ERRNO_INVAL)
+}
+
+fn write_u64(
+    mem: &Memory,
+    store: impl AsContextMut<Data = DetWasiP1Host>,
+    ptr: u32,
+    v: u64,
+) -> Result<(), u16> {
+    mem.write(store, ptr as usize, &v.to_le_bytes())
+        .map_err(|_| ERRNO_INVAL)
+}
+
+fn read_str(
+    mem: &Memory,
+    store: impl AsContext<Data = DetWasiP1Host>,
+    ptr: u32,
+    len: u32,
+) -> Result<String, u16> {
+    let mut buf = vec![0u8; len as usize];
+    mem.read(store, ptr as usize, &mut buf)
+        .map_err(|_| ERRNO_INVAL)?;
+    String::from_utf8(buf).map_err(|_| ERRNO_INVAL)
+}
+
+fn write_filestat(
+    mem: &Memory,
+    store: impl AsContextMut<Data = DetWasiP1Host>,
+    ptr: u32,
+    st: crate::vfs::VfsStat,
+) -> Result<(), u16> {
+    // WASI P1 filestat layout (64 bytes):
+    // 0..8 dev, 8..16 ino, 16 filetype, 24..32 nlink, 32..40 size,
+    // 40..48 atim, 48..56 mtim, 56..64 ctim
+    let mut buf = [0u8; 64];
+    buf[8..16].copy_from_slice(&st.ino.to_le_bytes());
+    buf[16] = match st.file_type {
+        VfsFileType::Directory => FILETYPE_DIRECTORY,
+        VfsFileType::RegularFile => FILETYPE_REGULAR_FILE,
+        VfsFileType::SymbolicLink => FILETYPE_SYMBOLIC_LINK,
+    };
+    buf[24..32].copy_from_slice(&1u64.to_le_bytes());
+    buf[32..40].copy_from_slice(&st.size.to_le_bytes());
+    buf[40..48].copy_from_slice(&st.atime_ns.to_le_bytes());
+    buf[48..56].copy_from_slice(&st.mtime_ns.to_le_bytes());
+    buf[56..64].copy_from_slice(&st.ctime_ns.to_le_bytes());
+    mem.write(store, ptr as usize, &buf)
+        .map_err(|_| ERRNO_INVAL)
+}
+
+fn build_wasip1_engine() -> Result<Engine, DetError> {
+    let mut cfg = Config::new();
+    cfg.consume_fuel(true)
+        .cranelift_nan_canonicalization(true)
+        .cranelift_opt_level(OptLevel::Speed)
+        .wasm_relaxed_simd(false);
+    Engine::new(&cfg).map_err(|e| DetError::Simulation(e.to_string()))
+}
+
+fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
+    const MOD: &str = "wasi_snapshot_preview1";
+
+    linker
+        .func_wrap(
+            MOD,
+            "args_sizes_get",
+            |mut caller: Caller<'_, DetWasiP1Host>, argc_ptr: u32, argv_buf_size_ptr: u32| -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let argc = caller.data().cfg.args.len() as u32;
+                let buf_len: u32 = caller
+                    .data()
+                    .cfg
+                    .args
+                    .iter()
+                    .map(|a| a.len() as u32 + 1)
+                    .sum();
+                if write_u32(&mem, caller.as_context_mut(), argc_ptr, argc).is_err()
+                    || write_u32(&mem, caller.as_context_mut(), argv_buf_size_ptr, buf_len).is_err()
+                {
+                    return ERRNO_INVAL as u32;
+                }
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "args_get",
+            |mut caller: Caller<'_, DetWasiP1Host>, argv_ptr: u32, mut argv_buf_ptr: u32| -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let args = caller.data().cfg.args.clone();
+                for (i, a) in args.iter().enumerate() {
+                    if write_u32(
+                        &mem,
+                        caller.as_context_mut(),
+                        argv_ptr + (i as u32) * 4,
+                        argv_buf_ptr,
+                    )
+                    .is_err()
+                    {
+                        return ERRNO_INVAL as u32;
+                    }
+                    let mut bytes = a.as_bytes().to_vec();
+                    bytes.push(0);
+                    if mem
+                        .write(caller.as_context_mut(), argv_buf_ptr as usize, &bytes)
+                        .is_err()
+                    {
+                        return ERRNO_INVAL as u32;
+                    }
+                    argv_buf_ptr += bytes.len() as u32;
+                }
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "environ_sizes_get",
+            |mut caller: Caller<'_, DetWasiP1Host>, count_ptr: u32, buf_size_ptr: u32| -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let count = caller.data().cfg.env.len() as u32;
+                let buf_len: u32 = caller
+                    .data()
+                    .cfg
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.len() + 1 + v.len() + 1) as u32)
+                    .sum();
+                if write_u32(&mem, caller.as_context_mut(), count_ptr, count).is_err()
+                    || write_u32(&mem, caller.as_context_mut(), buf_size_ptr, buf_len).is_err()
+                {
+                    return ERRNO_INVAL as u32;
+                }
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "environ_get",
+            |mut caller: Caller<'_, DetWasiP1Host>, env_ptr: u32, mut env_buf_ptr: u32| -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let env = caller.data().cfg.env.clone();
+                for (i, (k, v)) in env.iter().enumerate() {
+                    if write_u32(
+                        &mem,
+                        caller.as_context_mut(),
+                        env_ptr + (i as u32) * 4,
+                        env_buf_ptr,
+                    )
+                    .is_err()
+                    {
+                        return ERRNO_INVAL as u32;
+                    }
+                    let mut entry = format!("{k}={v}").into_bytes();
+                    entry.push(0);
+                    if mem
+                        .write(caller.as_context_mut(), env_buf_ptr as usize, &entry)
+                        .is_err()
+                    {
+                        return ERRNO_INVAL as u32;
+                    }
+                    env_buf_ptr += entry.len() as u32;
+                }
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "clock_res_get",
+            |mut caller: Caller<'_, DetWasiP1Host>, _clock_id: u32, res_ptr: u32| -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                match write_u64(&mem, caller.as_context_mut(), res_ptr, 1_000) {
+                    Ok(()) => ERRNO_SUCCESS as u32,
+                    Err(e) => e as u32,
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "clock_time_get",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             clock_id: u32,
+             _precision: u64,
+             time_ptr: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let t = match clock_id {
+                    0 => caller.data().wall_clock_ns(), // CLOCKID_REALTIME
+                    1..=3 => caller.data().now_ns,      // MONOTONIC / PROCESS / THREAD
+                    _ => return ERRNO_INVAL as u32,
+                };
+                match write_u64(&mem, caller.as_context_mut(), time_ptr, t) {
+                    Ok(()) => ERRNO_SUCCESS as u32,
+                    Err(e) => e as u32,
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "random_get",
+            |mut caller: Caller<'_, DetWasiP1Host>, buf_ptr: u32, buf_len: u32| -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let len = (buf_len as usize).min(1024 * 1024);
+                let mut out = vec![0u8; len];
+                caller.data_mut().rng.fill_bytes(&mut out);
+                if mem
+                    .write(caller.as_context_mut(), buf_ptr as usize, &out)
+                    .is_err()
+                {
+                    return ERRNO_INVAL as u32;
+                }
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "proc_exit",
+            |_caller: Caller<'_, DetWasiP1Host>, code: u32| -> wasmtime::Result<()> {
+                Err(wasmtime::Error::new(WasiP1Exit(code as i32)))
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "sched_yield",
+            |_caller: Caller<'_, DetWasiP1Host>| -> u32 { ERRNO_SUCCESS as u32 },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "poll_oneoff",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             in_ptr: u32,
+             out_ptr: u32,
+             nsubscriptions: u32,
+             nevents_ptr: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                if nsubscriptions == 0 {
+                    return ERRNO_INVAL as u32;
+                }
+                // Parse clock subscriptions (48 bytes each) and advance virtual time to earliest deadline.
+                let mut min_wake: Option<u64> = None;
+                let mut subs = Vec::with_capacity(nsubscriptions as usize);
+                for i in 0..nsubscriptions {
+                    let base = in_ptr + i * 48;
+                    let Ok(userdata) = read_u64(&mem, caller.as_context(), base) else {
+                        return ERRNO_INVAL as u32;
+                    };
+                    let mut tag = [0u8; 1];
+                    if mem
+                        .read(caller.as_context(), (base + 8) as usize, &mut tag)
+                        .is_err()
+                    {
+                        return ERRNO_INVAL as u32;
+                    }
+                    if tag[0] == 0 {
+                        // EVENTTYPE_CLOCK
+                        let Ok(timeout) = read_u64(&mem, caller.as_context(), base + 24) else {
+                            return ERRNO_INVAL as u32;
+                        };
+                        let mut flags_b = [0u8; 2];
+                        let _ = mem.read(caller.as_context(), (base + 40) as usize, &mut flags_b);
+                        let flags = u16::from_le_bytes(flags_b);
+                        let now = caller.data().now_ns;
+                        let wake = if (flags & 1) != 0 {
+                            timeout
+                        } else {
+                            now.saturating_add(timeout)
+                        };
+                        min_wake = Some(min_wake.map_or(wake, |m| m.min(wake)));
+                    }
+                    subs.push((userdata, tag[0]));
+                }
+                if let Some(wake) = min_wake {
+                    let host = caller.data_mut();
+                    if wake > host.now_ns {
+                        host.now_ns = wake;
+                        host.virtual_sleeps += 1;
+                    }
+                }
+                // Emit ready events (32 bytes each).
+                for (i, &(userdata, ev_type)) in subs.iter().enumerate() {
+                    let mut ev = [0u8; 32];
+                    ev[0..8].copy_from_slice(&userdata.to_le_bytes());
+                    ev[10] = ev_type;
+                    if mem
+                        .write(
+                            caller.as_context_mut(),
+                            (out_ptr + (i as u32) * 32) as usize,
+                            &ev,
+                        )
+                        .is_err()
+                    {
+                        return ERRNO_INVAL as u32;
+                    }
+                }
+                if write_u32(
+                    &mem,
+                    caller.as_context_mut(),
+                    nevents_ptr,
+                    subs.len() as u32,
+                )
+                .is_err()
+                {
+                    return ERRNO_INVAL as u32;
+                }
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_prestat_get",
+            |mut caller: Caller<'_, DetWasiP1Host>, fd: u32, buf_ptr: u32| -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                if fd != PREOPEN_ROOT_FD {
+                    return ERRNO_BADF as u32;
+                }
+                let mut prestat = [0u8; 8];
+                prestat[0] = 0; // PREOPENTYPE_DIR
+                prestat[4..8].copy_from_slice(&1u32.to_le_bytes()); // len("/") == 1
+                if mem
+                    .write(caller.as_context_mut(), buf_ptr as usize, &prestat)
+                    .is_err()
+                {
+                    return ERRNO_INVAL as u32;
+                }
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_prestat_dir_name",
+            |mut caller: Caller<'_, DetWasiP1Host>, fd: u32, path_ptr: u32, path_len: u32| -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                if fd != PREOPEN_ROOT_FD {
+                    return ERRNO_BADF as u32;
+                }
+                if path_len < 1 {
+                    return ERRNO_INVAL as u32;
+                }
+                if mem
+                    .write(caller.as_context_mut(), path_ptr as usize, b"/")
+                    .is_err()
+                {
+                    return ERRNO_INVAL as u32;
+                }
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_fdstat_get",
+            |mut caller: Caller<'_, DetWasiP1Host>, fd: u32, stat_ptr: u32| -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let (ft, flags): (u8, u16) = if fd <= 2 {
+                    (FILETYPE_CHARACTER_DEVICE, 0)
+                } else if let Some(entry) = caller.data().fds.get(&fd) {
+                    (
+                        if entry.is_dir {
+                            FILETYPE_DIRECTORY
+                        } else {
+                            FILETYPE_REGULAR_FILE
+                        },
+                        if entry.append { 1 } else { 0 },
+                    )
+                } else {
+                    return ERRNO_BADF as u32;
+                };
+                // fdstat is 24 bytes: filetype(1), pad(1), flags(2), pad(4), rights_base(8), rights_inheriting(8)
+                let mut buf = [0u8; 24];
+                buf[0] = ft;
+                buf[2..4].copy_from_slice(&flags.to_le_bytes());
+                buf[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+                buf[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+                if mem
+                    .write(caller.as_context_mut(), stat_ptr as usize, &buf)
+                    .is_err()
+                {
+                    return ERRNO_INVAL as u32;
+                }
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_fdstat_set_flags",
+            |mut caller: Caller<'_, DetWasiP1Host>, fd: u32, flags: u32| -> u32 {
+                if let Some(entry) = caller.data_mut().fds.get_mut(&fd) {
+                    entry.append = (flags & 1) != 0;
+                    ERRNO_SUCCESS as u32
+                } else {
+                    ERRNO_BADF as u32
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_write",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             fd: u32,
+             iovs_ptr: u32,
+             iovs_len: u32,
+             nwritten_ptr: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let mut payload = Vec::new();
+                for i in 0..iovs_len {
+                    let Ok(buf_ptr) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8) else {
+                        return ERRNO_INVAL as u32;
+                    };
+                    let Ok(buf_len) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8 + 4)
+                    else {
+                        return ERRNO_INVAL as u32;
+                    };
+                    let mut chunk = vec![0u8; buf_len as usize];
+                    if mem
+                        .read(caller.as_context(), buf_ptr as usize, &mut chunk)
+                        .is_err()
+                    {
+                        return ERRNO_INVAL as u32;
+                    }
+                    payload.extend_from_slice(&chunk);
+                }
+                let written = match fd {
+                    1 => {
+                        caller.data_mut().stdout.extend_from_slice(&payload);
+                        payload.len()
+                    }
+                    2 => {
+                        caller.data_mut().stderr.extend_from_slice(&payload);
+                        payload.len()
+                    }
+                    _ => {
+                        let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+                            return ERRNO_BADF as u32;
+                        };
+                        if entry.is_dir {
+                            return ERRNO_ISDIR as u32;
+                        }
+                        if !entry.writable {
+                            return ERRNO_ACCES as u32;
+                        }
+                        caller.data_mut().sync_vfs_clock();
+                        let res = if entry.append {
+                            caller.data_mut().vfs.append(&entry.path, &payload)
+                        } else {
+                            caller
+                                .data_mut()
+                                .vfs
+                                .write_at(&entry.path, entry.offset, &payload)
+                        };
+                        match res {
+                            Ok(n) => {
+                                if let Some(e) = caller.data_mut().fds.get_mut(&fd) {
+                                    if !e.append {
+                                        e.offset = e.offset.saturating_add(n as u64);
+                                    }
+                                }
+                                n
+                            }
+                            Err(e) => return map_vfs_err(e) as u32,
+                        }
+                    }
+                };
+                if write_u32(&mem, caller.as_context_mut(), nwritten_ptr, written as u32).is_err() {
+                    return ERRNO_INVAL as u32;
+                }
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_pwrite",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             fd: u32,
+             iovs_ptr: u32,
+             iovs_len: u32,
+             offset: u64,
+             nwritten_ptr: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                if entry.is_dir {
+                    return ERRNO_ISDIR as u32;
+                }
+                if !entry.writable {
+                    return ERRNO_ACCES as u32;
+                }
+                let mut payload = Vec::new();
+                for i in 0..iovs_len {
+                    let Ok(buf_ptr) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8) else {
+                        return ERRNO_INVAL as u32;
+                    };
+                    let Ok(buf_len) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8 + 4)
+                    else {
+                        return ERRNO_INVAL as u32;
+                    };
+                    let mut chunk = vec![0u8; buf_len as usize];
+                    if mem
+                        .read(caller.as_context(), buf_ptr as usize, &mut chunk)
+                        .is_err()
+                    {
+                        return ERRNO_INVAL as u32;
+                    }
+                    payload.extend_from_slice(&chunk);
+                }
+                caller.data_mut().sync_vfs_clock();
+                match caller
+                    .data_mut()
+                    .vfs
+                    .write_at(&entry.path, offset, &payload)
+                {
+                    Ok(n) => {
+                        let _ = write_u32(&mem, caller.as_context_mut(), nwritten_ptr, n as u32);
+                        ERRNO_SUCCESS as u32
+                    }
+                    Err(e) => map_vfs_err(e) as u32,
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_read",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             fd: u32,
+             iovs_ptr: u32,
+             iovs_len: u32,
+             nread_ptr: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let mut total = 0usize;
+                for i in 0..iovs_len {
+                    let Ok(buf_ptr) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8) else {
+                        return ERRNO_INVAL as u32;
+                    };
+                    let Ok(buf_len) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8 + 4)
+                    else {
+                        return ERRNO_INVAL as u32;
+                    };
+                    if buf_len == 0 {
+                        continue;
+                    }
+                    let bytes = if fd == 0 {
+                        let host = caller.data_mut();
+                        let rem = host.cfg.stdin.len().saturating_sub(host.stdin_pos);
+                        let take = rem.min(buf_len as usize);
+                        let slice = host.cfg.stdin[host.stdin_pos..host.stdin_pos + take].to_vec();
+                        host.stdin_pos += take;
+                        slice
+                    } else {
+                        let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+                            return ERRNO_BADF as u32;
+                        };
+                        if entry.is_dir {
+                            return ERRNO_ISDIR as u32;
+                        }
+                        if !entry.readable {
+                            return ERRNO_ACCES as u32;
+                        }
+                        match caller
+                            .data()
+                            .vfs
+                            .read_at(&entry.path, entry.offset, buf_len as usize)
+                        {
+                            Ok(b) => {
+                                if let Some(e) = caller.data_mut().fds.get_mut(&fd) {
+                                    e.offset = e.offset.saturating_add(b.len() as u64);
+                                }
+                                b
+                            }
+                            Err(e) => return map_vfs_err(e) as u32,
+                        }
+                    };
+                    if !bytes.is_empty()
+                        && mem
+                            .write(caller.as_context_mut(), buf_ptr as usize, &bytes)
+                            .is_err()
+                    {
+                        return ERRNO_INVAL as u32;
+                    }
+                    total += bytes.len();
+                    if bytes.len() < buf_len as usize {
+                        break;
+                    }
+                }
+                let _ = write_u32(&mem, caller.as_context_mut(), nread_ptr, total as u32);
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_pread",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             fd: u32,
+             iovs_ptr: u32,
+             iovs_len: u32,
+             mut offset: u64,
+             nread_ptr: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                if entry.is_dir {
+                    return ERRNO_ISDIR as u32;
+                }
+                let mut total = 0usize;
+                for i in 0..iovs_len {
+                    let Ok(buf_ptr) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8) else {
+                        return ERRNO_INVAL as u32;
+                    };
+                    let Ok(buf_len) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8 + 4)
+                    else {
+                        return ERRNO_INVAL as u32;
+                    };
+                    if buf_len == 0 {
+                        continue;
+                    }
+                    let bytes =
+                        match caller
+                            .data()
+                            .vfs
+                            .read_at(&entry.path, offset, buf_len as usize)
+                        {
+                            Ok(b) => b,
+                            Err(e) => return map_vfs_err(e) as u32,
+                        };
+                    if !bytes.is_empty()
+                        && mem
+                            .write(caller.as_context_mut(), buf_ptr as usize, &bytes)
+                            .is_err()
+                    {
+                        return ERRNO_INVAL as u32;
+                    }
+                    offset = offset.saturating_add(bytes.len() as u64);
+                    total += bytes.len();
+                    if bytes.len() < buf_len as usize {
+                        break;
+                    }
+                }
+                let _ = write_u32(&mem, caller.as_context_mut(), nread_ptr, total as u32);
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_seek",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             fd: u32,
+             delta: i64,
+             whence: u32,
+             newoffset_ptr: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                if entry.is_dir {
+                    return ERRNO_ISDIR as u32;
+                }
+                let base: i128 = match whence {
+                    0 => 0,
+                    1 => entry.offset as i128,
+                    2 => match caller.data().vfs.stat(&entry.path) {
+                        Ok(st) => st.size as i128,
+                        Err(e) => return map_vfs_err(e) as u32,
+                    },
+                    _ => return ERRNO_INVAL as u32,
+                };
+                let next = base + (delta as i128);
+                if next < 0 || next > u64::MAX as i128 {
+                    return ERRNO_INVAL as u32;
+                }
+                let new_off = next as u64;
+                if let Some(e) = caller.data_mut().fds.get_mut(&fd) {
+                    e.offset = new_off;
+                }
+                let _ = write_u64(&mem, caller.as_context_mut(), newoffset_ptr, new_off);
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_tell",
+            |mut caller: Caller<'_, DetWasiP1Host>, fd: u32, offset_ptr: u32| -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(entry) = caller.data().fds.get(&fd) else {
+                    return ERRNO_BADF as u32;
+                };
+                let off = entry.offset;
+                let _ = write_u64(&mem, caller.as_context_mut(), offset_ptr, off);
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    for name in ["fd_sync", "fd_datasync"] {
+        linker
+            .func_wrap(
+                MOD,
+                name,
+                |mut caller: Caller<'_, DetWasiP1Host>, fd: u32| -> u32 {
+                    let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+                        return ERRNO_BADF as u32;
+                    };
+                    match caller.data_mut().vfs.sync_file(&entry.path) {
+                        Ok(()) => ERRNO_SUCCESS as u32,
+                        Err(e) => map_vfs_err(e) as u32,
+                    }
+                },
+            )
+            .map_err(|e| DetError::Simulation(e.to_string()))?;
+    }
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_close",
+            |mut caller: Caller<'_, DetWasiP1Host>, fd: u32| -> u32 {
+                if fd <= PREOPEN_ROOT_FD {
+                    return ERRNO_SUCCESS as u32;
+                }
+                if caller.data_mut().fds.remove(&fd).is_some() {
+                    ERRNO_SUCCESS as u32
+                } else {
+                    ERRNO_BADF as u32
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_filestat_get",
+            |mut caller: Caller<'_, DetWasiP1Host>, fd: u32, buf_ptr: u32| -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                match caller.data().vfs.stat(&entry.path) {
+                    Ok(st) => match write_filestat(&mem, caller.as_context_mut(), buf_ptr, st) {
+                        Ok(()) => ERRNO_SUCCESS as u32,
+                        Err(e) => e as u32,
+                    },
+                    Err(e) => map_vfs_err(e) as u32,
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_filestat_set_size",
+            |mut caller: Caller<'_, DetWasiP1Host>, fd: u32, size: u64| -> u32 {
+                let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                caller.data_mut().sync_vfs_clock();
+                match caller.data_mut().vfs.set_size(&entry.path, size) {
+                    Ok(()) => ERRNO_SUCCESS as u32,
+                    Err(e) => map_vfs_err(e) as u32,
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_filestat_set_times",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             fd: u32,
+             atim: u64,
+             mtim: u64,
+             fst_flags: u32|
+             -> u32 {
+                let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                let now = caller.data().wall_clock_ns();
+                let a = if (fst_flags & 2) != 0 {
+                    Some(now)
+                } else if (fst_flags & 1) != 0 {
+                    Some(atim)
+                } else {
+                    None
+                };
+                let m = if (fst_flags & 8) != 0 {
+                    Some(now)
+                } else if (fst_flags & 4) != 0 {
+                    Some(mtim)
+                } else {
+                    None
+                };
+                caller.data_mut().sync_vfs_clock();
+                match caller.data_mut().vfs.set_times(&entry.path, a, m, true) {
+                    Ok(()) => ERRNO_SUCCESS as u32,
+                    Err(e) => map_vfs_err(e) as u32,
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_readdir",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             fd: u32,
+             buf_ptr: u32,
+             buf_len: u32,
+             cookie: u64,
+             bufused_ptr: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                let entries = match caller.data().vfs.readdir(&entry.path) {
+                    Ok(e) => e,
+                    Err(e) => return map_vfs_err(e) as u32,
+                };
+                let mut out = Vec::new();
+                for (idx, item) in entries.into_iter().enumerate().skip(cookie as usize) {
+                    let next_cookie = (idx + 1) as u64;
+                    let name_bytes = item.name.as_bytes();
+                    let mut hdr = [0u8; 24];
+                    hdr[0..8].copy_from_slice(&next_cookie.to_le_bytes());
+                    hdr[8..16].copy_from_slice(&next_cookie.to_le_bytes());
+                    hdr[16..20].copy_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+                    hdr[20] = match item.file_type {
+                        VfsFileType::Directory => FILETYPE_DIRECTORY,
+                        VfsFileType::RegularFile => FILETYPE_REGULAR_FILE,
+                        VfsFileType::SymbolicLink => FILETYPE_SYMBOLIC_LINK,
+                    };
+                    if out.len() + 24 + name_bytes.len() > buf_len as usize {
+                        let rem = (buf_len as usize).saturating_sub(out.len());
+                        let mut full = Vec::with_capacity(24 + name_bytes.len());
+                        full.extend_from_slice(&hdr);
+                        full.extend_from_slice(name_bytes);
+                        out.extend_from_slice(&full[..rem]);
+                        break;
+                    }
+                    out.extend_from_slice(&hdr);
+                    out.extend_from_slice(name_bytes);
+                }
+                if !out.is_empty()
+                    && mem
+                        .write(caller.as_context_mut(), buf_ptr as usize, &out)
+                        .is_err()
+                {
+                    return ERRNO_INVAL as u32;
+                }
+                let _ = write_u32(&mem, caller.as_context_mut(), bufused_ptr, out.len() as u32);
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "path_open",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             dirfd: u32,
+             dirflags: u32,
+             path_ptr: u32,
+             path_len: u32,
+             oflags: u32,
+             _fs_rights_base: u64,
+             _fs_rights_inheriting: u64,
+             fdflags: u32,
+             opened_fd_ptr: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(dir) = caller.data().fds.get(&dirfd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                if !dir.is_dir {
+                    return ERRNO_NOTDIR as u32;
+                }
+                let Ok(rel) = read_str(&mem, caller.as_context(), path_ptr, path_len) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let full = match DetVfs::resolve_path(&dir.path, &rel) {
+                    Ok(p) => p,
+                    Err(e) => return map_vfs_err(e) as u32,
+                };
+                let follow = (dirflags & 1) != 0;
+                let create = (oflags & 1) != 0;
+                let directory = (oflags & 2) != 0;
+                let excl = (oflags & 4) != 0;
+                let trunc = (oflags & 8) != 0;
+                let append = (fdflags & 1) != 0;
+                caller.data_mut().sync_vfs_clock();
+                let (resolved, is_dir) = if directory {
+                    match caller.data().vfs.stat_with_follow(&full, follow) {
+                        Ok(st) if st.file_type == VfsFileType::Directory => (full, true),
+                        Ok(_) => return ERRNO_NOTDIR as u32,
+                        Err(e) => return map_vfs_err(e) as u32,
+                    }
+                } else {
+                    match caller.data().vfs.stat_with_follow(&full, follow) {
+                        Ok(st) if st.file_type == VfsFileType::Directory && !create && !trunc => {
+                            (full, true)
+                        }
+                        _ => match caller
+                            .data_mut()
+                            .vfs
+                            .open_file_with_follow(&full, create, excl, trunc, follow)
+                        {
+                            Ok(p) => (p, false),
+                            Err(e) => return map_vfs_err(e) as u32,
+                        },
+                    }
+                };
+                let new_fd = caller.data_mut().alloc_fd(P1Fd {
+                    path: resolved,
+                    is_dir,
+                    offset: 0,
+                    append,
+                    readable: true,
+                    writable: true,
+                });
+                let _ = write_u32(&mem, caller.as_context_mut(), opened_fd_ptr, new_fd);
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "path_create_directory",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             dirfd: u32,
+             path_ptr: u32,
+             path_len: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(dir) = caller.data().fds.get(&dirfd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                let Ok(rel) = read_str(&mem, caller.as_context(), path_ptr, path_len) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let full = match DetVfs::resolve_path(&dir.path, &rel) {
+                    Ok(p) => p,
+                    Err(e) => return map_vfs_err(e) as u32,
+                };
+                caller.data_mut().sync_vfs_clock();
+                match caller.data_mut().vfs.mkdir(&full) {
+                    Ok(()) => ERRNO_SUCCESS as u32,
+                    Err(e) => map_vfs_err(e) as u32,
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "path_remove_directory",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             dirfd: u32,
+             path_ptr: u32,
+             path_len: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(dir) = caller.data().fds.get(&dirfd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                let Ok(rel) = read_str(&mem, caller.as_context(), path_ptr, path_len) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let full = match DetVfs::resolve_path(&dir.path, &rel) {
+                    Ok(p) => p,
+                    Err(e) => return map_vfs_err(e) as u32,
+                };
+                caller.data_mut().sync_vfs_clock();
+                match caller.data_mut().vfs.rmdir(&full) {
+                    Ok(()) => ERRNO_SUCCESS as u32,
+                    Err(e) => map_vfs_err(e) as u32,
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "path_unlink_file",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             dirfd: u32,
+             path_ptr: u32,
+             path_len: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(dir) = caller.data().fds.get(&dirfd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                let Ok(rel) = read_str(&mem, caller.as_context(), path_ptr, path_len) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let full = match DetVfs::resolve_path(&dir.path, &rel) {
+                    Ok(p) => p,
+                    Err(e) => return map_vfs_err(e) as u32,
+                };
+                caller.data_mut().sync_vfs_clock();
+                match caller.data_mut().vfs.unlink(&full) {
+                    Ok(()) => ERRNO_SUCCESS as u32,
+                    Err(e) => map_vfs_err(e) as u32,
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "path_rename",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             old_fd: u32,
+             old_ptr: u32,
+             old_len: u32,
+             new_fd: u32,
+             new_ptr: u32,
+             new_len: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(d1) = caller.data().fds.get(&old_fd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                let Some(d2) = caller.data().fds.get(&new_fd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                let Ok(r1) = read_str(&mem, caller.as_context(), old_ptr, old_len) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Ok(r2) = read_str(&mem, caller.as_context(), new_ptr, new_len) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let p1 = match DetVfs::resolve_path(&d1.path, &r1) {
+                    Ok(p) => p,
+                    Err(e) => return map_vfs_err(e) as u32,
+                };
+                let p2 = match DetVfs::resolve_path(&d2.path, &r2) {
+                    Ok(p) => p,
+                    Err(e) => return map_vfs_err(e) as u32,
+                };
+                caller.data_mut().sync_vfs_clock();
+                match caller.data_mut().vfs.rename(&p1, &p2) {
+                    Ok(()) => ERRNO_SUCCESS as u32,
+                    Err(e) => map_vfs_err(e) as u32,
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "path_filestat_get",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             dirfd: u32,
+             flags: u32,
+             path_ptr: u32,
+             path_len: u32,
+             buf_ptr: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(dir) = caller.data().fds.get(&dirfd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                let Ok(rel) = read_str(&mem, caller.as_context(), path_ptr, path_len) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let full = match DetVfs::resolve_path(&dir.path, &rel) {
+                    Ok(p) => p,
+                    Err(e) => return map_vfs_err(e) as u32,
+                };
+                let follow = (flags & 1) != 0;
+                match caller.data().vfs.stat_with_follow(&full, follow) {
+                    Ok(st) => match write_filestat(&mem, caller.as_context_mut(), buf_ptr, st) {
+                        Ok(()) => ERRNO_SUCCESS as u32,
+                        Err(e) => e as u32,
+                    },
+                    Err(e) => map_vfs_err(e) as u32,
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "path_filestat_set_times",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             dirfd: u32,
+             flags: u32,
+             path_ptr: u32,
+             path_len: u32,
+             atim: u64,
+             mtim: u64,
+             fst_flags: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(dir) = caller.data().fds.get(&dirfd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                let Ok(rel) = read_str(&mem, caller.as_context(), path_ptr, path_len) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let full = match DetVfs::resolve_path(&dir.path, &rel) {
+                    Ok(p) => p,
+                    Err(e) => return map_vfs_err(e) as u32,
+                };
+                let follow = (flags & 1) != 0;
+                let now = caller.data().wall_clock_ns();
+                let a = if (fst_flags & 2) != 0 {
+                    Some(now)
+                } else if (fst_flags & 1) != 0 {
+                    Some(atim)
+                } else {
+                    None
+                };
+                let m = if (fst_flags & 8) != 0 {
+                    Some(now)
+                } else if (fst_flags & 4) != 0 {
+                    Some(mtim)
+                } else {
+                    None
+                };
+                caller.data_mut().sync_vfs_clock();
+                match caller.data_mut().vfs.set_times(&full, a, m, follow) {
+                    Ok(()) => ERRNO_SUCCESS as u32,
+                    Err(e) => map_vfs_err(e) as u32,
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "path_symlink",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             old_ptr: u32,
+             old_len: u32,
+             dirfd: u32,
+             new_ptr: u32,
+             new_len: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(dir) = caller.data().fds.get(&dirfd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                let Ok(target) = read_str(&mem, caller.as_context(), old_ptr, old_len) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Ok(rel) = read_str(&mem, caller.as_context(), new_ptr, new_len) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let full = match DetVfs::resolve_path(&dir.path, &rel) {
+                    Ok(p) => p,
+                    Err(e) => return map_vfs_err(e) as u32,
+                };
+                caller.data_mut().sync_vfs_clock();
+                match caller.data_mut().vfs.symlink(&target, &full) {
+                    Ok(()) => ERRNO_SUCCESS as u32,
+                    Err(e) => map_vfs_err(e) as u32,
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "path_readlink",
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             dirfd: u32,
+             path_ptr: u32,
+             path_len: u32,
+             buf_ptr: u32,
+             buf_len: u32,
+             bufused_ptr: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(dir) = caller.data().fds.get(&dirfd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                let Ok(rel) = read_str(&mem, caller.as_context(), path_ptr, path_len) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let full = match DetVfs::resolve_path(&dir.path, &rel) {
+                    Ok(p) => p,
+                    Err(e) => return map_vfs_err(e) as u32,
+                };
+                match caller.data().vfs.readlink(&full) {
+                    Ok(target) => {
+                        let bytes = target.as_bytes();
+                        let take = bytes.len().min(buf_len as usize);
+                        if mem
+                            .write(caller.as_context_mut(), buf_ptr as usize, &bytes[..take])
+                            .is_err()
+                        {
+                            return ERRNO_INVAL as u32;
+                        }
+                        let _ = write_u32(&mem, caller.as_context_mut(), bufused_ptr, take as u32);
+                        ERRNO_SUCCESS as u32
+                    }
+                    Err(e) => map_vfs_err(e) as u32,
+                }
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_advise",
+            |_caller: Caller<'_, DetWasiP1Host>,
+             _fd: u32,
+             _off: u64,
+             _len: u64,
+             _adv: u32|
+             -> u32 { ERRNO_SUCCESS as u32 },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_allocate",
+            |mut caller: Caller<'_, DetWasiP1Host>, fd: u32, offset: u64, len: u64| -> u32 {
+                let Some(entry) = caller.data().fds.get(&fd).cloned() else {
+                    return ERRNO_BADF as u32;
+                };
+                let cur = caller
+                    .data()
+                    .vfs
+                    .stat(&entry.path)
+                    .map(|s| s.size)
+                    .unwrap_or(0);
+                let target = offset.saturating_add(len);
+                if target > cur {
+                    caller.data_mut().sync_vfs_clock();
+                    if let Err(e) = caller.data_mut().vfs.set_size(&entry.path, target) {
+                        return map_vfs_err(e) as u32;
+                    }
+                }
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "path_link",
+            |_caller: Caller<'_, DetWasiP1Host>,
+             _old_fd: u32,
+             _old_flags: u32,
+             _old_ptr: u32,
+             _old_len: u32,
+             _new_fd: u32,
+             _new_ptr: u32,
+             _new_len: u32|
+             -> u32 { ERRNO_NOSYS as u32 },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            MOD,
+            "fd_renumber",
+            |mut caller: Caller<'_, DetWasiP1Host>, from: u32, to: u32| -> u32 {
+                let Some(entry) = caller.data_mut().fds.remove(&from) else {
+                    return ERRNO_BADF as u32;
+                };
+                caller.data_mut().fds.insert(to, entry);
+                ERRNO_SUCCESS as u32
+            },
+        )
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    Ok(())
+}
+
+/// Run an unmodified `wasm32-wasip1` core module (`_start`) deterministically.
+pub fn run_wasip1_bytes(
+    wasm_bytes: &[u8],
+    cfg: DetWasiConfig,
+    vfs: &mut DetVfs,
+) -> Result<WasiRunOutcome, DetError> {
+    let engine = build_wasip1_engine()?;
+    let module = Module::new(&engine, wasm_bytes)
+        .map_err(|e| DetError::Simulation(format!("compile wasip1 module: {e}")))?;
+    let mut linker: Linker<DetWasiP1Host> = Linker::new(&engine);
+    link_wasip1(&mut linker)?;
+
+    let fuel_budget = cfg.fuel_budget;
+    let node_id = cfg.node_id;
+    let host = DetWasiP1Host::new(cfg, vfs.clone());
+    let mut store = Store::new(&engine, host);
+    store.limiter(|h| &mut h.limits);
+    store
+        .set_fuel(fuel_budget)
+        .map_err(|e| DetError::Simulation(e.to_string()))?;
+
+    let instance = linker
+        .instantiate(&mut store, &module)
+        .map_err(|e| DetError::Simulation(format!("instantiate wasip1 module: {e}")))?;
+    let start = instance
+        .get_typed_func::<(), ()>(&mut store, "_start")
+        .map_err(|e| DetError::Simulation(format!("missing _start export: {e}")))?;
+
+    let exit_code = match start.call(&mut store, ()) {
+        Ok(()) => 0,
+        Err(err) => {
+            if let Some(exit) = err.downcast_ref::<WasiP1Exit>() {
+                exit.0
+            } else {
+                return Err(DetError::Simulation(format!("wasip1 _start trap: {err}")));
+            }
+        }
+    };
+
+    let remaining_fuel = store.get_fuel().unwrap_or(0);
+    let data = store.data();
+    *vfs = data.vfs.clone();
+    Ok(WasiRunOutcome {
+        node_id,
+        exit_code,
+        final_time: SimTimeNs(data.now_ns),
+        virtual_sleeps: data.virtual_sleeps,
+        fuel_consumed: fuel_budget.saturating_sub(remaining_fuel),
+        stdout: data.stdout.clone(),
+        stderr: data.stderr.clone(),
+        vfs_merkle_root: vfs.merkle_root(),
+        sockets_merkle_root: PageHash::ZERO,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use detwasm_types::{NodeId, Seed64};
+
+    #[test]
+    fn wasip1_core_module_clock_rng_sleep_and_stdout_are_deterministic() {
+        // Minimal WASI Preview 1 core module: reads 8 random bytes, sleeps 5ms via poll_oneoff,
+        // reads monotonic clock, and writes "ok\n" to stdout.
+        let wat = r#"
+            (module
+              (import "wasi_snapshot_preview1" "random_get" (func $rand (param i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "clock_time_get" (func $clock (param i32 i64 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 16) "ok\n")
+              (func (export "_start")
+                ;; random_get(64, 8)
+                (drop (call $rand (i32.const 64) (i32.const 8)))
+                ;; poll_oneoff subscription at 128: clock_id=1 (monotonic), timeout=5_000_000ns at +24
+                (i32.store (i32.const 144) (i32.const 1))
+                (i64.store (i32.const 152) (i64.const 5000000))
+                (drop (call $poll (i32.const 128) (i32.const 256) (i32.const 1) (i32.const 300)))
+                ;; clock_time_get(monotonic=1, 0, 80)
+                (drop (call $clock (i32.const 1) (i64.const 0) (i32.const 80)))
+                ;; fd_write(1, iov@0 -> {ptr:16, len:3}, 1, 32)
+                (i32.store (i32.const 0) (i32.const 16))
+                (i32.store (i32.const 4) (i32.const 3))
+                (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 32)))
+              )
+            )
+        "#;
+        let wasm = wat::parse_str(wat).expect("parse wasip1 wat");
+        let cfg = DetWasiConfig {
+            seed: Seed64(42),
+            node_id: NodeId(0),
+            ..DetWasiConfig::default()
+        };
+        let mut vfs1 = DetVfs::new();
+        let mut vfs2 = DetVfs::new();
+        let r1 = run_wasip1_bytes(&wasm, cfg.clone(), &mut vfs1).expect("run 1");
+        let r2 = run_wasip1_bytes(&wasm, cfg, &mut vfs2).expect("run 2");
+        assert_eq!(r1.exit_code, 0);
+        assert_eq!(r1.stdout, b"ok\n");
+        assert_eq!(r1.final_time, SimTimeNs(5_000_000));
+        assert_eq!(r1.virtual_sleeps, 1);
+        assert_eq!(r1.fuel_consumed, r2.fuel_consumed);
+        assert_eq!(r1.vfs_merkle_root, r2.vfs_merkle_root);
+    }
+}

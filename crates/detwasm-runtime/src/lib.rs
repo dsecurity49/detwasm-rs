@@ -6,6 +6,7 @@ pub mod memory;
 pub mod sockets;
 pub mod vfs;
 pub mod wasi_core;
+pub mod wasi_p1;
 pub mod wasi_p2;
 pub mod wasi_p3;
 
@@ -713,11 +714,25 @@ impl SimNode for WasmActorNode {
             self.funcref_tables = funcref_tables;
             self.func_by_idx = func_by_idx;
             self.idx_by_raw = idx_by_raw;
+            if self.tracked.active_len() < snap.memory.byte_len {
+                let delta_pages =
+                    ((snap.memory.byte_len - self.tracked.active_len()) / 65536) as u64;
+                self.memory
+                    .grow(&mut self.store, delta_pages)
+                    .map_err(|e| DetError::Snapshot(format!("re-instantiate memory.grow: {e}")))?;
+            }
             let empty_tree = PageTree::empty(self.tracked.active_len());
             self.tracked
                 .restore_in_place(&empty_tree, &snap.memory)
                 .map_err(|e| DetError::Snapshot(format!("re-instantiate restore: {e}")))?
         } else {
+            if self.tracked.active_len() < snap.memory.byte_len {
+                let delta_pages =
+                    ((snap.memory.byte_len - self.tracked.active_len()) / 65536) as u64;
+                self.memory
+                    .grow(&mut self.store, delta_pages)
+                    .map_err(|e| DetError::Snapshot(format!("restore memory.grow: {e}")))?;
+            }
             self.tracked
                 .restore_in_place(&self.current_tree, &snap.memory)
                 .map_err(|e| DetError::Snapshot(format!("restore_in_place: {e}")))?
