@@ -412,3 +412,133 @@ fn test_6_parallel_swarm_determinism_and_ddmin_shrinker_e2e() {
     assert!(!rep.violations.is_empty());
     assert_eq!(rep.violations[0].kind, fail.violation.kind);
 }
+
+#[test]
+fn test_7_sansio_rust_state_machine_cow_swarm_and_ddmin_shrink() {
+    use detwasm_sim::FaultTapeMode;
+    use detwasm_verify::{run_swarm, shrink_fault_tape, ShrinkConfig, SwarmConfig};
+
+    let make_cluster_with_mode = |wasm_bytes: &[u8],
+                                  seed: Seed64,
+                                  num_nodes: u32,
+                                  bug_mode: i32,
+                                  chaos: ChaosConfig,
+                                  mode: FaultTapeMode| {
+        let engine = build_deterministic_engine(&DetEngineOptions::default())?;
+        let module = WasmActorNode::compile_instrumented(&engine, wasm_bytes)?;
+        let mut nodes = Vec::with_capacity(num_nodes as usize);
+        for i in 0..num_nodes {
+            let nid = NodeId(i);
+            let rng = seed.derive_node_rng(nid, IncarnationId(0));
+            nodes.push(WasmActorNode::new(
+                engine.clone(),
+                module.clone(),
+                nid,
+                IncarnationId(0),
+                rng,
+                16 * 1024 * 1024,
+            )?);
+        }
+        SimCluster::with_fault_mode(seed, nodes, chaos, bug_mode, mode)
+    };
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let manifest = root.join("guests/sansio_kv_core/Cargo.toml");
+    let status = std::process::Command::new("cargo")
+        .args([
+            "build",
+            "--manifest-path",
+            manifest.to_str().unwrap(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+        ])
+        .status()
+        .expect("build sansio_kv_core");
+    assert!(status.success(), "cargo build sansio_kv_core failed");
+
+    let wasm_path = root
+        .join("guests/sansio_kv_core/target/wasm32-unknown-unknown/release/sansio_kv_core.wasm");
+    let wasm_bytes = std::fs::read(&wasm_path).expect("read sansio_kv_core.wasm");
+
+    let chaos = ChaosConfig::default();
+    let cfg = SwarmConfig {
+        base_seed: 1,
+        total_seeds: 30,
+        workers: 2,
+        max_steps_per_seed: 600,
+        stop_on_first: true,
+        required_sometimes: vec![],
+    };
+
+    let swarm_rep = run_swarm(&cfg, |seed| {
+        make_cluster_with_mode(
+            &wasm_bytes,
+            seed,
+            3,
+            1,
+            chaos.clone(),
+            FaultTapeMode::Record,
+        )
+    })
+    .expect("run sansio swarm");
+    assert!(
+        !swarm_rep.failures.is_empty(),
+        "expected sansio buggy guest (bug_mode=1) to trigger STALE_LEADER_SPLIT_BRAIN"
+    );
+    let fail = &swarm_rep.failures[0];
+    assert_eq!(fail.violation.kind, "STALE_LEADER_SPLIT_BRAIN");
+
+    let shrink_res = shrink_fault_tape(
+        |mode| make_cluster_with_mode(&wasm_bytes, fail.seed, 3, 1, chaos.clone(), mode),
+        &fail.recorded_faults,
+        &fail.violation.kind,
+        600,
+        &ShrinkConfig {
+            snap_interval: 64,
+            max_evals: 200,
+            step_slack: 64,
+        },
+    )
+    .expect("shrink sansio fault tape");
+
+    println!(
+        "[TEST 7 - SANS-IO RUST CORE] seed={} shrunk {} -> {} faults (snapshots_cached={}, steps_skipped={})",
+        fail.seed.0,
+        shrink_res.original_faults,
+        shrink_res.minimal_faults.len(),
+        shrink_res.snapshots_cached,
+        shrink_res.steps_skipped_via_snap
+    );
+    assert!(shrink_res.minimal_faults.len() <= shrink_res.original_faults);
+    assert!(shrink_res.snapshots_cached > 0);
+
+    // Fixed mode (bug_mode=0) passes cleanly across 10 seeds with zero split-brain violations.
+    let fixed_cfg = SwarmConfig {
+        base_seed: 1,
+        total_seeds: 10,
+        workers: 2,
+        max_steps_per_seed: 400,
+        stop_on_first: true,
+        required_sometimes: vec![],
+    };
+    let fixed_rep = run_swarm(&fixed_cfg, |seed| {
+        make_cluster_with_mode(
+            &wasm_bytes,
+            seed,
+            3,
+            0,
+            chaos.clone(),
+            FaultTapeMode::Record,
+        )
+    })
+    .expect("run sansio fixed swarm");
+    assert!(
+        fixed_rep.failures.is_empty(),
+        "unexpected violation in fixed sansio guest: {:?}",
+        fixed_rep.failures
+    );
+}

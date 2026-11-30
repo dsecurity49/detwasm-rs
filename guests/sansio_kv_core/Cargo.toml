@@ -1,0 +1,12 @@
+[package]
+name = "sansio-kv-core"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+detwasm-sansio = { path = "../../crates/detwasm-sansio" }
