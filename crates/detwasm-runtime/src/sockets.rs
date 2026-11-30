@@ -8,10 +8,55 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SocketId(pub u32);
 
+/// Virtual IPv4 or IPv6 address inside `DetSocketHub`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum VirtIp {
+    V4([u8; 4]),
+    V6([u16; 8]),
+}
+
+impl VirtIp {
+    pub fn is_v6(self) -> bool {
+        matches!(self, VirtIp::V6(_))
+    }
+
+    pub fn loopback(is_v6: bool) -> Self {
+        if is_v6 {
+            VirtIp::V6([0, 0, 0, 0, 0, 0, 0, 1])
+        } else {
+            VirtIp::V4([127, 0, 0, 1])
+        }
+    }
+
+    pub fn unspecified(is_v6: bool) -> Self {
+        if is_v6 {
+            VirtIp::V6([0; 8])
+        } else {
+            VirtIp::V4([0; 4])
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct VirtAddr {
-    pub ip: [u8; 4],
+    pub ip: VirtIp,
     pub port: u16,
+}
+
+impl VirtAddr {
+    pub fn v4(ip: [u8; 4], port: u16) -> Self {
+        Self {
+            ip: VirtIp::V4(ip),
+            port,
+        }
+    }
+
+    pub fn v6(ip: [u16; 8], port: u16) -> Self {
+        Self {
+            ip: VirtIp::V6(ip),
+            port,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +104,7 @@ pub enum TcpPhase {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TcpSocketState {
     owner: NodeId,
+    is_v6: bool,
     phase: TcpPhase,
     accept_queue: VecDeque<SocketId>,
     recv_buf: VecDeque<u8>,
@@ -92,6 +138,7 @@ pub struct UdpDatagram {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct UdpSocketState {
     owner: NodeId,
+    is_v6: bool,
     phase: UdpPhase,
     recv_queue: VecDeque<UdpDatagram>,
 }
@@ -186,11 +233,22 @@ impl DetSocketHub {
 
     pub fn merkle_root(&self) -> PageHash {
         fn hash_addr(h: &mut blake3::Hasher, a: &VirtAddr) {
-            h.update(&a.ip);
+            match a.ip {
+                VirtIp::V4(octets) => {
+                    h.update(&[4]);
+                    h.update(&octets);
+                }
+                VirtIp::V6(segs) => {
+                    h.update(&[6]);
+                    for s in segs {
+                        h.update(&s.to_le_bytes());
+                    }
+                }
+            }
             h.update(&a.port.to_le_bytes());
         }
         let mut h = blake3::Hasher::new();
-        h.update(b"detwasm-sockets-v3");
+        h.update(b"detwasm-sockets-v4");
         h.update(&self.next_id.to_le_bytes());
         h.update(&self.next_ephemeral_port.to_le_bytes());
 
@@ -198,6 +256,7 @@ impl DetSocketHub {
         for (id, st) in &self.sockets {
             h.update(&id.0.to_le_bytes());
             h.update(&st.owner.0.to_le_bytes());
+            h.update(&[st.is_v6 as u8]);
             match &st.phase {
                 TcpPhase::Unbound => {
                     h.update(&[0]);
@@ -276,6 +335,7 @@ impl DetSocketHub {
         for (id, st) in &self.udp_sockets {
             h.update(&id.0.to_le_bytes());
             h.update(&st.owner.0.to_le_bytes());
+            h.update(&[st.is_v6 as u8]);
             match &st.phase {
                 UdpPhase::Unbound => {
                     h.update(&[0]);
@@ -388,7 +448,7 @@ impl DetSocketHub {
             || self.partitioned_links.contains(&(src, dst))
     }
 
-    fn alloc_ephemeral_addr(&mut self, ip: [u8; 4], is_udp: bool) -> VirtAddr {
+    fn alloc_ephemeral_addr(&mut self, ip: VirtIp, is_udp: bool) -> VirtAddr {
         loop {
             let port = self.next_ephemeral_port;
             self.next_ephemeral_port = if port == u16::MAX { 49152 } else { port + 1 };
@@ -409,12 +469,17 @@ impl DetSocketHub {
     // ========================================================================
 
     pub fn create_tcp(&mut self, owner: NodeId) -> SocketId {
+        self.create_tcp_with_family(owner, false)
+    }
+
+    pub fn create_tcp_with_family(&mut self, owner: NodeId, is_v6: bool) -> SocketId {
         let id = SocketId(self.next_id);
         self.next_id += 1;
         self.sockets.insert(
             id,
             TcpSocketState {
                 owner,
+                is_v6,
                 phase: TcpPhase::Unbound,
                 accept_queue: VecDeque::new(),
                 recv_buf: VecDeque::new(),
@@ -428,10 +493,17 @@ impl DetSocketHub {
         id
     }
 
+    pub fn tcp_is_v6(&self, id: SocketId) -> Option<bool> {
+        self.sockets.get(&id).map(|st| st.is_v6)
+    }
+
     pub fn start_bind(&mut self, id: SocketId, addr: VirtAddr) -> Result<(), SocketErr> {
         let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
         if st.phase != TcpPhase::Unbound {
             return Err(SocketErr::InvalidState);
+        }
+        if addr.ip.is_v6() != st.is_v6 {
+            return Err(SocketErr::InvalidArgument);
         }
         st.phase = TcpPhase::Binding { local: addr };
         Ok(())
@@ -486,9 +558,16 @@ impl DetSocketHub {
     }
 
     pub fn start_connect(&mut self, id: SocketId, remote: VirtAddr) -> Result<(), SocketErr> {
-        let local = match self.sockets.get(&id).ok_or(SocketErr::NotFound)?.phase {
+        let (is_v6, phase) = {
+            let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
+            if remote.ip.is_v6() != st.is_v6 {
+                return Err(SocketErr::InvalidArgument);
+            }
+            (st.is_v6, st.phase.clone())
+        };
+        let local = match phase {
             TcpPhase::Unbound => {
-                let addr = self.alloc_ephemeral_addr([127, 0, 0, 1], false);
+                let addr = self.alloc_ephemeral_addr(VirtIp::loopback(is_v6), false);
                 self.bound_addrs.insert(addr, id);
                 addr
             }
@@ -506,7 +585,15 @@ impl DetSocketHub {
             TcpPhase::Connecting { local, remote } => (local, remote),
             _ => return Err(SocketErr::InvalidState),
         };
-        let Some(&listener_id) = self.listeners.get(&remote) else {
+        let wildcard = VirtAddr {
+            ip: VirtIp::unspecified(remote.ip.is_v6()),
+            port: remote.port,
+        };
+        let Some(&listener_id) = self
+            .listeners
+            .get(&remote)
+            .or_else(|| self.listeners.get(&wildcard))
+        else {
             if let Some(st) = self.sockets.get_mut(&id) {
                 st.phase = TcpPhase::Bound { local };
             }
@@ -526,7 +613,7 @@ impl DetSocketHub {
             }
             return Err(SocketErr::ConnectionRefused);
         }
-        let server_sock = self.create_tcp(listener_owner);
+        let server_sock = self.create_tcp_with_family(listener_owner, remote.ip.is_v6());
         if let Some(srv) = self.sockets.get_mut(&server_sock) {
             srv.phase = TcpPhase::Connected {
                 local: remote,
@@ -745,12 +832,17 @@ impl DetSocketHub {
     // ========================================================================
 
     pub fn create_udp(&mut self, owner: NodeId) -> SocketId {
+        self.create_udp_with_family(owner, false)
+    }
+
+    pub fn create_udp_with_family(&mut self, owner: NodeId, is_v6: bool) -> SocketId {
         let id = SocketId(self.next_id);
         self.next_id += 1;
         self.udp_sockets.insert(
             id,
             UdpSocketState {
                 owner,
+                is_v6,
                 phase: UdpPhase::Unbound,
                 recv_queue: VecDeque::new(),
             },
@@ -758,10 +850,17 @@ impl DetSocketHub {
         id
     }
 
+    pub fn udp_is_v6(&self, id: SocketId) -> Option<bool> {
+        self.udp_sockets.get(&id).map(|st| st.is_v6)
+    }
+
     pub fn udp_start_bind(&mut self, id: SocketId, addr: VirtAddr) -> Result<(), SocketErr> {
         let st = self.udp_sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
         if st.phase != UdpPhase::Unbound {
             return Err(SocketErr::InvalidState);
+        }
+        if addr.ip.is_v6() != st.is_v6 {
+            return Err(SocketErr::InvalidArgument);
         }
         st.phase = UdpPhase::Binding { local: addr };
         Ok(())
@@ -795,6 +894,11 @@ impl DetSocketHub {
 
     pub fn udp_stream(&mut self, id: SocketId, remote: Option<VirtAddr>) -> Result<(), SocketErr> {
         let st = self.udp_sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if let Some(r) = remote {
+            if r.ip.is_v6() != st.is_v6 {
+                return Err(SocketErr::InvalidArgument);
+            }
+        }
         match st.phase {
             UdpPhase::Bound { local, .. } => {
                 st.phase = UdpPhase::Bound { local, remote };
@@ -828,17 +932,28 @@ impl DetSocketHub {
         data: Vec<u8>,
         dest_override: Option<VirtAddr>,
     ) -> Result<(), SocketErr> {
-        let (src_owner, local, default_remote) = {
+        let (src_owner, is_v6, local, default_remote) = {
             let st = self.udp_sockets.get(&id).ok_or(SocketErr::NotFound)?;
             match st.phase {
-                UdpPhase::Bound { local, remote } => (st.owner, local, remote),
+                UdpPhase::Bound { local, remote } => (st.owner, st.is_v6, local, remote),
                 _ => return Err(SocketErr::InvalidState),
             }
         };
         let dst = dest_override
             .or(default_remote)
             .ok_or(SocketErr::InvalidArgument)?;
-        let Some(&dst_id) = self.udp_bound.get(&dst) else {
+        if dst.ip.is_v6() != is_v6 {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let wildcard = VirtAddr {
+            ip: VirtIp::unspecified(is_v6),
+            port: dst.port,
+        };
+        let Some(&dst_id) = self
+            .udp_bound
+            .get(&dst)
+            .or_else(|| self.udp_bound.get(&wildcard))
+        else {
             // UDP datagram to unbound port is silently dropped (standard UDP semantics).
             return Ok(());
         };
@@ -949,7 +1064,7 @@ mod tests {
         let srv = hub.create_tcp(NodeId(0));
         let cli = hub.create_tcp(NodeId(1));
         let listen_addr = VirtAddr {
-            ip: [127, 0, 0, 1],
+            ip: VirtIp::V4([127, 0, 0, 1]),
             port: 8080,
         };
 
@@ -1000,11 +1115,11 @@ mod tests {
         let a = hub.create_udp(NodeId(0));
         let b = hub.create_udp(NodeId(1));
         let addr_a = VirtAddr {
-            ip: [127, 0, 0, 1],
+            ip: VirtIp::V4([127, 0, 0, 1]),
             port: 9000,
         };
         let addr_b = VirtAddr {
-            ip: [127, 0, 0, 1],
+            ip: VirtIp::V4([127, 0, 0, 1]),
             port: 9001,
         };
 
@@ -1030,7 +1145,7 @@ mod tests {
         let ls = bp_hub.create_tcp(NodeId(0));
         let cl = bp_hub.create_tcp(NodeId(1));
         let addr = VirtAddr {
-            ip: [127, 0, 0, 1],
+            ip: VirtIp::V4([127, 0, 0, 1]),
             port: 7070,
         };
         bp_hub.start_bind(ls, addr).unwrap();
@@ -1070,5 +1185,65 @@ mod tests {
         hub.set_link_partition(NodeId(0), NodeId(1), true);
         hub.udp_send(a, b"dropped".to_vec(), Some(addr_b)).unwrap();
         assert!(hub.udp_recv(b, 4).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wasi_p2_ipv6_tcp_udp_family_enforcement_and_snapshot() {
+        let mut hub = DetSocketHub::new();
+        let srv = hub.create_tcp_with_family(NodeId(0), true);
+        let cli = hub.create_tcp_with_family(NodeId(1), true);
+        let v4_cli = hub.create_tcp_with_family(NodeId(2), false);
+
+        let v6_any = VirtAddr::v6([0; 8], 9090);
+        let v6_lo = VirtAddr::v6([0, 0, 0, 0, 0, 0, 0, 1], 9090);
+        let v4_lo = VirtAddr::v4([127, 0, 0, 1], 9090);
+
+        assert_eq!(hub.start_bind(srv, v4_lo), Err(SocketErr::InvalidArgument));
+        assert_eq!(
+            hub.start_connect(v4_cli, v6_lo),
+            Err(SocketErr::InvalidArgument)
+        );
+
+        hub.start_bind(srv, v6_any).unwrap();
+        assert_eq!(hub.finish_bind(srv).unwrap(), v6_any);
+        hub.start_listen(srv, 8).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        hub.start_connect(cli, v6_lo).unwrap();
+        let (cli_local, cli_remote) = hub.finish_connect(cli).unwrap();
+        assert!(cli_local.ip.is_v6());
+        assert_eq!(cli_remote, v6_lo);
+
+        let accepted = hub.accept(srv).unwrap();
+        assert_eq!(hub.tcp_is_v6(accepted), Some(true));
+        let snap = hub.snapshot();
+        let root_before = hub.merkle_root();
+
+        assert_eq!(hub.send(cli, b"hello-v6").unwrap(), 8);
+        assert_ne!(hub.merkle_root(), root_before);
+        assert_eq!(hub.recv(accepted, 32).unwrap(), b"hello-v6");
+        assert_eq!(hub.merkle_root(), root_before);
+
+        let u_srv = hub.create_udp_with_family(NodeId(0), true);
+        let u_cli = hub.create_udp_with_family(NodeId(1), true);
+        let u_any = VirtAddr::v6([0; 8], 9091);
+        let u_lo = VirtAddr::v6([0, 0, 0, 0, 0, 0, 0, 1], 9091);
+        hub.udp_start_bind(u_srv, u_any).unwrap();
+        hub.udp_finish_bind(u_srv).unwrap();
+        hub.udp_start_bind(u_cli, VirtAddr::v6([0, 0, 0, 0, 0, 0, 0, 1], 0))
+            .unwrap();
+        hub.udp_finish_bind(u_cli).unwrap();
+        assert_eq!(
+            hub.udp_send(u_cli, b"bad".to_vec(), Some(v4_lo)),
+            Err(SocketErr::InvalidArgument)
+        );
+        hub.udp_send(u_cli, b"dgram-v6".to_vec(), Some(u_lo))
+            .unwrap();
+        let rx = hub.udp_recv(u_srv, 4).unwrap();
+        assert_eq!(rx.len(), 1);
+        assert_eq!(rx[0].data, b"dgram-v6");
+
+        hub.restore(&snap);
+        assert_eq!(hub.merkle_root(), root_before);
     }
 }

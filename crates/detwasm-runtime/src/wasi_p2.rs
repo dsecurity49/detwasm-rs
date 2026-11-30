@@ -18,7 +18,7 @@ use detwasm_types::{DetError, DetRng, IncarnationId, NodeId, Seed64, SimTimeNs};
 use wasmtime::component::{Component, HasSelf, Linker, Resource};
 use wasmtime::{Engine, Store, StoreLimits, StoreLimitsBuilder};
 
-use crate::sockets::{DetSocketHub, SocketErr, SocketId, VirtAddr};
+use crate::sockets::{DetSocketHub, SocketErr, SocketId, VirtAddr, VirtIp};
 use crate::vfs::{CrashDiskReport, DetVfs, VfsDirEntry, VfsError, VfsFileType};
 
 /// Fixed deterministic wall-clock epoch (2023-11-14T22:13:20Z) used as virtual time 0.
@@ -309,21 +309,43 @@ fn to_virt_addr(
     addr: sockets::network::IpSocketAddress,
 ) -> Result<VirtAddr, sockets::network::ErrorCode> {
     match addr {
-        sockets::network::IpSocketAddress::Ipv4(v4) => Ok(VirtAddr {
-            ip: [v4.address.0, v4.address.1, v4.address.2, v4.address.3],
-            port: v4.port,
-        }),
-        sockets::network::IpSocketAddress::Ipv6(_) => {
-            Err(sockets::network::ErrorCode::NotSupported)
-        }
+        sockets::network::IpSocketAddress::Ipv4(v4) => Ok(VirtAddr::v4(
+            [v4.address.0, v4.address.1, v4.address.2, v4.address.3],
+            v4.port,
+        )),
+        sockets::network::IpSocketAddress::Ipv6(v6) => Ok(VirtAddr::v6(
+            [
+                v6.address.0,
+                v6.address.1,
+                v6.address.2,
+                v6.address.3,
+                v6.address.4,
+                v6.address.5,
+                v6.address.6,
+                v6.address.7,
+            ],
+            v6.port,
+        )),
     }
 }
 
 fn from_virt_addr(v: VirtAddr) -> sockets::network::IpSocketAddress {
-    sockets::network::IpSocketAddress::Ipv4(sockets::network::Ipv4SocketAddress {
-        port: v.port,
-        address: (v.ip[0], v.ip[1], v.ip[2], v.ip[3]),
-    })
+    match v.ip {
+        VirtIp::V4(ip) => {
+            sockets::network::IpSocketAddress::Ipv4(sockets::network::Ipv4SocketAddress {
+                port: v.port,
+                address: (ip[0], ip[1], ip[2], ip[3]),
+            })
+        }
+        VirtIp::V6(ip) => {
+            sockets::network::IpSocketAddress::Ipv6(sockets::network::Ipv6SocketAddress {
+                port: v.port,
+                flow_info: 0,
+                address: (ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]),
+                scope_id: 0,
+            })
+        }
+    }
 }
 
 // ============================================================================
@@ -1538,10 +1560,13 @@ impl sockets::tcp_create_socket::Host for DetWasiP2Host {
         &mut self,
         address_family: sockets::network::IpAddressFamily,
     ) -> wasmtime::Result<Result<Resource<ResTcpSocket>, sockets::network::ErrorCode>> {
-        if address_family != sockets::network::IpAddressFamily::Ipv4 {
-            return Ok(Err(sockets::network::ErrorCode::NotSupported));
-        }
-        let sock_id = self.shared.lock().unwrap().sockets.create_tcp(self.node_id);
+        let is_v6 = matches!(address_family, sockets::network::IpAddressFamily::Ipv6);
+        let sock_id = self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .create_tcp_with_family(self.node_id, is_v6);
         let r = self.alloc_rep();
         self.tcp_sockets.insert(r, sock_id);
         Ok(Ok(Resource::new_own(r)))
@@ -1730,9 +1755,18 @@ impl sockets::tcp::HostTcpSocket for DetWasiP2Host {
 
     fn address_family(
         &mut self,
-        _self_: Resource<ResTcpSocket>,
+        self_: Resource<ResTcpSocket>,
     ) -> wasmtime::Result<sockets::network::IpAddressFamily> {
-        Ok(sockets::network::IpAddressFamily::Ipv4)
+        let is_v6 = self
+            .tcp_sockets
+            .get(&self_.rep())
+            .and_then(|&id| self.shared.lock().unwrap().sockets.tcp_is_v6(id))
+            .unwrap_or(false);
+        Ok(if is_v6 {
+            sockets::network::IpAddressFamily::Ipv6
+        } else {
+            sockets::network::IpAddressFamily::Ipv4
+        })
     }
 
     fn set_listen_backlog_size(
@@ -1897,10 +1931,13 @@ impl sockets::udp_create_socket::Host for DetWasiP2Host {
         &mut self,
         address_family: sockets::network::IpAddressFamily,
     ) -> wasmtime::Result<Result<Resource<ResUdpSocket>, sockets::network::ErrorCode>> {
-        if address_family != sockets::network::IpAddressFamily::Ipv4 {
-            return Ok(Err(sockets::network::ErrorCode::NotSupported));
-        }
-        let sock_id = self.shared.lock().unwrap().sockets.create_udp(self.node_id);
+        let is_v6 = matches!(address_family, sockets::network::IpAddressFamily::Ipv6);
+        let sock_id = self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .create_udp_with_family(self.node_id, is_v6);
         let r = self.alloc_rep();
         self.udp_sockets.insert(r, sock_id);
         Ok(Ok(Resource::new_own(r)))
@@ -2005,9 +2042,18 @@ impl sockets::udp::HostUdpSocket for DetWasiP2Host {
 
     fn address_family(
         &mut self,
-        _self_: Resource<ResUdpSocket>,
+        self_: Resource<ResUdpSocket>,
     ) -> wasmtime::Result<sockets::network::IpAddressFamily> {
-        Ok(sockets::network::IpAddressFamily::Ipv4)
+        let is_v6 = self
+            .udp_sockets
+            .get(&self_.rep())
+            .and_then(|&id| self.shared.lock().unwrap().sockets.udp_is_v6(id))
+            .unwrap_or(false);
+        Ok(if is_v6 {
+            sockets::network::IpAddressFamily::Ipv6
+        } else {
+            sockets::network::IpAddressFamily::Ipv4
+        })
     }
 
     fn unicast_hop_limit(
@@ -2179,8 +2225,24 @@ impl sockets::ip_name_lookup::Host for DetWasiP2Host {
         _network: Resource<ResNetwork>,
         name: String,
     ) -> wasmtime::Result<Result<Resource<ResResolveStream>, sockets::network::ErrorCode>> {
-        let addrs = if name == "localhost" || name == "127.0.0.1" {
-            vec![sockets::network::IpAddress::Ipv4((127, 0, 0, 1))]
+        let addrs = if name == "localhost" {
+            vec![
+                sockets::network::IpAddress::Ipv4((127, 0, 0, 1)),
+                sockets::network::IpAddress::Ipv6((0, 0, 0, 0, 0, 0, 0, 1)),
+            ]
+        } else if let Ok(ip) = name.parse::<std::net::IpAddr>() {
+            match ip {
+                std::net::IpAddr::V4(v4) => {
+                    let o = v4.octets();
+                    vec![sockets::network::IpAddress::Ipv4((o[0], o[1], o[2], o[3]))]
+                }
+                std::net::IpAddr::V6(v6) => {
+                    let s = v6.segments();
+                    vec![sockets::network::IpAddress::Ipv6((
+                        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                    ))]
+                }
+            }
         } else {
             return Ok(Err(sockets::network::ErrorCode::NameUnresolvable));
         };

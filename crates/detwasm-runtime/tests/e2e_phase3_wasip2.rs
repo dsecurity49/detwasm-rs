@@ -574,7 +574,7 @@ fn test_wasip2_differential_conformance_against_native_host_fs() {
     let _ = std::fs::remove_file(&wasm_out_path);
 
     let engine = build_wasip2_engine().expect("build engine");
-    let component = Component::new(&engine, &wasm_bytes).expect("compile component");
+    let component = Component::new(&engine, wasm_bytes).expect("compile component");
     let mut vfs = DetVfs::new();
     let mut socks = DetSocketHub::new();
     let det_out = run_wasip2_component(
@@ -601,4 +601,62 @@ fn test_wasip2_differential_conformance_against_native_host_fs() {
         det_stdout, native_stdout,
         "DetWasiP2Host (faults disabled) MUST match native host OS filesystem semantics identically"
     );
+}
+
+#[test]
+fn test_wasip2_two_node_ipv6_tcp_cluster_determinism() {
+    let wasm_bytes = compile_wasip2_tcp_guest();
+    let engine = build_wasip2_engine().expect("build engine");
+    let comp = Component::new(&engine, wasm_bytes).expect("compile component");
+
+    let run_once = || {
+        let mut cluster =
+            DetWasiP2Cluster::new(engine.clone(), SimTimeNs::ZERO, DetSocketHub::new());
+        cluster.add_node(
+            DetWasiP2Config {
+                seed: Seed64(777),
+                node_id: NodeId(0),
+                args: vec![
+                    "tcp_cluster.wasm".into(),
+                    "server".into(),
+                    "[::1]:9100".into(),
+                ],
+                ..Default::default()
+            },
+            comp.clone(),
+            DetVfs::new(),
+        );
+        cluster.add_node(
+            DetWasiP2Config {
+                seed: Seed64(777),
+                node_id: NodeId(1),
+                args: vec![
+                    "tcp_cluster.wasm".into(),
+                    "client".into(),
+                    "[::1]:9100".into(),
+                ],
+                ..Default::default()
+            },
+            comp.clone(),
+            DetVfs::new(),
+        );
+        cluster.run(2_000).expect("run IPv6 cluster")
+    };
+
+    let (o1, _, s1) = run_once();
+    let (o2, _, s2) = run_once();
+
+    let srv_out = String::from_utf8_lossy(&o1[0].stdout);
+    let cli_out = String::from_utf8_lossy(&o1[1].stdout);
+    assert!(
+        srv_out.contains("SERVER_RECV=DETWASM-PING peer=::1 elapsed_ms=75"),
+        "unexpected IPv6 server output: {srv_out}"
+    );
+    assert!(
+        cli_out.contains("CLIENT_RECV=ECHO:DETWASM-PING elapsed_ms=75"),
+        "unexpected IPv6 client output: {cli_out}"
+    );
+    assert_eq!(o1[0].stdout, o2[0].stdout);
+    assert_eq!(o1[1].stdout, o2[1].stdout);
+    assert_eq!(s1.merkle_root(), s2.merkle_root());
 }

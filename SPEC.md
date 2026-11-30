@@ -85,6 +85,7 @@ DetWasm vendors the WASI 0.2.12 WIT definitions (`wasi:cli/command@0.2.12`) dire
 - **Verification**: Full `snapshot()`, `restore()`, canonical BLAKE3 `merkle_root()` (covering durable + cache inodes and pending dirs), and a differential conformance test (`guests/wasip2_fs_conformance`) asserting byte-for-byte parity with the native host OS filesystem when fault injection is disabled.
 
 ### 4.3 Virtual TCP & UDP Hub (`DetSocketHub`)
+- **Address Families**: IPv4 and IPv6 (`VirtIp::V4` / `VirtIp::V6`) with strict per-socket family enforcement, wildcard bind (`0.0.0.0` / `[::]`), and IPv4/IPv6 DNS literal/`localhost` resolution.
 - **TCP State Machine**: `Unbound -> Binding -> Bound -> ListenPending -> Listening | Connecting -> Connected -> Closed` matching WASI 0.2 multi-step `start-bind`/`finish-bind`, `start-listen`/`finish-listen`, `start-connect`/`finish-connect`, `accept`, `send`/`recv`, and `shutdown`.
 - **Backpressure & Virtual Latency**: Bounded per-connection receive buffer (`max_recv_buf_bytes`) enforces partial writes and `WouldBlock` backpressure. Optional virtual TCP delivery latency (`in_flight` queue with `send_at`/`deliver_ready`/`next_delivery_ns`) preserves FIFO ordering and gates `peer_closed` EOF (`FIN`) until all in-flight data is delivered.
 - **UDP State Machine**: `Unbound -> Binding -> Bound -> Closed` supporting `start-bind`/`finish-bind`, `stream`, and datagram `send`/`receive`.

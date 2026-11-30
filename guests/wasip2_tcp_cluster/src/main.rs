@@ -4,10 +4,11 @@ use std::time::{Duration, Instant};
 
 fn main() {
     let role = std::env::args().nth(1).unwrap_or_else(|| "server".to_string());
+    let addr = std::env::args().nth(2).unwrap_or_else(|| "127.0.0.1:8080".to_string());
     let start = Instant::now();
 
     if role == "server" {
-        let listener = TcpListener::bind("127.0.0.1:8080").expect("bind 127.0.0.1:8080");
+        let listener = TcpListener::bind(&addr).expect("bind addr");
         let (mut stream, peer) = listener.accept().expect("accept client");
         let mut buf = [0u8; 64];
         let n = stream.read(&mut buf).expect("server read");
@@ -27,7 +28,7 @@ fn main() {
     } else if role == "client" {
         // Wait 25ms virtual time so Node 0 binds and listens first.
         std::thread::sleep(Duration::from_millis(25));
-        let mut stream = TcpStream::connect("127.0.0.1:8080").expect("connect 127.0.0.1:8080");
+        let mut stream = TcpStream::connect(&addr).expect("connect addr");
         stream.write_all(b"DETWASM-PING").expect("client write");
         stream.flush().expect("client flush");
 

@@ -78,7 +78,7 @@ The workspace is split into six crates. Only `detwasm-runtime` depends on `wasmt
 - `detwasm-types`: `Seed64`, domain-separated `ChaCha8` PRNG streams (`DetRng`), `SimTimeNs`, `PageHash`, and the 80-byte `TraceEntry` layout.
 - `detwasm-snap`: `mprotect` dirty-page write barrier (`TrackedRegion`), 4 KiB 64-ary BLAKE3 `PageTree`, `TableSnapshot`, and refcounted `SnapshotStore`.
 - `detwasm-sim`: single-threaded `BinaryHeap` event loop, `VirtualNetwork`, incarnation fencing, fault tape recording/replay, and `SometimesSummary`.
-- `detwasm-runtime`: Wasmtime 50 deterministic engine configuration, load-time global/table instrumentation, `DetVfs`, `DetSocketHub` (IPv4 TCP/UDP), and `DetWasiP2Cluster`.
+- `detwasm-runtime`: Wasmtime 50 deterministic engine configuration, load-time global/table instrumentation, `DetVfs`, `DetSocketHub` (IPv4/IPv6 TCP/UDP), and `DetWasiP2Cluster`.
 - `detwasm-verify`: `.dettrace` and `.dettrace.zst` readers/writers, Porcupine `LinearizabilityOracle`, `EventuallyOracle`, parallel `run_swarm`, and 3-phase `ddmin` shrinker.
 - `detwasm-cli`: `detwasm` CLI (`run`, `swarm`, `replay`, `shrink`, `diff`, `wasip2`, `cluster`) with CI exit codes (`0` pass, `1` violation/divergence, `2` vacuous `sometimes` property, `3` non-determinism).
 
@@ -100,7 +100,7 @@ The test suite includes a differential filesystem conformance test (`guests/wasi
 
 - **Actor mode** supports discrete-event scheduling, `mprotect` CoW snapshots (including shrink-on-restore for linear memory and `funcref` tables), deterministic parallel swarm exploration, `.detrepro` replay, and CoW-accelerated `ddmin` shrinking.
 - **WASI Preview 2 mode** supports single-node and multi-node cooperative clusters, descriptor permission enforcement, two-tier crash-consistent storage (512-byte torn writes, parent-dir `fsync`, `ENOSPC`, `errseq_t` `EIO`), bounded TCP backpressure, virtual TCP latency, declarative JSON manifests, Porcupine linearizability checks, parallel multi-seed swarm mode, and manifest fault shrinking.
-- **Not yet implemented**: IPv6 virtual sockets and a parallel WASI 0.3 Component Model native-async adapter (see [`COMPATIBILITY.md`](COMPATIBILITY.md)).
+- **Not yet implemented**: a parallel WASI 0.3 Component Model native-async adapter (see [`COMPATIBILITY.md`](COMPATIBILITY.md)).
 
 ## Documentation
 
