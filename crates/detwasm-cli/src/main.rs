@@ -9,12 +9,14 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use detwasm_runtime::sockets::DetSocketHub;
 use detwasm_runtime::vfs::DetVfs;
-use detwasm_runtime::wasi_core::{sort_cluster_faults, synthesize_fuzz_faults, DetWasiConfig};
-use detwasm_runtime::wasi_p2::{
-    run_wasip2_bytes, run_wasip2_manifest, DetWasiP2Config, WasiClusterManifest,
+use detwasm_runtime::wasi_core::{
+    sort_cluster_faults, synthesize_fuzz_faults, DetWasiConfig, WasiVersion,
 };
+use detwasm_runtime::wasi_p2::{run_wasip2_bytes, DetWasiP2Config, WasiClusterManifest};
 use detwasm_runtime::wasi_p3::run_wasip3_bytes;
-use detwasm_runtime::{build_deterministic_engine, DetEngineOptions, WasmActorNode};
+use detwasm_runtime::{
+    build_deterministic_engine, run_wasi_manifest, DetEngineOptions, WasmActorNode,
+};
 use detwasm_sim::{ChaosConfig, FaultTapeMode, SimCluster};
 use detwasm_types::{DetError, IncarnationId, NodeId, PageHash, Seed64, SimTimeNs};
 use detwasm_verify::oracle::{
@@ -133,6 +135,9 @@ enum Command {
         /// Virtual time window (ms) over which --fuzz-faults are scheduled
         #[arg(long, default_value_t = 120)]
         fuzz_window_ms: u64,
+        /// Override manifest WASI version (`p2` or `p3`)
+        #[arg(long)]
+        wasi: Option<String>,
     },
     /// Run an unmodified wasm32-wasip3 component under deterministic virtual clocks, RNG, and VFS
     Wasip3 {
@@ -254,9 +259,11 @@ fn check_manifest_violation(
     base_dir: &std::path::Path,
     manifest: &WasiClusterManifest,
 ) -> Result<(detwasm_runtime::wasi_p2::WasiClusterReport, Option<String>), DetError> {
-    let report = match run_wasip2_manifest(base_dir, manifest) {
+    let report = match run_wasi_manifest(base_dir, manifest) {
         Ok(rep) => rep,
-        Err(DetError::Runtime(msg)) if msg.contains("wasi p2 trap") => {
+        Err(DetError::Runtime(msg))
+            if msg.contains("wasi p2 trap") || msg.contains("wasip3 trap") =>
+        {
             let summary = msg.lines().next().unwrap_or(&msg).to_string();
             let empty = detwasm_runtime::wasi_p2::WasiClusterReport {
                 outcomes: Vec::new(),
@@ -758,6 +765,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             shrink_out,
             fuzz_faults,
             fuzz_window_ms,
+            wasi,
         } => {
             if seeds == 0 {
                 return Err(DetError::Simulation("--seeds must be >= 1".to_string()));
@@ -771,6 +779,17 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 .map_err(|e| DetError::Simulation(format!("parse cluster manifest: {e}")))?;
             if let Some(s) = seed {
                 spec.seed = s;
+            }
+            if let Some(ref w) = wasi {
+                spec.wasi_version = match w.as_str() {
+                    "p2" | "0.2" => WasiVersion::P2,
+                    "p3" | "0.3" => WasiVersion::P3,
+                    other => {
+                        return Err(DetError::Simulation(format!(
+                            "invalid --wasi `{other}` (expected `p2` or `p3`)"
+                        )));
+                    }
+                };
             }
 
             if seeds == 1 {

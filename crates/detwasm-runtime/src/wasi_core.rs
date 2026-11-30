@@ -218,10 +218,21 @@ pub struct WasiNodeSpec {
     pub fuel: u64,
 }
 
+/// WASI adapter generation used by `WasiClusterManifest` and `ClusterTestHarness`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WasiVersion {
+    #[default]
+    P2,
+    P3,
+}
+
 /// Declarative multi-node WASI cluster test manifest (`cluster.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WasiClusterManifest {
     pub seed: u64,
+    #[serde(default)]
+    pub wasi_version: WasiVersion,
     #[serde(default)]
     pub tcp_delay_ms: u64,
     #[serde(default = "default_tcp_recv_buf")]

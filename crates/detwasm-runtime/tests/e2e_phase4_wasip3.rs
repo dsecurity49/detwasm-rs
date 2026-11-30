@@ -262,3 +262,100 @@ fn test_wasip3_differential_conformance_against_native_host_fs() {
         "WASI 0.3 DetVfs diverged from native host OS filesystem!"
     );
 }
+
+#[test]
+fn test_wasip3_kv_power_loss_caught_and_verified_via_cluster_harness() {
+    use detwasm_runtime::harness::ClusterTestHarness;
+    use detwasm_runtime::wasi_core::{WasiClusterFault, WasiVersion};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let src = root.join("guests/wasip2_kv_service/src/main.rs");
+    let out = std::env::temp_dir().join(format!("detwasm_p3_kv_{}.wasm", std::process::id()));
+    let status = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--target=wasm32-wasip3",
+            "-O",
+            src.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+        ])
+        .status()
+        .expect("compile wasip2_kv_service to wasm32-wasip3");
+    assert!(
+        status.success(),
+        "rustc wasm32-wasip3 kv compilation failed"
+    );
+    let wasm = std::fs::read(&out).expect("read p3 kv wasm");
+    let _ = std::fs::remove_file(&out);
+
+    let crash_fault = |server_args: Vec<String>| WasiClusterFault::PowerLossCrash {
+        at_ms: 40,
+        node: NodeId(0),
+        disk_cfg: DiskFaultConfig::default(),
+        restart_args: Some(server_args),
+    };
+
+    // Buggy (--bug-no-fsync): un-fsynced PUT is lost on power loss at 40ms -> GET returns NONE.
+    let buggy_rep = ClusterTestHarness::new(Seed64(123))
+        .wasi_version(WasiVersion::P3)
+        .tcp_delay_ms(2)
+        .node(
+            NodeId(0),
+            wasm.clone(),
+            vec![
+                "server".into(),
+                "127.0.0.1:9001".into(),
+                "--bug-no-fsync".into(),
+            ],
+        )
+        .node(
+            NodeId(1),
+            wasm.clone(),
+            vec!["client".into(), "127.0.0.1:9001".into()],
+        )
+        .fault(crash_fault(vec![
+            "kv.wasm".into(),
+            "server".into(),
+            "127.0.0.1:9001".into(),
+            "--bug-no-fsync".into(),
+        ]))
+        .assert_deterministic()
+        .expect("deterministic buggy p3 kv run");
+    let buggy_cli = String::from_utf8_lossy(&buggy_rep.outcomes[1].stdout);
+    assert!(
+        buggy_cli.contains("OP PUT 1 42 OK") && buggy_cli.contains("OP GET 1 NONE"),
+        "expected lost write on buggy WASI 0.3 KV: {buggy_cli}"
+    );
+
+    // Fixed (sync_all): durable PUT survives power loss at 40ms -> GET returns VAL 42.
+    let fixed_rep = ClusterTestHarness::new(Seed64(123))
+        .wasi_version(WasiVersion::P3)
+        .tcp_delay_ms(2)
+        .node(
+            NodeId(0),
+            wasm.clone(),
+            vec!["server".into(), "127.0.0.1:9001".into()],
+        )
+        .node(
+            NodeId(1),
+            wasm,
+            vec!["client".into(), "127.0.0.1:9001".into()],
+        )
+        .fault(crash_fault(vec![
+            "kv.wasm".into(),
+            "server".into(),
+            "127.0.0.1:9001".into(),
+        ]))
+        .assert_deterministic()
+        .expect("deterministic fixed p3 kv run");
+    let fixed_cli = String::from_utf8_lossy(&fixed_rep.outcomes[1].stdout);
+    assert!(
+        fixed_cli.contains("OP PUT 1 42 OK") && fixed_cli.contains("OP GET 1 VAL 42"),
+        "expected durable write to survive on fixed WASI 0.3 KV: {fixed_cli}"
+    );
+}

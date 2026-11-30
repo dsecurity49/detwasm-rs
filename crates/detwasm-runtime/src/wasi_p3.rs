@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use detwasm_types::{DetError, DetRng, IncarnationId, NodeId, PageHash, SimTimeNs};
+use detwasm_types::{DetError, DetRng, IncarnationId, NodeId, PageHash, Seed64, SimTimeNs};
 use wasmtime::component::{
     Accessor, Component, Destination, FutureProducer, FutureReader, HasData, Linker, Resource,
     Source, StreamConsumer, StreamProducer, StreamReader, StreamResult, VecBuffer,
@@ -24,7 +24,7 @@ use crate::sockets::{DetSocketHub, SocketErr, SocketId, VirtAddr, VirtIp};
 use crate::vfs::{CrashDiskReport, DetVfs, VfsError, VfsFileType};
 use crate::wasi_core::{
     build_wasi_component_engine, noop_waker, ClusterShared, DetWasiConfig, DetWasiExit,
-    WasiClusterFault, WasiRunOutcome, DET_WALL_EPOCH_SECS,
+    WasiClusterFault, WasiClusterManifest, WasiClusterReport, WasiRunOutcome, DET_WALL_EPOCH_SECS,
 };
 
 pub struct ResP3TerminalIn;
@@ -134,13 +134,16 @@ impl DetWasiP3Host {
         }
     }
 
+    /// Construct a clustered host sharing `vfs` with `DetWasiP3Cluster` so mid-run
+    /// `PowerLossCrash` faults crash the live VFS rather than an initial snapshot.
     fn new_clustered(
         cfg: DetWasiConfig,
-        vfs: DetVfs,
+        vfs: Arc<Mutex<DetVfs>>,
         shared: Arc<Mutex<ClusterShared>>,
         wait_deadline_ns: Arc<AtomicU64>,
     ) -> Self {
-        let mut h = Self::new(cfg, vfs, shared);
+        let mut h = Self::new(cfg, DetVfs::new(), shared);
+        h.vfs = vfs;
         h.cluster_mode = true;
         h.wait_deadline_ns = wait_deadline_ns;
         h
@@ -2228,7 +2231,7 @@ impl DetWasiP3Cluster {
         shared: Arc<Mutex<ClusterShared>>,
         cfg: DetWasiConfig,
         component: Component,
-        vfs: DetVfs,
+        vfs: Arc<Mutex<DetVfs>>,
         wait_deadline_ns: Arc<AtomicU64>,
     ) -> Result<P3NodeFuture, DetError> {
         let mut linker: Linker<DetWasiP3Host> = Linker::new(&engine);
@@ -2300,24 +2303,25 @@ impl DetWasiP3Cluster {
 
         let mut node_cfgs = Vec::with_capacity(n);
         let mut node_comps = Vec::with_capacity(n);
-        let mut live_vfs = Vec::with_capacity(n);
+        let mut live_vfs: Vec<Arc<Mutex<DetVfs>>> = Vec::with_capacity(n);
         let mut tasks: Vec<Option<P3NodeFuture>> = Vec::with_capacity(n);
         let mut deadlines: Vec<Arc<AtomicU64>> = Vec::with_capacity(n);
         let mut outcomes: Vec<Option<WasiRunOutcome>> = (0..n).map(|_| None).collect();
 
         for (cfg, comp, vfs) in self.nodes.drain(..) {
+            let shared_vfs = Arc::new(Mutex::new(vfs));
             let dl = Arc::new(AtomicU64::new(u64::MAX));
             let fut = Self::spawn_node_task(
                 self.engine.clone(),
                 self.shared.clone(),
                 cfg.clone(),
                 comp.clone(),
-                vfs.clone(),
+                shared_vfs.clone(),
                 dl.clone(),
             )?;
             node_cfgs.push(cfg);
             node_comps.push(comp);
-            live_vfs.push(vfs);
+            live_vfs.push(shared_vfs);
             deadlines.push(dl);
             tasks.push(Some(fut));
         }
@@ -2366,7 +2370,10 @@ impl DetWasiP3Cluster {
                                 sh.wake_all_p3();
                             }
                             let mut disk_rng = node_cfgs[pos].seed.derive_disk_rng(node);
-                            let rep = live_vfs[pos].crash_power_loss(&mut disk_rng, &disk_cfg);
+                            let rep = live_vfs[pos]
+                                .lock()
+                                .unwrap()
+                                .crash_power_loss(&mut disk_rng, &disk_cfg);
                             self.crash_reports.push((node, rep));
                             if let Some(new_args) = restart_args {
                                 node_cfgs[pos].incarnation += 1;
@@ -2395,7 +2402,7 @@ impl DetWasiP3Cluster {
                                     fuel_consumed: 0,
                                     stdout: Vec::new(),
                                     stderr: Vec::new(),
-                                    vfs_merkle_root: live_vfs[pos].merkle_root(),
+                                    vfs_merkle_root: live_vfs[pos].lock().unwrap().merkle_root(),
                                     sockets_merkle_root: sm,
                                 });
                             }
@@ -2418,9 +2425,8 @@ impl DetWasiP3Cluster {
             for i in 0..n {
                 if let Some(mut fut) = tasks[i].take() {
                     match fut.as_mut().poll(&mut cx) {
-                        Poll::Ready(Ok((out, final_vfs))) => {
+                        Poll::Ready(Ok((out, _final_vfs))) => {
                             outcomes[i] = Some(out);
-                            live_vfs[i] = final_vfs;
                             deadlines[i].store(u64::MAX, Ordering::Release);
                             any_completed = true;
                             self.shared.lock().unwrap().wake_all_p3();
@@ -2437,7 +2443,11 @@ impl DetWasiP3Cluster {
                 let final_sockets = self.shared.lock().unwrap().sockets.clone();
                 let out_vec: Vec<WasiRunOutcome> =
                     outcomes.into_iter().map(Option::unwrap).collect();
-                return Ok((out_vec, live_vfs, final_sockets));
+                let vfs_vec: Vec<DetVfs> = live_vfs
+                    .into_iter()
+                    .map(|v| v.lock().unwrap().clone())
+                    .collect();
+                return Ok((out_vec, vfs_vec, final_sockets));
             }
 
             let io_progressed = {
@@ -2583,5 +2593,72 @@ pub fn run_wasip3_bytes(
         stderr,
         vfs_merkle_root,
         sockets_merkle_root: PageHash::ZERO,
+    })
+}
+
+/// Execute a declarative multi-node `WasiClusterManifest` on `DetWasiP3Cluster`.
+pub fn run_wasip3_manifest(
+    base_dir: &std::path::Path,
+    manifest: &WasiClusterManifest,
+) -> Result<WasiClusterReport, DetError> {
+    let engine = build_wasip3_engine()?;
+    let mut sockets = DetSocketHub::new();
+    sockets.set_max_recv_buf_bytes(manifest.tcp_recv_buf_bytes);
+    sockets.set_default_delay_ns(manifest.tcp_delay_ms.saturating_mul(1_000_000));
+
+    let mut cluster = DetWasiP3Cluster::new(engine.clone(), SimTimeNs::ZERO, sockets);
+    let mut compiled_cache: BTreeMap<String, Component> = BTreeMap::new();
+
+    for node in &manifest.nodes {
+        let comp_path = {
+            let p = std::path::Path::new(&node.component);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base_dir.join(p)
+            }
+        };
+        let key = comp_path.to_string_lossy().to_string();
+        let component = if let Some(c) = compiled_cache.get(&key) {
+            c.clone()
+        } else {
+            let bytes = std::fs::read(&comp_path)?;
+            let c = Component::new(&engine, &bytes)
+                .map_err(|e| DetError::Runtime(format!("compile {}: {e}", comp_path.display())))?;
+            compiled_cache.insert(key, c.clone());
+            c
+        };
+
+        let mut full_args = vec![comp_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "guest.wasm".to_string())];
+        full_args.extend(node.args.iter().cloned());
+
+        cluster.add_node(
+            DetWasiConfig {
+                seed: Seed64(manifest.seed),
+                node_id: NodeId(node.id),
+                incarnation: 0,
+                start_time: SimTimeNs::ZERO,
+                args: full_args,
+                env: node.env.clone(),
+                stdin: Vec::new(),
+                fuel_budget: node.fuel,
+                max_memory_bytes: 64 * 1024 * 1024,
+            },
+            component,
+            DetVfs::new(),
+        );
+    }
+
+    for f in &manifest.faults {
+        cluster.schedule_fault(f.clone());
+    }
+
+    let (outcomes, _, final_socks) = cluster.run(manifest.max_rounds)?;
+    Ok(WasiClusterReport {
+        outcomes,
+        final_sockets_merkle: final_socks.merkle_root(),
     })
 }

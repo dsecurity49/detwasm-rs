@@ -731,3 +731,14 @@ impl SimNode for WasmActorNode {
         Ok(patched)
     }
 }
+
+/// Execute a `WasiClusterManifest` on either the WASI 0.2 or WASI 0.3 cluster runner.
+pub fn run_wasi_manifest(
+    base_dir: &std::path::Path,
+    manifest: &wasi_core::WasiClusterManifest,
+) -> Result<wasi_core::WasiClusterReport, DetError> {
+    match manifest.wasi_version {
+        wasi_core::WasiVersion::P2 => wasi_p2::run_wasip2_manifest(base_dir, manifest),
+        wasi_core::WasiVersion::P3 => wasi_p3::run_wasip3_manifest(base_dir, manifest),
+    }
+}

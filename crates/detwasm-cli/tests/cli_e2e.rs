@@ -284,3 +284,96 @@ fn cli_cluster_swarm_portable_shrink_and_fuzz_faults() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_cluster_wasip3_manifest_shrink_and_fixed() {
+    let tmp = temp_test_dir("cluster_p3_e2e");
+    let other_dir = tmp.join("shrunk_dir");
+    std::fs::create_dir_all(&other_dir).expect("create shrunk_dir");
+
+    let kv_src = workspace_root().join("guests/wasip2_kv_service/src/main.rs");
+    let kv_wasm = tmp.join("kv_service.wasm");
+    let compile = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--target=wasm32-wasip3",
+            "-O",
+            kv_src.to_str().unwrap(),
+            "-o",
+            kv_wasm.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile wasip2_kv_service to wasm32-wasip3");
+    assert!(
+        compile.status.success(),
+        "rustc wasm32-wasip3 failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let buggy_manifest = tmp.join("cluster_buggy.json");
+    let fixed_manifest = tmp.join("cluster_fixed.json");
+    std::fs::copy(
+        workspace_root().join("guests/wasip2_kv_service/cluster_buggy.json"),
+        &buggy_manifest,
+    )
+    .unwrap();
+    std::fs::copy(
+        workspace_root().join("guests/wasip2_kv_service/cluster_fixed.json"),
+        &fixed_manifest,
+    )
+    .unwrap();
+
+    let min_manifest = other_dir.join("min_p3.json");
+    let buggy = Command::new(detwasm_bin())
+        .args([
+            "cluster",
+            buggy_manifest.to_str().unwrap(),
+            "--wasi",
+            "p3",
+            "--check-determinism",
+            "--shrink-out",
+            min_manifest.to_str().unwrap(),
+        ])
+        .output()
+        .expect("cluster p3 buggy");
+    assert_eq!(
+        buggy.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&buggy.stdout),
+        String::from_utf8_lossy(&buggy.stderr)
+    );
+    assert!(min_manifest.exists());
+
+    // Shrunk manifest preserves `wasi_version: "p3"` so replay needs no --wasi flag.
+    let replay = Command::new(detwasm_bin())
+        .args([
+            "cluster",
+            min_manifest.to_str().unwrap(),
+            "--check-determinism",
+        ])
+        .output()
+        .expect("replay shrunk p3");
+    assert_eq!(replay.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&replay.stdout).contains("VIOLATION: NON-LINEARIZABLE"));
+
+    let fixed = Command::new(detwasm_bin())
+        .args([
+            "cluster",
+            fixed_manifest.to_str().unwrap(),
+            "--wasi",
+            "p3",
+            "--check-determinism",
+        ])
+        .output()
+        .expect("cluster p3 fixed");
+    assert_eq!(
+        fixed.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&fixed.stdout),
+        String::from_utf8_lossy(&fixed.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

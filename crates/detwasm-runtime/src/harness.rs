@@ -12,9 +12,10 @@ use crate::sockets::DetSocketHub;
 use crate::vfs::DetVfs;
 use crate::wasi_core::{
     build_wasi_component_engine, sort_cluster_faults, synthesize_fuzz_faults, DetWasiConfig,
-    WasiClusterFault, WasiClusterReport,
+    WasiClusterFault, WasiClusterReport, WasiVersion,
 };
 use crate::wasi_p2::DetWasiP2Cluster;
+use crate::wasi_p3::DetWasiP3Cluster;
 
 struct HarnessNode {
     id: NodeId,
@@ -28,6 +29,7 @@ struct HarnessNode {
 /// Builder for running deterministic multi-node WASI Preview 2 tests directly in `cargo test`.
 pub struct ClusterTestHarness {
     seed: Seed64,
+    wasi_version: WasiVersion,
     tcp_delay_ms: u64,
     tcp_recv_buf_bytes: usize,
     max_rounds: usize,
@@ -41,6 +43,7 @@ impl ClusterTestHarness {
     pub fn new(seed: Seed64) -> Self {
         Self {
             seed,
+            wasi_version: WasiVersion::P2,
             tcp_delay_ms: 0,
             tcp_recv_buf_bytes: 64 * 1024,
             max_rounds: 20_000,
@@ -49,6 +52,11 @@ impl ClusterTestHarness {
             fuzz_faults: 0,
             fuzz_window_ms: 120,
         }
+    }
+
+    pub fn wasi_version(mut self, version: WasiVersion) -> Self {
+        self.wasi_version = version;
+        self
     }
 
     pub fn tcp_delay_ms(mut self, ms: u64) -> Self {
@@ -116,10 +124,9 @@ impl ClusterTestHarness {
         sockets.set_max_recv_buf_bytes(self.tcp_recv_buf_bytes);
         sockets.set_default_delay_ns(self.tcp_delay_ms.saturating_mul(1_000_000));
 
-        let mut cluster = DetWasiP2Cluster::new(engine.clone(), SimTimeNs::ZERO, sockets);
         // Deduplicate component compilation by BLAKE3 hash when nodes share a binary.
         let mut compiled: BTreeMap<[u8; 32], Component> = BTreeMap::new();
-
+        let mut prepared = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let digest = *blake3::hash(&node.wasm_bytes).as_bytes();
             let comp = match compiled.get(&digest) {
@@ -133,7 +140,7 @@ impl ClusterTestHarness {
             };
             let mut full_args = vec![format!("node_{}.wasm", node.id.0)];
             full_args.extend(node.args.iter().cloned());
-            cluster.add_node(
+            prepared.push((
                 DetWasiConfig {
                     seed,
                     node_id: node.id,
@@ -144,7 +151,7 @@ impl ClusterTestHarness {
                 },
                 comp,
                 node.vfs.clone(),
-            );
+            ));
         }
 
         let mut all_faults = self.faults.clone();
@@ -159,11 +166,29 @@ impl ClusterTestHarness {
             ));
             sort_cluster_faults(&mut all_faults);
         }
-        for f in all_faults {
-            cluster.schedule_fault(f);
-        }
 
-        let (outcomes, _, final_sockets) = cluster.run(self.max_rounds)?;
+        let (outcomes, _, final_sockets) = match self.wasi_version {
+            WasiVersion::P2 => {
+                let mut cluster = DetWasiP2Cluster::new(engine, SimTimeNs::ZERO, sockets);
+                for (cfg, comp, vfs) in prepared {
+                    cluster.add_node(cfg, comp, vfs);
+                }
+                for f in all_faults {
+                    cluster.schedule_fault(f);
+                }
+                cluster.run(self.max_rounds)?
+            }
+            WasiVersion::P3 => {
+                let mut cluster = DetWasiP3Cluster::new(engine, SimTimeNs::ZERO, sockets);
+                for (cfg, comp, vfs) in prepared {
+                    cluster.add_node(cfg, comp, vfs);
+                }
+                for f in all_faults {
+                    cluster.schedule_fault(f);
+                }
+                cluster.run(self.max_rounds)?
+            }
+        };
         Ok(WasiClusterReport {
             outcomes,
             final_sockets_merkle: final_sockets.merkle_root(),
