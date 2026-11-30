@@ -119,6 +119,11 @@ impl PageTree {
 
     /// Look up the 4 KiB slice for `page_idx` (`None` means canonically all-zero).
     pub fn get_page(&self, page_idx: usize) -> Option<&[u8; SNAP_PAGE_SIZE]> {
+        if page_idx >= self.byte_len.div_ceil(SNAP_PAGE_SIZE)
+            || page_idx >= (1usize << (TREE_DEPTH * RADIX_BITS))
+        {
+            return None;
+        }
         let mut cur = self.root.as_ref();
         for level in (1..=TREE_DEPTH).rev() {
             match cur {

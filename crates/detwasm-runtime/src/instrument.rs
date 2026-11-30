@@ -37,7 +37,14 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
     for payload in Parser::new(0).parse_all(wasm_bytes) {
         let payload = payload.map_err(|e| DetError::Instrument(format!("wasmparser: {e}")))?;
         match payload {
-            Payload::Version { .. } | Payload::End(_) => {}
+            Payload::Version { encoding, .. } => {
+                if encoding != wasmparser::Encoding::Module {
+                    return Err(DetError::Instrument(
+                        "Wasm Component binaries cannot be instrumented as Core Modules".into(),
+                    ));
+                }
+            }
+            Payload::End(_) => {}
             Payload::ImportSection(reader) => {
                 let range = reader.range();
                 for imp in reader {
@@ -106,12 +113,18 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
 
     let missing_globals: Vec<u32> = mutable_global_indices
         .into_iter()
-        .filter(|idx| !already_exported_globals.contains(idx))
+        .filter(|idx| {
+            !already_exported_globals.contains(idx)
+                && !existing_export_names.contains(&format!("{DETWASM_GLOBAL_EXPORT_PREFIX}{idx}"))
+        })
         .collect();
     let has_any_tables = !table_indices.is_empty() || num_imported_tables > 0;
     let missing_tables: Vec<u32> = table_indices
         .into_iter()
-        .filter(|idx| !already_exported_tables.contains(idx))
+        .filter(|idx| {
+            !already_exported_tables.contains(idx)
+                && !existing_export_names.contains(&format!("{DETWASM_TABLE_EXPORT_PREFIX}{idx}"))
+        })
         .collect();
     let total_funcs = num_imported_funcs + num_defined_funcs;
     let extra_funcs: Vec<u32> = if has_any_tables {
@@ -165,8 +178,7 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
             out.section(&build_export_section());
             emitted_exports = true;
         } else {
-            if !has_export_section && !emitted_exports && id >= wasm_encoder::SectionId::Start as u8
-            {
+            if !has_export_section && !emitted_exports && matches!(id, 8..=12) {
                 out.section(&build_export_section());
                 emitted_exports = true;
             }

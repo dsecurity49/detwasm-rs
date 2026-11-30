@@ -35,6 +35,13 @@ impl VirtIp {
             VirtIp::V4([0; 4])
         }
     }
+
+    pub fn is_unspecified(self) -> bool {
+        match self {
+            VirtIp::V4(o) => o == [0, 0, 0, 0],
+            VirtIp::V6(s) => s == [0; 8],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -202,6 +209,7 @@ pub struct DetSocketHubSnapshot {
     udp_bound: BTreeMap<VirtAddr, SocketId>,
     isolated_nodes: BTreeSet<NodeId>,
     partitioned_links: BTreeSet<(NodeId, NodeId)>,
+    dns_hosts: BTreeMap<String, Vec<VirtIp>>,
 }
 
 /// Deterministic virtual TCP & UDP socket hub implementing the WASI 0.2 multi-step FSM
@@ -222,6 +230,7 @@ pub struct DetSocketHub {
     udp_bound: BTreeMap<VirtAddr, SocketId>,
     isolated_nodes: BTreeSet<NodeId>,
     partitioned_links: BTreeSet<(NodeId, NodeId)>,
+    dns_hosts: BTreeMap<String, Vec<VirtIp>>,
 }
 
 impl Default for DetSocketHub {
@@ -244,6 +253,7 @@ impl DetSocketHub {
             udp_bound: BTreeMap::new(),
             isolated_nodes: BTreeSet::new(),
             partitioned_links: BTreeSet::new(),
+            dns_hosts: BTreeMap::new(),
         }
     }
 
@@ -260,6 +270,7 @@ impl DetSocketHub {
             udp_bound: self.udp_bound.clone(),
             isolated_nodes: self.isolated_nodes.clone(),
             partitioned_links: self.partitioned_links.clone(),
+            dns_hosts: self.dns_hosts.clone(),
         }
     }
 
@@ -275,6 +286,7 @@ impl DetSocketHub {
         self.udp_bound = snap.udp_bound.clone();
         self.isolated_nodes = snap.isolated_nodes.clone();
         self.partitioned_links = snap.partitioned_links.clone();
+        self.dns_hosts = snap.dns_hosts.clone();
     }
 
     pub fn merkle_root(&self) -> PageHash {
@@ -440,6 +452,15 @@ impl DetSocketHub {
             h.update(&a.0.to_le_bytes());
             h.update(&b.0.to_le_bytes());
         }
+        h.update(&(self.dns_hosts.len() as u64).to_le_bytes());
+        for (name, ips) in &self.dns_hosts {
+            h.update(&(name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+            h.update(&(ips.len() as u64).to_le_bytes());
+            for ip in ips {
+                hash_addr(&mut h, &VirtAddr { ip: *ip, port: 0 });
+            }
+        }
         PageHash(*h.finalize().as_bytes())
     }
 
@@ -460,8 +481,10 @@ impl DetSocketHub {
             while let Some((at, _)) = st.in_flight.front() {
                 if *at <= now {
                     let (_, bytes) = st.in_flight.pop_front().unwrap();
-                    st.recv_buf.extend(bytes);
-                    delivered_any = true;
+                    if st.phase != TcpPhase::Closed && !st.read_shutdown && !st.peer_reset {
+                        st.recv_buf.extend(bytes);
+                        delivered_any = true;
+                    }
                 } else {
                     break;
                 }
@@ -677,6 +700,23 @@ impl DetSocketHub {
             }
             return Err(SocketErr::ConnectionRefused);
         }
+        let (listener_opts, backlog_full) = {
+            let lst = self
+                .sockets
+                .get(&listener_id)
+                .ok_or(SocketErr::ConnectionRefused)?;
+            let backlog = match lst.phase {
+                TcpPhase::Listening { backlog, .. } => backlog.max(1),
+                _ => 128,
+            };
+            (lst.options, lst.accept_queue.len() >= backlog)
+        };
+        if backlog_full {
+            if let Some(st) = self.sockets.get_mut(&id) {
+                st.phase = TcpPhase::Bound { local };
+            }
+            return Err(SocketErr::ConnectionRefused);
+        }
         let server_sock = self.create_tcp_with_family(listener_owner, remote.ip.is_v6());
         if let Some(srv) = self.sockets.get_mut(&server_sock) {
             srv.phase = TcpPhase::Connected {
@@ -684,6 +724,7 @@ impl DetSocketHub {
                 remote: local,
                 peer: id,
             };
+            srv.options = listener_opts;
         }
         if let Some(cli) = self.sockets.get_mut(&id) {
             cli.phase = TcpPhase::Connected {
@@ -753,9 +794,10 @@ impl DetSocketHub {
             return Ok(0);
         }
         let inflight_bytes: usize = peer_st.in_flight.iter().map(|(_, b)| b.len()).sum();
-        let avail = self
-            .max_recv_buf_bytes
-            .saturating_sub(peer_st.recv_buf.len() + inflight_bytes);
+        let cap = (peer_st.options.recv_buf_size as usize)
+            .min(self.max_recv_buf_bytes)
+            .max(1);
+        let avail = cap.saturating_sub(peer_st.recv_buf.len() + inflight_bytes);
         if avail == 0 {
             return Err(SocketErr::WouldBlock);
         }
@@ -798,16 +840,17 @@ impl DetSocketHub {
     pub fn shutdown(&mut self, id: SocketId, read: bool, write: bool) -> Result<(), SocketErr> {
         let peer = {
             let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+            let peer = match st.phase {
+                TcpPhase::Connected { peer, .. } => Some(peer),
+                _ => return Err(SocketErr::InvalidState),
+            };
             if read {
                 st.read_shutdown = true;
             }
             if write {
                 st.write_shutdown = true;
             }
-            match st.phase {
-                TcpPhase::Connected { peer, .. } => Some(peer),
-                _ => None,
-            }
+            peer
         };
         if write {
             if let Some(p) = peer {
@@ -824,18 +867,37 @@ impl DetSocketHub {
             return;
         };
         let old_phase = std::mem::replace(&mut st.phase, TcpPhase::Closed);
+        let orphaned: Vec<SocketId> = st.accept_queue.drain(..).collect();
         match old_phase {
             TcpPhase::Bound { local }
             | TcpPhase::ListenPending { local, .. }
             | TcpPhase::Connecting { local, .. } => {
-                self.bound_addrs.remove(&local);
+                if self.bound_addrs.get(&local) == Some(&id) {
+                    self.bound_addrs.remove(&local);
+                }
             }
             TcpPhase::Listening { local, .. } => {
-                self.listeners.remove(&local);
-                self.bound_addrs.remove(&local);
+                if self.listeners.get(&local) == Some(&id) {
+                    self.listeners.remove(&local);
+                }
+                if self.bound_addrs.get(&local) == Some(&id) {
+                    self.bound_addrs.remove(&local);
+                }
+                for srv_id in orphaned {
+                    if let Some(srv) = self.sockets.get_mut(&srv_id) {
+                        let p = std::mem::replace(&mut srv.phase, TcpPhase::Closed);
+                        if let TcpPhase::Connected { peer, .. } = p {
+                            if let Some(cli) = self.sockets.get_mut(&peer) {
+                                cli.peer_reset = true;
+                            }
+                        }
+                    }
+                }
             }
             TcpPhase::Connected { local, peer, .. } => {
-                self.bound_addrs.remove(&local);
+                if self.bound_addrs.get(&local) == Some(&id) {
+                    self.bound_addrs.remove(&local);
+                }
                 if let Some(peer_st) = self.sockets.get_mut(&peer) {
                     peer_st.peer_closed = true;
                 }
@@ -967,6 +1029,26 @@ impl DetSocketHub {
         match st.phase {
             UdpPhase::Bound { local, .. } => {
                 st.phase = UdpPhase::Bound { local, remote };
+                if let Some(r) = remote {
+                    st.recv_queue.retain(|d| d.remote == r);
+                }
+                Ok(())
+            }
+            _ => Err(SocketErr::InvalidState),
+        }
+    }
+
+    pub fn udp_disconnect(&mut self, id: SocketId) -> Result<(), SocketErr> {
+        let st = self.udp_sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        match st.phase {
+            UdpPhase::Bound {
+                local,
+                remote: Some(_),
+            } => {
+                st.phase = UdpPhase::Bound {
+                    local,
+                    remote: None,
+                };
                 Ok(())
             }
             _ => Err(SocketErr::InvalidState),
@@ -1004,10 +1086,15 @@ impl DetSocketHub {
                 _ => return Err(SocketErr::InvalidState),
             }
         };
+        if let (Some(r), Some(d)) = (default_remote, dest_override) {
+            if d != r {
+                return Err(SocketErr::InvalidArgument);
+            }
+        }
         let dst = dest_override
             .or(default_remote)
             .ok_or(SocketErr::InvalidArgument)?;
-        if dst.ip.is_v6() != is_v6 {
+        if dst.ip.is_v6() != is_v6 || dst.ip.is_unspecified() || dst.port == 0 {
             return Err(SocketErr::InvalidArgument);
         }
         let wildcard = VirtAddr {
@@ -1031,13 +1118,24 @@ impl DetSocketHub {
             // Partitioned UDP datagrams are deterministically dropped.
             return Ok(());
         }
+        let sender_addr = VirtAddr {
+            ip: if local.ip.is_unspecified() {
+                VirtIp::loopback(is_v6)
+            } else {
+                local.ip
+            },
+            port: local.port,
+        };
         if let Some(dst_st) = self.udp_sockets.get_mut(&dst_id) {
             if let UdpPhase::Bound { remote, .. } = dst_st.phase {
-                if remote.is_none() || remote == Some(local) {
-                    dst_st.recv_queue.push_back(UdpDatagram {
-                        data,
-                        remote: local,
-                    });
+                if remote.is_none() || remote == Some(sender_addr) {
+                    let queued: usize = dst_st.recv_queue.iter().map(|d| d.data.len()).sum();
+                    if queued.saturating_add(data.len()) <= dst_st.options.recv_buf_size as usize {
+                        dst_st.recv_queue.push_back(UdpDatagram {
+                            data,
+                            remote: sender_addr,
+                        });
+                    }
                 }
             }
         }
@@ -1093,7 +1191,9 @@ impl DetSocketHub {
                         self.bound_addrs.remove(&local);
                     }
                     TcpPhase::Connected { local, peer, .. } => {
-                        self.bound_addrs.remove(&local);
+                        if self.bound_addrs.get(&local) == Some(&id) {
+                            self.bound_addrs.remove(&local);
+                        }
                         if let Some(peer_st) = self.sockets.get_mut(&peer) {
                             peer_st.peer_reset = true;
                         }
@@ -1224,7 +1324,51 @@ impl DetSocketHub {
             return Err(SocketErr::InvalidState);
         }
         st.options.listen_backlog_size = size;
+        if let TcpPhase::Listening { backlog, .. } | TcpPhase::ListenPending { backlog, .. } =
+            &mut st.phase
+        {
+            *backlog = (size as usize).max(1);
+        }
         Ok(())
+    }
+
+    /// Register a deterministic hostname (e.g. `node0`) in the virtual DNS table.
+    pub fn register_dns_host(&mut self, name: impl Into<String>, ips: Vec<VirtIp>) {
+        let key = name.into().trim_end_matches('.').to_ascii_lowercase();
+        if !key.is_empty() && !ips.is_empty() {
+            self.dns_hosts.insert(key, ips);
+        }
+    }
+
+    /// Resolve a hostname or literal IP deterministically (case-insensitive, trailing-dot safe).
+    pub fn resolve_dns(&self, name: &str) -> Result<Vec<VirtIp>, SocketErr> {
+        if name.is_empty() {
+            return Err(SocketErr::InvalidArgument);
+        }
+        if let Ok(ip) = name.parse::<std::net::IpAddr>() {
+            return Ok(vec![match ip {
+                std::net::IpAddr::V4(v4) => VirtIp::V4(v4.octets()),
+                std::net::IpAddr::V6(v6) => VirtIp::V6(v6.segments()),
+            }]);
+        }
+        if name.chars().any(|c| c.is_whitespace() || c == ':') {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let norm = name.trim_end_matches('.').to_ascii_lowercase();
+        if norm.is_empty()
+            || !norm
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return Err(SocketErr::InvalidArgument);
+        }
+        if norm == "localhost" {
+            return Ok(vec![VirtIp::loopback(false), VirtIp::loopback(true)]);
+        }
+        self.dns_hosts
+            .get(&norm)
+            .cloned()
+            .ok_or(SocketErr::NotFound)
     }
 
     pub fn udp_options(&self, id: SocketId) -> Result<UdpSocketOptions, SocketErr> {

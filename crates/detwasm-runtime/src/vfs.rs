@@ -313,6 +313,7 @@ impl DetVfs {
             h.update(p.as_bytes());
             h.update(&[
                 u8::from(cf.created_unfsynced),
+                u8::from(cf.dir_entry_synced),
                 u8::from(cf.unlinked_unfsynced),
                 u8::from(cf.size_dirty),
             ]);
@@ -452,9 +453,6 @@ impl DetVfs {
     }
 
     fn alloc_ino(&mut self, path: &str) -> u64 {
-        if let Some(&ino) = self.inodes.get(path) {
-            return ino;
-        }
         let ino = self.next_ino;
         self.next_ino += 1;
         self.inodes.insert(path.to_string(), ino);
@@ -496,6 +494,7 @@ impl DetVfs {
         self.pending_dirs.insert(p.clone());
         self.alloc_ino(&p);
         self.stamp_created(&p);
+        self.stamp_modified(&parent);
         Ok(())
     }
 
@@ -516,10 +515,14 @@ impl DetVfs {
         if !self.readdir(&p)?.is_empty() {
             return Err(VfsError::NotEmpty);
         }
+        let parent = Self::parent_dir(&p).to_string();
         self.pending_dirs.remove(&p);
         if self.durable_dirs.contains(&p) {
-            self.pending_rmdirs.insert(p);
+            self.pending_rmdirs.insert(p.clone());
         }
+        self.inodes.remove(&p);
+        self.times.remove(&p);
+        self.stamp_modified(&parent);
         Ok(())
     }
 
@@ -540,6 +543,7 @@ impl DetVfs {
         self.pending_symlinks.insert(p.clone(), target.to_string());
         self.alloc_ino(&p);
         self.stamp_created(&p);
+        self.stamp_modified(&parent);
         Ok(())
     }
 
@@ -597,6 +601,12 @@ impl DetVfs {
         truncate: bool,
         follow_symlinks: bool,
     ) -> Result<String, VfsError> {
+        if create && exclusive {
+            let p_no_follow = self.resolve_path_following(path, false)?;
+            if self.entry_exists(&p_no_follow) {
+                return Err(VfsError::AlreadyExists);
+            }
+        }
         let p = self.resolve_path_following(path, follow_symlinks)?;
         if !follow_symlinks && self.symlink_target(&p).is_some() {
             return Err(VfsError::Loop);
@@ -757,13 +767,29 @@ impl DetVfs {
         if self.dir_exists(&p) {
             return Err(VfsError::IsDirectory);
         }
+        let sz = usize::try_from(new_size).map_err(|_| VfsError::InvalidArgument)?;
+        let old_len = self
+            .cache_files
+            .get(&p)
+            .filter(|f| !f.unlinked_unfsynced)
+            .ok_or(VfsError::NotFound)?
+            .data
+            .len();
+        if sz > old_len {
+            if let Some(limit) = self.max_disk_bytes {
+                let needed = self
+                    .total_cached_bytes()
+                    .saturating_add((sz - old_len) as u64);
+                if needed > limit {
+                    return Err(VfsError::NoSpace);
+                }
+            }
+        }
         let f = self
             .cache_files
             .get_mut(&p)
             .filter(|f| !f.unlinked_unfsynced)
             .ok_or(VfsError::NotFound)?;
-        let sz = usize::try_from(new_size).map_err(|_| VfsError::InvalidArgument)?;
-        let old_len = f.data.len();
         f.data.resize(sz, 0);
         f.size_dirty = true;
         if sz > old_len {
@@ -880,11 +906,15 @@ impl DetVfs {
 
     pub fn unlink(&mut self, path: &str) -> Result<(), VfsError> {
         let p = self.resolve_path_following(path, false)?;
+        let parent = Self::parent_dir(&p).to_string();
         if self.symlink_target(&p).is_some() {
             self.pending_symlinks.remove(&p);
             if self.durable_symlinks.contains_key(&p) {
-                self.pending_unlink_symlinks.insert(p);
+                self.pending_unlink_symlinks.insert(p.clone());
             }
+            self.inodes.remove(&p);
+            self.times.remove(&p);
+            self.stamp_modified(&parent);
             return Ok(());
         }
         if self.dir_exists(&p) {
@@ -900,30 +930,171 @@ impl DetVfs {
         } else {
             f.unlinked_unfsynced = true;
         }
+        self.inodes.remove(&p);
+        self.times.remove(&p);
+        self.stamp_modified(&parent);
         Ok(())
     }
 
     pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), VfsError> {
         let old_p = self.resolve_path_following(old_path, false)?;
         let new_p = self.resolve_path_following(new_path, false)?;
+        if !self.entry_exists(&old_p) {
+            return Err(VfsError::NotFound);
+        }
         if old_p == new_p {
             return Ok(());
         }
+        let old_parent = Self::parent_dir(&old_p).to_string();
         let new_parent = Self::parent_dir(&new_p).to_string();
         if !self.dir_exists(&new_parent) {
             return Err(VfsError::NotFound);
+        }
+        if self.dir_exists(&old_p) {
+            if old_p == "/" || new_p == "/" {
+                return Err(VfsError::NotPermitted);
+            }
+            let old_prefix = format!("{old_p}/");
+            if new_p.starts_with(&old_prefix) {
+                return Err(VfsError::InvalidArgument);
+            }
+            if self.entry_exists(&new_p) {
+                if !self.dir_exists(&new_p) {
+                    return Err(VfsError::NotDirectory);
+                }
+                if !self.readdir(&new_p)?.is_empty() {
+                    return Err(VfsError::NotEmpty);
+                }
+                self.rmdir(&new_p)?;
+            }
+            let remap = |p: &str| -> Option<String> {
+                if p == old_p {
+                    Some(new_p.clone())
+                } else {
+                    p.strip_prefix(&old_prefix)
+                        .map(|rest| format!("{new_p}/{rest}"))
+                }
+            };
+            let dirs_to_move: Vec<String> = self
+                .durable_dirs
+                .iter()
+                .chain(self.pending_dirs.iter())
+                .filter(|d| {
+                    !self.pending_rmdirs.contains(*d)
+                        && (*d == &old_p || d.starts_with(&old_prefix))
+                })
+                .cloned()
+                .collect();
+            for d in dirs_to_move {
+                if let Some(dst) = remap(&d) {
+                    self.pending_dirs.remove(&d);
+                    if self.durable_dirs.contains(&d) {
+                        self.pending_rmdirs.insert(d.clone());
+                    }
+                    self.pending_rmdirs.remove(&dst);
+                    self.pending_dirs.insert(dst.clone());
+                    if let Some(ino) = self.inodes.remove(&d) {
+                        self.inodes.insert(dst.clone(), ino);
+                    }
+                    if let Some(mut t) = self.times.remove(&d) {
+                        t.ctime_ns = self.clock_ns;
+                        self.times.insert(dst, t);
+                    }
+                }
+            }
+            let files_to_move: Vec<(String, CachedFile)> = self
+                .cache_files
+                .iter()
+                .filter(|(p, cf)| !cf.unlinked_unfsynced && p.starts_with(&old_prefix))
+                .map(|(p, cf)| (p.clone(), cf.clone()))
+                .collect();
+            for (src, cf) in files_to_move {
+                if let Some(dst) = remap(&src) {
+                    let ino = self.inodes.remove(&src);
+                    let times = self.times.remove(&src);
+                    self.unlink(&src)?;
+                    let mut moved = cf;
+                    moved.created_unfsynced = true;
+                    moved.dir_entry_synced = false;
+                    moved.unlinked_unfsynced = false;
+                    moved.size_dirty = true;
+                    for s in 0..moved.data.len().div_ceil(SECTOR_SIZE) {
+                        moved.dirty_sectors.insert(s);
+                    }
+                    if let Some(i) = ino {
+                        self.inodes.insert(dst.clone(), i);
+                    } else {
+                        self.alloc_ino(&dst);
+                    }
+                    if let Some(mut t) = times {
+                        t.ctime_ns = self.clock_ns;
+                        self.times.insert(dst.clone(), t);
+                    }
+                    self.cache_files.insert(dst, moved);
+                }
+            }
+            let syms_to_move: Vec<(String, String)> = self
+                .durable_symlinks
+                .iter()
+                .chain(self.pending_symlinks.iter())
+                .filter(|(p, _)| {
+                    !self.pending_unlink_symlinks.contains(*p) && p.starts_with(&old_prefix)
+                })
+                .map(|(p, t)| (p.clone(), t.clone()))
+                .collect();
+            for (src, target) in syms_to_move {
+                if let Some(dst) = remap(&src) {
+                    let ino = self.inodes.remove(&src);
+                    let times = self.times.remove(&src);
+                    self.unlink(&src)?;
+                    self.pending_unlink_symlinks.remove(&dst);
+                    self.pending_symlinks.insert(dst.clone(), target);
+                    if let Some(i) = ino {
+                        self.inodes.insert(dst.clone(), i);
+                    } else {
+                        self.alloc_ino(&dst);
+                    }
+                    if let Some(mut t) = times {
+                        t.ctime_ns = self.clock_ns;
+                        self.times.insert(dst, t);
+                    }
+                }
+            }
+            self.stamp_modified(&old_parent);
+            self.stamp_modified(&new_parent);
+            return Ok(());
         }
         if let Some(target) = self.symlink_target(&old_p).map(ToString::to_string) {
             if self.dir_exists(&new_p) {
                 return Err(VfsError::IsDirectory);
             }
-            let _ = self.unlink(&new_p);
+            let old_ino = self.inodes.get(&old_p).copied();
+            let old_times = self.times_for(&old_p);
+            if self.entry_exists(&new_p) {
+                self.unlink(&new_p)?;
+            }
             self.unlink(&old_p)?;
             self.pending_unlink_symlinks.remove(&new_p);
             self.pending_symlinks.insert(new_p.clone(), target);
-            self.alloc_ino(&new_p);
-            self.stamp_modified(&new_p);
+            if let Some(ino) = old_ino {
+                self.inodes.insert(new_p.clone(), ino);
+            } else {
+                self.alloc_ino(&new_p);
+            }
+            self.times.insert(
+                new_p,
+                VfsTimes {
+                    atime_ns: old_times.atime_ns,
+                    mtime_ns: old_times.mtime_ns,
+                    ctime_ns: self.clock_ns,
+                },
+            );
+            self.stamp_modified(&old_parent);
+            self.stamp_modified(&new_parent);
             return Ok(());
+        }
+        if self.dir_exists(&new_p) {
+            return Err(VfsError::IsDirectory);
         }
         let cf = self
             .cache_files
@@ -931,7 +1102,11 @@ impl DetVfs {
             .filter(|f| !f.unlinked_unfsynced)
             .cloned()
             .ok_or(VfsError::NotFound)?;
+        let old_ino = self.inodes.get(&old_p).copied();
         let old_times = self.times_for(&old_p);
+        if self.symlink_target(&new_p).is_some() {
+            self.unlink(&new_p)?;
+        }
         self.unlink(&old_p)?;
         let mut moved = cf;
         moved.created_unfsynced = true;
@@ -942,7 +1117,11 @@ impl DetVfs {
         for s in 0..num_secs {
             moved.dirty_sectors.insert(s);
         }
-        self.alloc_ino(&new_p);
+        if let Some(ino) = old_ino {
+            self.inodes.insert(new_p.clone(), ino);
+        } else {
+            self.alloc_ino(&new_p);
+        }
         self.times.insert(
             new_p.clone(),
             VfsTimes {
@@ -952,6 +1131,8 @@ impl DetVfs {
             },
         );
         self.cache_files.insert(new_p, moved);
+        self.stamp_modified(&old_parent);
+        self.stamp_modified(&new_parent);
         Ok(())
     }
 

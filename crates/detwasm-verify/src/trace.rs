@@ -102,9 +102,8 @@ pub fn read_dettrace(path: &Path) -> Result<DetTraceFile, DetError> {
         )));
     }
 
-    let mut raw = vec![0u8; payload_bytes];
-    r.read_exact(&mut raw)?;
-    let entries: Vec<TraceEntry> = bytemuck::cast_slice(&raw).to_vec();
+    let mut entries = vec![bytemuck::Zeroable::zeroed(); entry_count];
+    r.read_exact(bytemuck::cast_slice_mut(&mut entries))?;
 
     Ok(DetTraceFile {
         header: DetTraceHeader {

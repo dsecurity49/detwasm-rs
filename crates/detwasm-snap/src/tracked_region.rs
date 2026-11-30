@@ -244,6 +244,11 @@ impl TrackedRegion {
 
         let rel = fault_addr - base;
         let os_page = rel >> self.os_page_shift;
+        // If already marked dirty/RW, this is a non-write or spurious fault; let Wasmtime trap.
+        if self.is_dirty_bit_set(os_page) {
+            write_errno(saved_errno);
+            return false;
+        }
         let vmas = self.dirty_vma_count.fetch_add(1, Ordering::Relaxed);
 
         // Coalesce to 64 KiB Wasm-page granularity if VMA fragmentation exceeds watermark.
@@ -282,6 +287,13 @@ impl TrackedRegion {
     }
 
     #[inline]
+    fn is_dirty_bit_set(&self, os_page: usize) -> bool {
+        let word = os_page >> 6;
+        let bit = os_page & 63;
+        (self.dirty_bitmap[word].load(Ordering::Acquire) & (1u64 << bit)) != 0
+    }
+
+    #[inline]
     fn set_dirty_bit(&self, os_page: usize) {
         let word = os_page >> 6;
         let bit = os_page & 63;
@@ -308,6 +320,7 @@ impl TrackedRegion {
         }
         let mut i = 0;
         while i < sorted_os_pages.len() {
+            let run_start_idx = i;
             let start = sorted_os_pages[i];
             let mut end = start;
             while i + 1 < sorted_os_pages.len() && sorted_os_pages[i + 1] == end + 1 {
@@ -321,7 +334,11 @@ impl TrackedRegion {
                 libc::mprotect(self.base.as_ptr().add(offset).cast(), len, libc::PROT_READ)
             };
             if rc != 0 {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                for &p in &sorted_os_pages[run_start_idx..] {
+                    self.set_dirty_bit(p);
+                }
+                return Err(err);
             }
             i += 1;
         }

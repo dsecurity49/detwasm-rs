@@ -473,6 +473,9 @@ impl io::streams::HostInputStream for DetWasiP2Host {
         self_: Resource<ResInputStream>,
         len: u64,
     ) -> wasmtime::Result<Result<Vec<u8>, io::streams::StreamError>> {
+        if len == 0 {
+            return Ok(Ok(Vec::new()));
+        }
         let max_len = usize::try_from(len).unwrap_or(65536).min(1024 * 1024);
         let Some(backing) = self.in_streams.get(&self_.rep()).cloned() else {
             return Ok(Err(io::streams::StreamError::Closed));
@@ -529,6 +532,9 @@ impl io::streams::HostInputStream for DetWasiP2Host {
         self_: Resource<ResInputStream>,
         len: u64,
     ) -> wasmtime::Result<Result<Vec<u8>, io::streams::StreamError>> {
+        if len == 0 {
+            return Ok(Ok(Vec::new()));
+        }
         loop {
             match self.read(Resource::new_borrow(self_.rep()), len)? {
                 Ok(bytes) if bytes.is_empty() => {
@@ -1588,18 +1594,22 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
     fn metadata_hash_at(
         &mut self,
         self_: Resource<ResDescriptor>,
-        _path_flags: filesystem::types::PathFlags,
+        path_flags: filesystem::types::PathFlags,
         path: String,
     ) -> wasmtime::Result<Result<filesystem::types::MetadataHashValue, filesystem::types::ErrorCode>>
     {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.is_dir {
+            return Ok(Err(filesystem::types::ErrorCode::NotDirectory));
+        }
         let full = match DetVfs::resolve_path(&d.path, &path) {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        let stat_res = self.vfs.lock().unwrap().stat(&full);
+        let follow = path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
+        let stat_res = self.vfs.lock().unwrap().stat_with_follow(&full, follow);
         match stat_res {
             Ok(st) => Ok(Ok(filesystem::types::MetadataHashValue {
                 lower: st.ino,
@@ -1835,8 +1845,7 @@ impl sockets::tcp::HostTcpSocket for DetWasiP2Host {
         let Some(&sock_id) = self.tcp_sockets.get(&self_.rep()) else {
             return Ok(false);
         };
-        let sh = self.shared.lock().unwrap();
-        Ok(sh.sockets.local_addr(sock_id).is_ok() && sh.sockets.remote_addr(sock_id).is_err())
+        Ok(self.shared.lock().unwrap().sockets.is_listening(sock_id))
     }
 
     fn address_family(
@@ -2789,16 +2798,24 @@ impl DetWasiP2Cluster {
                         ..
                     } => {
                         if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
-                            // 1. Wipe live Store & fiber (all volatile RAM/globals/tables).
-                            let was_active = futures[pos].take().is_some();
-                            // 2. Wipe volatile TCP/UDP TCBs and send ConnectionReset to peers.
+                            // 1. Wipe volatile TCP/UDP TCBs and send ConnectionReset BEFORE dropping Store
+                            // so socket drop destructors cannot turn crash RST into graceful FIN.
                             {
                                 let mut sh = self.shared.lock().unwrap();
                                 sh.sockets.crash_node(node);
                                 sh.io_progress = true;
                             }
+                            // 2. Wipe live Store & fiber (all volatile RAM/globals/tables).
+                            let was_active = futures[pos].take().is_some();
                             // 3. Roll DetVfs back to durable_disk with deterministic 512B torn writes.
-                            let mut disk_rng = node_cfgs[pos].seed.derive_disk_rng(node);
+                            let crash_seed = detwasm_types::Seed64(
+                                node_cfgs[pos].seed.0.wrapping_add(
+                                    node_cfgs[pos]
+                                        .incarnation
+                                        .wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                                ),
+                            );
+                            let mut disk_rng = crash_seed.derive_disk_rng(node);
                             let rep = node_vfs[pos]
                                 .lock()
                                 .unwrap()

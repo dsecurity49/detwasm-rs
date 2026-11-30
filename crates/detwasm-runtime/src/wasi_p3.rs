@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use detwasm_types::{DetError, DetRng, IncarnationId, NodeId, PageHash, Seed64, SimTimeNs};
+use detwasm_types::{DetError, DetRng, IncarnationId, NodeId, Seed64, SimTimeNs};
 use wasmtime::component::{
     Accessor, Component, Destination, FutureProducer, FutureReader, HasData, Linker, Resource,
     Source, StreamConsumer, StreamProducer, StreamReader, StreamResult, VecBuffer,
@@ -236,6 +236,14 @@ impl Future for YieldToCluster {
 struct VecStreamProducer<T, E> {
     data: Vec<T>,
     completion: Option<Arc<Mutex<CompletionState<E>>>>,
+}
+
+impl<T, E> Drop for VecStreamProducer<T, E> {
+    fn drop(&mut self) {
+        if let Some(c) = &self.completion {
+            CompletionState::finish(c, None);
+        }
+    }
 }
 
 impl<D, T: Unpin + Send + Sync + 'static, E: Send + 'static> StreamProducer<D>
@@ -1575,6 +1583,17 @@ struct TcpRecvProducer {
     completion: Arc<Mutex<CompletionState<sockets::types::ErrorCode>>>,
 }
 
+impl Drop for TcpRecvProducer {
+    fn drop(&mut self) {
+        if let Ok(mut sh) = self.shared.lock() {
+            let _ = sh.sockets.shutdown(self.sock_id, true, false);
+            sh.io_progress = true;
+            sh.wake_all_p3();
+        }
+        CompletionState::finish(&self.completion, None);
+    }
+}
+
 impl StreamProducer<DetWasiP3Host> for TcpRecvProducer {
     type Item = u8;
     type Buffer = VecBuffer<u8>;
@@ -2265,7 +2284,7 @@ impl sockets::types::HostUdpSocket for DetWasiP3Host {
             .lock()
             .unwrap()
             .sockets
-            .udp_stream(id, None)
+            .udp_disconnect(id)
             .map_err(map_p3_sock_err))
     }
 
@@ -2695,15 +2714,23 @@ impl DetWasiP3Cluster {
                         ..
                     } => {
                         if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
-                            tasks[pos] = None;
-                            deadlines[pos].store(u64::MAX, Ordering::Release);
+                            // Wipe volatile sockets and send ConnectionReset BEFORE dropping task/Store.
                             {
                                 let mut sh = self.shared.lock().unwrap();
                                 sh.sockets.crash_node(node);
                                 sh.io_progress = true;
                                 sh.wake_all_p3();
                             }
-                            let mut disk_rng = node_cfgs[pos].seed.derive_disk_rng(node);
+                            let was_active = tasks[pos].take().is_some();
+                            deadlines[pos].store(u64::MAX, Ordering::Release);
+                            let crash_seed = detwasm_types::Seed64(
+                                node_cfgs[pos].seed.0.wrapping_add(
+                                    node_cfgs[pos]
+                                        .incarnation
+                                        .wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                                ),
+                            );
+                            let mut disk_rng = crash_seed.derive_disk_rng(node);
                             let rep = live_vfs[pos]
                                 .lock()
                                 .unwrap()
@@ -2723,14 +2750,14 @@ impl DetWasiP3Cluster {
                                 )?;
                                 deadlines[pos] = dl;
                                 tasks[pos] = Some(fut);
-                            } else {
+                            } else if was_active {
                                 let (now, sm) = {
                                     let sh = self.shared.lock().unwrap();
                                     (sh.now, sh.sockets.merkle_root())
                                 };
                                 outcomes[pos] = Some(WasiRunOutcome {
                                     node_id: node,
-                                    exit_code: 0,
+                                    exit_code: -1,
                                     final_time: now,
                                     virtual_sleeps: 0,
                                     fuel_consumed: 0,
@@ -2913,7 +2940,10 @@ pub fn run_wasip3_bytes(
     let final_vfs = data.vfs.lock().unwrap().clone();
     *vfs = final_vfs;
     let vfs_merkle_root = vfs.merkle_root();
-    let final_time = shared.lock().unwrap().now;
+    let (final_time, sockets_merkle_root) = {
+        let sh = shared.lock().unwrap();
+        (sh.now, sh.sockets.merkle_root())
+    };
     let stdout = data.stdout.lock().unwrap().clone();
     let stderr = data.stderr.lock().unwrap().clone();
 
@@ -2926,7 +2956,7 @@ pub fn run_wasip3_bytes(
         stdout,
         stderr,
         vfs_merkle_root,
-        sockets_merkle_root: PageHash::ZERO,
+        sockets_merkle_root,
     })
 }
 
