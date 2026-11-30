@@ -277,6 +277,7 @@ pub struct SimCluster<N: SimNode> {
     pub trace_hasher: blake3::Hasher,
     pub trace_entries: Vec<TraceEntry>,
     pub record_trace_entries: bool,
+    last_merkle_root: [u8; 32],
     pub fault_mode: FaultTapeMode,
     pub recorded_faults: Vec<ScheduledFault>,
     pub replay_cursor: usize,
@@ -322,6 +323,7 @@ impl<N: SimNode> SimCluster<N> {
             trace_hasher: blake3::Hasher::new(),
             trace_entries: Vec::new(),
             record_trace_entries: false,
+            last_merkle_root: [0u8; 32],
             fault_mode,
             recorded_faults: Vec::new(),
             replay_cursor: 0,
@@ -373,15 +375,19 @@ impl<N: SimNode> SimCluster<N> {
     }
 
     fn record_trace(&mut self, seq: SeqId, target: NodeId, kind: u16, payload_bytes: &[u8]) {
+        let h = blake3::hash(payload_bytes);
+        let mut payload_hash = [0u8; 16];
+        payload_hash.copy_from_slice(&h.as_bytes()[..16]);
+
         self.trace_hasher.update(&self.now.0.to_le_bytes());
         self.trace_hasher.update(&seq.0.to_le_bytes());
         self.trace_hasher.update(&target.0.to_le_bytes());
         self.trace_hasher.update(&kind.to_le_bytes());
+        self.trace_hasher
+            .update(&(payload_bytes.len() as u32).to_le_bytes());
+        self.trace_hasher.update(payload_bytes);
 
         if self.record_trace_entries {
-            let h = blake3::hash(payload_bytes);
-            let mut payload_hash = [0u8; 16];
-            payload_hash.copy_from_slice(&h.as_bytes()[..16]);
             self.trace_entries.push(TraceEntry {
                 sim_time_ns: self.now.0,
                 seq_id: seq.0,
@@ -390,7 +396,7 @@ impl<N: SimNode> SimCluster<N> {
                 flags: 0,
                 payload_ref: 0,
                 payload_hash,
-                state_merkle_root: [0u8; 32],
+                state_merkle_root: self.last_merkle_root,
             });
         }
     }
@@ -577,11 +583,12 @@ impl<N: SimNode> SimCluster<N> {
                 if self.lifecycle[idx] == NodeLifecycle::Crashed {
                     return Ok(true);
                 }
-                let mut p = [0u8; 16];
+                let mut p = [0u8; 20];
                 p[0..4].copy_from_slice(&msg.src.0.to_le_bytes());
                 p[4..8].copy_from_slice(&msg.msg_type.to_le_bytes());
                 p[8..12].copy_from_slice(&msg.term.to_le_bytes());
-                p[12..16].copy_from_slice(&msg.val.to_le_bytes());
+                p[12..16].copy_from_slice(&msg.key.to_le_bytes());
+                p[16..20].copy_from_slice(&msg.val.to_le_bytes());
                 self.record_trace(ev.seq_id, ev.target, trace_kind::DELIVER_MSG, &p);
                 let (outcome, outbox) =
                     self.nodes[idx].call_msg(self.now, &msg, self.chaos.fuel_per_step)?;
@@ -775,5 +782,220 @@ impl<N: SimNode> SimCluster<N> {
 
     pub fn crash_reason_stub() -> CrashReason {
         CrashReason::InjectedPowerLoss
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use detwasm_snap::PageTree;
+    use std::sync::Arc;
+
+    struct MockNode {
+        id: NodeId,
+        inc: IncarnationId,
+        rng: DetRng,
+        msg_key_to_send: i32,
+        delivered: Vec<NetMessage>,
+    }
+
+    impl MockNode {
+        fn new(id: NodeId, seed: Seed64, msg_key_to_send: i32) -> Self {
+            Self {
+                id,
+                inc: IncarnationId(0),
+                rng: seed.derive_node_rng(id, IncarnationId(0)),
+                msg_key_to_send,
+                delivered: Vec::new(),
+            }
+        }
+    }
+
+    impl SimNode for MockNode {
+        fn node_id(&self) -> NodeId {
+            self.id
+        }
+        fn incarnation(&self) -> IncarnationId {
+            self.inc
+        }
+        fn is_quiescent(&self) -> bool {
+            true
+        }
+        fn call_init(&mut self, _num_nodes: u32, _bug_mode: i32) -> Result<StepOutcome, DetError> {
+            Ok(StepOutcome::Completed { consumed_fuel: 1 })
+        }
+        fn call_tick(
+            &mut self,
+            _now: SimTimeNs,
+            _fuel: u64,
+        ) -> Result<(StepOutcome, HostOutbox), DetError> {
+            let mut out = HostOutbox::default();
+            if self.id.0 == 0 {
+                out.sent_msgs.push(NetMessage {
+                    src: self.id,
+                    dst: NodeId(1),
+                    msg_type: 1,
+                    term: 1,
+                    key: self.msg_key_to_send,
+                    val: 99,
+                });
+            }
+            Ok((StepOutcome::Completed { consumed_fuel: 10 }, out))
+        }
+        fn call_msg(
+            &mut self,
+            _now: SimTimeNs,
+            msg: &NetMessage,
+            _fuel: u64,
+        ) -> Result<(StepOutcome, HostOutbox), DetError> {
+            self.delivered.push(msg.clone());
+            Ok((
+                StepOutcome::Completed { consumed_fuel: 5 },
+                HostOutbox::default(),
+            ))
+        }
+        fn call_client_write(
+            &mut self,
+            _now: SimTimeNs,
+            _key: i32,
+            _val: i32,
+            _fuel: u64,
+        ) -> Result<(StepOutcome, HostOutbox), DetError> {
+            Ok((
+                StepOutcome::Completed { consumed_fuel: 5 },
+                HostOutbox::default(),
+            ))
+        }
+        fn simulate_crash_and_restart(
+            &mut self,
+            next_inc: IncarnationId,
+            new_rng: DetRng,
+        ) -> Result<(), DetError> {
+            self.inc = next_inc;
+            self.rng = new_rng;
+            Ok(())
+        }
+        fn capture_snapshot(&mut self) -> Result<(NodeSnapshot, usize), DetError> {
+            let mem = PageTree::empty(4096);
+            let globals = BTreeMap::new();
+            let tables = BTreeMap::new();
+            let rng = self.rng.snapshot();
+            let state_hash =
+                NodeSnapshot::compute_hash(self.id, self.inc, &mem, &globals, &tables, &rng);
+            Ok((
+                NodeSnapshot {
+                    node_id: self.id,
+                    incarnation: self.inc,
+                    memory: mem,
+                    globals: Arc::new(globals),
+                    tables: Arc::new(tables),
+                    rng,
+                    state_hash,
+                },
+                0,
+            ))
+        }
+        fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError> {
+            self.inc = snap.incarnation;
+            self.rng = DetRng::restore(&snap.rng);
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn trace_hash_and_entries_capture_delivered_message_key() {
+        let chaos = ChaosConfig {
+            drop_prob_ppm: 0,
+            partition_prob_ppm: 0,
+            crash_prob_ppm: 0,
+            client_write_prob_ppm: 0,
+            ..ChaosConfig::default()
+        };
+        let seed = Seed64(11);
+        let mut c1 = SimCluster::new(
+            seed,
+            vec![
+                MockNode::new(NodeId(0), seed, 1),
+                MockNode::new(NodeId(1), seed, 1),
+            ],
+            chaos.clone(),
+            0,
+        )
+        .unwrap();
+        c1.enable_trace_recording(true);
+        let r1 = c1.run(10, false).unwrap();
+
+        let mut c2 = SimCluster::new(
+            seed,
+            vec![
+                MockNode::new(NodeId(0), seed, 2),
+                MockNode::new(NodeId(1), seed, 2),
+            ],
+            chaos,
+            0,
+        )
+        .unwrap();
+        c2.enable_trace_recording(true);
+        let r2 = c2.run(10, false).unwrap();
+
+        assert_ne!(
+            r1.trace_hash, r2.trace_hash,
+            "differing DeliverMsg.key MUST change trace_hash"
+        );
+        let d1 = r1
+            .trace_entries
+            .iter()
+            .find(|e| e.event_kind == trace_kind::DELIVER_MSG)
+            .expect("must have DeliverMsg trace entry");
+        let d2 = r2
+            .trace_entries
+            .iter()
+            .find(|e| e.event_kind == trace_kind::DELIVER_MSG)
+            .expect("must have DeliverMsg trace entry");
+        assert_ne!(d1.payload_hash, d2.payload_hash);
+    }
+
+    #[test]
+    fn incarnation_fencing_drops_stale_events_after_crash() {
+        let chaos = ChaosConfig {
+            drop_prob_ppm: 0,
+            partition_prob_ppm: 0,
+            crash_prob_ppm: 0,
+            client_write_prob_ppm: 0,
+            ..ChaosConfig::default()
+        };
+        let seed = Seed64(22);
+        let mut c = SimCluster::new(
+            seed,
+            vec![
+                MockNode::new(NodeId(0), seed, 1),
+                MockNode::new(NodeId(1), seed, 1),
+            ],
+            chaos,
+            0,
+        )
+        .unwrap();
+        c.enable_trace_recording(true);
+        c.push_event(
+            SimTimeNs::from_ms(5),
+            NodeId(1),
+            Some(IncarnationId(0)),
+            EventKind::CrashNode {
+                restart_delay_ms: 1,
+            },
+        );
+        c.push_event(
+            SimTimeNs::from_ms(8),
+            NodeId(1),
+            Some(IncarnationId(0)),
+            EventKind::ClientWrite { key: 7, val: 42 },
+        );
+        let rep = c.run(12, false).unwrap();
+        assert!(
+            rep.trace_entries
+                .iter()
+                .any(|e| e.event_kind == trace_kind::STALE_DROPPED),
+            "stale incarnation event must be dropped and traced"
+        );
     }
 }

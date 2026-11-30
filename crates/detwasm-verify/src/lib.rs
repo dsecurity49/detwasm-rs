@@ -43,6 +43,18 @@ impl ReproArtifact {
         let f = File::open(path)?;
         serde_json::from_reader(f).map_err(|e| DetError::Simulation(format!("load repro: {e}")))
     }
+
+    /// Verify that `wasm_bytes` matches the recorded `wasm_blake3` digest before replay or shrink.
+    pub fn verify_wasm_bytes(&self, wasm_bytes: &[u8]) -> Result<(), DetError> {
+        let actual = PageHash(*blake3::hash(wasm_bytes).as_bytes()).to_hex();
+        if actual != self.wasm_blake3 {
+            return Err(DetError::Simulation(format!(
+                "wasm BLAKE3 mismatch: repro expects {}, got {} (use --wasm to point to the exact binary)",
+                self.wasm_blake3, actual
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -81,7 +93,11 @@ where
 {
     let workers = cfg.workers.max(1);
     let next_offset = AtomicU64::new(0);
-    let stop_flag = AtomicBool::new(false);
+    let fatal_err_flag = AtomicBool::new(false);
+    // Scheduling-deterministic early-stop bound: when `stop_on_first` is enabled, any failure
+    // at `offset` lowers this bound via `fetch_min`, guaranteeing all offsets `< earliest` finish
+    // so the lowest failing seed is ALWAYS returned regardless of OS thread scheduling.
+    let earliest_fail_offset = AtomicU64::new(u64::MAX);
     let executed = AtomicU64::new(0);
     let failures: Mutex<Vec<SwarmFailure>> = Mutex::new(Vec::new());
     let merged_sometimes: Mutex<SometimesSummary> = Mutex::new(SometimesSummary::default());
@@ -93,11 +109,14 @@ where
                 let mut local_sometimes = SometimesSummary::default();
                 let mut local_failures = Vec::new();
                 loop {
-                    if stop_flag.load(Ordering::Acquire) {
+                    if fatal_err_flag.load(Ordering::Acquire) {
                         break;
                     }
                     let offset = next_offset.fetch_add(1, Ordering::Relaxed);
                     if offset >= cfg.total_seeds {
+                        break;
+                    }
+                    if cfg.stop_on_first && offset >= earliest_fail_offset.load(Ordering::Acquire) {
                         break;
                     }
                     let seed = Seed64(cfg.base_seed.wrapping_add(offset));
@@ -108,7 +127,7 @@ where
                             if err_slot.is_none() {
                                 *err_slot = Some(e);
                             }
-                            stop_flag.store(true, Ordering::Release);
+                            fatal_err_flag.store(true, Ordering::Release);
                             break;
                         }
                     };
@@ -119,7 +138,7 @@ where
                             if err_slot.is_none() {
                                 *err_slot = Some(e);
                             }
-                            stop_flag.store(true, Ordering::Release);
+                            fatal_err_flag.store(true, Ordering::Release);
                             break;
                         }
                     };
@@ -134,8 +153,7 @@ where
                             merkle_root: report.cluster_merkle_root,
                         });
                         if cfg.stop_on_first {
-                            stop_flag.store(true, Ordering::Release);
-                            break;
+                            earliest_fail_offset.fetch_min(offset, Ordering::AcqRel);
                         }
                     }
                 }
@@ -152,8 +170,11 @@ where
     }
 
     let mut all_failures = failures.into_inner().unwrap();
-    // Sort deterministically by seed so multi-core output ordering is reproducible.
+    // Sort deterministically by seed; under `stop_on_first`, keep strictly the lowest failing seed.
     all_failures.sort_by_key(|f| f.seed);
+    if cfg.stop_on_first && all_failures.len() > 1 {
+        all_failures.truncate(1);
+    }
     let sometimes = merged_sometimes.into_inner().unwrap();
     let req_refs: Vec<&str> = cfg.required_sometimes.iter().map(String::as_str).collect();
     let missing_sometimes = sometimes.missing(&req_refs);
@@ -525,6 +546,32 @@ mod tests {
         let _ = std::fs::remove_file(&path_a);
         let _ = std::fs::remove_file(&path_b);
         let _ = std::fs::remove_file(&path_json);
+    }
+
+    #[test]
+    fn repro_artifact_rejects_mismatched_wasm_digest() {
+        let good_bytes = b"\0asm\x01\x00\x00\x00";
+        let digest = PageHash(*blake3::hash(good_bytes).as_bytes()).to_hex();
+        let art = ReproArtifact {
+            wasm_path: "guest.wasm".into(),
+            wasm_blake3: digest,
+            seed: Seed64(1),
+            num_nodes: 3,
+            bug_mode: 1,
+            max_steps: 100,
+            chaos: ChaosConfig::default(),
+            fault_tape: Vec::new(),
+            original_fault_count: 0,
+            violation: InvariantViolation {
+                kind: "TEST".into(),
+                sim_time_ns: SimTimeNs::ZERO,
+                seq_id: detwasm_types::SeqId(0),
+                message: "boom".into(),
+            },
+            merkle_root: String::new(),
+        };
+        assert!(art.verify_wasm_bytes(good_bytes).is_ok());
+        assert!(art.verify_wasm_bytes(b"different-wasm").is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_types)] // CLI wall-clock reporting intentionally uses Instant.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -67,6 +67,8 @@ enum Command {
     Replay {
         repro: PathBuf,
         #[arg(long)]
+        wasm: Option<PathBuf>,
+        #[arg(long)]
         trace: Option<PathBuf>,
         #[arg(long)]
         export_json: Option<PathBuf>,
@@ -74,6 +76,8 @@ enum Command {
     /// Shrink a failing .detrepro fault tape using CoW snapshot-accelerated ddmin
     Shrink {
         repro: PathBuf,
+        #[arg(long)]
+        wasm: Option<PathBuf>,
         #[arg(short = 'o', long)]
         out: PathBuf,
         #[arg(long, default_value_t = 64)]
@@ -298,11 +302,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
 
         Command::Replay {
             repro,
+            wasm,
             trace,
             export_json,
         } => {
             let art = ReproArtifact::load(&repro)?;
-            let wasm_bytes = std::fs::read(Path::new(&art.wasm_path))?;
+            let wasm_path = wasm.unwrap_or_else(|| PathBuf::from(&art.wasm_path));
+            let wasm_bytes = std::fs::read(&wasm_path)?;
+            art.verify_wasm_bytes(&wasm_bytes)?;
             let wasm_hash = hash_file_bytes(&wasm_bytes);
 
             let t0 = Instant::now();
@@ -343,12 +350,15 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
 
         Command::Shrink {
             repro,
+            wasm,
             out,
             snap_interval,
             budget,
         } => {
             let art = ReproArtifact::load(&repro)?;
-            let wasm_bytes = std::fs::read(Path::new(&art.wasm_path))?;
+            let wasm_path = wasm.unwrap_or_else(|| PathBuf::from(&art.wasm_path));
+            let wasm_bytes = std::fs::read(&wasm_path)?;
+            art.verify_wasm_bytes(&wasm_bytes)?;
 
             let t0 = Instant::now();
             let res = shrink_fault_tape(
