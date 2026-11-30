@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -19,16 +20,18 @@ use wasmtime::component::{
 };
 use wasmtime::{Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder};
 
-use crate::sockets::DetSocketHub;
-use crate::vfs::{DetVfs, VfsError, VfsFileType};
+use crate::sockets::{DetSocketHub, SocketErr, SocketId, VirtAddr, VirtIp};
+use crate::vfs::{CrashDiskReport, DetVfs, VfsError, VfsFileType};
 use crate::wasi_core::{
     build_wasi_component_engine, noop_waker, ClusterShared, DetWasiConfig, DetWasiExit,
-    WasiRunOutcome, DET_WALL_EPOCH_SECS,
+    WasiClusterFault, WasiRunOutcome, DET_WALL_EPOCH_SECS,
 };
 
 pub struct ResP3TerminalIn;
 pub struct ResP3TerminalOut;
 pub struct ResP3Descriptor;
+pub struct ResP3TcpSocket;
+pub struct ResP3UdpSocket;
 
 pub mod bindings {
     wasmtime::component::bindgen!({
@@ -42,12 +45,17 @@ pub mod bindings {
             "wasi:filesystem/types.[method]descriptor.write-via-stream": store | trappable,
             "wasi:filesystem/types.[method]descriptor.append-via-stream": store | trappable,
             "wasi:filesystem/types.[method]descriptor.read-directory": store | trappable,
+            "wasi:sockets/types.[method]tcp-socket.listen": store | trappable,
+            "wasi:sockets/types.[method]tcp-socket.send": store | trappable,
+            "wasi:sockets/types.[method]tcp-socket.receive": store | trappable,
             default: trappable,
         },
         with: {
             "wasi:cli/terminal-input@0.3.0.terminal-input": super::ResP3TerminalIn,
             "wasi:cli/terminal-output@0.3.0.terminal-output": super::ResP3TerminalOut,
             "wasi:filesystem/types@0.3.0.descriptor": super::ResP3Descriptor,
+            "wasi:sockets/types@0.3.0.tcp-socket": super::ResP3TcpSocket,
+            "wasi:sockets/types@0.3.0.udp-socket": super::ResP3UdpSocket,
         },
     });
 }
@@ -56,6 +64,7 @@ use bindings::wasi::cli;
 use bindings::wasi::clocks;
 use bindings::wasi::filesystem;
 use bindings::wasi::random;
+use bindings::wasi::sockets;
 
 /// Marker implementing `HasData` for `DetWasiP3Host` concurrent accessors.
 struct P3HostData;
@@ -87,8 +96,12 @@ pub struct DetWasiP3Host {
     pub virtual_sleeps: u64,
     pub exit_code: Option<i32>,
     limits: StoreLimits,
+    cluster_mode: bool,
+    wait_deadline_ns: Arc<AtomicU64>,
     next_rep: u32,
     descriptors: BTreeMap<u32, P3DescriptorBacking>,
+    tcp_sockets: BTreeMap<u32, SocketId>,
+    udp_sockets: BTreeMap<u32, SocketId>,
 }
 
 impl DetWasiP3Host {
@@ -112,9 +125,25 @@ impl DetWasiP3Host {
             virtual_sleeps: 0,
             exit_code: None,
             limits,
+            cluster_mode: false,
+            wait_deadline_ns: Arc::new(AtomicU64::new(u64::MAX)),
             next_rep: 1,
             descriptors: BTreeMap::new(),
+            tcp_sockets: BTreeMap::new(),
+            udp_sockets: BTreeMap::new(),
         }
+    }
+
+    fn new_clustered(
+        cfg: DetWasiConfig,
+        vfs: DetVfs,
+        shared: Arc<Mutex<ClusterShared>>,
+        wait_deadline_ns: Arc<AtomicU64>,
+    ) -> Self {
+        let mut h = Self::new(cfg, vfs, shared);
+        h.cluster_mode = true;
+        h.wait_deadline_ns = wait_deadline_ns;
+        h
     }
 
     fn alloc_rep(&mut self) -> u32 {
@@ -162,6 +191,40 @@ impl<E> CompletionState<E> {
         };
         if let Some(w) = waker {
             w.wake();
+        }
+    }
+}
+
+/// Yields once back to `DetWasiP3Cluster` while registering `run_concurrent`'s waker
+/// in `ClusterShared::p3_wakers` so the cluster scheduler can deterministically wake it.
+struct YieldToCluster {
+    shared: Arc<Mutex<ClusterShared>>,
+    yielded: bool,
+}
+
+impl YieldToCluster {
+    fn new(shared: Arc<Mutex<ClusterShared>>) -> Self {
+        Self {
+            shared,
+            yielded: false,
+        }
+    }
+}
+
+impl Future for YieldToCluster {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.yielded {
+            Poll::Ready(())
+        } else {
+            self.yielded = true;
+            self.shared
+                .lock()
+                .unwrap()
+                .p3_wakers
+                .push(cx.waker().clone());
+            Poll::Pending
         }
     }
 }
@@ -377,25 +440,42 @@ impl clocks::monotonic_clock::HostWithStore<DetWasiP3Host> for P3HostData {
         accessor: &Accessor<DetWasiP3Host, Self>,
         when: clocks::monotonic_clock::Mark,
     ) -> wasmtime::Result<()> {
-        accessor.with(|mut store| {
+        let cluster_mode = accessor.with(|mut store| {
             let host = store.get();
             host.virtual_sleeps += 1;
-            host.advance_time_to(when);
+            if !host.cluster_mode {
+                host.advance_time_to(when);
+            }
+            host.cluster_mode
         });
-        Ok(())
+        if !cluster_mode {
+            return Ok(());
+        }
+        let shared = accessor.with(|mut store| store.get().shared.clone());
+        loop {
+            let done = accessor.with(|mut store| {
+                let host = store.get();
+                if host.now_ns() >= when {
+                    host.wait_deadline_ns.store(u64::MAX, Ordering::Release);
+                    true
+                } else {
+                    host.wait_deadline_ns.store(when, Ordering::Release);
+                    false
+                }
+            });
+            if done {
+                return Ok(());
+            }
+            YieldToCluster::new(shared.clone()).await;
+        }
     }
 
     async fn wait_for(
         accessor: &Accessor<DetWasiP3Host, Self>,
         how_long: clocks::types::Duration,
     ) -> wasmtime::Result<()> {
-        accessor.with(|mut store| {
-            let host = store.get();
-            host.virtual_sleeps += 1;
-            let target = host.now_ns().saturating_add(how_long);
-            host.advance_time_to(target);
-        });
-        Ok(())
+        let target = accessor.with(|mut store| store.get().now_ns().saturating_add(how_long));
+        Self::wait_until(accessor, target).await
     }
 }
 
@@ -1277,6 +1357,1130 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 upper: u64::from_le_bytes(b[8..16].try_into().unwrap()),
             })
         }))
+    }
+}
+
+fn map_p3_sock_err(e: SocketErr) -> sockets::types::ErrorCode {
+    match e {
+        SocketErr::InvalidState => sockets::types::ErrorCode::InvalidState,
+        SocketErr::AddressInUse => sockets::types::ErrorCode::AddressInUse,
+        SocketErr::ConnectionRefused => sockets::types::ErrorCode::ConnectionRefused,
+        SocketErr::ConnectionReset => sockets::types::ErrorCode::ConnectionReset,
+        SocketErr::WouldBlock => sockets::types::ErrorCode::Timeout,
+        SocketErr::NotFound | SocketErr::InvalidArgument => {
+            sockets::types::ErrorCode::InvalidArgument
+        }
+        SocketErr::Closed => sockets::types::ErrorCode::ConnectionBroken,
+    }
+}
+
+fn p3_to_virt_addr(addr: sockets::types::IpSocketAddress) -> VirtAddr {
+    match addr {
+        sockets::types::IpSocketAddress::Ipv4(v4) => VirtAddr::v4(
+            [v4.address.0, v4.address.1, v4.address.2, v4.address.3],
+            v4.port,
+        ),
+        sockets::types::IpSocketAddress::Ipv6(v6) => VirtAddr::v6(
+            [
+                v6.address.0,
+                v6.address.1,
+                v6.address.2,
+                v6.address.3,
+                v6.address.4,
+                v6.address.5,
+                v6.address.6,
+                v6.address.7,
+            ],
+            v6.port,
+        ),
+    }
+}
+
+fn virt_to_p3_addr(v: VirtAddr) -> sockets::types::IpSocketAddress {
+    match v.ip {
+        VirtIp::V4(ip) => {
+            sockets::types::IpSocketAddress::Ipv4(sockets::types::Ipv4SocketAddress {
+                port: v.port,
+                address: (ip[0], ip[1], ip[2], ip[3]),
+            })
+        }
+        VirtIp::V6(ip) => {
+            sockets::types::IpSocketAddress::Ipv6(sockets::types::Ipv6SocketAddress {
+                port: v.port,
+                flow_info: 0,
+                address: (ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]),
+                scope_id: 0,
+            })
+        }
+    }
+}
+
+/// Stream producer yielding accepted TCP sockets from `DetSocketHub` without Tokio.
+struct TcpAcceptProducer {
+    listener_id: SocketId,
+    shared: Arc<Mutex<ClusterShared>>,
+}
+
+impl StreamProducer<DetWasiP3Host> for TcpAcceptProducer {
+    type Item = Resource<ResP3TcpSocket>;
+    type Buffer = Option<Resource<ResP3TcpSocket>>;
+
+    fn poll_produce<'a>(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut store: StoreContextMut<DetWasiP3Host>,
+        mut destination: Destination<'a, Self::Item, Self::Buffer>,
+        _finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        let mut sh = self.shared.lock().unwrap();
+        match sh.sockets.accept(self.listener_id) {
+            Ok(accepted_id) => {
+                sh.io_progress = true;
+                sh.wake_all_p3();
+                drop(sh);
+                let host = store.data_mut();
+                let r = host.alloc_rep();
+                host.tcp_sockets.insert(r, accepted_id);
+                destination.set_buffer(Some(Resource::new_own(r)));
+                Poll::Ready(Ok(StreamResult::Completed))
+            }
+            Err(SocketErr::WouldBlock) => {
+                sh.p3_wakers.push(cx.waker().clone());
+                Poll::Pending
+            }
+            Err(_) => Poll::Ready(Ok(StreamResult::Dropped)),
+        }
+    }
+}
+
+/// Stream producer reading incoming TCP bytes from `DetSocketHub` into a guest `stream<u8>`.
+struct TcpRecvProducer {
+    sock_id: SocketId,
+    shared: Arc<Mutex<ClusterShared>>,
+    completion: Arc<Mutex<CompletionState<sockets::types::ErrorCode>>>,
+}
+
+impl StreamProducer<DetWasiP3Host> for TcpRecvProducer {
+    type Item = u8;
+    type Buffer = VecBuffer<u8>;
+
+    fn poll_produce<'a>(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        store: StoreContextMut<DetWasiP3Host>,
+        mut destination: Destination<'a, Self::Item, Self::Buffer>,
+        _finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        let max_take = destination.remaining(store).unwrap_or(4096).clamp(1, 65536);
+        let mut sh = self.shared.lock().unwrap();
+        match sh.sockets.recv(self.sock_id, max_take) {
+            Ok(bytes) if bytes.is_empty() => {
+                drop(sh);
+                CompletionState::finish(&self.completion, None);
+                Poll::Ready(Ok(StreamResult::Dropped))
+            }
+            Ok(bytes) => {
+                sh.io_progress = true;
+                sh.wake_all_p3();
+                drop(sh);
+                destination.set_buffer(bytes.into());
+                Poll::Ready(Ok(StreamResult::Completed))
+            }
+            Err(SocketErr::WouldBlock) => {
+                sh.p3_wakers.push(cx.waker().clone());
+                Poll::Pending
+            }
+            Err(e) => {
+                drop(sh);
+                CompletionState::finish(&self.completion, Some(map_p3_sock_err(e)));
+                Poll::Ready(Ok(StreamResult::Dropped))
+            }
+        }
+    }
+}
+
+/// Stream consumer forwarding guest `stream<u8>` writes into `DetSocketHub` with backpressure.
+struct TcpSendConsumer {
+    sock_id: SocketId,
+    shared: Arc<Mutex<ClusterShared>>,
+    pending: Vec<u8>,
+    completion: Arc<Mutex<CompletionState<sockets::types::ErrorCode>>>,
+}
+
+impl StreamConsumer<DetWasiP3Host> for TcpSendConsumer {
+    type Item = u8;
+
+    fn poll_consume(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut store: StoreContextMut<DetWasiP3Host>,
+        mut source: Source<'_, Self::Item>,
+        _finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        if self.pending.is_empty() {
+            let cap = source.remaining(&mut store).clamp(1, 65536);
+            let mut chunk = Vec::with_capacity(cap);
+            source.read(&mut store, &mut chunk)?;
+            if chunk.is_empty() {
+                return Poll::Ready(Ok(StreamResult::Completed));
+            }
+            self.pending = chunk;
+        }
+        let mut sh = self.shared.lock().unwrap();
+        let now = sh.now;
+        match sh.sockets.send_at(self.sock_id, &self.pending, now) {
+            Ok(n) => {
+                sh.io_progress = true;
+                sh.wake_all_p3();
+                drop(sh);
+                if n >= self.pending.len() {
+                    self.pending.clear();
+                    Poll::Ready(Ok(StreamResult::Completed))
+                } else {
+                    self.pending.drain(..n);
+                    self.shared
+                        .lock()
+                        .unwrap()
+                        .p3_wakers
+                        .push(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+            Err(SocketErr::WouldBlock) => {
+                sh.p3_wakers.push(cx.waker().clone());
+                Poll::Pending
+            }
+            Err(e) => {
+                drop(sh);
+                CompletionState::finish(&self.completion, Some(map_p3_sock_err(e)));
+                Poll::Ready(Ok(StreamResult::Dropped))
+            }
+        }
+    }
+}
+
+impl Drop for TcpSendConsumer {
+    fn drop(&mut self) {
+        let mut sh = self.shared.lock().unwrap();
+        let _ = sh.sockets.shutdown(self.sock_id, false, true);
+        sh.io_progress = true;
+        sh.wake_all_p3();
+        drop(sh);
+        CompletionState::finish(&self.completion, None);
+    }
+}
+
+impl sockets::types::Host for DetWasiP3Host {}
+
+impl sockets::types::HostTcpSocket for DetWasiP3Host {
+    fn create(
+        &mut self,
+        address_family: sockets::types::IpAddressFamily,
+    ) -> wasmtime::Result<Result<Resource<ResP3TcpSocket>, sockets::types::ErrorCode>> {
+        let is_v6 = matches!(address_family, sockets::types::IpAddressFamily::Ipv6);
+        let sock_id = self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .create_tcp_with_family(self.node_id, is_v6);
+        let r = self.alloc_rep();
+        self.tcp_sockets.insert(r, sock_id);
+        Ok(Ok(Resource::new_own(r)))
+    }
+
+    fn bind(
+        &mut self,
+        self_: Resource<ResP3TcpSocket>,
+        local_address: sockets::types::IpSocketAddress,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::types::ErrorCode::InvalidState));
+        };
+        let addr = p3_to_virt_addr(local_address);
+        let mut sh = self.shared.lock().unwrap();
+        if let Err(e) = sh.sockets.start_bind(id, addr) {
+            return Ok(Err(map_p3_sock_err(e)));
+        }
+        Ok(sh
+            .sockets
+            .finish_bind(id)
+            .map(|_| ())
+            .map_err(map_p3_sock_err))
+    }
+
+    fn get_local_address(
+        &mut self,
+        self_: Resource<ResP3TcpSocket>,
+    ) -> wasmtime::Result<Result<sockets::types::IpSocketAddress, sockets::types::ErrorCode>> {
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::types::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .local_addr(id)
+            .map(virt_to_p3_addr)
+            .map_err(map_p3_sock_err))
+    }
+
+    fn get_remote_address(
+        &mut self,
+        self_: Resource<ResP3TcpSocket>,
+    ) -> wasmtime::Result<Result<sockets::types::IpSocketAddress, sockets::types::ErrorCode>> {
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::types::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .remote_addr(id)
+            .map(virt_to_p3_addr)
+            .map_err(map_p3_sock_err))
+    }
+
+    fn get_is_listening(&mut self, self_: Resource<ResP3TcpSocket>) -> wasmtime::Result<bool> {
+        let Some(&id) = self.tcp_sockets.get(&self_.rep()) else {
+            return Ok(false);
+        };
+        Ok(self.shared.lock().unwrap().sockets.is_listening(id))
+    }
+
+    fn get_address_family(
+        &mut self,
+        self_: Resource<ResP3TcpSocket>,
+    ) -> wasmtime::Result<sockets::types::IpAddressFamily> {
+        let is_v6 = self
+            .tcp_sockets
+            .get(&self_.rep())
+            .and_then(|&id| self.shared.lock().unwrap().sockets.tcp_is_v6(id))
+            .unwrap_or(false);
+        Ok(if is_v6 {
+            sockets::types::IpAddressFamily::Ipv6
+        } else {
+            sockets::types::IpAddressFamily::Ipv4
+        })
+    }
+
+    fn set_listen_backlog_size(
+        &mut self,
+        _self_: Resource<ResP3TcpSocket>,
+        _value: u64,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        Ok(Ok(()))
+    }
+
+    fn get_keep_alive_enabled(
+        &mut self,
+        _self_: Resource<ResP3TcpSocket>,
+    ) -> wasmtime::Result<Result<bool, sockets::types::ErrorCode>> {
+        Ok(Ok(false))
+    }
+
+    fn set_keep_alive_enabled(
+        &mut self,
+        _self_: Resource<ResP3TcpSocket>,
+        _value: bool,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        Ok(Ok(()))
+    }
+
+    fn get_keep_alive_idle_time(
+        &mut self,
+        _self_: Resource<ResP3TcpSocket>,
+    ) -> wasmtime::Result<Result<clocks::types::Duration, sockets::types::ErrorCode>> {
+        Ok(Ok(7_200_000_000_000))
+    }
+
+    fn set_keep_alive_idle_time(
+        &mut self,
+        _self_: Resource<ResP3TcpSocket>,
+        _value: clocks::types::Duration,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        Ok(Ok(()))
+    }
+
+    fn get_keep_alive_interval(
+        &mut self,
+        _self_: Resource<ResP3TcpSocket>,
+    ) -> wasmtime::Result<Result<clocks::types::Duration, sockets::types::ErrorCode>> {
+        Ok(Ok(75_000_000_000))
+    }
+
+    fn set_keep_alive_interval(
+        &mut self,
+        _self_: Resource<ResP3TcpSocket>,
+        _value: clocks::types::Duration,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        Ok(Ok(()))
+    }
+
+    fn get_keep_alive_count(
+        &mut self,
+        _self_: Resource<ResP3TcpSocket>,
+    ) -> wasmtime::Result<Result<u32, sockets::types::ErrorCode>> {
+        Ok(Ok(9))
+    }
+
+    fn set_keep_alive_count(
+        &mut self,
+        _self_: Resource<ResP3TcpSocket>,
+        _value: u32,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        Ok(Ok(()))
+    }
+
+    fn get_hop_limit(
+        &mut self,
+        _self_: Resource<ResP3TcpSocket>,
+    ) -> wasmtime::Result<Result<u8, sockets::types::ErrorCode>> {
+        Ok(Ok(64))
+    }
+
+    fn set_hop_limit(
+        &mut self,
+        _self_: Resource<ResP3TcpSocket>,
+        _value: u8,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        Ok(Ok(()))
+    }
+
+    fn get_receive_buffer_size(
+        &mut self,
+        _self_: Resource<ResP3TcpSocket>,
+    ) -> wasmtime::Result<Result<u64, sockets::types::ErrorCode>> {
+        Ok(Ok(65536))
+    }
+
+    fn set_receive_buffer_size(
+        &mut self,
+        _self_: Resource<ResP3TcpSocket>,
+        _value: u64,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        Ok(Ok(()))
+    }
+
+    fn get_send_buffer_size(
+        &mut self,
+        _self_: Resource<ResP3TcpSocket>,
+    ) -> wasmtime::Result<Result<u64, sockets::types::ErrorCode>> {
+        Ok(Ok(65536))
+    }
+
+    fn set_send_buffer_size(
+        &mut self,
+        _self_: Resource<ResP3TcpSocket>,
+        _value: u64,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        Ok(Ok(()))
+    }
+
+    fn drop(&mut self, rep: Resource<ResP3TcpSocket>) -> wasmtime::Result<()> {
+        if let Some(id) = self.tcp_sockets.remove(&rep.rep()) {
+            let mut sh = self.shared.lock().unwrap();
+            sh.sockets.close(id);
+            sh.io_progress = true;
+            sh.wake_all_p3();
+        }
+        Ok(())
+    }
+}
+
+impl sockets::types::HostTcpSocketWithStore<DetWasiP3Host> for P3HostData {
+    async fn connect(
+        accessor: &Accessor<DetWasiP3Host, Self>,
+        self_: Resource<ResP3TcpSocket>,
+        remote_address: sockets::types::IpSocketAddress,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        let remote = p3_to_virt_addr(remote_address);
+        let res = accessor.with(|mut store| {
+            let host = store.get();
+            let Some(&id) = host.tcp_sockets.get(&self_.rep()) else {
+                return Err(sockets::types::ErrorCode::InvalidState);
+            };
+            let mut sh = host.shared.lock().unwrap();
+            sh.sockets
+                .start_connect(id, remote)
+                .map_err(map_p3_sock_err)?;
+            sh.sockets.finish_connect(id).map_err(map_p3_sock_err)?;
+            sh.io_progress = true;
+            sh.wake_all_p3();
+            Ok(())
+        });
+        Ok(res)
+    }
+
+    fn listen(
+        mut store: wasmtime::component::Access<'_, DetWasiP3Host, Self>,
+        self_: Resource<ResP3TcpSocket>,
+    ) -> wasmtime::Result<Result<StreamReader<Resource<ResP3TcpSocket>>, sockets::types::ErrorCode>>
+    {
+        let (sock_id, shared) = {
+            let host = store.get();
+            let Some(&id) = host.tcp_sockets.get(&self_.rep()) else {
+                return Ok(Err(sockets::types::ErrorCode::InvalidState));
+            };
+            let mut sh = host.shared.lock().unwrap();
+            if let Err(e) = sh.sockets.start_listen(id, 128) {
+                return Ok(Err(map_p3_sock_err(e)));
+            }
+            if let Err(e) = sh.sockets.finish_listen(id) {
+                return Ok(Err(map_p3_sock_err(e)));
+            }
+            sh.io_progress = true;
+            sh.wake_all_p3();
+            (id, host.shared.clone())
+        };
+        let stream = StreamReader::new(
+            &mut store,
+            TcpAcceptProducer {
+                listener_id: sock_id,
+                shared,
+            },
+        )?;
+        Ok(Ok(stream))
+    }
+
+    fn send(
+        mut store: wasmtime::component::Access<'_, DetWasiP3Host, Self>,
+        self_: Resource<ResP3TcpSocket>,
+        data: StreamReader<u8>,
+    ) -> wasmtime::Result<FutureReader<Result<(), sockets::types::ErrorCode>>> {
+        let (sock_id, shared) = {
+            let host = store.get();
+            let Some(&id) = host.tcp_sockets.get(&self_.rep()) else {
+                return FutureReader::new(
+                    &mut store,
+                    ReadyResultFuture {
+                        completion: None,
+                        immediate: Some(Err(sockets::types::ErrorCode::InvalidState)),
+                    },
+                );
+            };
+            (id, host.shared.clone())
+        };
+        let comp = CompletionState::<sockets::types::ErrorCode>::new(false);
+        data.pipe(
+            &mut store,
+            TcpSendConsumer {
+                sock_id,
+                shared,
+                pending: Vec::new(),
+                completion: comp.clone(),
+            },
+        )?;
+        FutureReader::new(
+            &mut store,
+            ReadyResultFuture {
+                completion: Some(comp),
+                immediate: None,
+            },
+        )
+    }
+
+    fn receive(
+        mut store: wasmtime::component::Access<'_, DetWasiP3Host, Self>,
+        self_: Resource<ResP3TcpSocket>,
+    ) -> wasmtime::Result<(
+        StreamReader<u8>,
+        FutureReader<Result<(), sockets::types::ErrorCode>>,
+    )> {
+        let (sock_id, shared) = {
+            let host = store.get();
+            let Some(&id) = host.tcp_sockets.get(&self_.rep()) else {
+                let stream = StreamReader::new(
+                    &mut store,
+                    VecStreamProducer::<u8, sockets::types::ErrorCode> {
+                        data: Vec::new(),
+                        completion: None,
+                    },
+                )?;
+                let fut = FutureReader::new(
+                    &mut store,
+                    ReadyResultFuture {
+                        completion: None,
+                        immediate: Some(Err(sockets::types::ErrorCode::InvalidState)),
+                    },
+                )?;
+                return Ok((stream, fut));
+            };
+            (id, host.shared.clone())
+        };
+        let comp = CompletionState::<sockets::types::ErrorCode>::new(false);
+        let stream = StreamReader::new(
+            &mut store,
+            TcpRecvProducer {
+                sock_id,
+                shared,
+                completion: comp.clone(),
+            },
+        )?;
+        let fut = FutureReader::new(
+            &mut store,
+            ReadyResultFuture {
+                completion: Some(comp),
+                immediate: None,
+            },
+        )?;
+        Ok((stream, fut))
+    }
+}
+
+impl sockets::types::HostUdpSocket for DetWasiP3Host {
+    fn create(
+        &mut self,
+        address_family: sockets::types::IpAddressFamily,
+    ) -> wasmtime::Result<Result<Resource<ResP3UdpSocket>, sockets::types::ErrorCode>> {
+        let is_v6 = matches!(address_family, sockets::types::IpAddressFamily::Ipv6);
+        let sock_id = self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .create_udp_with_family(self.node_id, is_v6);
+        let r = self.alloc_rep();
+        self.udp_sockets.insert(r, sock_id);
+        Ok(Ok(Resource::new_own(r)))
+    }
+
+    fn bind(
+        &mut self,
+        self_: Resource<ResP3UdpSocket>,
+        local_address: sockets::types::IpSocketAddress,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        let Some(&id) = self.udp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::types::ErrorCode::InvalidState));
+        };
+        let addr = p3_to_virt_addr(local_address);
+        let mut sh = self.shared.lock().unwrap();
+        if let Err(e) = sh.sockets.udp_start_bind(id, addr) {
+            return Ok(Err(map_p3_sock_err(e)));
+        }
+        Ok(sh
+            .sockets
+            .udp_finish_bind(id)
+            .map(|_| ())
+            .map_err(map_p3_sock_err))
+    }
+
+    fn connect(
+        &mut self,
+        self_: Resource<ResP3UdpSocket>,
+        remote_address: sockets::types::IpSocketAddress,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        let Some(&id) = self.udp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::types::ErrorCode::InvalidState));
+        };
+        let addr = p3_to_virt_addr(remote_address);
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .udp_stream(id, Some(addr))
+            .map_err(map_p3_sock_err))
+    }
+
+    fn disconnect(
+        &mut self,
+        self_: Resource<ResP3UdpSocket>,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        let Some(&id) = self.udp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::types::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .udp_stream(id, None)
+            .map_err(map_p3_sock_err))
+    }
+
+    fn get_local_address(
+        &mut self,
+        self_: Resource<ResP3UdpSocket>,
+    ) -> wasmtime::Result<Result<sockets::types::IpSocketAddress, sockets::types::ErrorCode>> {
+        let Some(&id) = self.udp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::types::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .udp_local_addr(id)
+            .map(virt_to_p3_addr)
+            .map_err(map_p3_sock_err))
+    }
+
+    fn get_remote_address(
+        &mut self,
+        self_: Resource<ResP3UdpSocket>,
+    ) -> wasmtime::Result<Result<sockets::types::IpSocketAddress, sockets::types::ErrorCode>> {
+        let Some(&id) = self.udp_sockets.get(&self_.rep()) else {
+            return Ok(Err(sockets::types::ErrorCode::InvalidState));
+        };
+        Ok(self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .udp_remote_addr(id)
+            .map(virt_to_p3_addr)
+            .map_err(map_p3_sock_err))
+    }
+
+    fn get_address_family(
+        &mut self,
+        self_: Resource<ResP3UdpSocket>,
+    ) -> wasmtime::Result<sockets::types::IpAddressFamily> {
+        let is_v6 = self
+            .udp_sockets
+            .get(&self_.rep())
+            .and_then(|&id| self.shared.lock().unwrap().sockets.udp_is_v6(id))
+            .unwrap_or(false);
+        Ok(if is_v6 {
+            sockets::types::IpAddressFamily::Ipv6
+        } else {
+            sockets::types::IpAddressFamily::Ipv4
+        })
+    }
+
+    fn get_unicast_hop_limit(
+        &mut self,
+        _self_: Resource<ResP3UdpSocket>,
+    ) -> wasmtime::Result<Result<u8, sockets::types::ErrorCode>> {
+        Ok(Ok(64))
+    }
+
+    fn set_unicast_hop_limit(
+        &mut self,
+        _self_: Resource<ResP3UdpSocket>,
+        _value: u8,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        Ok(Ok(()))
+    }
+
+    fn get_receive_buffer_size(
+        &mut self,
+        _self_: Resource<ResP3UdpSocket>,
+    ) -> wasmtime::Result<Result<u64, sockets::types::ErrorCode>> {
+        Ok(Ok(65536))
+    }
+
+    fn set_receive_buffer_size(
+        &mut self,
+        _self_: Resource<ResP3UdpSocket>,
+        _value: u64,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        Ok(Ok(()))
+    }
+
+    fn get_send_buffer_size(
+        &mut self,
+        _self_: Resource<ResP3UdpSocket>,
+    ) -> wasmtime::Result<Result<u64, sockets::types::ErrorCode>> {
+        Ok(Ok(65536))
+    }
+
+    fn set_send_buffer_size(
+        &mut self,
+        _self_: Resource<ResP3UdpSocket>,
+        _value: u64,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        Ok(Ok(()))
+    }
+
+    fn drop(&mut self, rep: Resource<ResP3UdpSocket>) -> wasmtime::Result<()> {
+        if let Some(id) = self.udp_sockets.remove(&rep.rep()) {
+            self.shared.lock().unwrap().sockets.udp_close(id);
+        }
+        Ok(())
+    }
+}
+
+impl sockets::types::HostUdpSocketWithStore<DetWasiP3Host> for P3HostData {
+    async fn send(
+        accessor: &Accessor<DetWasiP3Host, Self>,
+        self_: Resource<ResP3UdpSocket>,
+        data: Vec<u8>,
+        remote_address: Option<sockets::types::IpSocketAddress>,
+    ) -> wasmtime::Result<Result<(), sockets::types::ErrorCode>> {
+        let dest = remote_address.map(p3_to_virt_addr);
+        Ok(accessor.with(|mut store| {
+            let host = store.get();
+            let Some(&id) = host.udp_sockets.get(&self_.rep()) else {
+                return Err(sockets::types::ErrorCode::InvalidState);
+            };
+            let mut sh = host.shared.lock().unwrap();
+            sh.sockets
+                .udp_send(id, data, dest)
+                .map_err(map_p3_sock_err)?;
+            sh.io_progress = true;
+            sh.wake_all_p3();
+            Ok(())
+        }))
+    }
+
+    async fn receive(
+        accessor: &Accessor<DetWasiP3Host, Self>,
+        self_: Resource<ResP3UdpSocket>,
+    ) -> wasmtime::Result<
+        Result<(Vec<u8>, sockets::types::IpSocketAddress), sockets::types::ErrorCode>,
+    > {
+        let shared = accessor.with(|mut store| store.get().shared.clone());
+        loop {
+            let attempt = accessor.with(|mut store| {
+                let host = store.get();
+                let Some(&id) = host.udp_sockets.get(&self_.rep()) else {
+                    return Some(Err(sockets::types::ErrorCode::InvalidState));
+                };
+                let mut sh = host.shared.lock().unwrap();
+                match sh.sockets.udp_recv(id, 1) {
+                    Ok(mut list) if !list.is_empty() => {
+                        let d = list.remove(0);
+                        sh.io_progress = true;
+                        Some(Ok((d.data, virt_to_p3_addr(d.remote))))
+                    }
+                    Ok(_) => None,
+                    Err(e) => Some(Err(map_p3_sock_err(e))),
+                }
+            });
+            if let Some(res) = attempt {
+                return Ok(res);
+            }
+            YieldToCluster::new(shared.clone()).await;
+        }
+    }
+}
+
+impl sockets::ip_name_lookup::Host for DetWasiP3Host {}
+
+impl sockets::ip_name_lookup::HostWithStore<DetWasiP3Host> for P3HostData {
+    async fn resolve_addresses(
+        _accessor: &Accessor<DetWasiP3Host, Self>,
+        name: String,
+    ) -> wasmtime::Result<Result<Vec<sockets::types::IpAddress>, sockets::ip_name_lookup::ErrorCode>>
+    {
+        if name == "localhost" {
+            return Ok(Ok(vec![
+                sockets::types::IpAddress::Ipv4((127, 0, 0, 1)),
+                sockets::types::IpAddress::Ipv6((0, 0, 0, 0, 0, 0, 0, 1)),
+            ]));
+        }
+        if let Ok(ip) = name.parse::<std::net::IpAddr>() {
+            let addr = match ip {
+                std::net::IpAddr::V4(v4) => {
+                    let o = v4.octets();
+                    sockets::types::IpAddress::Ipv4((o[0], o[1], o[2], o[3]))
+                }
+                std::net::IpAddr::V6(v6) => {
+                    let s = v6.segments();
+                    sockets::types::IpAddress::Ipv6((
+                        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                    ))
+                }
+            };
+            return Ok(Ok(vec![addr]));
+        }
+        Ok(Err(sockets::ip_name_lookup::ErrorCode::NameUnresolvable))
+    }
+}
+
+type P3NodeFuture = Pin<Box<dyn Future<Output = Result<(WasiRunOutcome, DetVfs), DetError>>>>;
+
+/// Single-threaded cooperative multi-node WASI 0.3.0 cluster runner.
+/// Polls N `wasm32-wasip3` components over a shared `DetSocketHub` and `SimTimeNs` without Tokio.
+pub struct DetWasiP3Cluster {
+    engine: Engine,
+    shared: Arc<Mutex<ClusterShared>>,
+    nodes: Vec<(DetWasiConfig, Component, DetVfs)>,
+    faults: Vec<WasiClusterFault>,
+    pub crash_reports: Vec<(NodeId, CrashDiskReport)>,
+}
+
+impl DetWasiP3Cluster {
+    pub fn new(engine: Engine, start_time: SimTimeNs, sockets: DetSocketHub) -> Self {
+        Self {
+            engine,
+            shared: Arc::new(Mutex::new(ClusterShared::new(start_time, sockets))),
+            nodes: Vec::new(),
+            faults: Vec::new(),
+            crash_reports: Vec::new(),
+        }
+    }
+
+    pub fn add_node(&mut self, cfg: DetWasiConfig, component: Component, vfs: DetVfs) {
+        self.nodes.push((cfg, component, vfs));
+    }
+
+    pub fn schedule_fault(&mut self, fault: WasiClusterFault) {
+        self.faults.push(fault);
+    }
+
+    fn spawn_node_task(
+        engine: Engine,
+        shared: Arc<Mutex<ClusterShared>>,
+        cfg: DetWasiConfig,
+        component: Component,
+        vfs: DetVfs,
+        wait_deadline_ns: Arc<AtomicU64>,
+    ) -> Result<P3NodeFuture, DetError> {
+        let mut linker: Linker<DetWasiP3Host> = Linker::new(&engine);
+        bindings::DetwasmP3Command::add_to_linker::<_, P3HostData>(&mut linker, |s| s)
+            .map_err(|e| DetError::Runtime(format!("link wasip3 cluster host: {e}")))?;
+
+        let fuel_budget = cfg.fuel_budget;
+        let host = DetWasiP3Host::new_clustered(cfg, vfs, shared.clone(), wait_deadline_ns);
+        let mut store = Store::new(&engine, host);
+        store.limiter(|s| &mut s.limits);
+        store
+            .set_fuel(fuel_budget)
+            .map_err(|e| DetError::Runtime(format!("set fuel: {e}")))?;
+
+        let fut = async move {
+            let instance =
+                bindings::DetwasmP3Command::instantiate_async(&mut store, &component, &linker)
+                    .await
+                    .map_err(|e| DetError::Runtime(format!("instantiate wasip3: {e}")))?;
+            let run_res = store
+                .run_concurrent(async |accessor| instance.wasi_cli_run().call_run(accessor).await)
+                .await;
+            let exit_code = match run_res {
+                Ok(Ok(Ok(()))) => store.data().exit_code.unwrap_or(0),
+                Ok(Ok(Err(()))) => store.data().exit_code.unwrap_or(1),
+                Ok(Err(err)) | Err(err) => {
+                    if let Some(exit) = err.downcast_ref::<DetWasiExit>() {
+                        exit.0
+                    } else {
+                        let _ = store.set_fuel(0);
+                        let se = String::from_utf8_lossy(&store.data().stderr.lock().unwrap())
+                            .to_string();
+                        return Err(DetError::Runtime(format!(
+                            "wasip3 trap: {err} | stderr={se}"
+                        )));
+                    }
+                }
+            };
+            let remaining_fuel = store.get_fuel().unwrap_or(0);
+            let data = store.data();
+            let final_vfs = data.vfs.lock().unwrap().clone();
+            let vfs_merkle_root = final_vfs.merkle_root();
+            let (final_time, sockets_merkle_root) = {
+                let sh = shared.lock().unwrap();
+                (sh.now, sh.sockets.merkle_root())
+            };
+            let outcome = WasiRunOutcome {
+                node_id: data.node_id,
+                exit_code,
+                final_time,
+                virtual_sleeps: data.virtual_sleeps,
+                fuel_consumed: fuel_budget.saturating_sub(remaining_fuel),
+                stdout: data.stdout.lock().unwrap().clone(),
+                stderr: data.stderr.lock().unwrap().clone(),
+                vfs_merkle_root,
+                sockets_merkle_root,
+            };
+            Ok((outcome, final_vfs))
+        };
+        Ok(Box::pin(fut))
+    }
+
+    pub fn run(
+        mut self,
+        max_rounds: usize,
+    ) -> Result<(Vec<WasiRunOutcome>, Vec<DetVfs>, DetSocketHub), DetError> {
+        let n = self.nodes.len();
+        self.faults.sort_by_key(WasiClusterFault::at_ns);
+
+        let mut node_cfgs = Vec::with_capacity(n);
+        let mut node_comps = Vec::with_capacity(n);
+        let mut live_vfs = Vec::with_capacity(n);
+        let mut tasks: Vec<Option<P3NodeFuture>> = Vec::with_capacity(n);
+        let mut deadlines: Vec<Arc<AtomicU64>> = Vec::with_capacity(n);
+        let mut outcomes: Vec<Option<WasiRunOutcome>> = (0..n).map(|_| None).collect();
+
+        for (cfg, comp, vfs) in self.nodes.drain(..) {
+            let dl = Arc::new(AtomicU64::new(u64::MAX));
+            let fut = Self::spawn_node_task(
+                self.engine.clone(),
+                self.shared.clone(),
+                cfg.clone(),
+                comp.clone(),
+                vfs.clone(),
+                dl.clone(),
+            )?;
+            node_cfgs.push(cfg);
+            node_comps.push(comp);
+            live_vfs.push(vfs);
+            deadlines.push(dl);
+            tasks.push(Some(fut));
+        }
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut fault_cursor = 0usize;
+
+        for _round in 0..max_rounds {
+            // Fire scheduled faults due at or before current virtual time.
+            let now_ns = self.shared.lock().unwrap().now.0;
+            while fault_cursor < self.faults.len() && self.faults[fault_cursor].at_ns() <= now_ns {
+                let fault = self.faults[fault_cursor].clone();
+                fault_cursor += 1;
+                match fault {
+                    WasiClusterFault::PartitionNode { node, isolated, .. } => {
+                        let mut sh = self.shared.lock().unwrap();
+                        sh.sockets.set_node_isolated(node, isolated);
+                        sh.io_progress = true;
+                        sh.wake_all_p3();
+                    }
+                    WasiClusterFault::LinkPartition {
+                        src,
+                        dst,
+                        partitioned,
+                        ..
+                    } => {
+                        let mut sh = self.shared.lock().unwrap();
+                        sh.sockets.set_link_partition(src, dst, partitioned);
+                        sh.io_progress = true;
+                        sh.wake_all_p3();
+                    }
+                    WasiClusterFault::PowerLossCrash {
+                        node,
+                        disk_cfg,
+                        restart_args,
+                        ..
+                    } => {
+                        if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
+                            tasks[pos] = None;
+                            deadlines[pos].store(u64::MAX, Ordering::Release);
+                            {
+                                let mut sh = self.shared.lock().unwrap();
+                                sh.sockets.crash_node(node);
+                                sh.io_progress = true;
+                                sh.wake_all_p3();
+                            }
+                            let mut disk_rng = node_cfgs[pos].seed.derive_disk_rng(node);
+                            let rep = live_vfs[pos].crash_power_loss(&mut disk_rng, &disk_cfg);
+                            self.crash_reports.push((node, rep));
+                            if let Some(new_args) = restart_args {
+                                node_cfgs[pos].incarnation += 1;
+                                node_cfgs[pos].args = new_args;
+                                let dl = Arc::new(AtomicU64::new(u64::MAX));
+                                let fut = Self::spawn_node_task(
+                                    self.engine.clone(),
+                                    self.shared.clone(),
+                                    node_cfgs[pos].clone(),
+                                    node_comps[pos].clone(),
+                                    live_vfs[pos].clone(),
+                                    dl.clone(),
+                                )?;
+                                deadlines[pos] = dl;
+                                tasks[pos] = Some(fut);
+                            } else {
+                                let (now, sm) = {
+                                    let sh = self.shared.lock().unwrap();
+                                    (sh.now, sh.sockets.merkle_root())
+                                };
+                                outcomes[pos] = Some(WasiRunOutcome {
+                                    node_id: node,
+                                    exit_code: 0,
+                                    final_time: now,
+                                    virtual_sleeps: 0,
+                                    fuel_consumed: 0,
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                    vfs_merkle_root: live_vfs[pos].merkle_root(),
+                                    sockets_merkle_root: sm,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            {
+                let mut sh = self.shared.lock().unwrap();
+                let now = sh.now;
+                if sh.sockets.deliver_ready(now) {
+                    sh.io_progress = true;
+                    sh.wake_all_p3();
+                }
+                sh.io_progress = false;
+            }
+
+            let mut any_completed = false;
+            for i in 0..n {
+                if let Some(mut fut) = tasks[i].take() {
+                    match fut.as_mut().poll(&mut cx) {
+                        Poll::Ready(Ok((out, final_vfs))) => {
+                            outcomes[i] = Some(out);
+                            live_vfs[i] = final_vfs;
+                            deadlines[i].store(u64::MAX, Ordering::Release);
+                            any_completed = true;
+                            self.shared.lock().unwrap().wake_all_p3();
+                        }
+                        Poll::Ready(Err(e)) => return Err(e),
+                        Poll::Pending => {
+                            tasks[i] = Some(fut);
+                        }
+                    }
+                }
+            }
+
+            if tasks.iter().all(Option::is_none) {
+                let final_sockets = self.shared.lock().unwrap().sockets.clone();
+                let out_vec: Vec<WasiRunOutcome> =
+                    outcomes.into_iter().map(Option::unwrap).collect();
+                return Ok((out_vec, live_vfs, final_sockets));
+            }
+
+            let io_progressed = {
+                let mut sh = self.shared.lock().unwrap();
+                let p = sh.io_progress;
+                if p {
+                    sh.wake_all_p3();
+                }
+                p
+            };
+            if any_completed || io_progressed {
+                continue;
+            }
+
+            // Advance shared virtual clock to the earliest timer, delayed TCP packet, or fault.
+            let mut next_ns = u64::MAX;
+            for (i, dl) in deadlines.iter().enumerate() {
+                if tasks[i].is_some() {
+                    next_ns = next_ns.min(dl.load(Ordering::Acquire));
+                }
+            }
+            if let Some(pkt_ns) = self.shared.lock().unwrap().sockets.next_delivery_ns() {
+                next_ns = next_ns.min(pkt_ns);
+            }
+            if fault_cursor < self.faults.len() {
+                next_ns = next_ns.min(self.faults[fault_cursor].at_ns());
+            }
+            if next_ns == u64::MAX {
+                return Err(DetError::Simulation(
+                    "wasip3 cluster deadlock: all active nodes blocked with no pending timers or I/O"
+                        .to_string(),
+                ));
+            }
+            let mut sh = self.shared.lock().unwrap();
+            if next_ns > sh.now.0 {
+                sh.now = SimTimeNs(next_ns);
+            }
+            sh.wake_all_p3();
+        }
+
+        Err(DetError::Simulation(format!(
+            "wasip3 cluster exceeded max_rounds ({max_rounds})"
+        )))
     }
 }
 

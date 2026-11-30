@@ -100,7 +100,7 @@ The test suite includes a differential filesystem conformance test (`guests/wasi
 
 - **Actor mode** supports discrete-event scheduling, `mprotect` CoW snapshots (including shrink-on-restore for linear memory and `funcref` tables), deterministic parallel swarm exploration, `.detrepro` replay, and CoW-accelerated `ddmin` shrinking.
 - **WASI Preview 2 mode** supports single-node and multi-node cooperative clusters, descriptor permission enforcement, two-tier crash-consistent storage (512-byte torn writes, parent-dir `fsync`, `ENOSPC`, `errseq_t` `EIO`), bounded TCP backpressure, virtual TCP latency, declarative JSON manifests, Porcupine linearizability checks, parallel multi-seed swarm mode, and manifest fault shrinking.
-- **WASI 0.3 mode** (`wasip3`, `wasi_p3.rs`): runs unmodified `wasm32-wasip3` components over `wasi_core` and `DetVfs` using Wasmtime 50 Component Model native async (`Store::run_concurrent`, zero Tokio) for clocks, virtual sleep, RNG, CLI streams, and crash-consistent storage. WASI 0.3 sockets and multi-node WASI 0.3 cluster scheduling are next.
+- **WASI 0.3 mode** (`wasip3`, `DetWasiP3Cluster`): runs unmodified single-node and multi-node `wasm32-wasip3` components over `wasi_core`, `DetVfs`, and `DetSocketHub` (IPv4/IPv6 TCP/UDP/DNS) using Wasmtime 50 Component Model native async (`Store::run_concurrent`, zero Tokio), with byte-for-byte host-OS differential filesystem conformance.
 
 ## Documentation
 

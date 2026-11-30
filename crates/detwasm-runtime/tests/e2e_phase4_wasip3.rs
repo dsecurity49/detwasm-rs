@@ -2,10 +2,13 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
 
+use detwasm_runtime::sockets::DetSocketHub;
 use detwasm_runtime::vfs::{DetVfs, DiskFaultConfig};
 use detwasm_runtime::wasi_core::{DetWasiConfig, DET_WALL_EPOCH_SECS};
-use detwasm_runtime::wasi_p3::run_wasip3_bytes;
+use detwasm_runtime::wasi_p3::{build_wasip3_engine, run_wasip3_bytes, DetWasiP3Cluster};
 use detwasm_types::Seed64;
+use detwasm_types::{NodeId, SimTimeNs};
+use wasmtime::component::Component;
 
 static WASIP3_GUEST_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
 
@@ -96,4 +99,166 @@ fn test_wasip3_unmodified_rust_clocks_sleep_rng_vfs_and_crash_determinism() {
     );
     assert!(vfs1.read_at("/volatile.txt", 0, 64).is_err());
     assert!(crash_rep.files_dropped >= 1);
+}
+
+static WASIP3_TCP_GUEST: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn compile_wasip3_tcp_guest() -> &'static [u8] {
+    WASIP3_TCP_GUEST.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let src = root.join("guests/wasip2_tcp_cluster/src/main.rs");
+        let out =
+            std::env::temp_dir().join(format!("detwasm_wasip3_tcp_{}.wasm", std::process::id()));
+        let status = Command::new("rustc")
+            .args([
+                "--edition=2021",
+                "--target=wasm32-wasip3",
+                "-O",
+                src.to_str().unwrap(),
+                "-o",
+                out.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke rustc for wasm32-wasip3 tcp guest");
+        assert!(
+            status.success(),
+            "rustc wasm32-wasip3 tcp compilation failed"
+        );
+        let bytes = std::fs::read(&out).expect("read compiled wasip3 tcp wasm");
+        let _ = std::fs::remove_file(&out);
+        bytes
+    })
+}
+
+#[test]
+fn test_wasip3_two_node_ipv4_and_ipv6_tcp_cluster_determinism() {
+    let wasm = compile_wasip3_tcp_guest();
+    let engine = build_wasip3_engine().expect("build wasip3 engine");
+    let comp = Component::new(&engine, wasm).expect("compile wasip3 tcp component");
+
+    for (addr, expected_peer) in [("127.0.0.1:8080", "127.0.0.1"), ("[::1]:9100", "::1")] {
+        let run_once = || {
+            let mut cluster =
+                DetWasiP3Cluster::new(engine.clone(), SimTimeNs::ZERO, DetSocketHub::new());
+            cluster.add_node(
+                DetWasiConfig {
+                    seed: Seed64(808),
+                    node_id: NodeId(0),
+                    args: vec!["tcp.wasm".into(), "server".into(), addr.into()],
+                    ..Default::default()
+                },
+                comp.clone(),
+                DetVfs::new(),
+            );
+            cluster.add_node(
+                DetWasiConfig {
+                    seed: Seed64(808),
+                    node_id: NodeId(1),
+                    args: vec!["tcp.wasm".into(), "client".into(), addr.into()],
+                    ..Default::default()
+                },
+                comp.clone(),
+                DetVfs::new(),
+            );
+            cluster.run(4_000).expect("run wasip3 tcp cluster")
+        };
+
+        let (o1, _, s1) = run_once();
+        let (o2, _, s2) = run_once();
+
+        let srv_out = String::from_utf8_lossy(&o1[0].stdout);
+        let cli_out = String::from_utf8_lossy(&o1[1].stdout);
+        println!("[WASIP3 CLUSTER {addr}] srv={srv_out:?} cli={cli_out:?}");
+        assert!(
+            srv_out.contains(&format!(
+                "SERVER_RECV=DETWASM-PING peer={expected_peer} elapsed_ms=75"
+            )),
+            "unexpected server output for {addr}: {srv_out}"
+        );
+        assert!(
+            cli_out.contains("CLIENT_RECV=ECHO:DETWASM-PING elapsed_ms=75"),
+            "unexpected client output for {addr}: {cli_out}"
+        );
+        assert_eq!(o1[0].stdout, o2[0].stdout);
+        assert_eq!(o1[1].stdout, o2[1].stdout);
+        assert_eq!(s1.merkle_root(), s2.merkle_root());
+    }
+}
+
+#[test]
+fn test_wasip3_differential_conformance_against_native_host_fs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let src = root.join("guests/wasip2_fs_conformance/src/main.rs");
+    let pid = std::process::id();
+    let native_bin = std::env::temp_dir().join(format!("detwasm_p3_fs_native_{pid}"));
+    let wasm_bin = std::env::temp_dir().join(format!("detwasm_p3_fs_guest_{pid}.wasm"));
+    let native_dir = std::env::temp_dir().join(format!("detwasm_p3_fs_root_{pid}"));
+    let _ = std::fs::remove_dir_all(&native_dir);
+    std::fs::create_dir_all(&native_dir).expect("create native temp dir");
+
+    assert!(Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "-O",
+            src.to_str().unwrap(),
+            "-o",
+            native_bin.to_str().unwrap(),
+        ])
+        .status()
+        .expect("compile native fs conformance")
+        .success());
+    assert!(Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--target=wasm32-wasip3",
+            "-O",
+            src.to_str().unwrap(),
+            "-o",
+            wasm_bin.to_str().unwrap(),
+        ])
+        .status()
+        .expect("compile wasip3 fs conformance")
+        .success());
+
+    let native_out = Command::new(&native_bin)
+        .arg(&native_dir)
+        .output()
+        .expect("run native fs conformance");
+    assert!(
+        native_out.status.success(),
+        "native failed: {}",
+        String::from_utf8_lossy(&native_out.stderr)
+    );
+
+    let wasm_bytes = std::fs::read(&wasm_bin).expect("read wasip3 fs wasm");
+    let mut vfs = DetVfs::new();
+    let det_res = run_wasip3_bytes(
+        &wasm_bytes,
+        DetWasiConfig {
+            seed: Seed64(1),
+            args: vec!["fs_conformance.wasm".into(), "/".into()],
+            ..Default::default()
+        },
+        &mut vfs,
+    )
+    .expect("run wasip3 fs conformance");
+
+    let _ = std::fs::remove_file(&native_bin);
+    let _ = std::fs::remove_file(&wasm_bin);
+    let _ = std::fs::remove_dir_all(&native_dir);
+
+    assert_eq!(det_res.exit_code, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&det_res.stdout),
+        String::from_utf8_lossy(&native_out.stdout),
+        "WASI 0.3 DetVfs diverged from native host OS filesystem!"
+    );
 }

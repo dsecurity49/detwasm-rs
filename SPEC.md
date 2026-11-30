@@ -97,6 +97,11 @@ DetWasm vendors the WASI 0.2.12 WIT definitions (`wasi:cli/command@0.2.12`) dire
 - When all active nodes yield with no socket I/O progress, the scheduler advances `ClusterShared::now` to the earliest pending timer, in-flight TCP delivery, or scheduled `WasiClusterFault` (`PartitionNode`, `LinkPartition`, `PowerLossCrash` with full Store/fiber wipe, socket reset, `DetVfs` crash, and `incarnation + 1` restart).
 - Declarative `WasiClusterManifest` JSON files can be run directly via `detwasm cluster` with Porcupine KV linearizability checks, parallel multi-seed swarm mode (`--seeds`, `-j`, `--stop-on-first`), seed-derived random fault injection (`--fuzz-faults`, `--fuzz-window-ms`), and portable fault shrinking (`--shrink-out`).
 
+### 4.5 WASI 0.3.0 Virtual Host & Cooperative Cluster (`detwasm-runtime::wasi_p3`)
+- Vendors official WASI 0.3.0 WIT definitions (`wit_p3/`) and compiles bindings via `wasmtime::component::bindgen!` with `component-model-async` enabled and zero `tokio` dependency.
+- Shares `wasi_core`, `DetVfs`, and `DetSocketHub` with the WASI 0.2 adapter, implementing `wasi:clocks`, `wasi:random`, `wasi:cli` (`StreamReader`/`FutureReader`), `wasi:filesystem`, and `wasi:sockets` (IPv4 + IPv6 TCP/UDP/DNS).
+- `DetWasiP3Cluster` drives N `wasm32-wasip3` components inside a single host thread via `Store::run_concurrent` and `ClusterShared::p3_wakers`, advancing virtual time deterministically across timers, delayed TCP deliveries, and scheduled `WasiClusterFault`s.
+
 ## 5. Trace & Artifact Formats (`detwasm-verify`)
 
 ### 5.1 `.dettrace` Binary Ledger

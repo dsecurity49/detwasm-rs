@@ -24,6 +24,7 @@ pub struct ClusterShared {
     pub now: SimTimeNs,
     pub sockets: DetSocketHub,
     pub io_progress: bool,
+    pub(crate) p3_wakers: Vec<Waker>,
 }
 
 impl ClusterShared {
@@ -32,6 +33,14 @@ impl ClusterShared {
             now: start_time,
             sockets,
             io_progress: false,
+            p3_wakers: Vec::new(),
+        }
+    }
+
+    /// Wake all pending WASI 0.3 stream/future tasks after socket I/O or virtual time advances.
+    pub(crate) fn wake_all_p3(&mut self) {
+        for w in self.p3_wakers.drain(..) {
+            w.wake();
         }
     }
 }

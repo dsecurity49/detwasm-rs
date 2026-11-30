@@ -493,6 +493,12 @@ impl DetSocketHub {
         id
     }
 
+    pub fn is_listening(&self, id: SocketId) -> bool {
+        self.sockets
+            .get(&id)
+            .is_some_and(|st| matches!(st.phase, TcpPhase::Listening { .. }))
+    }
+
     pub fn tcp_is_v6(&self, id: SocketId) -> Option<bool> {
         self.sockets.get(&id).map(|st| st.is_v6)
     }
