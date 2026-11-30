@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
@@ -108,11 +110,17 @@ enum Command {
         #[arg(long = "env")]
         env: Vec<String>,
     },
-    /// Run a declarative multi-node WASI Preview 2 cluster manifest with faults, linearizability checking, and optional fault shrinking
+    /// Run a declarative multi-node WASI Preview 2 cluster manifest with faults, linearizability checking, parallel multi-seed swarm mode, and optional fault shrinking
     Cluster {
         manifest: PathBuf,
         #[arg(long)]
         seed: Option<u64>,
+        #[arg(long, default_value_t = 1)]
+        seeds: u64,
+        #[arg(short = 'j', long, default_value_t = 1)]
+        jobs: usize,
+        #[arg(long)]
+        stop_on_first: bool,
         #[arg(long)]
         check_determinism: bool,
         #[arg(long)]
@@ -238,6 +246,46 @@ fn check_manifest_violation(
         return Ok((report, Some(format!("node {nid} exited with code {code}"))));
     }
     Ok((report, None))
+}
+
+fn check_manifest_determinism(
+    base_dir: &std::path::Path,
+    manifest: &WasiClusterManifest,
+    rep1: &detwasm_runtime::wasi_p2::WasiClusterReport,
+    viol1: &Option<String>,
+) -> Result<bool, DetError> {
+    let (rep2, viol2) = check_manifest_violation(base_dir, manifest)?;
+    let same_nodes = rep1.outcomes.len() == rep2.outcomes.len()
+        && rep1
+            .outcomes
+            .iter()
+            .zip(rep2.outcomes.iter())
+            .all(|(a, b)| {
+                a.exit_code == b.exit_code
+                    && a.final_time == b.final_time
+                    && a.stdout == b.stdout
+                    && a.vfs_merkle_root == b.vfs_merkle_root
+            });
+    Ok(same_nodes && rep1.final_sockets_merkle == rep2.final_sockets_merkle && *viol1 == viol2)
+}
+
+fn save_shrunk_manifest(
+    base_dir: &std::path::Path,
+    out_path: &std::path::Path,
+    min_spec: &WasiClusterManifest,
+) -> Result<(), DetError> {
+    let mut portable = min_spec.clone();
+    for node in &mut portable.nodes {
+        let p = std::path::Path::new(&node.component);
+        if p.is_relative() {
+            let joined = base_dir.join(p);
+            let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
+            node.component = resolved.to_string_lossy().to_string();
+        }
+    }
+    let f = std::fs::File::create(out_path)?;
+    serde_json::to_writer_pretty(f, &portable)
+        .map_err(|e| DetError::Simulation(format!("write shrunk manifest: {e}")))
 }
 
 fn shrink_manifest_faults(
@@ -645,9 +693,15 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
         Command::Cluster {
             manifest,
             seed,
+            seeds,
+            jobs,
+            stop_on_first,
             check_determinism,
             shrink_out,
         } => {
+            if seeds == 0 {
+                return Err(DetError::Simulation("--seeds must be >= 1".to_string()));
+            }
             let base_dir = manifest
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -659,61 +713,158 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 spec.seed = s;
             }
 
-            let t0 = Instant::now();
-            let (rep1, viol1) = check_manifest_violation(base_dir, &spec)?;
-            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            if seeds == 1 {
+                let t0 = Instant::now();
+                let (rep1, viol1) = check_manifest_violation(base_dir, &spec)?;
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
-            if check_determinism {
-                let (rep2, viol2) = check_manifest_violation(base_dir, &spec)?;
-                let same_nodes = rep1.outcomes.len() == rep2.outcomes.len()
-                    && rep1
-                        .outcomes
-                        .iter()
-                        .zip(rep2.outcomes.iter())
-                        .all(|(a, b)| {
-                            a.exit_code == b.exit_code
-                                && a.final_time == b.final_time
-                                && a.stdout == b.stdout
-                                && a.vfs_merkle_root == b.vfs_merkle_root
-                        });
-                if !same_nodes
-                    || rep1.final_sockets_merkle != rep2.final_sockets_merkle
-                    || viol1 != viol2
+                if check_determinism && !check_manifest_determinism(base_dir, &spec, &rep1, &viol1)?
                 {
                     eprintln!("NON-DETERMINISM DETECTED on cluster seed={}", spec.seed);
                     return Ok(ExitCode::from(3));
                 }
+
+                println!(
+                    "cluster seed={} nodes={} faults={} elapsed={:.2}ms sockets_merkle={}",
+                    spec.seed,
+                    rep1.outcomes.len(),
+                    spec.faults.len(),
+                    dt,
+                    &rep1.final_sockets_merkle.to_hex()[..16],
+                );
+                for o in &rep1.outcomes {
+                    let out_s = String::from_utf8_lossy(&o.stdout);
+                    println!(
+                        "  node={} exit={} t={}ms fuel={} vfs_merkle={} stdout={:?}",
+                        o.node_id.0,
+                        o.exit_code,
+                        o.final_time.as_ms(),
+                        o.fuel_consumed,
+                        &o.vfs_merkle_root.to_hex()[..16],
+                        out_s.trim(),
+                    );
+                }
+
+                if let Some(reason) = viol1 {
+                    println!("  VIOLATION: {reason}");
+                    if let Some(out_path) = shrink_out {
+                        let orig_faults = spec.faults.len();
+                        let (min_spec, evals) = shrink_manifest_faults(base_dir, &spec)?;
+                        save_shrunk_manifest(base_dir, &out_path, &min_spec)?;
+                        println!(
+                            "  shrunk faults: {} -> {} (evals={evals}) saved={}",
+                            orig_faults,
+                            min_spec.faults.len(),
+                            out_path.display()
+                        );
+                    }
+                    return Ok(ExitCode::from(1));
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            // Multi-seed parallel WASI P2 cluster swarm mode with scheduling-deterministic
+            // lowest-seed early-stop (`earliest_fail_offset`).
+            let base_seed = spec.seed;
+            let workers = jobs.max(1).min(seeds as usize);
+            let next_offset = AtomicU64::new(0);
+            let earliest_fail_offset = AtomicU64::new(u64::MAX);
+            let executed = AtomicU64::new(0);
+            let failures: Mutex<
+                Vec<(
+                    u64,
+                    WasiClusterManifest,
+                    detwasm_runtime::wasi_p2::WasiClusterReport,
+                    String,
+                )>,
+            > = Mutex::new(Vec::new());
+            let first_err: Mutex<Option<DetError>> = Mutex::new(None);
+
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| loop {
+                        if first_err.lock().unwrap().is_some() {
+                            break;
+                        }
+                        let offset = next_offset.fetch_add(1, Ordering::Relaxed);
+                        if offset >= seeds {
+                            break;
+                        }
+                        if stop_on_first && offset >= earliest_fail_offset.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mut seed_spec = spec.clone();
+                        seed_spec.seed = base_seed.wrapping_add(offset);
+                        match check_manifest_violation(base_dir, &seed_spec) {
+                            Ok((rep, viol)) => {
+                                executed.fetch_add(1, Ordering::Relaxed);
+                                if let Some(reason) = viol {
+                                    earliest_fail_offset.fetch_min(offset, Ordering::Release);
+                                    failures
+                                        .lock()
+                                        .unwrap()
+                                        .push((offset, seed_spec, rep, reason));
+                                }
+                            }
+                            Err(e) => {
+                                let mut guard = first_err.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(e);
+            }
+            let mut fail_list = failures.into_inner().unwrap();
+            fail_list.sort_by_key(|(offset, _, _, _)| *offset);
+            if stop_on_first && fail_list.len() > 1 {
+                fail_list.truncate(1);
             }
 
             println!(
-                "cluster seed={} nodes={} faults={} elapsed={:.2}ms sockets_merkle={}",
-                spec.seed,
-                rep1.outcomes.len(),
-                spec.faults.len(),
+                "cluster-swarm base_seed={} workers={} executed={}/{} failures={} elapsed={:.1}ms",
+                base_seed,
+                workers,
+                executed.load(Ordering::Relaxed),
+                seeds,
+                fail_list.len(),
                 dt,
-                &rep1.final_sockets_merkle.to_hex()[..16],
             );
-            for o in &rep1.outcomes {
-                let out_s = String::from_utf8_lossy(&o.stdout);
-                println!(
-                    "  node={} exit={} t={}ms fuel={} vfs_merkle={} stdout={:?}",
-                    o.node_id.0,
-                    o.exit_code,
-                    o.final_time.as_ms(),
-                    o.fuel_consumed,
-                    &o.vfs_merkle_root.to_hex()[..16],
-                    out_s.trim(),
-                );
-            }
 
-            if let Some(reason) = viol1 {
-                println!("  VIOLATION: {reason}");
+            if let Some((_, fail_spec, fail_rep, reason)) = fail_list.first() {
+                if check_determinism
+                    && !check_manifest_determinism(
+                        base_dir,
+                        fail_spec,
+                        fail_rep,
+                        &Some(reason.clone()),
+                    )?
+                {
+                    eprintln!(
+                        "NON-DETERMINISM DETECTED on cluster seed={}",
+                        fail_spec.seed
+                    );
+                    return Ok(ExitCode::from(3));
+                }
+                println!(
+                    "  FAIL seed={} faults={} sockets_merkle={} violation={}",
+                    fail_spec.seed,
+                    fail_spec.faults.len(),
+                    &fail_rep.final_sockets_merkle.to_hex()[..16],
+                    reason,
+                );
                 if let Some(out_path) = shrink_out {
-                    let orig_faults = spec.faults.len();
-                    let (min_spec, evals) = shrink_manifest_faults(base_dir, &spec)?;
-                    let f = std::fs::File::create(&out_path)?;
-                    serde_json::to_writer_pretty(f, &min_spec)
-                        .map_err(|e| DetError::Simulation(format!("write shrunk manifest: {e}")))?;
+                    let orig_faults = fail_spec.faults.len();
+                    let (min_spec, evals) = shrink_manifest_faults(base_dir, fail_spec)?;
+                    save_shrunk_manifest(base_dir, &out_path, &min_spec)?;
                     println!(
                         "  shrunk faults: {} -> {} (evals={evals}) saved={}",
                         orig_faults,
@@ -722,6 +873,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     );
                 }
                 return Ok(ExitCode::from(1));
+            }
+
+            if check_determinism {
+                let (rep1, viol1) = check_manifest_violation(base_dir, &spec)?;
+                if !check_manifest_determinism(base_dir, &spec, &rep1, &viol1)? {
+                    eprintln!("NON-DETERMINISM DETECTED on cluster seed={}", spec.seed);
+                    return Ok(ExitCode::from(3));
+                }
             }
             Ok(ExitCode::SUCCESS)
         }

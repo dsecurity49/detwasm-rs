@@ -521,3 +521,84 @@ fn test_wasip2_kv_service_power_loss_caught_by_porcupine_linearizability_oracle(
     );
     assert!(matches!(ok_res, LinearizabilityResult::Linearizable { .. }));
 }
+
+#[test]
+fn test_wasip2_differential_conformance_against_native_host_fs() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let src = workspace_root.join("guests/wasip2_fs_conformance/src/main.rs");
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir();
+
+    // 1. Compile and execute natively against the real host OS filesystem.
+    let native_bin = tmp.join(format!("detwasm_fs_conf_native_{pid}"));
+    let native_root = tmp.join(format!("detwasm_fs_conf_root_{pid}"));
+    let _ = std::fs::remove_dir_all(&native_root);
+    std::fs::create_dir_all(&native_root).expect("create native temp root");
+
+    let st_native = Command::new("rustc")
+        .arg("--edition=2021")
+        .arg("-O")
+        .arg(&src)
+        .arg("-o")
+        .arg(&native_bin)
+        .status()
+        .expect("compile native conformance binary");
+    assert!(st_native.success());
+
+    let native_out = Command::new(&native_bin)
+        .arg(&native_root)
+        .output()
+        .expect("run native conformance binary");
+    assert!(
+        native_out.status.success(),
+        "native stderr: {}",
+        String::from_utf8_lossy(&native_out.stderr)
+    );
+    let _ = std::fs::remove_file(&native_bin);
+    let _ = std::fs::remove_dir_all(&native_root);
+
+    // 2. Compile the EXACT SAME source to wasm32-wasip2 and run inside DetWasiP2Host (faults off).
+    let wasm_out_path = tmp.join(format!("detwasm_fs_conf_{pid}.wasm"));
+    let st_wasm = Command::new("rustc")
+        .arg("--edition=2021")
+        .arg("--target=wasm32-wasip2")
+        .arg("-O")
+        .arg(&src)
+        .arg("-o")
+        .arg(&wasm_out_path)
+        .status()
+        .expect("compile wasm32-wasip2 conformance binary");
+    assert!(st_wasm.success());
+    let wasm_bytes = std::fs::read(&wasm_out_path).expect("read wasm");
+    let _ = std::fs::remove_file(&wasm_out_path);
+
+    let engine = build_wasip2_engine().expect("build engine");
+    let component = Component::new(&engine, &wasm_bytes).expect("compile component");
+    let mut vfs = DetVfs::new();
+    let mut socks = DetSocketHub::new();
+    let det_out = run_wasip2_component(
+        &engine,
+        &component,
+        DetWasiP2Config {
+            seed: Seed64(1),
+            args: vec!["fs_conf.wasm".into(), "/".into()],
+            ..Default::default()
+        },
+        &mut vfs,
+        &mut socks,
+    )
+    .expect("run detwasm fs conformance");
+
+    let native_stdout = String::from_utf8_lossy(&native_out.stdout);
+    let det_stdout = String::from_utf8_lossy(&det_out.stdout);
+    println!(
+        "[WASIP2 TEST 6 - DIFFERENTIAL CONFORMANCE] native == detwasm: {}",
+        det_stdout.trim().replace('\n', " | ")
+    );
+    assert_eq!(det_out.exit_code, 0);
+    assert_eq!(
+        det_stdout, native_stdout,
+        "DetWasiP2Host (faults disabled) MUST match native host OS filesystem semantics identically"
+    );
+}

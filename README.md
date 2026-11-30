@@ -13,10 +13,10 @@ Distributed bugs are normally awful to debug because they vanish the moment you 
 | What happens when you test a cluster... | On real machines / Docker | Inside DetWasm |
 | :--- | :--- | :--- |
 | **Clocks (`Instant::now`, `sleep`)** | Real wall-clock time; sleeping 250 ms actually wastes 250 ms. | **Fast-forward clock**: `sleep(250 ms)` finishes in **`~1.8 ms`** of real time and advances virtual time by *exact* 250 ms. |
-| **Randomness (`rand`, `HashMap`)** | Different every run; bugs vanish on retry. | **One seed = one movie**: identical BLAKE3 memory & disk hashes across runs. |
-| **Networks & Partitions** | Flaky, slow, hard to reproduce exact packet drops. | **Virtual switch** (`DetSocketHub` / `VirtualNetwork`): inject drops, delays, and partitions deterministically. |
-| **Power-loss Crashes & Disks** | Hard to simulate mid-write SSD corruption safely. | **Two-tier virtual disk (`DetVfs`)**: un-fsynced writes lose or tear 512-byte sectors deterministically on crash. |
-| **Reproducing a 1-in-1000 bug** | "Works on my machine." | Share one 8 KB `.detrepro` file; replay the exact crash in **`~17 ms`**. |
+| **Randomness (`rand`, `HashMap`)** | Different every run; bugs vanish on retry. | **One seed = one movie**: identical BLAKE3 memory, VFS, and socket hashes across runs. |
+| **Networks & Partitions** | Flaky, slow, hard to reproduce exact packet drops. | **Virtual switch** (`DetSocketHub` / `VirtualNetwork`): bounded TCP backpressure, virtual TCP latency, drops, and partitions deterministically. |
+| **Power-loss Crashes & Disks** | Hard to simulate mid-write SSD corruption safely. | **Two-tier virtual disk (`DetVfs`)**: un-fsynced writes lose or tear 512-byte sectors deterministically on crash, with strict parent-dir `fsync`, `ENOSPC`, and Linux `errseq_t` `EIO` injection. |
+| **Reproducing a 1-in-1000 bug** | "Works on my machine." | Share one tiny `.detrepro` or shrunk cluster manifest JSON; replay the exact crash in milliseconds. |
 
 ---
 
@@ -26,18 +26,18 @@ Distributed bugs are normally awful to debug because they vanish the moment you 
   Seed64(6) ──► [ DetWasm Engine (single OS thread, zero Tokio) ]
                    │
                    ├── Virtual Clock & Isolated ChaCha8 RNG streams
-                   ├── Virtual Network (TCP + UDP + partitions + drops)
-                   ├── Virtual Disk (RAM page cache + durable disk + 512B torn writes)
+                   ├── Virtual Network (TCP + UDP + latency + backpressure + partitions)
+                   ├── Virtual Disk (RAM page cache + durable disk + 512B torn writes + fsync/ENOSPC/EIO)
                    └── mprotect CoW Save-States (0.08 ms snapshots on a 16 MiB heap)
                    │
                    ▼
-        Deterministic Run ──► Swarm Fuzzer ──► Auto-Shrinker (41 -> 2 faults) ──► .detrepro
+        Deterministic Run ──► Parallel Swarm ──► Auto-Shrinker (41 -> 2 faults) ──► Portable Repro
 ```
 
 1. **One Seed = One Identical Movie**: Every random draw, clock tick, and network packet is driven by domain-separated `ChaCha8` streams derived from one `u64` seed. A workspace-wide `clippy.toml` bans `HashMap`, `HashSet`, `SystemTime`, and `Instant` inside the simulator at compile time so non-determinism can't sneak in.
-2. **Instant Save-States (`0.08 ms` on a 16 MiB heap)**: Imagine photocopying a 4,096-page book every time you turn a page—that's slow. Instead, DetWasm marks memory read-only (`mprotect`) and only copies the **exact 4 KiB pages your code actually scribbled on**, storing them in a 64-ary BLAKE3 `PageTree`.
-3. **Automatic Bug Shrinking (`41 -> 2` faults in `93 ms`)**: When the parallel swarm fuzzer catches a split-brain bug after 41 random crashes and partitions, `detwasm shrink` rewinds to CoW save-states and uses Zeller delta debugging (`ddmin`) + binary search to strip away every irrelevant fault until only the **minimal 2-fault reproducer** remains.
-4. **Run Unmodified Rust `wasm32-wasip2` Binaries**: You don't have to rewrite your app for a custom simulator API. Standard Rust code using `std::net::TcpListener`, `std::net::TcpStream`, `std::fs::File`, `file.sync_all()`, `std::time::Instant`, and `std::thread::sleep` runs directly inside DetWasm's pure-Rust WASI Preview 2 virtual host—even across multiple cooperative nodes in a single thread.
+2. **Instant Save-States (`0.08 ms` on a 16 MiB heap)**: Instead of copying a whole 16 MiB heap on every snapshot, DetWasm marks memory read-only (`mprotect`) and only copies the **exact 4 KiB pages your code actually scribbled on**, storing them in a 64-ary BLAKE3 `PageTree`.
+3. **Automatic Bug Shrinking**: When the parallel swarm fuzzer catches a split-brain or linearizability violation across many random faults, `detwasm shrink` (or `detwasm cluster --shrink-out`) strips away every irrelevant fault until only the **minimal failing fault schedule** remains.
+4. **Run Unmodified Rust `wasm32-wasip2` Clusters**: You don't have to rewrite your app for a custom simulator API. Standard Rust code using `std::net::TcpListener`, `std::net::TcpStream`, `std::fs::File`, `file.sync_all()`, `std::time::Instant`, and `std::thread::sleep` runs directly inside DetWasm's pure-Rust WASI Preview 2 virtual host—and is differentially tested byte-for-byte against the native host filesystem (`guests/wasip2_fs_conformance`).
 
 ---
 
@@ -48,7 +48,27 @@ Distributed bugs are normally awful to debug because they vanish the moment you 
 rustup target add wasm32-wasip2
 ```
 
-### 1. Hunt a Raft Split-Brain Bug, Shrink It, and Replay It
+### 1. Catch a Real Un-Fsynced Power-Loss Bug in an Unmodified Rust WASI P2 KV Cluster
+`guests/wasip2_kv_service/src/main.rs` is an ordinary Rust TCP KV server + client (`std::net` + `std::fs`) with a `--bug-no-fsync` flag. Run it declaratively with `detwasm cluster`:
+
+```bash
+# Compile the unmodified Rust KV service to wasm32-wasip2
+rustc --edition=2021 --target=wasm32-wasip2 -O \
+  guests/wasip2_kv_service/src/main.rs \
+  -o guests/wasip2_kv_service/kv_service.wasm
+
+# Swarm across 8 seeds on 4 threads, catch the non-linearizable lost write, and shrink 5 faults -> 1
+cargo run -p detwasm-cli -- cluster guests/wasip2_kv_service/cluster_buggy.json \
+  --seeds 8 -j 4 --stop-on-first --check-determinism --shrink-out /tmp/min_cluster.json
+
+# Replay the minimal 1-fault manifest directly
+cargo run -p detwasm-cli -- cluster /tmp/min_cluster.json
+
+# Verify the fsync-fixed manifest passes Porcupine linearizability (exit 0)
+cargo run -p detwasm-cli -- cluster guests/wasip2_kv_service/cluster_fixed.json --check-determinism
+```
+
+### 2. Hunt a Raft Split-Brain Bug, Shrink It, and Replay It
 A 3-node Raft KV guest (`guests/kv_raft.wasm`) is bundled in this repo with an intentional stale-leader lease bug (`--bug-mode 1`):
 
 ```bash
@@ -71,14 +91,13 @@ replay seed=6 faults=2 steps=183 violations=1 elapsed=16.68ms
   REPRODUCED [STALE_LEADER_SPLIT_BRAIN]: Node 2 committed key=1 val=138 in stale term=3 ...
 ```
 
-### 2. Run an Unmodified Rust `wasm32-wasip2` Binary
+### 3. Run a Single Unmodified Rust `wasm32-wasip2` Binary
 ```bash
 rustc --edition=2021 --target=wasm32-wasip2 -O guests/wasip2_wal_node/src/main.rs -o /tmp/wal.wasm
 cargo run -p detwasm-cli -- wasip2 /tmp/wal.wasm --seed 777 --check-determinism --arg write
 ```
-Even though `wal.wasm` calls `std::thread::sleep(Duration::from_millis(250))`, `SystemTime::now()`, `RandomState`, and `File::sync_all()`, DetWasm executes it in milliseconds, advances virtual time by exact `250 ms`, and verifies bit-exact determinism across two runs.
 
-### 3. Diff Two Binary Execution Traces (`.dettrace`)
+### 4. Diff Two Binary Execution Traces (`.dettrace`)
 ```bash
 cargo run -p detwasm-cli -- run guests/kv_raft.wasm --seed 1 --steps 500 --check-determinism --trace a.dettrace
 cargo run -p detwasm-cli -- run guests/kv_raft.wasm --seed 2 --steps 500 --trace b.dettrace
@@ -98,7 +117,7 @@ Each crate has one clear job, with zero circular dependencies (`detwasm-runtime`
 | `detwasm-sim` | Single-threaded `BinaryHeap` event loop, `VirtualNetwork`, incarnation fencing, fault tapes, and `SometimesSummary`. |
 | `detwasm-runtime` | Wasmtime 50 deterministic engine, load-time global/table instrumentation, `DetVfs`, `DetSocketHub` (TCP+UDP), and `DetWasiP2Cluster`. |
 | `detwasm-verify` | `.dettrace` + `.dettrace.zst` zstd sidecars, Porcupine `LinearizabilityOracle`, `EventuallyOracle`, parallel `run_swarm`, and 3-phase `ddmin` shrinker. |
-| `detwasm-cli` | `detwasm` CLI (`run`, `swarm`, `replay`, `shrink`, `diff`, `wasip2`) with CI exit codes (`0`/`1`/`2`/`3`). |
+| `detwasm-cli` | `detwasm` CLI (`run`, `swarm`, `replay`, `shrink`, `diff`, `wasip2`, `cluster`) with CI exit codes (`0`/`1`/`2`/`3`). |
 
 ---
 
@@ -113,12 +132,14 @@ cargo test --workspace -- --nocapture
 
 ## Current Scope & Limitations
 
-- **Core Actor path** (`run`, `swarm`, `replay`, `shrink`, `diff`) has full discrete-event scheduling, `mprotect` CoW snapshots, deterministic multi-core `--stop-on-first` swarm exploration, BLAKE3-verified `.detrepro` replay, and CoW-accelerated 3-phase `ddmin` shrinking.
-- **WASI Preview 2 path** (`wasip2`, `DetWasiP2Cluster`) runs unmodified Rust `wasm32-wasip2` binaries across single-node and cooperative multi-node clusters with virtual clocks, RNG, `DetVfs` (512 B torn writes), and IPv4 virtual TCP/UDP sockets (`DetSocketHub`). IPv6 and full WASI P2 swarm/shrinker orchestration are planned next.
+- **Core Actor path** (`run`, `swarm`, `replay`, `shrink`, `diff`): full discrete-event scheduling, `mprotect` CoW snapshots, deterministic multi-core `--stop-on-first` swarm exploration, BLAKE3-verified `.detrepro` replay, and CoW-accelerated 3-phase `ddmin` shrinking.
+- **WASI Preview 2 path** (`wasip2`, `cluster`, `DetWasiP2Cluster`): runs unmodified Rust `wasm32-wasip2` binaries across single-node and cooperative multi-node clusters with virtual clocks, RNG, permission-enforced `DetVfs` (512 B torn writes, strict parent-dir `fsync`, `ENOSPC`, `EIO`), IPv4 virtual TCP/UDP sockets (`DetSocketHub` with bounded receive-buffer backpressure and virtual TCP latency), declarative JSON manifests, Porcupine linearizability checking, multi-seed parallel swarm mode, fault shrinking, and differential host-OS filesystem conformance tests.
+- **Planned next**: IPv6 socket support and a parallel WASI 0.3 Component Model native-async adapter (`wasmtime::component::bindgen!` + `Store::run_concurrent`, keeping the simulation core WASI-version-independent—see [`COMPATIBILITY.md`](COMPATIBILITY.md)).
 
 ## Go Deeper
 
 - **[`SPEC.md`](SPEC.md)** — Formal determinism invariants, binary `.dettrace`/`.dettrace.zst` layouts, WASI Preview 2 virtual host semantics, CoW snapshot state machine, and oracle definitions.
+- **[`COMPATIBILITY.md`](COMPATIBILITY.md)** — WASI 0.2.12 vs. WASI 0.3 compatibility strategy, version-independent simulation core boundaries, and support matrix.
 - **[`CONTRIBUTING.md`](CONTRIBUTING.md)** — Development setup, determinism rules (`clippy.toml`), and testing checklist.
 
 ## License
