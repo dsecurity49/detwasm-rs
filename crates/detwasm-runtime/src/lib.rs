@@ -4,6 +4,7 @@ pub mod instrument;
 pub mod memory;
 pub mod sockets;
 pub mod vfs;
+pub mod wasi_core;
 pub mod wasi_p2;
 
 use std::collections::BTreeMap;
