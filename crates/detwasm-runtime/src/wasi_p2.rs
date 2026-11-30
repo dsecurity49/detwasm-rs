@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use detwasm_types::{DetError, DetRng, IncarnationId, NodeId, PageHash, Seed64, SimTimeNs};
+use serde::{Deserialize, Serialize};
 use wasmtime::component::{Component, HasSelf, Linker, Resource};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
@@ -2355,7 +2356,7 @@ type NodeFuture = Pin<Box<dyn Future<Output = Result<NodeTaskOutput, DetError>>>
 /// monotonic virtual clock (`SimTimeNs`) using Wasmtime fibers + a deterministic no-op-waker
 /// poll loop (zero Tokio, zero OS threads, zero OS sockets).
 /// Scheduled fault injected by `DetWasiP2Cluster` at an exact virtual timestamp.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WasiClusterFault {
     PartitionNode {
         at_ms: u64,
@@ -2750,6 +2751,123 @@ pub fn run_wasip2_bytes(
     let component = Component::new(&engine, wasm_bytes)
         .map_err(|e| DetError::Runtime(format!("compile wasi p2 component: {e}")))?;
     run_wasip2_component(&engine, &component, cfg, vfs, sockets)
+}
+
+fn default_tcp_recv_buf() -> usize {
+    65536
+}
+
+fn default_max_rounds() -> usize {
+    10_000
+}
+
+fn default_fuel() -> u64 {
+    50_000_000
+}
+
+/// Declarative per-node specification inside a `WasiClusterManifest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WasiNodeSpec {
+    pub id: u32,
+    pub component: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    #[serde(default = "default_fuel")]
+    pub fuel: u64,
+}
+
+/// Declarative multi-node WASI Preview 2 cluster test manifest (`cluster.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WasiClusterManifest {
+    pub seed: u64,
+    #[serde(default)]
+    pub tcp_delay_ms: u64,
+    #[serde(default = "default_tcp_recv_buf")]
+    pub tcp_recv_buf_bytes: usize,
+    #[serde(default = "default_max_rounds")]
+    pub max_rounds: usize,
+    #[serde(default)]
+    pub check_kv_linearizability: bool,
+    pub nodes: Vec<WasiNodeSpec>,
+    #[serde(default)]
+    pub faults: Vec<WasiClusterFault>,
+}
+
+/// Result of executing a `WasiClusterManifest`.
+#[derive(Debug, Clone)]
+pub struct WasiClusterReport {
+    pub outcomes: Vec<WasiP2RunOutcome>,
+    pub final_sockets_merkle: PageHash,
+}
+
+/// Execute a declarative multi-node `WasiClusterManifest` cleanly without requiring
+/// callers (such as `detwasm-cli`) to depend on `wasmtime` directly.
+pub fn run_wasip2_manifest(
+    base_dir: &std::path::Path,
+    manifest: &WasiClusterManifest,
+) -> Result<WasiClusterReport, DetError> {
+    let engine = build_wasip2_engine()?;
+    let mut sockets = DetSocketHub::new();
+    sockets.set_max_recv_buf_bytes(manifest.tcp_recv_buf_bytes);
+    sockets.set_default_delay_ns(manifest.tcp_delay_ms.saturating_mul(1_000_000));
+
+    let mut cluster = DetWasiP2Cluster::new(engine.clone(), SimTimeNs::ZERO, sockets);
+    let mut compiled_cache: BTreeMap<String, Component> = BTreeMap::new();
+
+    for node in &manifest.nodes {
+        let comp_path = {
+            let p = std::path::Path::new(&node.component);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base_dir.join(p)
+            }
+        };
+        let key = comp_path.to_string_lossy().to_string();
+        let component = if let Some(c) = compiled_cache.get(&key) {
+            c.clone()
+        } else {
+            let bytes = std::fs::read(&comp_path)?;
+            let c = Component::new(&engine, &bytes)
+                .map_err(|e| DetError::Runtime(format!("compile {}: {e}", comp_path.display())))?;
+            compiled_cache.insert(key, c.clone());
+            c
+        };
+
+        let mut full_args = vec![comp_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "guest.wasm".to_string())];
+        full_args.extend(node.args.iter().cloned());
+
+        cluster.add_node(
+            DetWasiP2Config {
+                seed: Seed64(manifest.seed),
+                node_id: NodeId(node.id),
+                incarnation: 0,
+                start_time: SimTimeNs::ZERO,
+                args: full_args,
+                env: node.env.clone(),
+                stdin: Vec::new(),
+                fuel_budget: node.fuel,
+                max_memory_bytes: 64 * 1024 * 1024,
+            },
+            component,
+            DetVfs::new(),
+        );
+    }
+
+    for f in &manifest.faults {
+        cluster.schedule_fault(f.clone());
+    }
+
+    let (outcomes, _, final_socks) = cluster.run(manifest.max_rounds)?;
+    Ok(WasiClusterReport {
+        outcomes,
+        final_sockets_merkle: final_socks.merkle_root(),
+    })
 }
 
 #[cfg(test)]

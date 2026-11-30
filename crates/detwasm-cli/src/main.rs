@@ -7,10 +7,15 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use detwasm_runtime::sockets::DetSocketHub;
 use detwasm_runtime::vfs::DetVfs;
-use detwasm_runtime::wasi_p2::{run_wasip2_bytes, DetWasiP2Config};
+use detwasm_runtime::wasi_p2::{
+    run_wasip2_bytes, run_wasip2_manifest, DetWasiP2Config, WasiClusterManifest,
+};
 use detwasm_runtime::{build_deterministic_engine, DetEngineOptions, WasmActorNode};
 use detwasm_sim::{ChaosConfig, FaultTapeMode, SimCluster};
-use detwasm_types::{DetError, IncarnationId, NodeId, PageHash, Seed64};
+use detwasm_types::{DetError, IncarnationId, NodeId, PageHash, Seed64, SimTimeNs};
+use detwasm_verify::oracle::{
+    HistoryOp, KvInput, KvOutput, KvRegisterModel, LinearizabilityOracle, LinearizabilityResult,
+};
 use detwasm_verify::trace::{diff_traces, export_trace_json, read_dettrace, write_dettrace};
 use detwasm_verify::{run_swarm, shrink_fault_tape, ReproArtifact, ShrinkConfig, SwarmConfig};
 
@@ -103,6 +108,16 @@ enum Command {
         #[arg(long = "env")]
         env: Vec<String>,
     },
+    /// Run a declarative multi-node WASI Preview 2 cluster manifest with faults, linearizability checking, and optional fault shrinking
+    Cluster {
+        manifest: PathBuf,
+        #[arg(long)]
+        seed: Option<u64>,
+        #[arg(long)]
+        check_determinism: bool,
+        #[arg(long)]
+        shrink_out: Option<PathBuf>,
+    },
 }
 
 fn build_cluster(
@@ -129,6 +144,126 @@ fn build_cluster(
         )?);
     }
     SimCluster::with_fault_mode(seed, nodes, chaos, bug_mode, fault_mode)
+}
+
+fn parse_kv_history_from_outcomes(
+    outcomes: &[detwasm_runtime::wasi_p2::WasiP2RunOutcome],
+) -> Vec<HistoryOp<KvInput, KvOutput>> {
+    let mut history = Vec::new();
+    let mut op_id = 0usize;
+    for out in outcomes {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            match parts.as_slice() {
+                ["OP", "PUT", k_s, v_s, "OK", inv_s, ret_s] => {
+                    if let (Ok(key), Ok(val), Ok(inv), Ok(ret)) = (
+                        k_s.parse::<i32>(),
+                        v_s.parse::<i32>(),
+                        inv_s.parse::<u64>(),
+                        ret_s.parse::<u64>(),
+                    ) {
+                        history.push(HistoryOp {
+                            id: op_id,
+                            client: out.node_id.0,
+                            invoke_ns: SimTimeNs::from_ms(inv),
+                            return_ns: Some(SimTimeNs::from_ms(ret)),
+                            input: KvInput::Put { key, val },
+                            output: Some(KvOutput::Ack),
+                        });
+                        op_id += 1;
+                    }
+                }
+                ["OP", "GET", k_s, "VAL", v_s, inv_s, ret_s] => {
+                    if let (Ok(key), Ok(val), Ok(inv), Ok(ret)) = (
+                        k_s.parse::<i32>(),
+                        v_s.parse::<i32>(),
+                        inv_s.parse::<u64>(),
+                        ret_s.parse::<u64>(),
+                    ) {
+                        history.push(HistoryOp {
+                            id: op_id,
+                            client: out.node_id.0,
+                            invoke_ns: SimTimeNs::from_ms(inv),
+                            return_ns: Some(SimTimeNs::from_ms(ret)),
+                            input: KvInput::Get { key },
+                            output: Some(KvOutput::Value(Some(val))),
+                        });
+                        op_id += 1;
+                    }
+                }
+                ["OP", "GET", k_s, "NONE", inv_s, ret_s] => {
+                    if let (Ok(key), Ok(inv), Ok(ret)) = (
+                        k_s.parse::<i32>(),
+                        inv_s.parse::<u64>(),
+                        ret_s.parse::<u64>(),
+                    ) {
+                        history.push(HistoryOp {
+                            id: op_id,
+                            client: out.node_id.0,
+                            invoke_ns: SimTimeNs::from_ms(inv),
+                            return_ns: Some(SimTimeNs::from_ms(ret)),
+                            input: KvInput::Get { key },
+                            output: Some(KvOutput::Value(None)),
+                        });
+                        op_id += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    history
+}
+
+fn check_manifest_violation(
+    base_dir: &std::path::Path,
+    manifest: &WasiClusterManifest,
+) -> Result<(detwasm_runtime::wasi_p2::WasiClusterReport, Option<String>), DetError> {
+    let report = run_wasip2_manifest(base_dir, manifest)?;
+    if manifest.check_kv_linearizability {
+        let hist = parse_kv_history_from_outcomes(&report.outcomes);
+        if let LinearizabilityResult::NonLinearizable { reason, .. } =
+            LinearizabilityOracle::check(&KvRegisterModel, &hist, 10_000)
+        {
+            return Ok((report, Some(format!("NON-LINEARIZABLE: {reason}"))));
+        }
+    }
+    if let Some((nid, code)) = report
+        .outcomes
+        .iter()
+        .find(|o| o.exit_code != 0)
+        .map(|o| (o.node_id.0, o.exit_code))
+    {
+        return Ok((report, Some(format!("node {nid} exited with code {code}"))));
+    }
+    Ok((report, None))
+}
+
+fn shrink_manifest_faults(
+    base_dir: &std::path::Path,
+    manifest: &WasiClusterManifest,
+) -> Result<(WasiClusterManifest, usize), DetError> {
+    let mut current = manifest.faults.clone();
+    let mut evals = 0usize;
+    let mut i = 0usize;
+    while i < current.len() {
+        let mut cand_faults = Vec::with_capacity(current.len() - 1);
+        cand_faults.extend_from_slice(&current[..i]);
+        cand_faults.extend_from_slice(&current[i + 1..]);
+        let mut cand = manifest.clone();
+        cand.faults = cand_faults;
+        evals += 1;
+        let (_, viol) = check_manifest_violation(base_dir, &cand)?;
+        if viol.is_some() {
+            current = cand.faults;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = manifest.clone();
+    out.faults = current;
+    Ok((out, evals))
 }
 
 fn hash_file_bytes(bytes: &[u8]) -> PageHash {
@@ -503,6 +638,89 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 &r1.vfs_merkle_root.to_hex()[..16],
             );
             if r1.exit_code != 0 {
+                return Ok(ExitCode::from(1));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Cluster {
+            manifest,
+            seed,
+            check_determinism,
+            shrink_out,
+        } => {
+            let base_dir = manifest
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let raw = std::fs::read_to_string(&manifest)?;
+            let mut spec: WasiClusterManifest = serde_json::from_str(&raw)
+                .map_err(|e| DetError::Simulation(format!("parse cluster manifest: {e}")))?;
+            if let Some(s) = seed {
+                spec.seed = s;
+            }
+
+            let t0 = Instant::now();
+            let (rep1, viol1) = check_manifest_violation(base_dir, &spec)?;
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+
+            if check_determinism {
+                let (rep2, viol2) = check_manifest_violation(base_dir, &spec)?;
+                let same_nodes = rep1.outcomes.len() == rep2.outcomes.len()
+                    && rep1
+                        .outcomes
+                        .iter()
+                        .zip(rep2.outcomes.iter())
+                        .all(|(a, b)| {
+                            a.exit_code == b.exit_code
+                                && a.final_time == b.final_time
+                                && a.stdout == b.stdout
+                                && a.vfs_merkle_root == b.vfs_merkle_root
+                        });
+                if !same_nodes
+                    || rep1.final_sockets_merkle != rep2.final_sockets_merkle
+                    || viol1 != viol2
+                {
+                    eprintln!("NON-DETERMINISM DETECTED on cluster seed={}", spec.seed);
+                    return Ok(ExitCode::from(3));
+                }
+            }
+
+            println!(
+                "cluster seed={} nodes={} faults={} elapsed={:.2}ms sockets_merkle={}",
+                spec.seed,
+                rep1.outcomes.len(),
+                spec.faults.len(),
+                dt,
+                &rep1.final_sockets_merkle.to_hex()[..16],
+            );
+            for o in &rep1.outcomes {
+                let out_s = String::from_utf8_lossy(&o.stdout);
+                println!(
+                    "  node={} exit={} t={}ms fuel={} vfs_merkle={} stdout={:?}",
+                    o.node_id.0,
+                    o.exit_code,
+                    o.final_time.as_ms(),
+                    o.fuel_consumed,
+                    &o.vfs_merkle_root.to_hex()[..16],
+                    out_s.trim(),
+                );
+            }
+
+            if let Some(reason) = viol1 {
+                println!("  VIOLATION: {reason}");
+                if let Some(out_path) = shrink_out {
+                    let orig_faults = spec.faults.len();
+                    let (min_spec, evals) = shrink_manifest_faults(base_dir, &spec)?;
+                    let f = std::fs::File::create(&out_path)?;
+                    serde_json::to_writer_pretty(f, &min_spec)
+                        .map_err(|e| DetError::Simulation(format!("write shrunk manifest: {e}")))?;
+                    println!(
+                        "  shrunk faults: {} -> {} (evals={evals}) saved={}",
+                        orig_faults,
+                        min_spec.faults.len(),
+                        out_path.display()
+                    );
+                }
                 return Ok(ExitCode::from(1));
             }
             Ok(ExitCode::SUCCESS)

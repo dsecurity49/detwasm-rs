@@ -638,8 +638,8 @@ impl DetSocketHub {
         if st.peer_reset {
             return Err(SocketErr::ConnectionReset);
         }
-        if st.peer_closed || st.read_shutdown {
-            return Ok(Vec::new()); // clean EOF
+        if st.read_shutdown || (st.peer_closed && st.in_flight.is_empty()) {
+            return Ok(Vec::new()); // clean EOF only after all in-flight segments are delivered
         }
         Err(SocketErr::WouldBlock)
     }
@@ -702,7 +702,10 @@ impl DetSocketHub {
                 | TcpPhase::Closed => true,
                 TcpPhase::Listening { .. } => !st.accept_queue.is_empty(),
                 TcpPhase::Connected { .. } => {
-                    !st.recv_buf.is_empty() || st.peer_closed || st.peer_reset || st.read_shutdown
+                    !st.recv_buf.is_empty()
+                        || (st.peer_closed && st.in_flight.is_empty())
+                        || st.peer_reset
+                        || st.read_shutdown
                 }
                 TcpPhase::Unbound | TcpPhase::Bound { .. } => false,
             };

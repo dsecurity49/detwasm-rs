@@ -1,0 +1,61 @@
+{
+  "seed": 123,
+  "tcp_delay_ms": 2,
+  "tcp_recv_buf_bytes": 65536,
+  "max_rounds": 5000,
+  "check_kv_linearizability": true,
+  "nodes": [
+    {
+      "id": 0,
+      "component": "kv_service.wasm",
+      "args": ["server", "--bug-no-fsync"]
+    },
+    {
+      "id": 1,
+      "component": "kv_service.wasm",
+      "args": ["client"]
+    }
+  ],
+  "faults": [
+    {
+      "PartitionNode": {
+        "at_ms": 2,
+        "node": 0,
+        "isolated": true
+      }
+    },
+    {
+      "PartitionNode": {
+        "at_ms": 5,
+        "node": 0,
+        "isolated": false
+      }
+    },
+    {
+      "PowerLossCrash": {
+        "at_ms": 40,
+        "node": 0,
+        "disk_cfg": {
+          "torn_write_prob_ppm": 0,
+          "drop_unfsynced_creates": true,
+          "require_parent_dir_sync": false
+        },
+        "restart_args": ["kv_service.wasm", "server", "--bug-no-fsync"]
+      }
+    },
+    {
+      "PartitionNode": {
+        "at_ms": 50,
+        "node": 1,
+        "isolated": true
+      }
+    },
+    {
+      "PartitionNode": {
+        "at_ms": 55,
+        "node": 1,
+        "isolated": false
+      }
+    }
+  ]
+}
