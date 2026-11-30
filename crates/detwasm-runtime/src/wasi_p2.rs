@@ -20,7 +20,7 @@ use wasmtime::component::{Component, HasSelf, Linker, Resource};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::sockets::{DetSocketHub, SocketErr, SocketId, VirtAddr};
-use crate::vfs::{DetVfs, VfsDirEntry, VfsError, VfsFileType};
+use crate::vfs::{CrashDiskReport, DetVfs, DiskFaultConfig, VfsDirEntry, VfsError, VfsFileType};
 
 /// Fixed deterministic wall-clock epoch (2023-11-14T22:13:20Z) used as virtual time 0.
 pub const DET_WALL_EPOCH_SECS: u64 = 1_700_000_000;
@@ -235,7 +235,7 @@ pub struct DetWasiP2Host {
     pub node_id: NodeId,
     pub shared: Arc<Mutex<ClusterShared>>,
     pub rng: DetRng,
-    pub vfs: DetVfs,
+    pub vfs: Arc<Mutex<DetVfs>>,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub stdin_buf: Vec<u8>,
@@ -264,7 +264,7 @@ pub struct DetWasiP2Host {
 impl DetWasiP2Host {
     fn new(
         cfg: DetWasiP2Config,
-        vfs: DetVfs,
+        vfs: Arc<Mutex<DetVfs>>,
         shared: Arc<Mutex<ClusterShared>>,
         wait_handle: Arc<NodeWaitHandle>,
     ) -> Self {
@@ -532,7 +532,8 @@ impl io::streams::HostInputStream for DetWasiP2Host {
                 Ok(Ok(out))
             }
             InputStreamBacking::File { path, offset } => {
-                match self.vfs.read_at(&path, offset, max_len) {
+                let res = self.vfs.lock().unwrap().read_at(&path, offset, max_len);
+                match res {
                     Ok(bytes) if bytes.is_empty() => Ok(Err(io::streams::StreamError::Closed)),
                     Ok(bytes) => {
                         let next_off = offset + bytes.len() as u64;
@@ -661,9 +662,9 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
                 append,
             } => {
                 let res = if append {
-                    self.vfs.append(&path, &contents)
+                    self.vfs.lock().unwrap().append(&path, &contents)
                 } else {
-                    self.vfs.write_at(&path, offset, &contents)
+                    self.vfs.lock().unwrap().write_at(&path, offset, &contents)
                 };
                 match res {
                     Ok(n) => {
@@ -1101,7 +1102,12 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
-        Ok(self.vfs.sync_file(&d.path).map_err(map_vfs_err))
+        Ok(self
+            .vfs
+            .lock()
+            .unwrap()
+            .sync_file(&d.path)
+            .map_err(map_vfs_err))
     }
 
     fn get_flags(
@@ -1151,7 +1157,12 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d.writable {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
-        Ok(self.vfs.set_size(&d.path, size).map_err(map_vfs_err))
+        Ok(self
+            .vfs
+            .lock()
+            .unwrap()
+            .set_size(&d.path, size)
+            .map_err(map_vfs_err))
     }
 
     fn set_times(
@@ -1178,7 +1189,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let max_len = usize::try_from(length)
             .unwrap_or(65536)
             .min(4 * 1024 * 1024);
-        match self.vfs.read_at(&d.path, offset, max_len) {
+        match self.vfs.lock().unwrap().read_at(&d.path, offset, max_len) {
             Ok(bytes) => {
                 let eof = bytes.is_empty();
                 Ok(Ok((bytes, eof)))
@@ -1199,7 +1210,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d.writable {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
-        match self.vfs.write_at(&d.path, offset, &buffer) {
+        match self.vfs.lock().unwrap().write_at(&d.path, offset, &buffer) {
             Ok(n) => Ok(Ok(n as u64)),
             Err(e) => Ok(Err(map_vfs_err(e))),
         }
@@ -1215,7 +1226,8 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d.readable {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         }
-        match self.vfs.readdir(&d.path) {
+        let res = self.vfs.lock().unwrap().readdir(&d.path);
+        match res {
             Ok(entries) => {
                 let r = self.alloc_rep();
                 self.dir_streams
@@ -1234,9 +1246,19 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
         if d.is_dir {
-            Ok(self.vfs.sync_dir(&d.path).map_err(map_vfs_err))
+            Ok(self
+                .vfs
+                .lock()
+                .unwrap()
+                .sync_dir(&d.path)
+                .map_err(map_vfs_err))
         } else {
-            Ok(self.vfs.sync_file(&d.path).map_err(map_vfs_err))
+            Ok(self
+                .vfs
+                .lock()
+                .unwrap()
+                .sync_file(&d.path)
+                .map_err(map_vfs_err))
         }
     }
 
@@ -1255,7 +1277,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        Ok(self.vfs.mkdir(&full).map_err(map_vfs_err))
+        Ok(self.vfs.lock().unwrap().mkdir(&full).map_err(map_vfs_err))
     }
 
     fn stat(
@@ -1267,7 +1289,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
         let ns = self.now_ns();
-        match self.vfs.stat(&d.path) {
+        match self.vfs.lock().unwrap().stat(&d.path) {
             Ok(st) => {
                 let ty = match st.file_type {
                     VfsFileType::Directory => filesystem::types::DescriptorType::Directory,
@@ -1305,7 +1327,8 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
         let ns = self.now_ns();
-        match self.vfs.stat(&full) {
+        let stat_res = self.vfs.lock().unwrap().stat(&full);
+        match stat_res {
             Ok(st) => {
                 let ty = match st.file_type {
                     VfsFileType::Directory => filesystem::types::DescriptorType::Directory,
@@ -1382,7 +1405,8 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
 
         let want_dir = open_flags.contains(filesystem::types::OpenFlags::DIRECTORY);
         if want_dir {
-            match self.vfs.stat(&full) {
+            let stat_res = self.vfs.lock().unwrap().stat(&full);
+            match stat_res {
                 Ok(st) if st.file_type == VfsFileType::Directory => {
                     return Ok(Ok(self.push_descriptor(DescriptorBacking {
                         path: full,
@@ -1396,7 +1420,8 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
                 Err(e) => return Ok(Err(map_vfs_err(e))),
             }
         }
-        if let Ok(st) = self.vfs.stat(&full) {
+        let st_opt = self.vfs.lock().unwrap().stat(&full).ok();
+        if let Some(st) = st_opt {
             if st.file_type == VfsFileType::Directory {
                 return Ok(Ok(self.push_descriptor(DescriptorBacking {
                     path: full,
@@ -1407,7 +1432,12 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
                 })));
             }
         }
-        match self.vfs.open_file(&full, create, exclusive, truncate) {
+        let open_res = self
+            .vfs
+            .lock()
+            .unwrap()
+            .open_file(&full, create, exclusive, truncate);
+        match open_res {
             Ok(resolved) => Ok(Ok(self.push_descriptor(DescriptorBacking {
                 path: resolved,
                 is_dir: false,
@@ -1442,7 +1472,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        Ok(self.vfs.rmdir(&full).map_err(map_vfs_err))
+        Ok(self.vfs.lock().unwrap().rmdir(&full).map_err(map_vfs_err))
     }
 
     fn rename_at(
@@ -1469,7 +1499,12 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        Ok(self.vfs.rename(&old_full, &new_full).map_err(map_vfs_err))
+        Ok(self
+            .vfs
+            .lock()
+            .unwrap()
+            .rename(&old_full, &new_full)
+            .map_err(map_vfs_err))
     }
 
     fn symlink_at(
@@ -1496,7 +1531,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        Ok(self.vfs.unlink(&full).map_err(map_vfs_err))
+        Ok(self.vfs.lock().unwrap().unlink(&full).map_err(map_vfs_err))
     }
 
     fn is_same_object(
@@ -1517,7 +1552,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
-        match self.vfs.stat(&d.path) {
+        match self.vfs.lock().unwrap().stat(&d.path) {
             Ok(st) => Ok(Ok(filesystem::types::MetadataHashValue {
                 lower: st.ino,
                 upper: 0,
@@ -1540,7 +1575,8 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        match self.vfs.stat(&full) {
+        let stat_res = self.vfs.lock().unwrap().stat(&full);
+        match stat_res {
             Ok(st) => Ok(Ok(filesystem::types::MetadataHashValue {
                 lower: st.ino,
                 upper: 0,
@@ -2315,10 +2351,49 @@ type NodeFuture = Pin<Box<dyn Future<Output = Result<NodeTaskOutput, DetError>>>
 /// Drives N unmodified `wasm32-wasip2` components over a shared `DetSocketHub` and shared
 /// monotonic virtual clock (`SimTimeNs`) using Wasmtime fibers + a deterministic no-op-waker
 /// poll loop (zero Tokio, zero OS threads, zero OS sockets).
+/// Scheduled fault injected by `DetWasiP2Cluster` at an exact virtual timestamp.
+#[derive(Debug, Clone)]
+pub enum WasiClusterFault {
+    PartitionNode {
+        at_ms: u64,
+        node: NodeId,
+        isolated: bool,
+    },
+    LinkPartition {
+        at_ms: u64,
+        src: NodeId,
+        dst: NodeId,
+        partitioned: bool,
+    },
+    /// Full process power-loss crash: drops the node's live Wasmtime Store & fiber (wiping
+    /// all volatile RAM/globals/tables), resets its TCP/UDP sockets, rolls `DetVfs` back to
+    /// durable storage with deterministic 512 B torn writes, and optionally restarts a fresh
+    /// `incarnation + 1` component instance against the surviving durable VFS.
+    PowerLossCrash {
+        at_ms: u64,
+        node: NodeId,
+        disk_cfg: DiskFaultConfig,
+        restart_args: Option<Vec<String>>,
+    },
+}
+
+impl WasiClusterFault {
+    fn at_ns(&self) -> u64 {
+        let ms = match self {
+            WasiClusterFault::PartitionNode { at_ms, .. }
+            | WasiClusterFault::LinkPartition { at_ms, .. }
+            | WasiClusterFault::PowerLossCrash { at_ms, .. } => *at_ms,
+        };
+        ms.saturating_mul(1_000_000)
+    }
+}
+
 pub struct DetWasiP2Cluster {
     engine: Engine,
     shared: Arc<Mutex<ClusterShared>>,
     nodes: Vec<(DetWasiP2Config, Component, DetVfs)>,
+    faults: Vec<WasiClusterFault>,
+    pub crash_reports: Vec<(NodeId, CrashDiskReport)>,
 }
 
 impl DetWasiP2Cluster {
@@ -2327,6 +2402,8 @@ impl DetWasiP2Cluster {
             engine,
             shared: Arc::new(Mutex::new(ClusterShared::new(start_time, sockets))),
             nodes: Vec::new(),
+            faults: Vec::new(),
+            crash_reports: Vec::new(),
         }
     }
 
@@ -2334,13 +2411,85 @@ impl DetWasiP2Cluster {
         self.nodes.push((cfg, component, vfs));
     }
 
+    pub fn schedule_fault(&mut self, fault: WasiClusterFault) {
+        self.faults.push(fault);
+    }
+
     pub fn shared_sockets(&self) -> Arc<Mutex<ClusterShared>> {
         self.shared.clone()
     }
 
-    /// Run all registered WASI P2 nodes cooperatively until completion or `max_rounds`.
+    fn spawn_node_future(
+        engine: Engine,
+        linker: Arc<Linker<DetWasiP2Host>>,
+        shared: Arc<Mutex<ClusterShared>>,
+        cfg: DetWasiP2Config,
+        component: Component,
+        vfs: Arc<Mutex<DetVfs>>,
+        wh: Arc<NodeWaitHandle>,
+    ) -> NodeFuture {
+        let node_id = cfg.node_id;
+        let fuel_budget = cfg.fuel_budget;
+        Box::pin(async move {
+            let host = DetWasiP2Host::new(cfg, vfs, shared.clone(), wh);
+            let mut store = Store::new(&engine, host);
+            store.limiter(|h| &mut h.limits);
+            store
+                .set_fuel(fuel_budget)
+                .map_err(|e| DetError::Runtime(format!("set_fuel: {e}")))?;
+
+            let command = bindings::Command::instantiate_async(&mut store, &component, &linker)
+                .await
+                .map_err(|e| DetError::Runtime(format!("instantiate wasi p2: {e}")))?;
+
+            let call_res = command.wasi_cli_run().call_run(&mut store).await;
+            let fuel_left = store.get_fuel().unwrap_or(0);
+            let fuel_consumed = fuel_budget.saturating_sub(fuel_left);
+
+            let host_data = store.data_mut();
+            let exit_code = match call_res {
+                Ok(Ok(())) => host_data.exit_code.unwrap_or(0),
+                Ok(Err(())) => host_data.exit_code.unwrap_or(1),
+                Err(err) => {
+                    if let Some(exit) = err.downcast_ref::<DetWasiExit>() {
+                        exit.0
+                    } else {
+                        return Err(DetError::Runtime(format!(
+                            "node {} wasi p2 trap: {err}",
+                            node_id.0
+                        )));
+                    }
+                }
+            };
+
+            let (final_time, sockets_merkle_root) = {
+                let sh = shared.lock().unwrap();
+                (sh.now, sh.sockets.merkle_root())
+            };
+            let outcome = WasiP2RunOutcome {
+                node_id,
+                exit_code,
+                final_time,
+                virtual_sleeps: host_data.virtual_sleeps,
+                fuel_consumed,
+                stdout: host_data.stdout_buf.clone(),
+                stderr: host_data.stderr_buf.clone(),
+                vfs_merkle_root: host_data.vfs.lock().unwrap().merkle_root(),
+                sockets_merkle_root,
+            };
+            let vfs_out = host_data.vfs.lock().unwrap().clone();
+            Ok(NodeTaskOutput {
+                outcome,
+                vfs: vfs_out,
+            })
+        })
+    }
+
+    /// Run all registered WASI P2 nodes cooperatively until completion or `max_rounds`,
+    /// firing scheduled network partitions and full process-restart power-loss crashes
+    /// at their exact virtual timestamps.
     pub fn run(
-        self,
+        mut self,
         max_rounds: usize,
     ) -> Result<(Vec<WasiP2RunOutcome>, Vec<DetVfs>, DetSocketHub), DetError> {
         let mut linker: Linker<DetWasiP2Host> = Linker::new(&self.engine);
@@ -2352,7 +2501,13 @@ impl DetWasiP2Cluster {
         .map_err(|e| DetError::Runtime(format!("link wasi p2: {e}")))?;
         let linker = Arc::new(linker);
 
+        self.faults.sort_by_key(WasiClusterFault::at_ns);
+        let mut fault_cursor = 0usize;
+
         let n = self.nodes.len();
+        let mut node_cfgs: Vec<DetWasiP2Config> = Vec::with_capacity(n);
+        let mut node_comps: Vec<Component> = Vec::with_capacity(n);
+        let mut node_vfs: Vec<Arc<Mutex<DetVfs>>> = Vec::with_capacity(n);
         let mut futures: Vec<Option<NodeFuture>> = Vec::with_capacity(n);
         let mut wait_handles: Vec<Arc<NodeWaitHandle>> = Vec::with_capacity(n);
         let mut outcomes: Vec<Option<WasiP2RunOutcome>> = (0..n).map(|_| None).collect();
@@ -2363,66 +2518,20 @@ impl DetWasiP2Cluster {
                 deadline_ns: AtomicU64::new(NO_DEADLINE),
                 waiting_io: AtomicBool::new(false),
             });
-            wait_handles.push(wh.clone());
-            let engine = self.engine.clone();
-            let linker = linker.clone();
-            let shared = self.shared.clone();
-            let node_id = cfg.node_id;
-            let fuel_budget = cfg.fuel_budget;
-
-            let fut: NodeFuture = Box::pin(async move {
-                let host = DetWasiP2Host::new(cfg, vfs, shared.clone(), wh);
-                let mut store = Store::new(&engine, host);
-                store.limiter(|h| &mut h.limits);
-                store
-                    .set_fuel(fuel_budget)
-                    .map_err(|e| DetError::Runtime(format!("set_fuel: {e}")))?;
-
-                let command = bindings::Command::instantiate_async(&mut store, &component, &linker)
-                    .await
-                    .map_err(|e| DetError::Runtime(format!("instantiate wasi p2: {e}")))?;
-
-                let call_res = command.wasi_cli_run().call_run(&mut store).await;
-                let fuel_left = store.get_fuel().unwrap_or(0);
-                let fuel_consumed = fuel_budget.saturating_sub(fuel_left);
-
-                let host_data = store.data_mut();
-                let exit_code = match call_res {
-                    Ok(Ok(())) => host_data.exit_code.unwrap_or(0),
-                    Ok(Err(())) => host_data.exit_code.unwrap_or(1),
-                    Err(err) => {
-                        if let Some(exit) = err.downcast_ref::<DetWasiExit>() {
-                            exit.0
-                        } else {
-                            return Err(DetError::Runtime(format!(
-                                "node {} wasi p2 trap: {err}",
-                                node_id.0
-                            )));
-                        }
-                    }
-                };
-
-                let (final_time, sockets_merkle_root) = {
-                    let sh = shared.lock().unwrap();
-                    (sh.now, sh.sockets.merkle_root())
-                };
-                let outcome = WasiP2RunOutcome {
-                    node_id,
-                    exit_code,
-                    final_time,
-                    virtual_sleeps: host_data.virtual_sleeps,
-                    fuel_consumed,
-                    stdout: host_data.stdout_buf.clone(),
-                    stderr: host_data.stderr_buf.clone(),
-                    vfs_merkle_root: host_data.vfs.merkle_root(),
-                    sockets_merkle_root,
-                };
-                let vfs_out = std::mem::take(&mut host_data.vfs);
-                Ok(NodeTaskOutput {
-                    outcome,
-                    vfs: vfs_out,
-                })
-            });
+            let vfs_arc = Arc::new(Mutex::new(vfs));
+            let fut = Self::spawn_node_future(
+                self.engine.clone(),
+                linker.clone(),
+                self.shared.clone(),
+                cfg.clone(),
+                component.clone(),
+                vfs_arc.clone(),
+                wh.clone(),
+            );
+            node_cfgs.push(cfg);
+            node_comps.push(component);
+            node_vfs.push(vfs_arc);
+            wait_handles.push(wh);
             futures.push(Some(fut));
         }
 
@@ -2434,6 +2543,100 @@ impl DetWasiP2Cluster {
             if remaining == 0 {
                 break;
             }
+
+            // Fire any scheduled faults whose timestamp <= current virtual time.
+            let now_ns = self.shared.lock().unwrap().now.0;
+            while fault_cursor < self.faults.len() && self.faults[fault_cursor].at_ns() <= now_ns {
+                let fault = self.faults[fault_cursor].clone();
+                fault_cursor += 1;
+                match fault {
+                    WasiClusterFault::PartitionNode { node, isolated, .. } => {
+                        let mut sh = self.shared.lock().unwrap();
+                        sh.sockets.set_node_isolated(node, isolated);
+                        sh.io_progress = true;
+                    }
+                    WasiClusterFault::LinkPartition {
+                        src,
+                        dst,
+                        partitioned,
+                        ..
+                    } => {
+                        let mut sh = self.shared.lock().unwrap();
+                        sh.sockets.set_link_partition(src, dst, partitioned);
+                        sh.io_progress = true;
+                    }
+                    WasiClusterFault::PowerLossCrash {
+                        node,
+                        disk_cfg,
+                        restart_args,
+                        ..
+                    } => {
+                        if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
+                            // 1. Wipe live Store & fiber (all volatile RAM/globals/tables).
+                            let was_active = futures[pos].take().is_some();
+                            // 2. Wipe volatile TCP/UDP TCBs and send ConnectionReset to peers.
+                            {
+                                let mut sh = self.shared.lock().unwrap();
+                                sh.sockets.crash_node(node);
+                                sh.io_progress = true;
+                            }
+                            // 3. Roll DetVfs back to durable_disk with deterministic 512B torn writes.
+                            let mut disk_rng = node_cfgs[pos].seed.derive_disk_rng(node);
+                            let rep = node_vfs[pos]
+                                .lock()
+                                .unwrap()
+                                .crash_power_loss(&mut disk_rng, &disk_cfg);
+                            self.crash_reports.push((node, rep));
+
+                            // 4. Optional clean process restart (incarnation + 1).
+                            if let Some(new_args) = restart_args {
+                                node_cfgs[pos].incarnation += 1;
+                                node_cfgs[pos].args = new_args;
+                                wait_handles[pos]
+                                    .deadline_ns
+                                    .store(NO_DEADLINE, Ordering::Release);
+                                wait_handles[pos].waiting_io.store(false, Ordering::Release);
+                                futures[pos] = Some(Self::spawn_node_future(
+                                    self.engine.clone(),
+                                    linker.clone(),
+                                    self.shared.clone(),
+                                    node_cfgs[pos].clone(),
+                                    node_comps[pos].clone(),
+                                    node_vfs[pos].clone(),
+                                    wait_handles[pos].clone(),
+                                ));
+                                if !was_active {
+                                    remaining += 1;
+                                }
+                            } else if was_active {
+                                let (final_time, sockets_merkle_root) = {
+                                    let sh = self.shared.lock().unwrap();
+                                    (sh.now, sh.sockets.merkle_root())
+                                };
+                                let vfs_snap = node_vfs[pos].lock().unwrap().clone();
+                                outcomes[pos] = Some(WasiP2RunOutcome {
+                                    node_id: node,
+                                    exit_code: -1,
+                                    final_time,
+                                    virtual_sleeps: 0,
+                                    fuel_consumed: 0,
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                    vfs_merkle_root: vfs_snap.merkle_root(),
+                                    sockets_merkle_root,
+                                });
+                                final_vfs[pos] = Some(vfs_snap);
+                                remaining -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if remaining == 0 {
+                break;
+            }
+
             self.shared.lock().unwrap().io_progress = false;
             let mut completed_this_round = false;
 
@@ -2464,7 +2667,7 @@ impl DetWasiP2Cluster {
                 continue;
             }
 
-            // Otherwise advance virtual clock to the earliest timer deadline across active nodes.
+            // Advance virtual clock to the earliest of (node timer deadline, next scheduled fault).
             let mut earliest = NO_DEADLINE;
             for i in 0..n {
                 if futures[i].is_some() {
@@ -2473,6 +2676,9 @@ impl DetWasiP2Cluster {
                         earliest = d;
                     }
                 }
+            }
+            if fault_cursor < self.faults.len() {
+                earliest = earliest.min(self.faults[fault_cursor].at_ns());
             }
             if earliest == NO_DEADLINE {
                 return Err(DetError::Simulation(
@@ -2553,7 +2759,12 @@ mod tests {
             DetSocketHub::new(),
         )));
         let wh = Arc::new(NodeWaitHandle::default());
-        let mut host = DetWasiP2Host::new(DetWasiP2Config::default(), vfs, shared, wh);
+        let mut host = DetWasiP2Host::new(
+            DetWasiP2Config::default(),
+            Arc::new(Mutex::new(vfs)),
+            shared,
+            wh,
+        );
 
         let root = host.get_directories().unwrap().remove(0).0;
 

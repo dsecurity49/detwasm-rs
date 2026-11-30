@@ -99,6 +99,7 @@ struct UdpSocketState {
 pub struct DetSocketHubSnapshot {
     next_id: u32,
     next_ephemeral_port: u16,
+    max_recv_buf_bytes: usize,
     sockets: BTreeMap<SocketId, TcpSocketState>,
     listeners: BTreeMap<VirtAddr, SocketId>,
     bound_addrs: BTreeMap<VirtAddr, SocketId>,
@@ -117,6 +118,7 @@ pub struct DetSocketHubSnapshot {
 pub struct DetSocketHub {
     next_id: u32,
     next_ephemeral_port: u16,
+    max_recv_buf_bytes: usize,
     sockets: BTreeMap<SocketId, TcpSocketState>,
     listeners: BTreeMap<VirtAddr, SocketId>,
     bound_addrs: BTreeMap<VirtAddr, SocketId>,
@@ -137,6 +139,7 @@ impl DetSocketHub {
         Self {
             next_id: 1,
             next_ephemeral_port: 49152,
+            max_recv_buf_bytes: 65536,
             sockets: BTreeMap::new(),
             listeners: BTreeMap::new(),
             bound_addrs: BTreeMap::new(),
@@ -151,6 +154,7 @@ impl DetSocketHub {
         DetSocketHubSnapshot {
             next_id: self.next_id,
             next_ephemeral_port: self.next_ephemeral_port,
+            max_recv_buf_bytes: self.max_recv_buf_bytes,
             sockets: self.sockets.clone(),
             listeners: self.listeners.clone(),
             bound_addrs: self.bound_addrs.clone(),
@@ -164,6 +168,7 @@ impl DetSocketHub {
     pub fn restore(&mut self, snap: &DetSocketHubSnapshot) {
         self.next_id = snap.next_id;
         self.next_ephemeral_port = snap.next_ephemeral_port;
+        self.max_recv_buf_bytes = snap.max_recv_buf_bytes;
         self.sockets = snap.sockets.clone();
         self.listeners = snap.listeners.clone();
         self.bound_addrs = snap.bound_addrs.clone();
@@ -307,6 +312,11 @@ impl DetSocketHub {
             h.update(&b.0.to_le_bytes());
         }
         PageHash(*h.finalize().as_bytes())
+    }
+
+    /// Configure per-socket TCP receive-buffer capacity for deterministic backpressure.
+    pub fn set_max_recv_buf_bytes(&mut self, cap: usize) {
+        self.max_recv_buf_bytes = cap.max(1);
     }
 
     /// Isolate or heal a node across all virtual TCP & UDP links.
@@ -536,8 +546,18 @@ impl DetSocketHub {
         if peer_st.read_shutdown || peer_st.phase == TcpPhase::Closed {
             return Err(SocketErr::ConnectionReset);
         }
-        peer_st.recv_buf.extend(data);
-        Ok(data.len())
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let avail = self
+            .max_recv_buf_bytes
+            .saturating_sub(peer_st.recv_buf.len());
+        if avail == 0 {
+            return Err(SocketErr::WouldBlock);
+        }
+        let to_write = data.len().min(avail);
+        peer_st.recv_buf.extend(&data[..to_write]);
+        Ok(to_write)
     }
 
     pub fn recv(&mut self, id: SocketId, max_len: usize) -> Result<Vec<u8>, SocketErr> {
@@ -940,6 +960,28 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].data, b"hello-udp");
         assert_eq!(got[0].remote, addr_a);
+
+        // Bounded TCP receive buffer enforces partial writes & backpressure.
+        let mut bp_hub = DetSocketHub::new();
+        bp_hub.set_max_recv_buf_bytes(4);
+        let ls = bp_hub.create_tcp(NodeId(0));
+        let cl = bp_hub.create_tcp(NodeId(1));
+        let addr = VirtAddr {
+            ip: [127, 0, 0, 1],
+            port: 7070,
+        };
+        bp_hub.start_bind(ls, addr).unwrap();
+        bp_hub.finish_bind(ls).unwrap();
+        bp_hub.start_listen(ls, 4).unwrap();
+        bp_hub.finish_listen(ls).unwrap();
+        bp_hub.start_connect(cl, addr).unwrap();
+        bp_hub.finish_connect(cl).unwrap();
+        let ac = bp_hub.accept(ls).unwrap();
+        assert_eq!(bp_hub.send(cl, b"abcdef").unwrap(), 4);
+        assert_eq!(bp_hub.send(cl, b"ef"), Err(SocketErr::WouldBlock));
+        assert_eq!(bp_hub.recv(ac, 2).unwrap(), b"ab");
+        assert_eq!(bp_hub.send(cl, b"ef").unwrap(), 2);
+        assert_eq!(bp_hub.recv(ac, 16).unwrap(), b"cdef");
 
         // Under partition, UDP datagrams are deterministically dropped.
         hub.set_link_partition(NodeId(0), NodeId(1), true);

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use detwasm_runtime::sockets::DetSocketHub;
 use detwasm_runtime::vfs::{DetVfs, DiskFaultConfig};
 use detwasm_runtime::wasi_p2::{
-    build_wasip2_engine, run_wasip2_component, DetWasiP2Cluster, DetWasiP2Config,
+    build_wasip2_engine, run_wasip2_component, DetWasiP2Cluster, DetWasiP2Config, WasiClusterFault,
     DET_WALL_EPOCH_SECS,
 };
 use detwasm_types::{NodeId, Seed64, SimTimeNs};
@@ -366,4 +366,157 @@ fn test_wasip2_two_node_std_net_tcp_cluster_determinism() {
     assert_eq!(r1[0].stdout, r2[0].stdout);
     assert_eq!(r1[1].stdout, r2[1].stdout);
     assert_eq!(r1[0].sockets_merkle_root, r2[0].sockets_merkle_root);
+}
+
+fn compile_wasip2_kv_guest() -> &'static [u8] {
+    static KV_GUEST: OnceLock<Vec<u8>> = OnceLock::new();
+    KV_GUEST.get_or_init(|| {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+        let src = workspace_root.join("guests/wasip2_kv_service/src/main.rs");
+        let out = std::env::temp_dir().join(format!(
+            "detwasm_wasip2_kv_service_{}.wasm",
+            std::process::id()
+        ));
+
+        let status = Command::new("rustc")
+            .arg("--edition=2021")
+            .arg("--target=wasm32-wasip2")
+            .arg("-O")
+            .arg(&src)
+            .arg("-o")
+            .arg(&out)
+            .status()
+            .expect("invoke rustc --target=wasm32-wasip2 for kv guest");
+        assert!(status.success(), "failed to compile wasip2_kv_service");
+        let bytes = std::fs::read(&out).expect("read compiled kv component");
+        let _ = std::fs::remove_file(&out);
+        bytes
+    })
+}
+
+#[test]
+fn test_wasip2_kv_service_power_loss_caught_by_porcupine_linearizability_oracle() {
+    use detwasm_verify::oracle::{
+        HistoryOp, KvInput, KvOutput, KvRegisterModel, LinearizabilityOracle, LinearizabilityResult,
+    };
+
+    let wasm_bytes = compile_wasip2_kv_guest();
+    let engine = build_wasip2_engine().expect("build engine");
+    let component = Component::new(&engine, wasm_bytes).expect("compile component");
+
+    let run_scenario = |bug_no_fsync: bool| -> (LinearizabilityResult, String) {
+        let mut cluster = DetWasiP2Cluster::new(engine.clone(), SimTimeNs(0), DetSocketHub::new());
+        let mut server_args = vec!["kv.wasm".into(), "server".into()];
+        if bug_no_fsync {
+            server_args.push("--bug-no-fsync".into());
+        }
+        cluster.add_node(
+            DetWasiP2Config {
+                seed: Seed64(123),
+                node_id: NodeId(0),
+                args: server_args.clone(),
+                ..Default::default()
+            },
+            component.clone(),
+            DetVfs::new(),
+        );
+        cluster.add_node(
+            DetWasiP2Config {
+                seed: Seed64(123),
+                node_id: NodeId(1),
+                args: vec!["kv.wasm".into(), "client".into()],
+                ..Default::default()
+            },
+            component.clone(),
+            DetVfs::new(),
+        );
+
+        // Inject a real full-Store power-loss crash + clean restart on Node 0 at t=40ms!
+        cluster.schedule_fault(WasiClusterFault::PowerLossCrash {
+            at_ms: 40,
+            node: NodeId(0),
+            disk_cfg: DiskFaultConfig {
+                torn_write_prob_ppm: 0,
+                drop_unfsynced_creates: true,
+            },
+            restart_args: Some(server_args),
+        });
+
+        let (outcomes, _, _) = cluster.run(5_000).expect("run wasip2 kv cluster");
+        assert_eq!(outcomes[0].exit_code, 0);
+        assert_eq!(outcomes[1].exit_code, 0);
+
+        let client_out = String::from_utf8_lossy(&outcomes[1].stdout).to_string();
+        let mut history = Vec::new();
+        for (op_id, line) in client_out.lines().enumerate() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            match parts.as_slice() {
+                ["OP", "PUT", k_s, v_s, "OK", inv_s, ret_s] => {
+                    history.push(HistoryOp {
+                        id: op_id,
+                        client: 1,
+                        invoke_ns: SimTimeNs::from_ms(inv_s.parse().unwrap()),
+                        return_ns: Some(SimTimeNs::from_ms(ret_s.parse().unwrap())),
+                        input: KvInput::Put {
+                            key: k_s.parse().unwrap(),
+                            val: v_s.parse().unwrap(),
+                        },
+                        output: Some(KvOutput::Ack),
+                    });
+                }
+                ["OP", "GET", k_s, "VAL", v_s, inv_s, ret_s] => {
+                    history.push(HistoryOp {
+                        id: op_id,
+                        client: 1,
+                        invoke_ns: SimTimeNs::from_ms(inv_s.parse().unwrap()),
+                        return_ns: Some(SimTimeNs::from_ms(ret_s.parse().unwrap())),
+                        input: KvInput::Get {
+                            key: k_s.parse().unwrap(),
+                        },
+                        output: Some(KvOutput::Value(Some(v_s.parse().unwrap()))),
+                    });
+                }
+                ["OP", "GET", k_s, "NONE", inv_s, ret_s] => {
+                    history.push(HistoryOp {
+                        id: op_id,
+                        client: 1,
+                        invoke_ns: SimTimeNs::from_ms(inv_s.parse().unwrap()),
+                        return_ns: Some(SimTimeNs::from_ms(ret_s.parse().unwrap())),
+                        input: KvInput::Get {
+                            key: k_s.parse().unwrap(),
+                        },
+                        output: Some(KvOutput::Value(None)),
+                    });
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            history.len(),
+            2,
+            "expected PUT + GET history, got stdout: {client_out}"
+        );
+        let res = LinearizabilityOracle::check(&KvRegisterModel, &history, 10_000);
+        (res, client_out)
+    };
+
+    // 1. Missing sync_all() -> power loss drops acknowledged write -> Porcupine catches NonLinearizable!
+    let (bug_res, bug_out) = run_scenario(true);
+    println!(
+        "[WASIP2 TEST 5 - BUGGY]  {bug_res:?} | client_out={}",
+        bug_out.trim().replace('\n', " ; ")
+    );
+    assert!(matches!(
+        bug_res,
+        LinearizabilityResult::NonLinearizable { .. }
+    ));
+
+    // 2. Proper sync_all() -> acknowledged write survives power-loss restart -> Porcupine verifies Linearizable!
+    let (ok_res, ok_out) = run_scenario(false);
+    println!(
+        "[WASIP2 TEST 5 - FIXED]  {ok_res:?} | client_out={}",
+        ok_out.trim().replace('\n', " ; ")
+    );
+    assert!(matches!(ok_res, LinearizabilityResult::Linearizable { .. }));
 }
