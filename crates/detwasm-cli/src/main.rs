@@ -8,9 +8,10 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use detwasm_runtime::sockets::DetSocketHub;
-use detwasm_runtime::vfs::{DetVfs, DiskFaultConfig};
+use detwasm_runtime::vfs::DetVfs;
+use detwasm_runtime::wasi_core::{sort_cluster_faults, synthesize_fuzz_faults};
 use detwasm_runtime::wasi_p2::{
-    run_wasip2_bytes, run_wasip2_manifest, DetWasiP2Config, WasiClusterFault, WasiClusterManifest,
+    run_wasip2_bytes, run_wasip2_manifest, DetWasiP2Config, WasiClusterManifest,
 };
 use detwasm_runtime::{build_deterministic_engine, DetEngineOptions, WasmActorNode};
 use detwasm_sim::{ChaosConfig, FaultTapeMode, SimCluster};
@@ -288,72 +289,23 @@ fn check_manifest_determinism(
     Ok(same_nodes && rep1.final_sockets_merkle == rep2.final_sockets_merkle && *viol1 == viol2)
 }
 
-/// Deterministically derive `count` cluster faults from `spec.seed` using the isolated
-/// fault PRNG stream so generated faults never perturb guest-internal RNG draws.
+/// Append deterministic seed-derived faults to `spec` via the shared `wasi_core` generator.
 fn apply_fuzz_faults(spec: &mut WasiClusterManifest, count: usize, window_ms: u64) {
     if count == 0 || spec.nodes.is_empty() {
         return;
     }
-    let mut rng = Seed64(spec.seed).derive_fault_rng();
-    let max_ms = window_ms.max(2);
-    let n = spec.nodes.len() as u64;
-    for _ in 0..count {
-        let at_ms = rng.gen_range_u64(1, max_ms);
-        let idx = rng.gen_range_u64(0, n.saturating_sub(1)) as usize;
-        let node = &spec.nodes[idx];
-        let kind = if n >= 2 {
-            rng.gen_range_u64(0, 2)
-        } else {
-            rng.gen_range_u64(0, 1)
-        };
-        match kind {
-            0 => spec.faults.push(WasiClusterFault::PowerLossCrash {
-                at_ms,
-                node: NodeId(node.id),
-                disk_cfg: DiskFaultConfig::default(),
-                restart_args: Some(node.args.clone()),
-            }),
-            1 => {
-                spec.faults.push(WasiClusterFault::PartitionNode {
-                    at_ms,
-                    node: NodeId(node.id),
-                    isolated: true,
-                });
-                let heal_ms = at_ms.saturating_add(rng.gen_range_u64(5, 25));
-                if heal_ms <= max_ms {
-                    spec.faults.push(WasiClusterFault::PartitionNode {
-                        at_ms: heal_ms,
-                        node: NodeId(node.id),
-                        isolated: false,
-                    });
-                }
-            }
-            _ => {
-                let peer_offset = rng.gen_range_u64(1, n.saturating_sub(1)) as usize;
-                let dst = NodeId(spec.nodes[(idx + peer_offset) % spec.nodes.len()].id);
-                spec.faults.push(WasiClusterFault::LinkPartition {
-                    at_ms,
-                    src: NodeId(node.id),
-                    dst,
-                    partitioned: true,
-                });
-                let heal_ms = at_ms.saturating_add(rng.gen_range_u64(5, 25));
-                if heal_ms <= max_ms {
-                    spec.faults.push(WasiClusterFault::LinkPartition {
-                        at_ms: heal_ms,
-                        src: NodeId(node.id),
-                        dst,
-                        partitioned: false,
-                    });
-                }
-            }
-        }
-    }
-    spec.faults.sort_by_key(|f| match f {
-        WasiClusterFault::PartitionNode { at_ms, .. }
-        | WasiClusterFault::LinkPartition { at_ms, .. }
-        | WasiClusterFault::PowerLossCrash { at_ms, .. } => *at_ms,
-    });
+    let nodes: Vec<(NodeId, Vec<String>)> = spec
+        .nodes
+        .iter()
+        .map(|n| (NodeId(n.id), n.args.clone()))
+        .collect();
+    spec.faults.extend(synthesize_fuzz_faults(
+        Seed64(spec.seed),
+        &nodes,
+        count,
+        window_ms,
+    ));
+    sort_cluster_faults(&mut spec.faults);
 }
 
 /// Resolve relative component paths against `base_dir` before writing a shrunk manifest

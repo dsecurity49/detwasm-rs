@@ -1,0 +1,215 @@
+//! Ergonomic `cargo test` harness for running deterministic multi-node WASI clusters.
+//!
+//! Keeps callers free of `wasmtime` types while providing one-line determinism checks,
+//! multi-seed exploration, and shared seed-driven fault injection.
+
+use std::collections::BTreeMap;
+
+use detwasm_types::{DetError, NodeId, Seed64, SimTimeNs};
+use wasmtime::component::Component;
+
+use crate::sockets::DetSocketHub;
+use crate::vfs::DetVfs;
+use crate::wasi_core::{
+    build_wasi_component_engine, sort_cluster_faults, synthesize_fuzz_faults, DetWasiConfig,
+    WasiClusterFault, WasiClusterReport,
+};
+use crate::wasi_p2::DetWasiP2Cluster;
+
+struct HarnessNode {
+    id: NodeId,
+    wasm_bytes: Vec<u8>,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    fuel: u64,
+    vfs: DetVfs,
+}
+
+/// Builder for running deterministic multi-node WASI Preview 2 tests directly in `cargo test`.
+pub struct ClusterTestHarness {
+    seed: Seed64,
+    tcp_delay_ms: u64,
+    tcp_recv_buf_bytes: usize,
+    max_rounds: usize,
+    nodes: Vec<HarnessNode>,
+    faults: Vec<WasiClusterFault>,
+    fuzz_faults: usize,
+    fuzz_window_ms: u64,
+}
+
+impl ClusterTestHarness {
+    pub fn new(seed: Seed64) -> Self {
+        Self {
+            seed,
+            tcp_delay_ms: 0,
+            tcp_recv_buf_bytes: 64 * 1024,
+            max_rounds: 20_000,
+            nodes: Vec::new(),
+            faults: Vec::new(),
+            fuzz_faults: 0,
+            fuzz_window_ms: 120,
+        }
+    }
+
+    pub fn tcp_delay_ms(mut self, ms: u64) -> Self {
+        self.tcp_delay_ms = ms;
+        self
+    }
+
+    pub fn tcp_recv_buf_bytes(mut self, bytes: usize) -> Self {
+        self.tcp_recv_buf_bytes = bytes;
+        self
+    }
+
+    pub fn max_rounds(mut self, rounds: usize) -> Self {
+        self.max_rounds = rounds;
+        self
+    }
+
+    pub fn node(self, id: NodeId, wasm_bytes: impl Into<Vec<u8>>, args: Vec<String>) -> Self {
+        self.node_with_vfs(id, wasm_bytes, args, Vec::new(), DetVfs::new())
+    }
+
+    pub fn node_with_env(
+        self,
+        id: NodeId,
+        wasm_bytes: impl Into<Vec<u8>>,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+    ) -> Self {
+        self.node_with_vfs(id, wasm_bytes, args, env, DetVfs::new())
+    }
+
+    pub fn node_with_vfs(
+        mut self,
+        id: NodeId,
+        wasm_bytes: impl Into<Vec<u8>>,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        vfs: DetVfs,
+    ) -> Self {
+        self.nodes.push(HarnessNode {
+            id,
+            wasm_bytes: wasm_bytes.into(),
+            args,
+            env,
+            fuel: 50_000_000,
+            vfs,
+        });
+        self
+    }
+
+    pub fn fault(mut self, fault: WasiClusterFault) -> Self {
+        self.faults.push(fault);
+        self
+    }
+
+    pub fn fuzz_faults(mut self, count: usize, window_ms: u64) -> Self {
+        self.fuzz_faults = count;
+        self.fuzz_window_ms = window_ms;
+        self
+    }
+
+    fn run_with_seed(&self, seed: Seed64) -> Result<WasiClusterReport, DetError> {
+        let engine = build_wasi_component_engine()?;
+        let mut sockets = DetSocketHub::new();
+        sockets.set_max_recv_buf_bytes(self.tcp_recv_buf_bytes);
+        sockets.set_default_delay_ns(self.tcp_delay_ms.saturating_mul(1_000_000));
+
+        let mut cluster = DetWasiP2Cluster::new(engine.clone(), SimTimeNs::ZERO, sockets);
+        // Deduplicate component compilation by BLAKE3 hash when nodes share a binary.
+        let mut compiled: BTreeMap<[u8; 32], Component> = BTreeMap::new();
+
+        for node in &self.nodes {
+            let digest = *blake3::hash(&node.wasm_bytes).as_bytes();
+            let comp = match compiled.get(&digest) {
+                Some(c) => c.clone(),
+                None => {
+                    let c = Component::new(&engine, &node.wasm_bytes)
+                        .map_err(|e| DetError::Runtime(format!("compile component: {e}")))?;
+                    compiled.insert(digest, c.clone());
+                    c
+                }
+            };
+            let mut full_args = vec![format!("node_{}.wasm", node.id.0)];
+            full_args.extend(node.args.iter().cloned());
+            cluster.add_node(
+                DetWasiConfig {
+                    seed,
+                    node_id: node.id,
+                    args: full_args,
+                    env: node.env.clone(),
+                    fuel_budget: node.fuel,
+                    ..Default::default()
+                },
+                comp,
+                node.vfs.clone(),
+            );
+        }
+
+        let mut all_faults = self.faults.clone();
+        if self.fuzz_faults > 0 {
+            let node_meta: Vec<(NodeId, Vec<String>)> =
+                self.nodes.iter().map(|n| (n.id, n.args.clone())).collect();
+            all_faults.extend(synthesize_fuzz_faults(
+                seed,
+                &node_meta,
+                self.fuzz_faults,
+                self.fuzz_window_ms,
+            ));
+            sort_cluster_faults(&mut all_faults);
+        }
+        for f in all_faults {
+            cluster.schedule_fault(f);
+        }
+
+        let (outcomes, _, final_sockets) = cluster.run(self.max_rounds)?;
+        Ok(WasiClusterReport {
+            outcomes,
+            final_sockets_merkle: final_sockets.merkle_root(),
+        })
+    }
+
+    /// Execute the configured cluster once using `self.seed`.
+    pub fn run(&self) -> Result<WasiClusterReport, DetError> {
+        self.run_with_seed(self.seed)
+    }
+
+    /// Execute the cluster twice from clean state and fail if any output, virtual time,
+    /// VFS Merkle root, or socket Merkle root diverges.
+    pub fn assert_deterministic(&self) -> Result<WasiClusterReport, DetError> {
+        let r1 = self.run_with_seed(self.seed)?;
+        let r2 = self.run_with_seed(self.seed)?;
+        let same_nodes = r1.outcomes.len() == r2.outcomes.len()
+            && r1.outcomes.iter().zip(r2.outcomes.iter()).all(|(a, b)| {
+                a.exit_code == b.exit_code
+                    && a.final_time == b.final_time
+                    && a.stdout == b.stdout
+                    && a.stderr == b.stderr
+                    && a.vfs_merkle_root == b.vfs_merkle_root
+            });
+        if !same_nodes || r1.final_sockets_merkle != r2.final_sockets_merkle {
+            return Err(DetError::Simulation(format!(
+                "cluster non-determinism detected on seed={}",
+                self.seed.0
+            )));
+        }
+        Ok(r1)
+    }
+
+    /// Run `seeds` consecutive seeds starting at `self.seed` and invoke `check` on each
+    /// report, returning an error tagged with the first failing seed.
+    pub fn run_seeds<F>(&self, seeds: u64, mut check: F) -> Result<(), DetError>
+    where
+        F: FnMut(Seed64, &WasiClusterReport) -> Result<(), String>,
+    {
+        for offset in 0..seeds {
+            let s = Seed64(self.seed.0.wrapping_add(offset));
+            let rep = self.run_with_seed(s)?;
+            if let Err(msg) = check(s, &rep) {
+                return Err(DetError::Simulation(format!("seed {}: {msg}", s.0)));
+            }
+        }
+        Ok(())
+    }
+}

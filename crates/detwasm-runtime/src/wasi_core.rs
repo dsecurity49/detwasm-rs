@@ -231,3 +231,79 @@ pub struct WasiClusterReport {
     pub outcomes: Vec<WasiRunOutcome>,
     pub final_sockets_merkle: PageHash,
 }
+
+/// Deterministically derive `count` cluster faults from `seed` using the isolated
+/// fault PRNG stream so generated faults never perturb guest-internal RNG draws.
+pub fn synthesize_fuzz_faults(
+    seed: Seed64,
+    nodes: &[(NodeId, Vec<String>)],
+    count: usize,
+    window_ms: u64,
+) -> Vec<WasiClusterFault> {
+    if count == 0 || nodes.is_empty() {
+        return Vec::new();
+    }
+    let mut rng = seed.derive_fault_rng();
+    let max_ms = window_ms.max(2);
+    let n = nodes.len() as u64;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let at_ms = rng.gen_range_u64(1, max_ms);
+        let idx = rng.gen_range_u64(0, n.saturating_sub(1)) as usize;
+        let (node_id, args) = &nodes[idx];
+        let kind = if n >= 2 {
+            rng.gen_range_u64(0, 2)
+        } else {
+            rng.gen_range_u64(0, 1)
+        };
+        match kind {
+            0 => out.push(WasiClusterFault::PowerLossCrash {
+                at_ms,
+                node: *node_id,
+                disk_cfg: DiskFaultConfig::default(),
+                restart_args: Some(args.clone()),
+            }),
+            1 => {
+                out.push(WasiClusterFault::PartitionNode {
+                    at_ms,
+                    node: *node_id,
+                    isolated: true,
+                });
+                let heal_ms = at_ms.saturating_add(rng.gen_range_u64(5, 25));
+                if heal_ms <= max_ms {
+                    out.push(WasiClusterFault::PartitionNode {
+                        at_ms: heal_ms,
+                        node: *node_id,
+                        isolated: false,
+                    });
+                }
+            }
+            _ => {
+                let peer_offset = rng.gen_range_u64(1, n.saturating_sub(1)) as usize;
+                let dst = nodes[(idx + peer_offset) % nodes.len()].0;
+                out.push(WasiClusterFault::LinkPartition {
+                    at_ms,
+                    src: *node_id,
+                    dst,
+                    partitioned: true,
+                });
+                let heal_ms = at_ms.saturating_add(rng.gen_range_u64(5, 25));
+                if heal_ms <= max_ms {
+                    out.push(WasiClusterFault::LinkPartition {
+                        at_ms: heal_ms,
+                        src: *node_id,
+                        dst,
+                        partitioned: false,
+                    });
+                }
+            }
+        }
+    }
+    sort_cluster_faults(&mut out);
+    out
+}
+
+/// Sort scheduled cluster faults stably by virtual timestamp.
+pub fn sort_cluster_faults(faults: &mut [WasiClusterFault]) {
+    faults.sort_by_key(WasiClusterFault::at_ns);
+}

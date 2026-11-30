@@ -660,3 +660,41 @@ fn test_wasip2_two_node_ipv6_tcp_cluster_determinism() {
     assert_eq!(o1[1].stdout, o2[1].stdout);
     assert_eq!(s1.merkle_root(), s2.merkle_root());
 }
+
+#[test]
+fn test_cluster_test_harness_determinism_and_multi_seed_api() {
+    use detwasm_runtime::harness::ClusterTestHarness;
+
+    let wasm_bytes = compile_wasip2_tcp_guest().to_vec();
+    let harness = ClusterTestHarness::new(Seed64(500))
+        .tcp_delay_ms(2)
+        .node(
+            NodeId(0),
+            wasm_bytes.clone(),
+            vec!["server".into(), "127.0.0.1:9200".into()],
+        )
+        .node(
+            NodeId(1),
+            wasm_bytes,
+            vec!["client".into(), "127.0.0.1:9200".into()],
+        );
+
+    let rep = harness
+        .assert_deterministic()
+        .expect("deterministic harness run");
+    assert_eq!(rep.outcomes.len(), 2);
+    assert!(
+        String::from_utf8_lossy(&rep.outcomes[1].stdout).contains("CLIENT_RECV=ECHO:DETWASM-PING")
+    );
+
+    harness
+        .run_seeds(3, |_seed, r| {
+            let cli_out = String::from_utf8_lossy(&r.outcomes[1].stdout);
+            if cli_out.contains("CLIENT_RECV=ECHO:DETWASM-PING") {
+                Ok(())
+            } else {
+                Err(format!("unexpected client stdout: {cli_out}"))
+            }
+        })
+        .expect("all 3 seeds pass");
+}

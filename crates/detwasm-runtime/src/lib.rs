@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)]
 
+pub mod harness;
 pub mod instrument;
 pub mod memory;
 pub mod sockets;
