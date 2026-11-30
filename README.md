@@ -38,6 +38,7 @@ cargo run -p detwasm-cli -- replay min.detrepro --export-json trace.json
 | Mode | Commands | Target | Highlights |
 | :--- | :--- | :--- | :--- |
 | **Core Actor** | `run`, `swarm`, `shrink`, `replay`, `diff` | `wasm32-unknown-unknown` | `mprotect` CoW snapshots, `.detrepro` artifacts, `ddmin` shrinker |
+| **WASI 0.1** | `wasip1` | `wasm32-wasip1` | Go (`GOOS=wasip1`), Zig, C (`wasi-sdk`), Rust core modules |
 | **WASI 0.2** | `wasip2`, `cluster` | `wasm32-wasip2` | Unmodified `std::net`/`std::fs`/`tokio`, IPv4+IPv6, torn writes |
 | **WASI 0.3** | `wasip3`, `cluster --wasi p3` | `wasm32-wasip3` | Native Component Model async (`Store::run_concurrent`), zero Tokio |
 

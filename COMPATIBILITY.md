@@ -10,7 +10,11 @@ Support status and determinism guarantees for `detwasm-rs` `0.1.0`.
 | **Portable Replay** | Verified | `.detrepro` verifies guest BLAKE3 digest; shrunk cluster manifests resolve paths from any directory. |
 | **Cross-Platform** | Verified in CI | Canonical 4 KiB `PageTree`, NaN canonicalization, and `ubuntu-latest` + `macos-latest` CI. |
 
-## WASI 0.2.12 & WASI 0.3.0 Matrix
+## WASI 0.1 / 0.2.12 / 0.3.0 Matrix
+
+- **WASI Preview 1 (`detwasm wasip1`, `wasi_p1.rs`)**: Pure-Rust `wasi_snapshot_preview1` core module host for Go (`GOOS=wasip1`), Zig, C/C++ (`wasi-sdk`), TinyGo, and Rust (`wasm32-wasip1`) backed by `SimTimeNs`, `DetRng`, and `DetVfs`.
+
+### WASI 0.2.12 & WASI 0.3.0 Parity
 
 Both adapters share `wasi_core`, `DetVfs`, and `DetSocketHub` with zero `tokio` in the host.
 
