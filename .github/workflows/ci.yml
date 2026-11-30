@@ -18,11 +18,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain & wasm32-wasip2/wasip3 targets
+      - name: Install Rust toolchain & Wasm/WASI targets
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-          targets: wasm32-wasip2, wasm32-wasip3
+          targets: wasm32-unknown-unknown, wasm32-wasip2, wasm32-wasip3
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2

@@ -73,7 +73,7 @@ cargo run -p detwasm-cli -- diff a.dettrace b.dettrace
 
 ## Architecture
 
-The workspace is split into six crates. Only `detwasm-runtime` depends on `wasmtime`; the simulator, snapshot store, and verification crates remain runtime-agnostic.
+The workspace is split into seven crates. Only `detwasm-runtime` depends on `wasmtime`; the simulator, snapshot store, verification, and Sans-I/O SDK crates remain runtime-agnostic.
 
 - `detwasm-types`: `Seed64`, domain-separated `ChaCha8` PRNG streams (`DetRng`), `SimTimeNs`, `PageHash`, and the 80-byte `TraceEntry` layout.
 - `detwasm-snap`: `mprotect` dirty-page write barrier (`TrackedRegion`), 4 KiB 64-ary BLAKE3 `PageTree`, `TableSnapshot`, and refcounted `SnapshotStore`.
@@ -81,6 +81,7 @@ The workspace is split into six crates. Only `detwasm-runtime` depends on `wasmt
 - `detwasm-runtime`: Wasmtime 50 deterministic engine configuration, load-time global/table instrumentation, `DetVfs`, `DetSocketHub` (IPv4/IPv6 TCP/UDP), and `DetWasiP2Cluster`.
 - `detwasm-verify`: `.dettrace` and `.dettrace.zst` readers/writers, Porcupine `LinearizabilityOracle`, `EventuallyOracle`, parallel `run_swarm`, and 3-phase `ddmin` shrinker.
 - `detwasm-cli`: `detwasm` CLI (`run`, `swarm`, `replay`, `shrink`, `diff`, `wasip2`, `wasip3`, `cluster`) with CI exit codes (`0` pass, `1` violation/divergence, `2` vacuous `sometimes` property, `3` non-determinism).
+- `detwasm-sansio`: `#![no_std]`, zero-dependency Sans-I/O state-machine SDK (`DetStateMachine`, `export_det_state_machine!`) for compiling protocol cores to `wasm32-unknown-unknown`.
 
 Workspace `clippy.toml` and `#![deny(clippy::disallowed_types)]` ban `HashMap`, `HashSet`, `SystemTime`, `Instant`, and `thread_rng` in the simulation and runtime crates.
 
@@ -93,6 +94,13 @@ cargo test --workspace
 ```
 
 The test suite includes a differential filesystem conformance test (`guests/wasip2_fs_conformance`) that runs the same POSIX-style workload natively and under `DetWasiP2Host`, verifying identical output when fault injection is disabled.
+
+## When to Use DetWasm
+
+DetWasm trades arbitrary native C FFI and OS threads for sealed determinism and sub-millisecond `mprotect` CoW snapshots inside local `cargo test`.
+
+- **Good fit**: WASI-compilable services (`std::net`, `std::fs`, unmodified `tokio` 1.51+ `current_thread` + `tokio::net`, pure-Rust or `wasi-sdk` SQLite, Go/C/Zig WASI components) and native Rust services that isolate their consensus/protocol/storage core behind `detwasm-sansio` (`guests/sansio_kv_core`) while keeping their native Tokio/C-FFI shell on the host.
+- **Not a fit**: Monolithic native binaries tightly coupled to `RocksDB`, `openssl-sys`, `io_uring`, or multi-threaded C libraries that cannot be separated from the protocol core. For those, use a deterministic hypervisor (Antithesis) or native Rust simulators (`turmoil` / `madsim`).
 
 ## Status and Limitations
 
