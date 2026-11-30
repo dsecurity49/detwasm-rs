@@ -1246,4 +1246,46 @@ mod tests {
         hub.restore(&snap);
         assert_eq!(hub.merkle_root(), root_before);
     }
+
+    #[test]
+    fn tcp_delayed_fin_ordering_and_recv_buf_backpressure_drain() {
+        let mut hub = DetSocketHub::new();
+        hub.set_max_recv_buf_bytes(6);
+        hub.set_default_delay_ns(10_000_000); // 10 ms virtual TCP latency
+
+        let srv = hub.create_tcp(NodeId(0));
+        let cli = hub.create_tcp(NodeId(1));
+        let addr = VirtAddr::v4([127, 0, 0, 1], 9500);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+        hub.start_connect(cli, addr).unwrap();
+        hub.finish_connect(cli).unwrap();
+        let accepted = hub.accept(srv).unwrap();
+
+        // Backpressure: max_recv_buf_bytes=6 allows a partial 6-byte write, then WouldBlock.
+        assert_eq!(
+            hub.send_at(cli, b"abcdefgh", SimTimeNs::from_ms(5))
+                .unwrap(),
+            6
+        );
+        assert_eq!(
+            hub.send_at(cli, b"gh", SimTimeNs::from_ms(5)),
+            Err(SocketErr::WouldBlock)
+        );
+
+        // Close client write side immediately at t=5ms while bytes are still in flight (deliver @ 15ms).
+        hub.shutdown(cli, false, true).unwrap();
+        assert!(!hub.is_ready(accepted));
+        assert_eq!(hub.next_delivery_ns(), Some(15_000_000));
+        assert_eq!(hub.recv(accepted, 16), Err(SocketErr::WouldBlock));
+
+        // Advance to t=15ms: all 6 bytes arrive before EOF is surfaced.
+        assert!(hub.deliver_ready(SimTimeNs::from_ms(15)));
+        assert!(hub.is_ready(accepted));
+        assert_eq!(hub.recv(accepted, 16).unwrap(), b"abcdef");
+        // Now recv_buf is empty and in_flight is empty, so EOF is surfaced cleanly.
+        assert_eq!(hub.recv(accepted, 16).unwrap(), Vec::<u8>::new());
+    }
 }

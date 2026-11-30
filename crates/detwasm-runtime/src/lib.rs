@@ -46,6 +46,8 @@ impl Default for DetEngineOptions {
 }
 
 /// Build a canonical, deterministic `wasmtime::Engine` with `detwasm-snap`'s custom `MemoryCreator`.
+/// Build a Wasmtime engine with NaN canonicalization, fuel metering, fixed-base
+/// linear memory, and no threads or relaxed SIMD for cross-run determinism.
 pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, DetError> {
     let mem_creator = DetMemoryCreator::new(
         opts.memory_reservation_bytes as usize,
@@ -86,6 +88,8 @@ pub struct ActorHostState {
 }
 
 /// Single-node deterministic Wasm actor runtime with `mprotect` dirty-page CoW snapshots.
+/// Single guest actor backed by an `mprotect`-tracked linear memory region
+/// and load-time exported private globals/tables for CoW snapshot restore.
 pub struct WasmActorNode {
     engine: Engine,
     module: Module,
@@ -107,6 +111,8 @@ pub struct WasmActorNode {
 }
 
 impl WasmActorNode {
+    /// Rewrite private mutable globals and tables as `__detwasm_*` exports before
+    /// compiling so CoW snapshots capture compiler-internal state like `__stack_pointer`.
     pub fn compile_instrumented(engine: &Engine, raw_wasm: &[u8]) -> Result<Module, DetError> {
         let instrumented = export_mutable_globals(raw_wasm)?;
         Module::new(engine, &instrumented)
