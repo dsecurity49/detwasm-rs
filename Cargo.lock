@@ -455,6 +455,7 @@ dependencies = [
  "detwasm-sim",
  "detwasm-snap",
  "detwasm-types",
+ "detwasm-verify",
  "libc",
  "serde",
  "wasm-encoder 0.240.0",

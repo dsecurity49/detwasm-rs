@@ -111,6 +111,11 @@ cargo test --workspace -- --nocapture
 
 ---
 
+## Current Scope & Limitations
+
+- **Core Actor path** (`run`, `swarm`, `replay`, `shrink`, `diff`) has full discrete-event scheduling, `mprotect` CoW snapshots, deterministic multi-core `--stop-on-first` swarm exploration, BLAKE3-verified `.detrepro` replay, and CoW-accelerated 3-phase `ddmin` shrinking.
+- **WASI Preview 2 path** (`wasip2`, `DetWasiP2Cluster`) runs unmodified Rust `wasm32-wasip2` binaries across single-node and cooperative multi-node clusters with virtual clocks, RNG, `DetVfs` (512 B torn writes), and IPv4 virtual TCP/UDP sockets (`DetSocketHub`). IPv6 and full WASI P2 swarm/shrinker orchestration are planned next.
+
 ## Go Deeper
 
 - **[`SPEC.md`](SPEC.md)** — Formal determinism invariants, binary `.dettrace`/`.dettrace.zst` layouts, WASI Preview 2 virtual host semantics, CoW snapshot state machine, and oracle definitions.

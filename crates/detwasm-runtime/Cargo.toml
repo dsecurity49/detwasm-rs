@@ -16,4 +16,5 @@ wasmparser.workspace = true
 wasmtime.workspace = true
 
 [dev-dependencies]
+detwasm-verify = { path = "../detwasm-verify" }
 wat.workspace = true

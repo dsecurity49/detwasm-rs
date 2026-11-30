@@ -301,3 +301,114 @@ fn test_5_wasm_table_mutation_and_grow_shrink_restore() {
         "[TEST 5] Wasm private funcref table.set + table.grow(1 -> 5) shrink-on-restore: PASS"
     );
 }
+
+#[test]
+fn test_6_parallel_swarm_determinism_and_ddmin_shrinker_e2e() {
+    use detwasm_sim::FaultTapeMode;
+    use detwasm_verify::{run_swarm, shrink_fault_tape, ShrinkConfig, SwarmConfig};
+
+    let chaos = ChaosConfig::default();
+    let cfg_1 = SwarmConfig {
+        base_seed: 1,
+        total_seeds: 30,
+        workers: 1,
+        max_steps_per_seed: 600,
+        stop_on_first: true,
+        required_sometimes: vec!["commit_recorded".into(), "partition_injected".into()],
+    };
+    let cfg_4 = SwarmConfig {
+        workers: 4,
+        ..cfg_1.clone()
+    };
+
+    let r1 = run_swarm(&cfg_1, |seed| {
+        Ok(make_raft_cluster(seed.0, 1, chaos.clone()))
+    })
+    .unwrap();
+    let r4 = run_swarm(&cfg_4, |seed| {
+        Ok(make_raft_cluster(seed.0, 1, chaos.clone()))
+    })
+    .unwrap();
+
+    assert_eq!(r1.failures.len(), 1);
+    assert_eq!(r4.failures.len(), 1);
+    assert_eq!(
+        r1.failures[0].seed, r4.failures[0].seed,
+        "stop_on_first must deterministically select the exact same lowest failing seed across 1 vs 4 workers"
+    );
+
+    let fail = &r4.failures[0];
+    let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+    let wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("guests/kv_raft.wasm");
+    let raw_wasm = std::fs::read(&wasm_path).unwrap();
+    let module = WasmActorNode::compile_instrumented(&engine, &raw_wasm).unwrap();
+
+    let shrunk = shrink_fault_tape(
+        |mode| {
+            let nodes = (0..3)
+                .map(|i| {
+                    let nid = NodeId(i);
+                    let rng = fail.seed.derive_node_rng(nid, IncarnationId(0));
+                    WasmActorNode::new(
+                        engine.clone(),
+                        module.clone(),
+                        nid,
+                        IncarnationId(0),
+                        rng,
+                        16 * 1024 * 1024,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            SimCluster::with_fault_mode(fail.seed, nodes, chaos.clone(), 1, mode)
+        },
+        &fail.recorded_faults,
+        &fail.violation.kind,
+        600,
+        &ShrinkConfig::default(),
+    )
+    .unwrap();
+
+    println!(
+        "[TEST 6] Parallel swarm (1 vs 4 workers) deterministic seed={} | shrink {} -> {} faults | skipped_steps={}",
+        fail.seed.0,
+        shrunk.original_faults,
+        shrunk.minimal_faults.len(),
+        shrunk.steps_skipped_via_snap
+    );
+    assert!(shrunk.minimal_faults.len() < shrunk.original_faults);
+    assert!(shrunk.steps_skipped_via_snap > 0);
+
+    // Replay the minimal shrunk tape and prove it still triggers the exact violation.
+    let nodes = (0..3)
+        .map(|i| {
+            let nid = NodeId(i);
+            let rng = fail.seed.derive_node_rng(nid, IncarnationId(0));
+            WasmActorNode::new(
+                engine.clone(),
+                module.clone(),
+                nid,
+                IncarnationId(0),
+                rng,
+                16 * 1024 * 1024,
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut replay_cluster = SimCluster::with_fault_mode(
+        fail.seed,
+        nodes,
+        chaos,
+        1,
+        FaultTapeMode::Replay(shrunk.minimal_faults),
+    )
+    .unwrap();
+    let rep = replay_cluster.run(600, true).unwrap();
+    assert!(!rep.violations.is_empty());
+    assert_eq!(rep.violations[0].kind, fail.violation.kind);
+}
