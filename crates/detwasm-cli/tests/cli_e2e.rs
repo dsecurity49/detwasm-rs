@@ -1,0 +1,286 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
+
+fn temp_test_dir(tag: &str) -> PathBuf {
+    let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "detwasm_cli_e2e_{}_{}_{}",
+        tag,
+        std::process::id(),
+        id
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn detwasm_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_detwasm")
+}
+
+#[test]
+fn cli_run_and_diff_determinism() {
+    let tmp = temp_test_dir("run_diff");
+    let wasm = workspace_root().join("guests/kv_raft.wasm");
+    let t1 = tmp.join("seed1.dettrace");
+    let t2 = tmp.join("seed2.dettrace");
+
+    let out1 = Command::new(detwasm_bin())
+        .args([
+            "run",
+            wasm.to_str().unwrap(),
+            "--seed",
+            "1",
+            "--steps",
+            "200",
+            "--check-determinism",
+            "--trace",
+            t1.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run seed 1");
+    assert!(
+        out1.status.code() == Some(0) || out1.status.code() == Some(1),
+        "unexpected exit: {:?} stderr={}",
+        out1.status.code(),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(t1.exists());
+
+    let out2 = Command::new(detwasm_bin())
+        .args([
+            "run",
+            wasm.to_str().unwrap(),
+            "--seed",
+            "2",
+            "--steps",
+            "200",
+            "--trace",
+            t2.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run seed 2");
+    assert!(out2.status.code() == Some(0) || out2.status.code() == Some(1));
+    assert!(t2.exists());
+
+    let same = Command::new(detwasm_bin())
+        .args(["diff", t1.to_str().unwrap(), t1.to_str().unwrap()])
+        .output()
+        .expect("diff identical");
+    assert_eq!(same.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&same.stdout).contains("IDENTICAL"));
+
+    let diff = Command::new(detwasm_bin())
+        .args(["diff", t1.to_str().unwrap(), t2.to_str().unwrap()])
+        .output()
+        .expect("diff divergent");
+    assert_eq!(diff.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&diff.stdout).contains("DIVERGENCE"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_swarm_shrink_and_replay_pipeline() {
+    let tmp = temp_test_dir("swarm_shrink");
+    let wasm = workspace_root().join("guests/kv_raft.wasm");
+    let fail_repro = tmp.join("fail.detrepro");
+    let min_repro = tmp.join("min.detrepro");
+
+    let swarm = Command::new(detwasm_bin())
+        .args([
+            "swarm",
+            wasm.to_str().unwrap(),
+            "--seeds",
+            "30",
+            "-j",
+            "2",
+            "--stop-on-first",
+            "--out",
+            fail_repro.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run swarm");
+    assert_eq!(swarm.status.code(), Some(1));
+    assert!(fail_repro.exists());
+
+    let shrink = Command::new(detwasm_bin())
+        .args([
+            "shrink",
+            fail_repro.to_str().unwrap(),
+            "-o",
+            min_repro.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run shrink");
+    assert_eq!(
+        shrink.status.code(),
+        Some(0),
+        "shrink stderr={}",
+        String::from_utf8_lossy(&shrink.stderr)
+    );
+    assert!(min_repro.exists());
+
+    let replay = Command::new(detwasm_bin())
+        .args(["replay", min_repro.to_str().unwrap()])
+        .output()
+        .expect("run replay");
+    assert_eq!(replay.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&replay.stdout).contains("REPRODUCED"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_cluster_swarm_portable_shrink_and_fuzz_faults() {
+    let tmp = temp_test_dir("cluster_e2e");
+    let other_dir = tmp.join("shrunk_dir");
+    std::fs::create_dir_all(&other_dir).expect("create shrunk_dir");
+
+    let kv_src = workspace_root().join("guests/wasip2_kv_service/src/main.rs");
+    let kv_wasm = tmp.join("kv_service.wasm");
+    let compile = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--target=wasm32-wasip2",
+            "-O",
+            kv_src.to_str().unwrap(),
+            "-o",
+            kv_wasm.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile wasip2_kv_service");
+    assert!(
+        compile.status.success(),
+        "rustc failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    // Copy sample manifests into tmp alongside kv_service.wasm so relative paths work.
+    let buggy_src = workspace_root().join("guests/wasip2_kv_service/cluster_buggy.json");
+    let fixed_src = workspace_root().join("guests/wasip2_kv_service/cluster_fixed.json");
+    let buggy_manifest = tmp.join("cluster_buggy.json");
+    let fixed_manifest = tmp.join("cluster_fixed.json");
+    std::fs::copy(&buggy_src, &buggy_manifest).expect("copy buggy manifest");
+    std::fs::copy(&fixed_src, &fixed_manifest).expect("copy fixed manifest");
+
+    // 1. Multi-seed swarm catches NON-LINEARIZABLE and shrinks 5 -> 1 into a different dir.
+    let min_manifest = other_dir.join("min_cluster.json");
+    let swarm = Command::new(detwasm_bin())
+        .args([
+            "cluster",
+            buggy_manifest.to_str().unwrap(),
+            "--seeds",
+            "4",
+            "-j",
+            "2",
+            "--stop-on-first",
+            "--check-determinism",
+            "--shrink-out",
+            min_manifest.to_str().unwrap(),
+        ])
+        .output()
+        .expect("cluster swarm");
+    assert_eq!(
+        swarm.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&swarm.stdout),
+        String::from_utf8_lossy(&swarm.stderr)
+    );
+    assert!(min_manifest.exists());
+
+    // 2. Replaying the shrunk manifest from another directory reproduces NON-LINEARIZABLE.
+    let replay = Command::new(detwasm_bin())
+        .args([
+            "cluster",
+            min_manifest.to_str().unwrap(),
+            "--check-determinism",
+        ])
+        .output()
+        .expect("replay shrunk cluster");
+    assert_eq!(replay.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&replay.stdout).contains("VIOLATION: NON-LINEARIZABLE"),
+        "stdout={}",
+        String::from_utf8_lossy(&replay.stdout)
+    );
+
+    // 3. Fixed manifest passes multi-seed swarm cleanly.
+    let fixed = Command::new(detwasm_bin())
+        .args([
+            "cluster",
+            fixed_manifest.to_str().unwrap(),
+            "--seeds",
+            "2",
+            "-j",
+            "2",
+            "--check-determinism",
+        ])
+        .output()
+        .expect("cluster fixed");
+    assert_eq!(
+        fixed.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&fixed.stdout),
+        String::from_utf8_lossy(&fixed.stderr)
+    );
+
+    // 4. Zero-fault manifest with --fuzz-faults autonomously catches and shrinks a violation.
+    let mut zero_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&buggy_manifest).unwrap()).unwrap();
+    zero_json["faults"] = serde_json::json!([]);
+    let zero_manifest = tmp.join("cluster_zero.json");
+    std::fs::write(
+        &zero_manifest,
+        serde_json::to_string_pretty(&zero_json).unwrap(),
+    )
+    .unwrap();
+    let min_fuzzed = other_dir.join("min_fuzzed.json");
+    let fuzz = Command::new(detwasm_bin())
+        .args([
+            "cluster",
+            zero_manifest.to_str().unwrap(),
+            "--seeds",
+            "12",
+            "-j",
+            "2",
+            "--stop-on-first",
+            "--fuzz-faults",
+            "4",
+            "--fuzz-window-ms",
+            "80",
+            "--check-determinism",
+            "--shrink-out",
+            min_fuzzed.to_str().unwrap(),
+        ])
+        .output()
+        .expect("cluster fuzz");
+    assert_eq!(fuzz.status.code(), Some(1));
+    assert!(min_fuzzed.exists());
+
+    let replay_fuzzed = Command::new(detwasm_bin())
+        .args([
+            "cluster",
+            min_fuzzed.to_str().unwrap(),
+            "--check-determinism",
+        ])
+        .output()
+        .expect("replay fuzzed");
+    assert_eq!(replay_fuzzed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&replay_fuzzed.stdout).contains("VIOLATION:"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
