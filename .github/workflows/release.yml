@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -11,6 +12,7 @@ permissions:
 jobs:
   build:
     name: Build (${{ matrix.target }})
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -89,6 +91,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
+    if: github.event_name != 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -113,6 +116,7 @@ jobs:
   publish-crates:
     name: Publish to crates.io
     needs: release
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.release.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -128,15 +132,21 @@ jobs:
             echo "CARGO_REGISTRY_TOKEN secret not set; skipping crates.io publish."
             exit 0
           fi
+          VERSION=$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)
           for crate in \
             detwasm-types \
             detwasm-sansio \
             detwasm-snap \
             detwasm-sim \
-            detwasm-runtime \
             detwasm-verify \
+            detwasm-runtime \
             detwasm-cli; do
-            echo "Publishing $crate..."
+            CODE=$(curl -s -o /dev/null -w "%{http_code}" -A "detwasm-release-ci" "https://crates.io/api/v1/crates/$crate/$VERSION")
+            if [ "$CODE" = "200" ]; then
+              echo "$crate $VERSION already published on crates.io; skipping."
+              continue
+            fi
+            echo "Publishing $crate $VERSION..."
             cargo publish --locked -p "$crate"
-            sleep 15
+            sleep 20
           done
