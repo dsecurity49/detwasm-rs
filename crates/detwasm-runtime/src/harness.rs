@@ -24,6 +24,8 @@ struct HarnessNode {
     env: Vec<(String, String)>,
     fuel: u64,
     vfs: DetVfs,
+    clock_offset_ns: i64,
+    clock_drift_ppm: i32,
 }
 
 /// Builder for running deterministic multi-node WASI Preview 2 / Preview 3 tests directly in `cargo test`.
@@ -111,7 +113,20 @@ impl ClusterTestHarness {
             env,
             fuel: 50_000_000,
             vfs,
+            clock_offset_ns: 0,
+            clock_drift_ppm: 0,
         });
+        self
+    }
+
+
+    /// Configures deterministic clock skew (`offset_ns`) and linear drift (`drift_ppm`)
+    /// on the most recently added node.
+    pub fn with_last_node_clock(mut self, offset_ns: i64, drift_ppm: i32) -> Self {
+        if let Some(last) = self.nodes.last_mut() {
+            last.clock_offset_ns = offset_ns;
+            last.clock_drift_ppm = drift_ppm;
+        }
         self
     }
 
@@ -157,6 +172,8 @@ impl ClusterTestHarness {
                     args: full_args,
                     env: node.env.clone(),
                     fuel_budget: node.fuel,
+                    clock_offset_ns: node.clock_offset_ns,
+                    clock_drift_ppm: node.clock_drift_ppm,
                     ..Default::default()
                 },
                 comp,

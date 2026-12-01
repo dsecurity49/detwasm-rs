@@ -17,7 +17,10 @@ use wasmtime::{
 };
 
 use crate::vfs::{DetVfs, VfsError, VfsFileType};
-use crate::wasi_core::{DetWasiConfig, WasiRunOutcome, DET_WALL_EPOCH_SECS};
+use crate::wasi_core::{
+    apply_monotonic_drift, apply_wall_clock_skew, local_monotonic_to_global_ns, DetWasiConfig,
+    WasiRunOutcome, DET_WALL_EPOCH_SECS,
+};
 
 // WASI Preview 1 errno values (standard `wasi_snapshot_preview1` ABI).
 const ERRNO_SUCCESS: u16 = 0;
@@ -30,7 +33,6 @@ const ERRNO_ISDIR: u16 = 31;
 const ERRNO_LOOP: u16 = 32;
 const ERRNO_NOENT: u16 = 44;
 const ERRNO_NOSPC: u16 = 51;
-const ERRNO_NOSYS: u16 = 52;
 const ERRNO_NOTDIR: u16 = 54;
 const ERRNO_NOTEMPTY: u16 = 55;
 const ERRNO_PERM: u16 = 63;
@@ -101,10 +103,11 @@ impl DetWasiP1Host {
             .tables(32)
             .instances(16)
             .build();
-        Self {
+        let start_ns = cfg.start_time.0;
+        let mut host = Self {
             cfg,
             rng,
-            now_ns: 0,
+            now_ns: start_ns,
             virtual_sleeps: 0,
             stdin_pos: 0,
             stdout: Vec::new(),
@@ -113,13 +116,17 @@ impl DetWasiP1Host {
             fds,
             next_fd: PREOPEN_ROOT_FD + 1,
             limits,
-        }
+        };
+        host.sync_vfs_clock();
+        host
+    }
+
+    fn local_monotonic_ns(&self) -> u64 {
+        apply_monotonic_drift(self.now_ns, self.cfg.clock_offset_ns, self.cfg.clock_drift_ppm)
     }
 
     fn wall_clock_ns(&self) -> u64 {
-        DET_WALL_EPOCH_SECS
-            .saturating_mul(1_000_000_000)
-            .saturating_add(self.now_ns)
+        apply_wall_clock_skew(self.now_ns, self.cfg.clock_offset_ns, self.cfg.clock_drift_ppm)
     }
 
     fn sync_vfs_clock(&mut self) {
@@ -246,7 +253,7 @@ fn write_filestat(
         VfsFileType::RegularFile => FILETYPE_REGULAR_FILE,
         VfsFileType::SymbolicLink => FILETYPE_SYMBOLIC_LINK,
     };
-    buf[24..32].copy_from_slice(&1u64.to_le_bytes());
+    buf[24..32].copy_from_slice(&st.nlink.to_le_bytes());
     buf[32..40].copy_from_slice(&st.size.to_le_bytes());
     buf[40..48].copy_from_slice(&st.atime_ns.to_le_bytes());
     buf[48..56].copy_from_slice(&st.mtime_ns.to_le_bytes());
@@ -427,7 +434,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 };
                 let t = match clock_id {
                     0 => caller.data().wall_clock_ns(), // CLOCKID_REALTIME
-                    1..=3 => caller.data().now_ns,      // MONOTONIC / PROCESS / THREAD
+                    1..=3 => caller.data().local_monotonic_ns(), // MONOTONIC / PROCESS / THREAD
                     _ => return ERRNO_INVAL as u32,
                 };
                 match write_u64(&mem, caller.as_context_mut(), time_ptr, t) {
@@ -547,16 +554,23 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                             return ERRNO_INVAL as u32;
                         }
                         let flags = u16::from_le_bytes(flags_b);
-                        let now = caller.data().now_ns;
-                        let wake = if (flags & 1) != 0 {
+                        let host = caller.data();
+                        let local_now = host.local_monotonic_ns();
+                        let local_wake = if (flags & 1) != 0 {
                             if clock_id == 0 {
-                                timeout.saturating_sub(epoch_ns)
+                                let wall_off = i128::from(timeout) - i128::from(epoch_ns) - i128::from(host.cfg.clock_offset_ns);
+                                wall_off.max(0) as u64
                             } else {
                                 timeout
                             }
                         } else {
-                            now.saturating_add(timeout)
+                            local_now.saturating_add(timeout)
                         };
+                        let wake = local_monotonic_to_global_ns(
+                            local_wake,
+                            host.cfg.clock_offset_ns,
+                            host.cfg.clock_drift_ppm,
+                        );
                         min_wake = Some(min_wake.map_or(wake, |m| m.min(wake)));
                         subs.push((userdata, 0, Some(wake), ERRNO_SUCCESS));
                     } else if tag[0] == 1 || tag[0] == 2 {
@@ -1702,15 +1716,43 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
         .func_wrap(
             MOD,
             "path_link",
-            |_caller: Caller<'_, DetWasiP1Host>,
-             _old_fd: u32,
-             _old_flags: u32,
-             _old_ptr: u32,
-             _old_len: u32,
-             _new_fd: u32,
-             _new_ptr: u32,
-             _new_len: u32|
-             -> u32 { ERRNO_NOSYS as u32 },
+            |mut caller: Caller<'_, DetWasiP1Host>,
+             old_fd: u32,
+             old_flags: u32,
+             old_ptr: u32,
+             old_len: u32,
+             new_fd: u32,
+             new_ptr: u32,
+             new_len: u32|
+             -> u32 {
+                let Some(mem) = get_mem(&mut caller) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let (Some(old_base), Some(new_base)) = (
+                    caller.data().fds.get(&old_fd).filter(|e| e.is_dir).map(|e| e.path.clone()),
+                    caller.data().fds.get(&new_fd).filter(|e| e.is_dir).map(|e| e.path.clone()),
+                ) else {
+                    return ERRNO_BADF as u32;
+                };
+                let Ok(old_rel) = read_str(&mem, caller.as_context(), old_ptr, old_len) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Ok(new_rel) = read_str(&mem, caller.as_context(), new_ptr, new_len) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let (Ok(old_full), Ok(new_full)) = (
+                    DetVfs::resolve_path(&old_base, &old_rel),
+                    DetVfs::resolve_path(&new_base, &new_rel),
+                ) else {
+                    return ERRNO_PERM as u32;
+                };
+                let follow = (old_flags & 1) != 0;
+                caller.data_mut().sync_vfs_clock();
+                match caller.data_mut().vfs.link_at(&old_full, &new_full, follow) {
+                    Ok(()) => ERRNO_SUCCESS as u32,
+                    Err(e) => map_vfs_err(e) as u32,
+                }
+            },
         )
         .map_err(|e| DetError::Simulation(e.to_string()))?;
 
@@ -2014,5 +2056,95 @@ mod tests {
             msg.contains("fuel") || msg.contains("trap"),
             "unexpected err: {msg}"
         );
+    }
+
+    #[test]
+    fn wasip1_path_link_creates_shared_hard_link() {
+        let wat = r#"
+            (module
+              (import "wasi_snapshot_preview1" "path_open"
+                (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+              (import "wasi_snapshot_preview1" "path_link"
+                (func $link (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "path_unlink_file"
+                (func $unlink (param i32 i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 16) "a.txt")
+              (data (i32.const 32) "b.txt")
+              (data (i32.const 48) "hardlinked")
+              (func (export "_start") (local $fd i32) (local $rc i32)
+                (local.set $rc
+                  (call $open
+                    (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 5)
+                    (i32.const 9) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 64)))
+                (if (local.get $rc) (then (call $exit (local.get $rc))))
+                (local.set $fd (i32.load (i32.const 64)))
+                (i32.store (i32.const 80) (i32.const 48))
+                (i32.store (i32.const 84) (i32.const 10))
+                (drop (call $write (local.get $fd) (i32.const 80) (i32.const 1) (i32.const 96)))
+                (drop (call $close (local.get $fd)))
+                (local.set $rc
+                  (call $link
+                    (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 5)
+                    (i32.const 3) (i32.const 32) (i32.const 5)))
+                (if (local.get $rc) (then (call $exit (local.get $rc))))
+                (local.set $rc (call $unlink (i32.const 3) (i32.const 16) (i32.const 5)))
+                (if (local.get $rc) (then (call $exit (local.get $rc))))
+              )
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let mut vfs = DetVfs::new();
+        let out = run_wasip1_bytes(&wasm, DetWasiConfig::default(), &mut vfs).unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(vfs.stat("/a.txt").is_err());
+        assert_eq!(vfs.read_at("/b.txt", 0, 64).unwrap(), b"hardlinked");
+        assert_eq!(vfs.stat("/b.txt").unwrap().nlink, 1);
+    }
+
+    #[test]
+    fn wasip1_clock_skew_and_drift_affect_wall_and_monotonic_clocks() {
+        let wat = r#"
+            (module
+              (import "wasi_snapshot_preview1" "clock_time_get" (func $clock (param i32 i64 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func (export "_start")
+                ;; realtime (clock_id=0) -> mem[0..8]
+                (drop (call $clock (i32.const 0) (i64.const 0) (i32.const 0)))
+                ;; monotonic (clock_id=1) -> mem[8..16]
+                (drop (call $clock (i32.const 1) (i64.const 0) (i32.const 8)))
+                ;; write both 8-byte little-endian timestamps to stdout (fd=1)
+                (i32.store (i32.const 32) (i32.const 0))
+                (i32.store (i32.const 36) (i32.const 16))
+                (drop (call $write (i32.const 1) (i32.const 32) (i32.const 1) (i32.const 48)))
+              )
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let mut vfs = DetVfs::new();
+        let base_cfg = DetWasiConfig {
+            start_time: SimTimeNs(1_000_000_000),
+            ..DetWasiConfig::default()
+        };
+        let out_base = run_wasip1_bytes(&wasm, base_cfg.clone(), &mut vfs).unwrap();
+        let skewed_cfg = DetWasiConfig {
+            clock_offset_ns: 5_000_000_000,
+            clock_drift_ppm: 100_000, // +10%
+            ..base_cfg
+        };
+        let out_skewed = run_wasip1_bytes(&wasm, skewed_cfg, &mut vfs).unwrap();
+
+        let base_wall = u64::from_le_bytes(out_base.stdout[0..8].try_into().unwrap());
+        let base_mono = u64::from_le_bytes(out_base.stdout[8..16].try_into().unwrap());
+        let skewed_wall = u64::from_le_bytes(out_skewed.stdout[0..8].try_into().unwrap());
+        let skewed_mono = u64::from_le_bytes(out_skewed.stdout[8..16].try_into().unwrap());
+
+        assert_eq!(base_mono, 1_000_000_000);
+        assert_eq!(skewed_mono, 6_100_000_000);
+        assert_eq!(skewed_wall - base_wall, 5_100_000_000);
     }
 }

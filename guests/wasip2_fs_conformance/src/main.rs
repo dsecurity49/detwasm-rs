@@ -106,6 +106,19 @@ fn main() {
     let exists_new = file2.exists();
     let moved_content = fs::read_to_string(&file2).expect("read moved");
 
+    // Edge case 4b: hard_link shares inode data, rejects existing dest, and survives original unlink.
+    let hard_copy = dir_a.join("hard_copy.txt");
+    fs::hard_link(&file2, &hard_copy).expect("hard_link");
+    let dup_hardlink_err = fs::hard_link(&file2, &hard_copy).unwrap_err().kind() == ErrorKind::AlreadyExists;
+    {
+        let mut f = OpenOptions::new().append(true).open(&file2).expect("append via original");
+        f.write_all(b"+hl").expect("append hardlink data");
+    }
+    let hard_via_alias = fs::read_to_string(&hard_copy).expect("read via hard_copy");
+    fs::remove_file(&file2).expect("remove original after hard_link");
+    let hard_after_unlink = fs::read_to_string(&hard_copy).expect("read after unlink");
+    fs::rename(&hard_copy, &file2).expect("restore file2 for downstream checks");
+
     // Edge case 5: remove_file on a directory must fail.
     let unlink_dir_err = fs::remove_file(&dir_b).is_err();
 
@@ -135,8 +148,9 @@ fn main() {
         link_target, sym_content
     );
     println!(
-        "ERRS dup_dir={dup_dir_err} dup_file={dup_file_err} rmdir_ne={rmdir_nonempty_err} unlink_dir={unlink_dir_err}"
+        "ERRS dup_dir={dup_dir_err} dup_file={dup_file_err} dup_hl={dup_hardlink_err} rmdir_ne={rmdir_nonempty_err} unlink_dir={unlink_dir_err}"
     );
+    println!("HARDLINK alias={:?} after_unlink={:?}", hard_via_alias, hard_after_unlink);
     println!(
         "ROOT={:?} BETA={:?} FINAL={final_count}",
         root_entries, beta_entries

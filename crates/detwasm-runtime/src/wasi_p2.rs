@@ -25,7 +25,8 @@ use crate::vfs::{CrashDiskReport, DetVfs, VfsDirEntry, VfsError, VfsFileType};
 pub use crate::wasi_core::{
     build_wasi_component_engine, ClusterShared, DetWasiConfig, DetWasiExit, DetWasiP2Config,
     WasiClusterFault, WasiClusterManifest, WasiClusterReport, WasiNodeSpec, WasiP2RunOutcome,
-    WasiRunOutcome, DET_WALL_EPOCH_SECS,
+    apply_monotonic_drift, apply_wall_clock_skew, local_monotonic_to_global_ns, WasiRunOutcome,
+    DET_WALL_EPOCH_SECS,
 };
 use crate::wasi_core::{noop_waker, YieldOnce};
 
@@ -146,6 +147,8 @@ struct NodeWaitHandle {
 /// Deterministic WASI Preview 2 host state owned by a `wasmtime::Store`.
 pub struct DetWasiP2Host {
     pub node_id: NodeId,
+    clock_offset_ns: i64,
+    clock_drift_ppm: i32,
     pub shared: Arc<Mutex<ClusterShared>>,
     pub rng: DetRng,
     pub vfs: Arc<Mutex<DetVfs>>,
@@ -192,6 +195,8 @@ impl DetWasiP2Host {
             .build();
         Self {
             node_id: cfg.node_id,
+            clock_offset_ns: cfg.clock_offset_ns,
+            clock_drift_ppm: cfg.clock_drift_ppm,
             shared,
             rng,
             vfs,
@@ -222,6 +227,22 @@ impl DetWasiP2Host {
 
     fn now_ns(&self) -> u64 {
         self.shared.lock().unwrap().now.0
+    }
+
+    fn local_monotonic_ns(&self) -> u64 {
+        apply_monotonic_drift(
+            self.now_ns(),
+            self.clock_offset_ns,
+            self.clock_drift_ppm,
+        )
+    }
+
+    fn wall_clock_ns(&self) -> u64 {
+        apply_wall_clock_skew(
+            self.now_ns(),
+            self.clock_offset_ns,
+            self.clock_drift_ppm,
+        )
     }
 
     fn alloc_rep(&mut self) -> u32 {
@@ -755,7 +776,7 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
 
 impl clocks::monotonic_clock::Host for DetWasiP2Host {
     fn now(&mut self) -> wasmtime::Result<clocks::monotonic_clock::Instant> {
-        Ok(self.now_ns())
+        Ok(self.local_monotonic_ns())
     }
 
     fn resolution(&mut self) -> wasmtime::Result<clocks::monotonic_clock::Duration> {
@@ -766,15 +787,29 @@ impl clocks::monotonic_clock::Host for DetWasiP2Host {
         &mut self,
         when: clocks::monotonic_clock::Instant,
     ) -> wasmtime::Result<Resource<ResPollable>> {
-        Ok(self.push_pollable(PollableBacking::Timer { deadline_ns: when }))
+        let global_deadline = local_monotonic_to_global_ns(
+            when,
+            self.clock_offset_ns,
+            self.clock_drift_ppm,
+        );
+        Ok(self.push_pollable(PollableBacking::Timer {
+            deadline_ns: global_deadline,
+        }))
     }
 
     fn subscribe_duration(
         &mut self,
         when: clocks::monotonic_clock::Duration,
     ) -> wasmtime::Result<Resource<ResPollable>> {
-        let deadline_ns = self.now_ns().saturating_add(when);
-        Ok(self.push_pollable(PollableBacking::Timer { deadline_ns }))
+        let local_target = self.local_monotonic_ns().saturating_add(when);
+        let global_deadline = local_monotonic_to_global_ns(
+            local_target,
+            self.clock_offset_ns,
+            self.clock_drift_ppm,
+        );
+        Ok(self.push_pollable(PollableBacking::Timer {
+            deadline_ns: global_deadline,
+        }))
     }
 }
 
@@ -797,10 +832,10 @@ impl clocks::timezone::Host for DetWasiP2Host {
 
 impl clocks::wall_clock::Host for DetWasiP2Host {
     fn now(&mut self) -> wasmtime::Result<clocks::wall_clock::Datetime> {
-        let ns = self.now_ns();
+        let wall_ns = self.wall_clock_ns();
         Ok(clocks::wall_clock::Datetime {
-            seconds: DET_WALL_EPOCH_SECS + (ns / 1_000_000_000),
-            nanoseconds: (ns % 1_000_000_000) as u32,
+            seconds: wall_ns / 1_000_000_000,
+            nanoseconds: (wall_ns % 1_000_000_000) as u32,
         })
     }
 
@@ -1142,7 +1177,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d.writable && !d.mutate_directory {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
-        let wall_ns = DET_WALL_EPOCH_SECS * 1_000_000_000 + self.now_ns();
+        let wall_ns = self.wall_clock_ns();
         let atime = resolve_p2_new_ts(data_access_timestamp, wall_ns);
         let mtime = resolve_p2_new_ts(data_modification_timestamp, wall_ns);
         let mut vfs = self.vfs.lock().unwrap();
@@ -1275,7 +1310,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
                 };
                 Ok(Ok(filesystem::types::DescriptorStat {
                     type_: ty,
-                    link_count: 1,
+                    link_count: st.nlink,
                     size: st.size,
                     data_access_timestamp: Some(ns_to_p2_datetime(st.atime_ns)),
                     data_modification_timestamp: Some(ns_to_p2_datetime(st.mtime_ns)),
@@ -1311,7 +1346,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
                 };
                 Ok(Ok(filesystem::types::DescriptorStat {
                     type_: ty,
-                    link_count: 1,
+                    link_count: st.nlink,
                     size: st.size,
                     data_access_timestamp: Some(ns_to_p2_datetime(st.atime_ns)),
                     data_modification_timestamp: Some(ns_to_p2_datetime(st.mtime_ns)),
@@ -1341,7 +1376,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
         let follow = path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
-        let wall_ns = DET_WALL_EPOCH_SECS * 1_000_000_000 + self.now_ns();
+        let wall_ns = self.wall_clock_ns();
         let atime = resolve_p2_new_ts(data_access_timestamp, wall_ns);
         let mtime = resolve_p2_new_ts(data_modification_timestamp, wall_ns);
         let mut vfs = self.vfs.lock().unwrap();
@@ -1353,13 +1388,35 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
 
     fn link_at(
         &mut self,
-        _self_: Resource<ResDescriptor>,
-        _old_path_flags: filesystem::types::PathFlags,
-        _old_path: String,
-        _new_descriptor: Resource<ResDescriptor>,
-        _new_path: String,
+        self_: Resource<ResDescriptor>,
+        old_path_flags: filesystem::types::PathFlags,
+        old_path: String,
+        new_descriptor: Resource<ResDescriptor>,
+        new_path: String,
     ) -> wasmtime::Result<Result<(), filesystem::types::ErrorCode>> {
-        Ok(Err(filesystem::types::ErrorCode::Unsupported))
+        let (Some(old_d), Some(new_d)) = (
+            self.descriptors.get(&self_.rep()).cloned(),
+            self.descriptors.get(&new_descriptor.rep()).cloned(),
+        ) else {
+            return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
+        };
+        if !old_d.is_dir || !new_d.is_dir {
+            return Ok(Err(filesystem::types::ErrorCode::NotDirectory));
+        }
+        if !new_d.mutate_directory {
+            return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
+        }
+        let (Ok(old_full), Ok(new_full)) = (
+            DetVfs::resolve_path(&old_d.path, &old_path),
+            DetVfs::resolve_path(&new_d.path, &new_path),
+        ) else {
+            return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
+        };
+        let follow = old_path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
+        let wall_ns = self.wall_clock_ns();
+        let mut vfs = self.vfs.lock().unwrap();
+        vfs.set_clock_ns(wall_ns);
+        Ok(vfs.link_at(&old_full, &new_full, follow).map_err(map_vfs_err))
     }
 
     fn open_at(
@@ -1393,7 +1450,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
 
-        let wall_ns = DET_WALL_EPOCH_SECS * 1_000_000_000 + self.now_ns();
+        let wall_ns = self.wall_clock_ns();
         let want_dir = open_flags.contains(filesystem::types::OpenFlags::DIRECTORY);
         if want_dir {
             let dir_check = {
@@ -1540,7 +1597,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        let wall_ns = DET_WALL_EPOCH_SECS * 1_000_000_000 + self.now_ns();
+        let wall_ns = self.wall_clock_ns();
         let mut vfs = self.vfs.lock().unwrap();
         vfs.set_clock_ns(wall_ns);
         Ok(vfs.symlink(&old_path, &full).map_err(map_vfs_err))
@@ -3027,6 +3084,8 @@ pub fn run_wasip2_manifest(
                 stdin: Vec::new(),
                 fuel_budget: node.fuel,
                 max_memory_bytes: 64 * 1024 * 1024,
+                clock_offset_ns: node.clock_offset_ns,
+                clock_drift_ppm: node.clock_drift_ppm,
             },
             component,
             DetVfs::new(),

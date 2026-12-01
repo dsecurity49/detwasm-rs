@@ -68,11 +68,19 @@ impl VfsTimes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 /// Metadata returned by [`DetVfs::stat`] and [`DetVfs::stat_with_follow`].
 pub struct VfsStat {
+    /// Deterministic inode number (shared across hard links).
     pub ino: u64,
+    /// Inode type (regular file, directory, or symbolic link).
     pub file_type: VfsFileType,
+    /// Logical byte length (`0` for directories, target length for symlinks).
     pub size: u64,
+    /// Active hard-link reference count (`1` for directories and symlinks).
+    pub nlink: u64,
+    /// Last access timestamp in nanoseconds.
     pub atime_ns: u64,
+    /// Last modification timestamp in nanoseconds.
     pub mtime_ns: u64,
+    /// Last metadata change timestamp in nanoseconds.
     pub ctime_ns: u64,
 }
 
@@ -221,11 +229,56 @@ impl DetVfs {
     }
 
     fn total_cached_bytes(&self) -> u64 {
+        let mut seen_inos = BTreeSet::new();
+        let mut total = 0u64;
+        for (path, f) in &self.cache_files {
+            if f.unlinked_unfsynced {
+                continue;
+            }
+            let ino = self.inodes.get(path).copied().unwrap_or(0);
+            if ino == 0 || seen_inos.insert(ino) {
+                total = total.saturating_add(f.data.len() as u64);
+            }
+        }
+        total
+    }
+
+    fn live_nlink(&self, ino: u64) -> u64 {
         self.cache_files
-            .values()
-            .filter(|f| !f.unlinked_unfsynced)
-            .map(|f| f.data.len() as u64)
-            .sum()
+            .iter()
+            .filter(|(p, f)| !f.unlinked_unfsynced && self.inodes.get(*p).copied() == Some(ino))
+            .count() as u64
+    }
+
+    /// Propagates page-cache data, dirty sectors, and timestamps to all live hard-link peers sharing `ino`.
+    fn propagate_hardlink_peers(&mut self, source_path: &str) {
+        let Some(&ino) = self.inodes.get(source_path) else {
+            return;
+        };
+        let Some(src_cf) = self.cache_files.get(source_path).cloned() else {
+            return;
+        };
+        let src_times = self.times.get(source_path).copied();
+        let peers: Vec<String> = self
+            .cache_files
+            .iter()
+            .filter(|(p, f)| {
+                p.as_str() != source_path
+                    && !f.unlinked_unfsynced
+                    && self.inodes.get(*p).copied() == Some(ino)
+            })
+            .map(|(p, _)| p.clone())
+            .collect();
+        for peer in peers {
+            if let Some(pf) = self.cache_files.get_mut(&peer) {
+                pf.data = src_cf.data.clone();
+                pf.dirty_sectors = src_cf.dirty_sectors.clone();
+                pf.size_dirty = src_cf.size_dirty;
+            }
+            if let Some(t) = src_times {
+                self.times.insert(peer, t);
+            }
+        }
     }
 
     /// Captures a complete, deterministic snapshot of both page-cache and durable layers.
@@ -582,6 +635,60 @@ impl DetVfs {
     }
 
     /// Update access and/or modification timestamps on `path`.
+    /// Creates a POSIX hard link at `new_path` referencing the same inode as `old_path`.
+    ///
+    /// Rejects directories (`IsDirectory`), existing destinations (`AlreadyExists`), and
+    /// missing parent directories (`NotFound`). Hard-linked paths share data, `mtime`, `size`,
+    /// and `ino`, and increment [`VfsStat::nlink`].
+    pub fn link_at(
+        &mut self,
+        old_path: &str,
+        new_path: &str,
+        follow_symlinks: bool,
+    ) -> Result<(), VfsError> {
+        let old_p = self.resolve_path_following(old_path, follow_symlinks)?;
+        if self.dir_exists(&old_p) {
+            return Err(VfsError::IsDirectory);
+        }
+        if self.symlink_target(&old_p).is_some() {
+            return Err(VfsError::NotPermitted);
+        }
+        let src_cf = self
+            .cache_files
+            .get(&old_p)
+            .filter(|f| !f.unlinked_unfsynced)
+            .cloned()
+            .ok_or(VfsError::NotFound)?;
+
+        let new_p = self.resolve_path_following(new_path, false)?;
+        if self.entry_exists(&new_p) {
+            return Err(VfsError::AlreadyExists);
+        }
+        let new_parent = Self::parent_dir(&new_p).to_string();
+        if !self.dir_exists(&new_parent) {
+            return Err(VfsError::NotFound);
+        }
+
+        let ino = self
+            .inodes
+            .get(&old_p)
+            .copied()
+            .unwrap_or_else(|| self.alloc_ino(&old_p));
+        self.inodes.insert(new_p.clone(), ino);
+        let mut t = self.times_for(&old_p);
+        t.ctime_ns = self.clock_ns;
+        self.times.insert(old_p.clone(), t);
+        self.times.insert(new_p.clone(), t);
+
+        let mut linked = src_cf;
+        linked.created_unfsynced = !self.durable_files.contains_key(&old_p);
+        linked.dir_entry_synced = false;
+        linked.unlinked_unfsynced = false;
+        self.cache_files.insert(new_p, linked);
+        self.stamp_modified(&new_parent);
+        Ok(())
+    }
+
     pub fn set_times(
         &mut self,
         path: &str,
@@ -715,12 +822,7 @@ impl DetVfs {
             offset.saturating_add(len as u64).max(cur_len)
         };
         let delta = new_end.saturating_sub(cur_len);
-        let total_used: u64 = self
-            .cache_files
-            .values()
-            .filter(|f| !f.unlinked_unfsynced)
-            .map(|f| f.data.len() as u64)
-            .sum();
+        let total_used = self.total_cached_bytes();
         if total_used.saturating_add(delta) > limit {
             return Err(VfsError::NoSpace);
         }
@@ -779,6 +881,7 @@ impl DetVfs {
             f.dirty_sectors.insert(s);
         }
         self.stamp_modified(&p);
+        self.propagate_hardlink_peers(&p);
         Ok(bytes.len())
     }
 
@@ -830,6 +933,7 @@ impl DetVfs {
             f.dirty_sectors.retain(|&s| s * SECTOR_SIZE < sz);
         }
         self.stamp_modified(&p);
+        self.propagate_hardlink_peers(&p);
         Ok(())
     }
 
@@ -848,6 +952,7 @@ impl DetVfs {
                 ino,
                 file_type: VfsFileType::SymbolicLink,
                 size: target.len() as u64,
+                nlink: 1,
                 atime_ns: t.atime_ns,
                 mtime_ns: t.mtime_ns,
                 ctime_ns: t.ctime_ns,
@@ -858,6 +963,7 @@ impl DetVfs {
                 ino,
                 file_type: VfsFileType::Directory,
                 size: 0,
+                nlink: 1,
                 atime_ns: t.atime_ns,
                 mtime_ns: t.mtime_ns,
                 ctime_ns: t.ctime_ns,
@@ -872,6 +978,7 @@ impl DetVfs {
             ino,
             file_type: VfsFileType::RegularFile,
             size: f.data.len() as u64,
+            nlink: self.live_nlink(ino).max(1),
             atime_ns: t.atime_ns,
             mtime_ns: t.mtime_ns,
             ctime_ns: t.ctime_ns,
@@ -1186,10 +1293,32 @@ impl DetVfs {
             f.dirty_sectors.clear();
             return Err(VfsError::Io);
         }
-        self.durable_files.insert(p.clone(), f.data.clone());
+        let synced_data = f.data.clone();
         f.dirty_sectors.clear();
         f.created_unfsynced = false;
         f.size_dirty = false;
+        self.durable_files.insert(p.clone(), synced_data.clone());
+        if let Some(&ino) = self.inodes.get(&p) {
+            let peers: Vec<String> = self
+                .cache_files
+                .iter()
+                .filter(|(peer, cf)| {
+                    peer.as_str() != p
+                        && !cf.unlinked_unfsynced
+                        && self.inodes.get(*peer).copied() == Some(ino)
+                })
+                .map(|(peer, _)| peer.clone())
+                .collect();
+            for peer in peers {
+                if let Some(pf) = self.cache_files.get_mut(&peer) {
+                    pf.data = synced_data.clone();
+                    pf.dirty_sectors.clear();
+                    pf.created_unfsynced = false;
+                    pf.size_dirty = false;
+                }
+                self.durable_files.insert(peer, synced_data.clone());
+            }
+        }
         Ok(())
     }
 
@@ -1259,9 +1388,27 @@ impl DetVfs {
             self.cache_files.remove(&p);
             self.durable_files.remove(&p);
         }
+        let synced_entries: Vec<(String, Vec<u8>)> = self
+            .cache_files
+            .iter()
+            .filter(|(p, cf)| !cf.unlinked_unfsynced && Self::parent_dir(p) == dir)
+            .map(|(p, cf)| (p.clone(), cf.data.clone()))
+            .collect();
         for (p, cf) in &mut self.cache_files {
             if !cf.unlinked_unfsynced && Self::parent_dir(p) == dir {
                 cf.dir_entry_synced = true;
+            }
+        }
+        for (p, data) in synced_entries {
+            if !self.durable_files.contains_key(&p) {
+                if let Some(&ino) = self.inodes.get(&p) {
+                    let peer_durable = self.inodes.iter().any(|(other, &o_ino)| {
+                        o_ino == ino && other != &p && self.durable_files.contains_key(other)
+                    });
+                    if peer_durable {
+                        self.durable_files.insert(p, data);
+                    }
+                }
             }
         }
         Ok(())
@@ -1610,5 +1757,65 @@ mod tests {
             vfs.merkle_root(),
             "dir_entry_synced bit must be included in merkle_root"
         );
+    }
+
+    #[test]
+    fn hard_links_share_inode_data_nlink_quota_and_survive_original_unlink() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/wal.log", true, true, false).unwrap();
+        vfs.write_at("/wal.log", 0, b"v1-data").unwrap();
+        vfs.sync_file("/wal.log").unwrap();
+        vfs.sync_dir("/").unwrap();
+
+        vfs.link_at("/wal.log", "/wal.bak", true).unwrap();
+        let st_a = vfs.stat("/wal.log").unwrap();
+        let st_b = vfs.stat("/wal.bak").unwrap();
+        assert_eq!(st_a.ino, st_b.ino);
+        assert_eq!(st_a.nlink, 2);
+        assert_eq!(st_b.nlink, 2);
+
+        vfs.set_max_disk_bytes(Some(10));
+        vfs.write_at("/wal.bak", 7, b"123").unwrap();
+        assert_eq!(vfs.read_at("/wal.log", 0, 32).unwrap(), b"v1-data123");
+        assert_eq!(vfs.write_at("/wal.log", 10, b"!"), Err(VfsError::NoSpace));
+        vfs.set_max_disk_bytes(None);
+
+        vfs.mkdir("/sub").unwrap();
+        assert_eq!(vfs.link_at("/sub", "/sub2", true), Err(VfsError::IsDirectory));
+        assert_eq!(vfs.link_at("/wal.log", "/wal.bak", true), Err(VfsError::AlreadyExists));
+
+        vfs.unlink("/wal.log").unwrap();
+        assert_eq!(vfs.stat("/wal.log"), Err(VfsError::NotFound));
+        let st_b2 = vfs.stat("/wal.bak").unwrap();
+        assert_eq!(st_b2.nlink, 1);
+        assert_eq!(vfs.read_at("/wal.bak", 0, 32).unwrap(), b"v1-data123");
+    }
+
+    #[test]
+    fn hard_link_power_loss_requires_parent_dir_sync() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/sst_01", true, true, false).unwrap();
+        vfs.write_at("/sst_01", 0, b"immutable-sstable").unwrap();
+        vfs.sync_file("/sst_01").unwrap();
+        vfs.sync_dir("/").unwrap();
+
+        vfs.link_at("/sst_01", "/sst_01_live", true).unwrap();
+        let strict = DiskFaultConfig {
+            torn_write_prob_ppm: 0,
+            drop_unfsynced_creates: true,
+            require_parent_dir_sync: true,
+        };
+        let mut vfs_unsynced = vfs.clone();
+        let mut rng = Seed64(5).derive_disk_rng(NodeId(0));
+        vfs_unsynced.crash_power_loss(&mut rng, &strict);
+        assert_eq!(vfs_unsynced.stat("/sst_01_live"), Err(VfsError::NotFound));
+        assert_eq!(vfs_unsynced.read_at("/sst_01", 0, 32).unwrap(), b"immutable-sstable");
+
+        vfs.sync_dir("/").unwrap();
+        let mut rng2 = Seed64(5).derive_disk_rng(NodeId(0));
+        vfs.crash_power_loss(&mut rng2, &strict);
+        assert_eq!(vfs.read_at("/sst_01_live", 0, 32).unwrap(), b"immutable-sstable");
+        assert_eq!(vfs.stat("/sst_01").unwrap().ino, vfs.stat("/sst_01_live").unwrap().ino);
+        assert_eq!(vfs.stat("/sst_01_live").unwrap().nlink, 2);
     }
 }

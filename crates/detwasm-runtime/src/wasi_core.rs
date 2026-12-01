@@ -19,6 +19,39 @@ use crate::vfs::DiskFaultConfig;
 /// Fixed deterministic wall-clock epoch (`2023-11-14T22:13:20Z`).
 pub const DET_WALL_EPOCH_SECS: u64 = 1_700_000_000;
 
+/// Applies deterministic linear clock drift (`drift_ppm`) and non-negative offset
+/// to a cluster-global monotonic timestamp in nanoseconds.
+///
+/// `drift_ppm` is clamped so the effective clock rate is always strictly positive (`>= 1 ppm`).
+pub fn apply_monotonic_drift(global_ns: u64, offset_ns: i64, drift_ppm: i32) -> u64 {
+    let rate_ppm = (1_000_000i128 + i128::from(drift_ppm)).max(1);
+    let drifted = (i128::from(global_ns) * rate_ppm) / 1_000_000;
+    let pos_offset = i128::from(offset_ns.max(0));
+    (drifted + pos_offset).clamp(0, i128::from(u64::MAX)) as u64
+}
+
+/// Converts a guest-local monotonic deadline `local_when_ns` back into the earliest
+/// cluster-global timestamp at which [`apply_monotonic_drift`] reaches `local_when_ns`.
+pub fn local_monotonic_to_global_ns(local_when_ns: u64, offset_ns: i64, drift_ppm: i32) -> u64 {
+    let pos_offset = i128::from(offset_ns.max(0));
+    let target = i128::from(local_when_ns) - pos_offset;
+    if target <= 0 {
+        return 0;
+    }
+    let rate_ppm = (1_000_000i128 + i128::from(drift_ppm)).max(1);
+    let global = (target * 1_000_000 + rate_ppm - 1) / rate_ppm;
+    global.clamp(0, i128::from(u64::MAX)) as u64
+}
+
+/// Applies deterministic wall-clock offset (`offset_ns`, positive or negative) and linear
+/// drift (`drift_ppm`) relative to [`DET_WALL_EPOCH_SECS`].
+pub fn apply_wall_clock_skew(global_ns: u64, offset_ns: i64, drift_ppm: i32) -> u64 {
+    let epoch_ns = i128::from(DET_WALL_EPOCH_SECS) * 1_000_000_000;
+    let rate_ppm = (1_000_000i128 + i128::from(drift_ppm)).max(1);
+    let drifted = (i128::from(global_ns) * rate_ppm) / 1_000_000;
+    (epoch_ns + drifted + i128::from(offset_ns)).clamp(0, i128::from(u64::MAX)) as u64
+}
+
 /// Shared single-threaded deterministic cluster state (uncontended `Mutex` satisfies `Send`).
 pub struct ClusterShared {
     /// Current logical cluster virtual time.
@@ -115,6 +148,10 @@ pub struct DetWasiConfig {
     pub fuel_budget: u64,
     /// Maximum linear memory cap in bytes.
     pub max_memory_bytes: usize,
+    /// Per-node deterministic wall-clock offset in nanoseconds (may be negative).
+    pub clock_offset_ns: i64,
+    /// Per-node deterministic linear clock drift in parts per million (e.g. `+50_000` = +5% fast).
+    pub clock_drift_ppm: i32,
 }
 
 impl Default for DetWasiConfig {
@@ -129,6 +166,8 @@ impl Default for DetWasiConfig {
             stdin: Vec::new(),
             fuel_budget: 50_000_000,
             max_memory_bytes: 64 * 1024 * 1024,
+            clock_offset_ns: 0,
+            clock_drift_ppm: 0,
         }
     }
 }
@@ -276,6 +315,12 @@ pub struct WasiNodeSpec {
     /// Instruction fuel budget for this node.
     #[serde(default = "default_fuel")]
     pub fuel: u64,
+    /// Per-node deterministic wall-clock offset in nanoseconds (may be negative).
+    #[serde(default)]
+    pub clock_offset_ns: i64,
+    /// Per-node deterministic linear clock drift in parts per million.
+    #[serde(default)]
+    pub clock_drift_ppm: i32,
 }
 
 /// WASI adapter generation used by [`WasiClusterManifest`] and [`crate::harness::ClusterTestHarness`].
@@ -496,5 +541,30 @@ mod tests {
         assert!(matches!(faults[0], WasiClusterFault::SetDiskQuota { .. }));
         assert!(matches!(faults[1], WasiClusterFault::PartitionNode { .. }));
         assert_eq!(faults[2].at_ns(), 50_000_000);
+    }
+
+    #[test]
+    fn clock_skew_and_drift_roundtrip_monotonically() {
+        // Zero skew/drift is exact identity.
+        assert_eq!(apply_monotonic_drift(1_000_000, 0, 0), 1_000_000);
+        assert_eq!(local_monotonic_to_global_ns(1_000_000, 0, 0), 1_000_000);
+        assert_eq!(
+            apply_wall_clock_skew(5_000, 0, 0),
+            DET_WALL_EPOCH_SECS * 1_000_000_000 + 5_000
+        );
+
+        // +5% fast clock (+50_000 ppm) reads 1050ms at global 1000ms.
+        let fast = apply_monotonic_drift(1_000_000_000, 0, 50_000);
+        assert_eq!(fast, 1_050_000_000);
+        // Inverse maps local 1050ms back to global 1000ms.
+        let g = local_monotonic_to_global_ns(1_050_000_000, 0, 50_000);
+        assert_eq!(g, 1_000_000_000);
+        assert!(apply_monotonic_drift(g, 0, 50_000) >= 1_050_000_000);
+
+        // -10% slow clock (-100_000 ppm) reads 900ms at global 1000ms.
+        assert_eq!(apply_monotonic_drift(1_000_000_000, 0, -100_000), 900_000_000);
+        // Negative wall-clock offset shifts below DET_WALL_EPOCH_SECS cleanly without clamping to 0.
+        let wall_neg = apply_wall_clock_skew(0, -500_000_000, 0);
+        assert_eq!(wall_neg, DET_WALL_EPOCH_SECS * 1_000_000_000 - 500_000_000);
     }
 }

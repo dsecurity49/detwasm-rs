@@ -24,7 +24,8 @@ use crate::sockets::{DetSocketHub, SocketErr, SocketId, VirtAddr, VirtIp};
 use crate::vfs::{CrashDiskReport, DetVfs, VfsError, VfsFileType};
 use crate::wasi_core::{
     build_wasi_component_engine, noop_waker, ClusterShared, DetWasiConfig, DetWasiExit,
-    WasiClusterFault, WasiClusterManifest, WasiClusterReport, WasiRunOutcome, DET_WALL_EPOCH_SECS,
+    apply_monotonic_drift, apply_wall_clock_skew, local_monotonic_to_global_ns, WasiClusterFault,
+    WasiClusterManifest, WasiClusterReport, WasiRunOutcome,
 };
 
 pub struct ResP3TerminalIn;
@@ -86,6 +87,8 @@ struct P3DescriptorBacking {
 /// Deterministic WASI 0.3 host state owned by a `wasmtime::Store`.
 pub struct DetWasiP3Host {
     pub node_id: NodeId,
+    clock_offset_ns: i64,
+    clock_drift_ppm: i32,
     pub rng: DetRng,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -115,6 +118,8 @@ impl DetWasiP3Host {
             .build();
         Self {
             node_id: cfg.node_id,
+            clock_offset_ns: cfg.clock_offset_ns,
+            clock_drift_ppm: cfg.clock_drift_ppm,
             rng,
             args: cfg.args,
             env: cfg.env,
@@ -158,6 +163,22 @@ impl DetWasiP3Host {
 
     fn now_ns(&self) -> u64 {
         self.shared.lock().unwrap().now.0
+    }
+
+    fn local_monotonic_ns(&self) -> u64 {
+        apply_monotonic_drift(
+            self.now_ns(),
+            self.clock_offset_ns,
+            self.clock_drift_ppm,
+        )
+    }
+
+    fn wall_clock_ns(&self) -> u64 {
+        apply_wall_clock_skew(
+            self.now_ns(),
+            self.clock_offset_ns,
+            self.clock_drift_ppm,
+        )
     }
 
     fn advance_time_to(&mut self, target_ns: u64) {
@@ -458,7 +479,7 @@ fn vfs_stat_to_p3(st: crate::vfs::VfsStat, _now_ns: u64) -> filesystem::types::D
     };
     filesystem::types::DescriptorStat {
         type_: ty,
-        link_count: 1,
+        link_count: st.nlink,
         size: st.size,
         data_access_timestamp: Some(ns_to_p3_instant(st.atime_ns)),
         data_modification_timestamp: Some(ns_to_p3_instant(st.mtime_ns)),
@@ -470,7 +491,7 @@ impl clocks::types::Host for DetWasiP3Host {}
 
 impl clocks::monotonic_clock::Host for DetWasiP3Host {
     fn now(&mut self) -> wasmtime::Result<clocks::monotonic_clock::Mark> {
-        Ok(self.now_ns())
+        Ok(self.local_monotonic_ns())
     }
 
     fn get_resolution(&mut self) -> wasmtime::Result<clocks::types::Duration> {
@@ -483,13 +504,18 @@ impl clocks::monotonic_clock::HostWithStore<DetWasiP3Host> for P3HostData {
         accessor: &Accessor<DetWasiP3Host, Self>,
         when: clocks::monotonic_clock::Mark,
     ) -> wasmtime::Result<()> {
-        let cluster_mode = accessor.with(|mut store| {
+        let (cluster_mode, global_when) = accessor.with(|mut store| {
             let host = store.get();
             host.virtual_sleeps += 1;
+            let gw = local_monotonic_to_global_ns(
+                when,
+                host.clock_offset_ns,
+                host.clock_drift_ppm,
+            );
             if !host.cluster_mode {
-                host.advance_time_to(when);
+                host.advance_time_to(gw);
             }
-            host.cluster_mode
+            (host.cluster_mode, gw)
         });
         if !cluster_mode {
             return Ok(());
@@ -498,11 +524,11 @@ impl clocks::monotonic_clock::HostWithStore<DetWasiP3Host> for P3HostData {
         loop {
             let done = accessor.with(|mut store| {
                 let host = store.get();
-                if host.now_ns() >= when {
+                if host.now_ns() >= global_when {
                     host.wait_deadline_ns.store(u64::MAX, Ordering::Release);
                     true
                 } else {
-                    host.wait_deadline_ns.store(when, Ordering::Release);
+                    host.wait_deadline_ns.store(global_when, Ordering::Release);
                     false
                 }
             });
@@ -517,17 +543,17 @@ impl clocks::monotonic_clock::HostWithStore<DetWasiP3Host> for P3HostData {
         accessor: &Accessor<DetWasiP3Host, Self>,
         how_long: clocks::types::Duration,
     ) -> wasmtime::Result<()> {
-        let target = accessor.with(|mut store| store.get().now_ns().saturating_add(how_long));
+        let target = accessor.with(|mut store| store.get().local_monotonic_ns().saturating_add(how_long));
         Self::wait_until(accessor, target).await
     }
 }
 
 impl clocks::system_clock::Host for DetWasiP3Host {
     fn now(&mut self) -> wasmtime::Result<clocks::system_clock::Instant> {
-        let ns = self.now_ns();
+        let wall_ns = self.wall_clock_ns();
         Ok(clocks::system_clock::Instant {
-            seconds: (DET_WALL_EPOCH_SECS + ns / 1_000_000_000) as i64,
-            nanoseconds: (ns % 1_000_000_000) as u32,
+            seconds: (wall_ns / 1_000_000_000) as i64,
+            nanoseconds: (wall_ns % 1_000_000_000) as u32,
         })
     }
 
@@ -1019,7 +1045,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             if !d.writable && !d.mutate_directory {
                 return Err(filesystem::types::ErrorCode::NotPermitted);
             }
-            let wall_ns = DET_WALL_EPOCH_SECS * 1_000_000_000 + host.now_ns();
+            let wall_ns = host.wall_clock_ns();
             let atime = resolve_p3_new_ts(data_access_timestamp, wall_ns);
             let mtime = resolve_p3_new_ts(data_modification_timestamp, wall_ns);
             let mut vfs = host.vfs.lock().unwrap();
@@ -1204,7 +1230,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             }
             let full = DetVfs::resolve_path(&d.path, &path).map_err(map_vfs_err)?;
             let follow = path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
-            let wall_ns = DET_WALL_EPOCH_SECS * 1_000_000_000 + host.now_ns();
+            let wall_ns = host.wall_clock_ns();
             let atime = resolve_p3_new_ts(data_access_timestamp, wall_ns);
             let mtime = resolve_p3_new_ts(data_modification_timestamp, wall_ns);
             let mut vfs = host.vfs.lock().unwrap();
@@ -1215,14 +1241,39 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
     }
 
     async fn link_at(
-        _accessor: &Accessor<DetWasiP3Host, Self>,
-        _self_: Resource<ResP3Descriptor>,
-        _old_path_flags: filesystem::types::PathFlags,
-        _old_path: String,
-        _new_descriptor: Resource<ResP3Descriptor>,
-        _new_path: String,
+        accessor: &Accessor<DetWasiP3Host, Self>,
+        self_: Resource<ResP3Descriptor>,
+        old_path_flags: filesystem::types::PathFlags,
+        old_path: String,
+        new_descriptor: Resource<ResP3Descriptor>,
+        new_path: String,
     ) -> wasmtime::Result<Result<(), filesystem::types::ErrorCode>> {
-        Ok(Err(filesystem::types::ErrorCode::Unsupported))
+        Ok(accessor.with(|mut store| {
+            let host = store.get();
+            let (Some(old_d), Some(new_d)) = (
+                host.descriptors.get(&self_.rep()).cloned(),
+                host.descriptors.get(&new_descriptor.rep()).cloned(),
+            ) else {
+                return Err(filesystem::types::ErrorCode::BadDescriptor);
+            };
+            if !old_d.is_dir || !new_d.is_dir {
+                return Err(filesystem::types::ErrorCode::NotDirectory);
+            }
+            if !new_d.mutate_directory {
+                return Err(filesystem::types::ErrorCode::NotPermitted);
+            }
+            let (Ok(old_full), Ok(new_full)) = (
+                DetVfs::resolve_path(&old_d.path, &old_path),
+                DetVfs::resolve_path(&new_d.path, &new_path),
+            ) else {
+                return Err(filesystem::types::ErrorCode::NotPermitted);
+            };
+            let follow = old_path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
+            let wall_ns = host.wall_clock_ns();
+            let mut vfs = host.vfs.lock().unwrap();
+            vfs.set_clock_ns(wall_ns);
+            vfs.link_at(&old_full, &new_full, follow).map_err(map_vfs_err)
+        }))
     }
 
     async fn open_at(
@@ -1260,7 +1311,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             }
 
             let full = DetVfs::resolve_path(&parent.path, &path).map_err(map_vfs_err)?;
-            let wall_ns = DET_WALL_EPOCH_SECS * 1_000_000_000 + host.now_ns();
+            let wall_ns = host.wall_clock_ns();
             let (resolved, is_dir) = {
                 let mut vfs = host.vfs.lock().unwrap();
                 vfs.set_clock_ns(wall_ns);
@@ -1397,7 +1448,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 return Err(filesystem::types::ErrorCode::NotPermitted);
             }
             let full = DetVfs::resolve_path(&d.path, &new_path).map_err(map_vfs_err)?;
-            let wall_ns = DET_WALL_EPOCH_SECS * 1_000_000_000 + host.now_ns();
+            let wall_ns = host.wall_clock_ns();
             let mut vfs = host.vfs.lock().unwrap();
             vfs.set_clock_ns(wall_ns);
             vfs.symlink(&old_path, &full).map_err(map_vfs_err)
@@ -3011,6 +3062,8 @@ pub fn run_wasip3_manifest(
                 stdin: Vec::new(),
                 fuel_budget: node.fuel,
                 max_memory_bytes: 64 * 1024 * 1024,
+                clock_offset_ns: node.clock_offset_ns,
+                clock_drift_ppm: node.clock_drift_ppm,
             },
             component,
             DetVfs::new(),
