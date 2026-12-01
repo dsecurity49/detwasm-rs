@@ -10,6 +10,6 @@ description = "Single-threaded discrete-event simulator, virtual network, and fa
 
 [dependencies]
 blake3.workspace = true
-detwasm-snap = { path = "../detwasm-snap", version = "0.1.0" }
-detwasm-types = { path = "../detwasm-types", version = "0.1.0" }
+detwasm-snap = { path = "../detwasm-snap", version = "0.1.1" }
+detwasm-types = { path = "../detwasm-types", version = "0.1.1" }
 serde.workspace = true

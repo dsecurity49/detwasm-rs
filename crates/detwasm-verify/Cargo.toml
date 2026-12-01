@@ -11,9 +11,9 @@ description = "Binary trace diffing, Porcupine linearizability oracle, parallel 
 [dependencies]
 blake3.workspace = true
 bytemuck.workspace = true
-detwasm-sim = { path = "../detwasm-sim", version = "0.1.0" }
-detwasm-snap = { path = "../detwasm-snap", version = "0.1.0" }
-detwasm-types = { path = "../detwasm-types", version = "0.1.0" }
+detwasm-sim = { path = "../detwasm-sim", version = "0.1.1" }
+detwasm-snap = { path = "../detwasm-snap", version = "0.1.1" }
+detwasm-types = { path = "../detwasm-types", version = "0.1.1" }
 serde.workspace = true
 serde_json.workspace = true
 zstd.workspace = true

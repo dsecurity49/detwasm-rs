@@ -10,9 +10,9 @@ description = "Wasmtime 50 deterministic engine, crash-consistent DetVfs, DetSoc
 
 [dependencies]
 blake3.workspace = true
-detwasm-sim = { path = "../detwasm-sim", version = "0.1.0" }
-detwasm-snap = { path = "../detwasm-snap", version = "0.1.0" }
-detwasm-types = { path = "../detwasm-types", version = "0.1.0" }
+detwasm-sim = { path = "../detwasm-sim", version = "0.1.1" }
+detwasm-snap = { path = "../detwasm-snap", version = "0.1.1" }
+detwasm-types = { path = "../detwasm-types", version = "0.1.1" }
 libc.workspace = true
 serde.workspace = true
 wasm-encoder.workspace = true
@@ -20,5 +20,5 @@ wasmparser.workspace = true
 wasmtime.workspace = true
 
 [dev-dependencies]
-detwasm-verify = { path = "../detwasm-verify", version = "0.1.0" }
+detwasm-verify = { path = "../detwasm-verify", version = "0.1.1" }
 wat.workspace = true
