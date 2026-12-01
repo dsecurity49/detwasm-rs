@@ -1,79 +1,118 @@
 # detwasm-rs
 
-Deterministic distributed-systems simulator and replay runtime built on Wasmtime 50.
+**Deterministic simulation testing for WebAssembly distributed systems.**
 
-Run multi-node WebAssembly clusters in one thread with virtual clocks, fault injection, crash-consistent storage, and `mprotect` copy-on-write snapshots. Same seed, same binaries, bit-identical state — no KVM or kernel modules required.
+`detwasm-rs` runs multi-node WebAssembly clusters on a single thread under a seeded RNG. It controls clocks, randomness, networking, and storage so you can inject crashes, partitions, and torn disk writes — then replay and shrink any failing run bit-for-bit.
 
-## Quickstart
+No KVM, kernel modules, or hardware performance counters required.
 
-Catch and shrink a power-loss bug in a standard Rust TCP key-value service:
+## Install
+
+Download a prebuilt binary for Linux (`x86_64` GNU/musl, `aarch64`) or macOS (Apple Silicon, Intel) from the [GitHub Releases](https://github.com/dsecurity49/detwasm-rs/releases) page, or build from source:
 
 ```sh
-rustup target add wasm32-wasip2
+git clone https://github.com/dsecurity49/detwasm-rs.git
+cd detwasm-rs
+cargo build --release --locked -p detwasm-cli
+```
 
+To compile Rust guest examples, install the WASI targets you need:
+
+```sh
+rustup target add wasm32-unknown-unknown wasm32-wasip1 wasm32-wasip2 wasm32-wasip3
+```
+
+## Example
+
+Compile a standard Rust program to WASI and run it with deterministic clocks, RNG, and virtual disk:
+
+```rust
+fn main() {
+    println!("hello from deterministic wasi");
+}
+```
+
+```sh
+rustc --target wasm32-wasip2 hello.rs -o hello.wasm
+detwasm wasip2 hello.wasm --seed 42 --check-determinism
+```
+
+To test a multi-node service under faults, run the bundled key-value cluster (which intentionally skips `fsync` to trigger a power-loss bug):
+
+```sh
 rustc --edition=2021 --target=wasm32-wasip2 -O \
   guests/wasip2_kv_service/src/main.rs \
   -o guests/wasip2_kv_service/kv_service.wasm
 
-# Swarm 8 seeds, verify determinism, and shrink to a minimal manifest
-cargo run -p detwasm-cli -- cluster guests/wasip2_kv_service/cluster_buggy.json \
+# Explore 8 seeds in parallel and shrink the failure to a minimal fault schedule
+detwasm cluster guests/wasip2_kv_service/cluster_buggy.json \
   --seeds 8 -j 4 --stop-on-first --check-determinism --shrink-out min.json
 
-# Replay the 1-fault minimal reproducer
-cargo run -p detwasm-cli -- cluster min.json --check-determinism
+# Replay the minimal 1-fault reproducer anywhere
+detwasm cluster min.json --check-determinism
 ```
 
-Or swarm the bundled 3-node Raft actor guest (`guests/kv_raft.wasm`):
+You can also swarm and shrink the bundled 3-node Raft actor guest (`guests/kv_raft.wasm`):
 
 ```sh
-cargo run -p detwasm-cli -- swarm guests/kv_raft.wasm \
-  --seeds 100 -j 4 --stop-on-first --out fail.detrepro
-
-cargo run -p detwasm-cli -- shrink fail.detrepro -o min.detrepro
-cargo run -p detwasm-cli -- replay min.detrepro --export-json trace.json
+detwasm swarm guests/kv_raft.wasm --seeds 100 -j 4 --stop-on-first --out fail.detrepro
+detwasm shrink fail.detrepro -o min.detrepro
+detwasm replay min.detrepro --export-json trace.json
 ```
 
-## Execution Modes
+## What It Simulates
 
-| Mode | Commands | Target | Highlights |
-| :--- | :--- | :--- | :--- |
-| **Core Actor** | `run`, `swarm`, `shrink`, `replay`, `diff` | `wasm32-unknown-unknown` | `mprotect` CoW snapshots, `.detrepro` artifacts, `ddmin` shrinker |
-| **WASI 0.1** | `wasip1` | `wasm32-wasip1` | Go (`GOOS=wasip1`), Zig, C (`wasi-sdk`), Rust core modules |
-| **WASI 0.2** | `wasip2`, `cluster` | `wasm32-wasip2` | Unmodified `std::net`/`std::fs`/`tokio`, IPv4+IPv6, torn writes |
-| **WASI 0.3** | `wasip3`, `cluster --wasi p3` | `wasm32-wasip3` | Native Component Model async (`Store::run_concurrent`), zero Tokio |
+- **Time & Randomness:** Virtual monotonic/wall clocks (zero real-time sleep) and seeded, domain-separated `ChaCha8` streams.
+- **Networking:** Virtual IPv4 and IPv6 TCP, UDP, and DNS with configurable latency, backpressure, node isolation, and directional link partitions.
+- **Crash-Consistent Disk:** Two-tier page-cache + durable-disk VFS with 512-byte torn writes, parent-directory `fsync` rules, `ENOSPC` quotas, `EIO` injection, timestamps, and symlinks.
+- **Time-Travel Snapshots & Shrinking:** `mprotect` copy-on-write memory snapshots for core Wasm actors, `.detrepro` replay artifacts, trace diffing, Porcupine linearizability checks, and `ddmin` fault shrinking.
 
-## When to Use DetWasm
+## Supported Targets & Languages
 
-- **Good fit:** WASI services (`std::net`, `std::fs`, `tokio` 1.51+ `current_thread`), Go/C/Zig WASI components, or native Rust services with a `detwasm-sansio` protocol core.
-- **Not a fit:** Monolithic native binaries tightly coupled to `RocksDB`, `openssl-sys`, `io_uring`, or OS threads. Use Antithesis, `turmoil`, or `madsim` instead.
+| Target | CLI Command | Works With |
+| :--- | :--- | :--- |
+| **WASI Preview 1** (`wasm32-wasip1`) | `detwasm wasip1` | Go (`GOOS=wasip1`), Zig, C/C++ (`wasi-sdk`), TinyGo, Rust |
+| **WASI Preview 2** (`wasm32-wasip2`) | `detwasm wasip2`, `detwasm cluster` | Rust (`std::net`, `std::fs`, `tokio` `current_thread`), TinyGo |
+| **WASI 0.3** (`wasm32-wasip3`) | `detwasm wasip3`, `detwasm cluster --wasi p3` | Component Model native async guests (zero Tokio in host) |
+| **Core Wasm Actor** (`wasm32-unknown-unknown`) | `detwasm run`, `swarm`, `shrink`, `replay`, `diff` | Protocol cores using `detwasm-sansio` or raw actor ABI |
 
-## Workspace Crates
+**When to use something else:** If your service is tightly coupled to native C libraries (`RocksDB`, `openssl-sys`), `io_uring`, or OS threads that cannot be compiled to WASI or isolated behind `detwasm-sansio`, consider [turmoil](https://github.com/tokio-rs/turmoil), [madsim](https://github.com/madsim-rs/madsim), or a deterministic hypervisor.
 
-Only `detwasm-runtime` depends on `wasmtime`; the rest are runtime-agnostic.
+## Crates
 
-- `detwasm-types` — `Seed64`, domain-separated `ChaCha8` RNG, `SimTimeNs`, and 80-byte `TraceEntry`.
-- `detwasm-snap` — `mprotect` dirty-page barrier, 4 KiB BLAKE3 `PageTree`, and `SnapshotStore`.
-- `detwasm-sim` — `BinaryHeap` event loop, `VirtualNetwork`, incarnation fencing, and fault tapes.
-- `detwasm-runtime` — Wasmtime 50 engine, `DetVfs`, `DetSocketHub`, and WASI 0.2/0.3 hosts.
-- `detwasm-verify` — `.dettrace`/`.detrepro` I/O, Porcupine linearizability, parallel swarm, and `ddmin`.
-- `detwasm-cli` — `detwasm` CLI with CI exit codes (`0` pass, `1` bug, `2` vacuous, `3` non-determinism).
-- `detwasm-sansio` — `#![no_std]` zero-dependency SDK for compiling protocol cores to Wasm.
+Only `detwasm-runtime` depends on `wasmtime`; all other crates are runtime-agnostic.
 
-## Build & Verify
+| Crate | Description |
+| :--- | :--- |
+| `detwasm-cli` | `detwasm` command-line tool and CI exit codes (`0` pass, `1` violation, `2` vacuous, `3` non-determinism) |
+| `detwasm-runtime` | Wasmtime 50 deterministic engine, `DetVfs`, `DetSocketHub`, WASI 0.1/0.2/0.3 hosts, and `ClusterTestHarness` |
+| `detwasm-sansio` | `#![no_std]` zero-dependency SDK for isolating protocol state machines into `wasm32-unknown-unknown` |
+| `detwasm-sim` | Single-threaded discrete-event scheduler, virtual network, incarnation fencing, and fault tape |
+| `detwasm-snap` | `mprotect` dirty-page CoW snapshots and 4 KiB BLAKE3 `PageTree` |
+| `detwasm-verify` | `.dettrace`/`.detrepro` I/O, Porcupine linearizability oracle, parallel swarm, and `ddmin` shrinker |
+| `detwasm-types` | Shared deterministic primitives (`Seed64`, `DetRng`, `SimTimeNs`, `PageHash`, `TraceEntry`) |
+
+## Platform Support
+
+- **Linux:** `x86_64` (GNU and static musl) and `aarch64`
+- **macOS:** Apple Silicon (`aarch64`) and Intel (`x86_64`, macOS 12+)
+- **Windows:** Not yet supported (`detwasm-snap` currently uses POSIX `mprotect`/`sigaction`)
+
+## Development
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 ```
 
-## Docs
+## Documentation
 
-- [`SPEC.md`](SPEC.md) — determinism invariants, CoW snapshots, VFS/socket semantics, and trace formats.
-- [`COMPATIBILITY.md`](COMPATIBILITY.md) — WASI 0.2 / 0.3 support matrix and guarantee tiers.
-- [`CHANGELOG.md`](CHANGELOG.md) — release history and notable changes.
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — setup, determinism lints, and PR checklist.
+- [`SPEC.md`](SPEC.md) — determinism invariants, snapshot engine, VFS/socket semantics, and trace formats
+- [`COMPATIBILITY.md`](COMPATIBILITY.md) — WASI 0.1 / 0.2 / 0.3 support matrix and guarantee tiers
+- [`CHANGELOG.md`](CHANGELOG.md) — version history
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — local setup, determinism rules, and PR checklist
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

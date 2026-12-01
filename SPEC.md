@@ -79,7 +79,7 @@ DetWasm vendors the WASI 0.2.12 WIT definitions (`wasi:cli/command@0.2.12`) dire
 - **Durability Boundary & Faults**:
   - `sync` and `sync-data` flush `cache_files` to `durable_files`; `sync_dir` commits pending directory mutations (`pending_dirs`).
   - Strict parent-directory `fsync` (`require_parent_dir_sync`): newly created or renamed directory entries are dropped on power loss unless the parent directory was synced (ALICE/CrashMonkey model).
-  - Space quota (`max_bytes`): returns `VfsError::NoSpace` (`ErrorCode::InsufficientSpace`) when exceeded.
+  - Space quota (`max_disk_bytes`): returns `VfsError::NoSpace` (`ErrorCode::InsufficientSpace`) when exceeded.
   - `errseq_t` clean-page `EIO` trap (`inject_next_sync_eio`): fails the next `sync` with `ErrorCode::Io` while clearing dirty bits so a naive retry reports `Ok(())` without persisting the lost data.
 - **Crash Model (`crash_power_loss`)**: Drops un-fsynced creates/pending dir entries and either rolls back all dirty sectors (`torn_write_prob_ppm == 0`) or deterministically persists a `disk_rng`-sampled subset of dirty 512-byte sectors, then remounts `cache_files` from `durable_files`.
 - **Verification**: Full `snapshot()`, `restore()`, canonical BLAKE3 `merkle_root()` (covering durable + cache inodes and pending dirs), and a differential conformance test (`guests/wasip2_fs_conformance`) asserting byte-for-byte parity with the native host OS filesystem when fault injection is disabled.
@@ -131,7 +131,7 @@ DetWasm vendors the WASI 0.2.12 WIT definitions (`wasi:cli/command@0.2.12`) dire
 - **Deterministic Parallel Swarm (`run_swarm` & `detwasm cluster --seeds`)**: Uses `earliest_fail_offset: AtomicU64` (`fetch_min`) so `--stop-on-first` deterministically returns the lowest failing seed regardless of OS thread scheduling.
 - **3-Phase Fault Shrinker (`shrink_fault_tape`)**:
   1. Prefix truncation (drops faults after the failure step).
-  2. Zeller `ddmin` chunk removal + 1-minimal single-fault pass matching `FailureSignature` (`kind`, `node`, `key`), jumping to the latest cached CoW checkpoint `<= first_divergence_step(base_tape, candidate)`.
+  2. Zeller `ddmin` chunk removal + 1-minimal single-fault pass matching `FailureSignature` (`kind`, `key_clause`), jumping to the latest cached CoW checkpoint `<= first_divergence_step(base_tape, candidate)`.
   3. Binary-search parameter minimization over `FaultOp::CrashNode { restart_delay_ms }`.
 - **CLI Exit Codes (`detwasm`)**:
   - `0`: Pass
