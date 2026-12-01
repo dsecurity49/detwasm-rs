@@ -1,9 +1,10 @@
-#![allow(clippy::disallowed_types)] // CLI wall-clock reporting intentionally uses Instant.
+#![deny(clippy::disallowed_types)] // CLI wall-clock reporting intentionally uses Instant.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+#[allow(clippy::disallowed_types)]
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
@@ -99,7 +100,6 @@ enum Command {
     },
     /// Diff two .dettrace files and pinpoint the exact first divergent seq_id
     Diff { left: PathBuf, right: PathBuf },
-    /// Run an unmodified wasm32-wasip2 component under deterministic virtual clocks, RNG, VFS, and sockets
     /// Run an unmodified WASI Preview 1 core module (Go/Zig/C/Rust wasip1) deterministically
     Wasip1 {
         /// Path to the wasm32-wasip1 core .wasm module
@@ -118,6 +118,7 @@ enum Command {
         #[arg(long = "env")]
         env: Vec<String>,
     },
+    /// Run an unmodified wasm32-wasip2 component under deterministic virtual clocks, RNG, VFS, and sockets
     Wasip2 {
         component: PathBuf,
         #[arg(long, default_value_t = 1)]
@@ -133,7 +134,7 @@ enum Command {
         #[arg(long = "env")]
         env: Vec<String>,
     },
-    /// Run a declarative multi-node WASI Preview 2 cluster manifest with faults, linearizability checking, parallel multi-seed swarm mode, and optional fault shrinking
+    /// Run a declarative multi-node WASI 0.2/0.3 cluster manifest with faults, linearizability checking, parallel multi-seed swarm mode, and optional fault shrinking
     Cluster {
         manifest: PathBuf,
         #[arg(long)]
@@ -438,6 +439,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             let wasm_hash = hash_file_bytes(&wasm_bytes);
             let chaos = ChaosConfig::default();
 
+            #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
             let mut c1 = build_cluster(
                 &wasm_bytes,
@@ -519,6 +521,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 ],
             };
 
+            #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
             let report = run_swarm(&cfg, |seed| {
                 build_cluster(
@@ -589,6 +592,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             art.verify_wasm_bytes(&wasm_bytes)?;
             let wasm_hash = hash_file_bytes(&wasm_bytes);
 
+            #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
             let mut c = build_cluster(
                 &wasm_bytes,
@@ -637,6 +641,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             let wasm_bytes = std::fs::read(&wasm_path)?;
             art.verify_wasm_bytes(&wasm_bytes)?;
 
+            #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
             let res = shrink_fault_tape(
                 |mode| {
@@ -723,13 +728,15 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "guest.wasm".to_string())];
             full_args.extend(args);
-            let parsed_env: Vec<(String, String)> = env
-                .into_iter()
-                .filter_map(|kv| {
-                    let (k, v) = kv.split_once('=')?;
-                    Some((k.to_string(), v.to_string()))
-                })
-                .collect();
+            let mut parsed_env = Vec::with_capacity(env.len());
+            for kv in env {
+                let Some((k, v)) = kv.split_once('=') else {
+                    return Err(DetError::Simulation(format!(
+                        "invalid --env '{kv}': expected KEY=VAL"
+                    )));
+                };
+                parsed_env.push((k.to_string(), v.to_string()));
+            }
             let cfg = DetWasiConfig {
                 seed: Seed64(seed),
                 node_id: NodeId(0),
@@ -806,6 +813,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 ..Default::default()
             };
 
+            #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
             let mut vfs1 = DetVfs::new();
             let mut socks1 = DetSocketHub::new();
@@ -887,6 +895,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
 
             if seeds == 1 {
                 apply_fuzz_faults(&mut spec, fuzz_faults, fuzz_window_ms);
+                #[allow(clippy::disallowed_types)]
                 let t0 = Instant::now();
                 let (rep1, viol1) = check_manifest_violation(base_dir, &spec)?;
                 let dt = t0.elapsed().as_secs_f64() * 1000.0;
@@ -953,6 +962,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             > = Mutex::new(Vec::new());
             let first_err: Mutex<Option<DetError>> = Mutex::new(None);
 
+            #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
             std::thread::scope(|s| {
                 for _ in 0..workers {
@@ -1093,6 +1103,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 ..Default::default()
             };
 
+            #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
             let mut vfs1 = DetVfs::new();
             let r1 = run_wasip3_bytes(&wasm_bytes, cfg.clone(), &mut vfs1)?;

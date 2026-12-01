@@ -4,7 +4,7 @@
 //! `StreamReader`, `FutureReader`, `StreamProducer`, `StreamConsumer`, `FutureProducer`) and a
 //! deterministic single-threaded `noop_waker()` poll loop.
 
-#![allow(clippy::disallowed_types)]
+#![deny(clippy::disallowed_types)]
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -33,6 +33,7 @@ pub struct ResP3Descriptor;
 pub struct ResP3TcpSocket;
 pub struct ResP3UdpSocket;
 
+#[allow(clippy::disallowed_types)]
 pub mod bindings {
     wasmtime::component::bindgen!({
         path: "wit_p3",

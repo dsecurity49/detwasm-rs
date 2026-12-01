@@ -3,13 +3,17 @@ name = "detwasm-verify"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Binary trace diffing, Porcupine linearizability oracle, parallel swarm, and CoW ddmin shrinker"
 
 [dependencies]
 blake3.workspace = true
 bytemuck.workspace = true
-detwasm-sim = { path = "../detwasm-sim" }
-detwasm-snap = { path = "../detwasm-snap" }
-detwasm-types = { path = "../detwasm-types" }
+detwasm-sim = { path = "../detwasm-sim", version = "0.1.0" }
+detwasm-snap = { path = "../detwasm-snap", version = "0.1.0" }
+detwasm-types = { path = "../detwasm-types", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 zstd.workspace = true

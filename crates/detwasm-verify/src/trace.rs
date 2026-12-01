@@ -263,8 +263,10 @@ pub fn read_sidecar_zst(path: &Path) -> Result<BTreeMap<u64, Vec<u8>>, DetError>
         )));
     }
 
+    const MAX_SIDECAR_TOTAL_BYTES: usize = 256 * 1024 * 1024;
     let mut map = BTreeMap::new();
     let mut offset: u64 = 16;
+    let mut total_bytes: usize = 0;
     for _ in 0..count {
         let mut len_bytes = [0u8; 4];
         dec.read_exact(&mut len_bytes)?;
@@ -274,8 +276,19 @@ pub fn read_sidecar_zst(path: &Path) -> Result<BTreeMap<u64, Vec<u8>>, DetError>
                 "sidecar record size {len} exceeds max {MAX_SIDECAR_RECORD_BYTES}"
             )));
         }
-        let mut buf = vec![0u8; len];
-        dec.read_exact(&mut buf)?;
+        total_bytes = total_bytes
+            .checked_add(len)
+            .filter(|&t| t <= MAX_SIDECAR_TOTAL_BYTES)
+            .ok_or_else(|| {
+                DetError::Simulation(format!(
+                    "sidecar total decoded bytes exceeds max {MAX_SIDECAR_TOTAL_BYTES}"
+                ))
+            })?;
+        let mut buf = Vec::new();
+        let read_n = (&mut dec).take(len as u64).read_to_end(&mut buf)?;
+        if read_n != len {
+            return Err(DetError::Simulation("truncated zstd sidecar record".into()));
+        }
         map.insert(offset, buf);
         offset = offset.saturating_add(4 + len as u64);
     }

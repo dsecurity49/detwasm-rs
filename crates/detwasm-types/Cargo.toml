@@ -3,6 +3,10 @@ name = "detwasm-types"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Core deterministic primitives (Seed64, ChaCha8 DetRng, SimTimeNs, TraceEntry) for detwasm-rs"
 
 [dependencies]
 blake3.workspace = true

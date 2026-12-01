@@ -208,7 +208,10 @@ impl DetRng {
         if min >= max {
             return min;
         }
-        let span = max - min + 1;
+        if min == 0 && max == u64::MAX {
+            return self.next_u64();
+        }
+        let span = (max - min) + 1;
         min + (self.next_u64() % span)
     }
 

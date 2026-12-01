@@ -334,7 +334,7 @@ where
     let mut baseline_violation: Option<InvariantViolation> = None;
     let mut fail_step = max_steps;
     for step in 0..max_steps {
-        if step > 0 && step % cfg.snap_interval == 0 {
+        if cfg.snap_interval > 0 && step > 0 && step % cfg.snap_interval == 0 {
             let (sid, _) = cluster.snapshot(None)?;
             checkpoints.insert(step, sid);
         }

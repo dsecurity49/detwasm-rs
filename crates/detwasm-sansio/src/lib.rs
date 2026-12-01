@@ -1,3 +1,4 @@
+#![deny(clippy::disallowed_types)]
 //! Zero-dependency Sans-I/O protocol core SDK for `detwasm-rs`.
 //!
 //! Lets native Rust services keep their Tokio/C-FFI I/O shell on the host while compiling

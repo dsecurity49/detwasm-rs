@@ -194,16 +194,38 @@ fn write_u64(
         .map_err(|_| ERRNO_INVAL)
 }
 
+const MAX_P1_PATH_BYTES: usize = 64 * 1024;
+const MAX_P1_IO_BYTES: usize = 16 * 1024 * 1024;
+const MAX_P1_POLL_SUBS: u32 = 4096;
+
+fn check_mem_range(
+    mem: &Memory,
+    store: impl AsContext<Data = DetWasiP1Host>,
+    ptr: u32,
+    len: u32,
+) -> Result<std::ops::Range<usize>, u16> {
+    let start = ptr as usize;
+    let end = start.checked_add(len as usize).ok_or(ERRNO_INVAL)?;
+    if end > mem.data_size(store) {
+        return Err(ERRNO_INVAL);
+    }
+    Ok(start..end)
+}
+
 fn read_str(
     mem: &Memory,
     store: impl AsContext<Data = DetWasiP1Host>,
     ptr: u32,
     len: u32,
 ) -> Result<String, u16> {
-    let mut buf = vec![0u8; len as usize];
-    mem.read(store, ptr as usize, &mut buf)
-        .map_err(|_| ERRNO_INVAL)?;
-    String::from_utf8(buf).map_err(|_| ERRNO_INVAL)
+    if (len as usize) > MAX_P1_PATH_BYTES {
+        return Err(ERRNO_INVAL);
+    }
+    let range = check_mem_range(mem, store.as_context(), ptr, len)?;
+    let slice = mem.data(store.as_context()).get(range).ok_or(ERRNO_INVAL)?;
+    std::str::from_utf8(slice)
+        .map(ToString::to_string)
+        .map_err(|_| ERRNO_INVAL)
 }
 
 fn write_filestat(
@@ -234,9 +256,14 @@ fn write_filestat(
 fn build_wasip1_engine() -> Result<Engine, DetError> {
     let mut cfg = Config::new();
     cfg.consume_fuel(true)
+        .epoch_interruption(false)
         .cranelift_nan_canonicalization(true)
         .cranelift_opt_level(OptLevel::Speed)
-        .wasm_relaxed_simd(false);
+        .wasm_relaxed_simd(false)
+        .memory_init_cow(false)
+        .memory_guard_size(64 * 1024)
+        .max_wasm_stack(1024 * 1024)
+        .macos_use_mach_ports(false);
     Engine::new(&cfg).map_err(|e| DetError::Simulation(e.to_string()))
 }
 
@@ -369,7 +396,10 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
         .func_wrap(
             MOD,
             "clock_res_get",
-            |mut caller: Caller<'_, DetWasiP1Host>, _clock_id: u32, res_ptr: u32| -> u32 {
+            |mut caller: Caller<'_, DetWasiP1Host>, clock_id: u32, res_ptr: u32| -> u32 {
+                if clock_id > 3 {
+                    return ERRNO_INVAL as u32;
+                }
                 let Some(mem) = get_mem(&mut caller) else {
                     return ERRNO_INVAL as u32;
                 };
@@ -414,14 +444,22 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 let Some(mem) = get_mem(&mut caller) else {
                     return ERRNO_INVAL as u32;
                 };
-                let len = (buf_len as usize).min(1024 * 1024);
-                let mut out = vec![0u8; len];
-                caller.data_mut().rng.fill_bytes(&mut out);
-                if mem
-                    .write(caller.as_context_mut(), buf_ptr as usize, &out)
-                    .is_err()
-                {
+                let Ok(range) = check_mem_range(&mem, caller.as_context(), buf_ptr, buf_len) else {
                     return ERRNO_INVAL as u32;
+                };
+                let mut offset = range.start;
+                let end = range.end;
+                let mut chunk = [0u8; 4096];
+                while offset < end {
+                    let take = (end - offset).min(chunk.len());
+                    caller.data_mut().rng.fill_bytes(&mut chunk[..take]);
+                    if mem
+                        .write(caller.as_context_mut(), offset, &chunk[..take])
+                        .is_err()
+                    {
+                        return ERRNO_INVAL as u32;
+                    }
+                    offset += take;
                 }
                 ERRNO_SUCCESS as u32
             },
@@ -459,12 +497,24 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 let Some(mem) = get_mem(&mut caller) else {
                     return ERRNO_INVAL as u32;
                 };
-                if nsubscriptions == 0 {
+                if nsubscriptions == 0 || nsubscriptions > MAX_P1_POLL_SUBS {
                     return ERRNO_INVAL as u32;
                 }
-                // Parse clock subscriptions (48 bytes each) and advance virtual time to earliest deadline.
+                let Some(in_bytes) = nsubscriptions.checked_mul(48) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let Some(out_bytes) = nsubscriptions.checked_mul(32) else {
+                    return ERRNO_INVAL as u32;
+                };
+                if check_mem_range(&mem, caller.as_context(), in_ptr, in_bytes).is_err()
+                    || check_mem_range(&mem, caller.as_context(), out_ptr, out_bytes).is_err()
+                {
+                    return ERRNO_INVAL as u32;
+                }
                 let mut min_wake: Option<u64> = None;
-                let mut subs = Vec::with_capacity(nsubscriptions as usize);
+                let mut subs: Vec<(u64, u8, Option<u64>, u16)> =
+                    Vec::with_capacity(nsubscriptions as usize);
+                let epoch_ns = DET_WALL_EPOCH_SECS.saturating_mul(1_000_000_000);
                 for i in 0..nsubscriptions {
                     let base = in_ptr + i * 48;
                     let Ok(userdata) = read_u64(&mem, caller.as_context(), base) else {
@@ -478,22 +528,48 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         return ERRNO_INVAL as u32;
                     }
                     if tag[0] == 0 {
-                        // EVENTTYPE_CLOCK
+                        let Ok(clock_id) = read_u32(&mem, caller.as_context(), base + 16) else {
+                            return ERRNO_INVAL as u32;
+                        };
+                        if clock_id > 3 {
+                            return ERRNO_INVAL as u32;
+                        }
                         let Ok(timeout) = read_u64(&mem, caller.as_context(), base + 24) else {
                             return ERRNO_INVAL as u32;
                         };
                         let mut flags_b = [0u8; 2];
-                        let _ = mem.read(caller.as_context(), (base + 40) as usize, &mut flags_b);
+                        if mem
+                            .read(caller.as_context(), (base + 40) as usize, &mut flags_b)
+                            .is_err()
+                        {
+                            return ERRNO_INVAL as u32;
+                        }
                         let flags = u16::from_le_bytes(flags_b);
                         let now = caller.data().now_ns;
                         let wake = if (flags & 1) != 0 {
-                            timeout
+                            if clock_id == 0 {
+                                timeout.saturating_sub(epoch_ns)
+                            } else {
+                                timeout
+                            }
                         } else {
                             now.saturating_add(timeout)
                         };
                         min_wake = Some(min_wake.map_or(wake, |m| m.min(wake)));
+                        subs.push((userdata, 0, Some(wake), ERRNO_SUCCESS));
+                    } else if tag[0] == 1 || tag[0] == 2 {
+                        let Ok(fd) = read_u32(&mem, caller.as_context(), base + 16) else {
+                            return ERRNO_INVAL as u32;
+                        };
+                        let err = if fd <= 2 || caller.data().fds.contains_key(&fd) {
+                            ERRNO_SUCCESS
+                        } else {
+                            ERRNO_BADF
+                        };
+                        subs.push((userdata, tag[0], None, err));
+                    } else {
+                        return ERRNO_INVAL as u32;
                     }
-                    subs.push((userdata, tag[0]));
                 }
                 if let Some(wake) = min_wake {
                     let host = caller.data_mut();
@@ -502,30 +578,31 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         host.virtual_sleeps += 1;
                     }
                 }
-                // Emit ready events (32 bytes each).
-                for (i, &(userdata, ev_type)) in subs.iter().enumerate() {
+                let now_after = caller.data().now_ns;
+                let mut emitted: u32 = 0;
+                for &(userdata, ev_type, wake_opt, ev_err) in &subs {
+                    if let Some(wake) = wake_opt {
+                        if wake > now_after {
+                            continue;
+                        }
+                    }
                     let mut ev = [0u8; 32];
                     ev[0..8].copy_from_slice(&userdata.to_le_bytes());
+                    ev[8..10].copy_from_slice(&ev_err.to_le_bytes());
                     ev[10] = ev_type;
                     if mem
                         .write(
                             caller.as_context_mut(),
-                            (out_ptr + (i as u32) * 32) as usize,
+                            (out_ptr + emitted * 32) as usize,
                             &ev,
                         )
                         .is_err()
                     {
                         return ERRNO_INVAL as u32;
                     }
+                    emitted += 1;
                 }
-                if write_u32(
-                    &mem,
-                    caller.as_context_mut(),
-                    nevents_ptr,
-                    subs.len() as u32,
-                )
-                .is_err()
-                {
+                if write_u32(&mem, caller.as_context_mut(), nevents_ptr, emitted).is_err() {
                     return ERRNO_INVAL as u32;
                 }
                 ERRNO_SUCCESS as u32
@@ -650,23 +727,32 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 let Some(mem) = get_mem(&mut caller) else {
                     return ERRNO_INVAL as u32;
                 };
+                let Some(iovs_bytes) = iovs_len.checked_mul(8) else {
+                    return ERRNO_INVAL as u32;
+                };
+                if check_mem_range(&mem, caller.as_context(), iovs_ptr, iovs_bytes).is_err() {
+                    return ERRNO_INVAL as u32;
+                }
                 let mut payload = Vec::new();
                 for i in 0..iovs_len {
-                    let Ok(buf_ptr) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8) else {
+                    let base = iovs_ptr + i * 8;
+                    let Ok(buf_ptr) = read_u32(&mem, caller.as_context(), base) else {
                         return ERRNO_INVAL as u32;
                     };
-                    let Ok(buf_len) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8 + 4)
+                    let Ok(buf_len) = read_u32(&mem, caller.as_context(), base + 4) else {
+                        return ERRNO_INVAL as u32;
+                    };
+                    if payload.len().saturating_add(buf_len as usize) > MAX_P1_IO_BYTES {
+                        return ERRNO_INVAL as u32;
+                    }
+                    let Ok(range) = check_mem_range(&mem, caller.as_context(), buf_ptr, buf_len)
                     else {
                         return ERRNO_INVAL as u32;
                     };
-                    let mut chunk = vec![0u8; buf_len as usize];
-                    if mem
-                        .read(caller.as_context(), buf_ptr as usize, &mut chunk)
-                        .is_err()
-                    {
+                    let Some(slice) = mem.data(caller.as_context()).get(range) else {
                         return ERRNO_INVAL as u32;
-                    }
-                    payload.extend_from_slice(&chunk);
+                    };
+                    payload.extend_from_slice(slice);
                 }
                 let written = match fd {
                     1 => {
@@ -698,8 +784,14 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         };
                         match res {
                             Ok(n) => {
+                                let new_end =
+                                    caller.data().vfs.stat(&entry.path).map(|s| s.size).ok();
                                 if let Some(e) = caller.data_mut().fds.get_mut(&fd) {
-                                    if !e.append {
+                                    if e.append {
+                                        if let Some(sz) = new_end {
+                                            e.offset = sz;
+                                        }
+                                    } else {
                                         e.offset = e.offset.saturating_add(n as u64);
                                     }
                                 }
@@ -740,23 +832,32 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 if !entry.writable {
                     return ERRNO_ACCES as u32;
                 }
+                let Some(iovs_bytes) = iovs_len.checked_mul(8) else {
+                    return ERRNO_INVAL as u32;
+                };
+                if check_mem_range(&mem, caller.as_context(), iovs_ptr, iovs_bytes).is_err() {
+                    return ERRNO_INVAL as u32;
+                }
                 let mut payload = Vec::new();
                 for i in 0..iovs_len {
-                    let Ok(buf_ptr) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8) else {
+                    let base = iovs_ptr + i * 8;
+                    let Ok(buf_ptr) = read_u32(&mem, caller.as_context(), base) else {
                         return ERRNO_INVAL as u32;
                     };
-                    let Ok(buf_len) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8 + 4)
+                    let Ok(buf_len) = read_u32(&mem, caller.as_context(), base + 4) else {
+                        return ERRNO_INVAL as u32;
+                    };
+                    if payload.len().saturating_add(buf_len as usize) > MAX_P1_IO_BYTES {
+                        return ERRNO_INVAL as u32;
+                    }
+                    let Ok(range) = check_mem_range(&mem, caller.as_context(), buf_ptr, buf_len)
                     else {
                         return ERRNO_INVAL as u32;
                     };
-                    let mut chunk = vec![0u8; buf_len as usize];
-                    if mem
-                        .read(caller.as_context(), buf_ptr as usize, &mut chunk)
-                        .is_err()
-                    {
+                    let Some(slice) = mem.data(caller.as_context()).get(range) else {
                         return ERRNO_INVAL as u32;
-                    }
-                    payload.extend_from_slice(&chunk);
+                    };
+                    payload.extend_from_slice(slice);
                 }
                 caller.data_mut().sync_vfs_clock();
                 match caller
@@ -1011,6 +1112,19 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 let Some(mem) = get_mem(&mut caller) else {
                     return ERRNO_INVAL as u32;
                 };
+                if fd <= 2 {
+                    let mut buf = [0u8; 64];
+                    buf[16] = FILETYPE_CHARACTER_DEVICE;
+                    buf[24..32].copy_from_slice(&1u64.to_le_bytes());
+                    return if mem
+                        .write(caller.as_context_mut(), buf_ptr as usize, &buf)
+                        .is_ok()
+                    {
+                        ERRNO_SUCCESS as u32
+                    } else {
+                        ERRNO_INVAL as u32
+                    };
+                }
                 let Some(entry) = caller.data().fds.get(&fd).cloned() else {
                     return ERRNO_BADF as u32;
                 };
@@ -1033,6 +1147,12 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 let Some(entry) = caller.data().fds.get(&fd).cloned() else {
                     return ERRNO_BADF as u32;
                 };
+                if entry.is_dir {
+                    return ERRNO_ISDIR as u32;
+                }
+                if !entry.writable {
+                    return ERRNO_ACCES as u32;
+                }
                 caller.data_mut().sync_vfs_clock();
                 match caller.data_mut().vfs.set_size(&entry.path, size) {
                     Ok(()) => ERRNO_SUCCESS as u32,
@@ -1055,6 +1175,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 let Some(entry) = caller.data().fds.get(&fd).cloned() else {
                     return ERRNO_BADF as u32;
                 };
+                if (fst_flags & 3) == 3 || (fst_flags & 12) == 12 {
+                    return ERRNO_INVAL as u32;
+                }
                 let now = caller.data().wall_clock_ns();
                 let a = if (fst_flags & 2) != 0 {
                     Some(now)
@@ -1105,8 +1228,19 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     let next_cookie = (idx + 1) as u64;
                     let name_bytes = item.name.as_bytes();
                     let mut hdr = [0u8; 24];
+                    let child_path = if entry.path == "/" {
+                        format!("/{}", item.name)
+                    } else {
+                        format!("{}/{}", entry.path, item.name)
+                    };
+                    let ino = caller
+                        .data()
+                        .vfs
+                        .stat_with_follow(&child_path, false)
+                        .map(|s| s.ino)
+                        .unwrap_or(next_cookie);
                     hdr[0..8].copy_from_slice(&next_cookie.to_le_bytes());
-                    hdr[8..16].copy_from_slice(&next_cookie.to_le_bytes());
+                    hdr[8..16].copy_from_slice(&ino.to_le_bytes());
                     hdr[16..20].copy_from_slice(&(name_bytes.len() as u32).to_le_bytes());
                     hdr[20] = match item.file_type {
                         VfsFileType::Directory => FILETYPE_DIRECTORY,
@@ -1410,6 +1544,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     Err(e) => return map_vfs_err(e) as u32,
                 };
                 let follow = (flags & 1) != 0;
+                if (fst_flags & 3) == 3 || (fst_flags & 12) == 12 {
+                    return ERRNO_INVAL as u32;
+                }
                 let now = caller.data().wall_clock_ns();
                 let a = if (fst_flags & 2) != 0 {
                     Some(now)
@@ -1535,6 +1672,12 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 let Some(entry) = caller.data().fds.get(&fd).cloned() else {
                     return ERRNO_BADF as u32;
                 };
+                if entry.is_dir {
+                    return ERRNO_ISDIR as u32;
+                }
+                if !entry.writable {
+                    return ERRNO_ACCES as u32;
+                }
                 let cur = caller
                     .data()
                     .vfs
