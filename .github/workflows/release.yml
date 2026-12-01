@@ -11,16 +11,38 @@ permissions:
 
 jobs:
   preflight:
-    name: Publish Dry-Run
+    name: Preflight (Test, Lint, Doc, Publish Dry-Run)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain & Wasm/WASI targets
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip2, wasm32-wasip3
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (enforce disallowed non-deterministic types)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Check rustdoc (zero warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --workspace --no-deps
+
+      - name: Run full workspace test suite
+        run: cargo test --locked --workspace -- --nocapture
+
+      - name: Run runnable examples
+        run: |
+          cargo run --locked -p detwasm-runtime --example clock_drift_lease_split_brain
+          cargo run --locked -p detwasm-runtime --example wal_sstable_link_crash
 
       - name: Verify workspace crate packaging and dependency order
         run: cargo publish --workspace --dry-run --locked
