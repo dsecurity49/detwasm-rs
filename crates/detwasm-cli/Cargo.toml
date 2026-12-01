@@ -3,6 +3,10 @@ name = "detwasm-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "CLI for deterministic WebAssembly cluster simulation, replay, shrinking, and diffing"
 
 [[bin]]
 name = "detwasm"
@@ -11,8 +15,8 @@ path = "src/main.rs"
 [dependencies]
 blake3.workspace = true
 clap.workspace = true
-detwasm-runtime = { path = "../detwasm-runtime" }
-detwasm-sim = { path = "../detwasm-sim" }
-detwasm-types = { path = "../detwasm-types" }
-detwasm-verify = { path = "../detwasm-verify" }
+detwasm-runtime = { path = "../detwasm-runtime", version = "0.1.0" }
+detwasm-sim = { path = "../detwasm-sim", version = "0.1.0" }
+detwasm-types = { path = "../detwasm-types", version = "0.1.0" }
+detwasm-verify = { path = "../detwasm-verify", version = "0.1.0" }
 serde_json.workspace = true

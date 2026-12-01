@@ -3,12 +3,16 @@ name = "detwasm-runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Wasmtime 50 deterministic engine, crash-consistent DetVfs, DetSocketHub, and WASI 0.1/0.2/0.3 hosts"
 
 [dependencies]
 blake3.workspace = true
-detwasm-sim = { path = "../detwasm-sim" }
-detwasm-snap = { path = "../detwasm-snap" }
-detwasm-types = { path = "../detwasm-types" }
+detwasm-sim = { path = "../detwasm-sim", version = "0.1.0" }
+detwasm-snap = { path = "../detwasm-snap", version = "0.1.0" }
+detwasm-types = { path = "../detwasm-types", version = "0.1.0" }
 libc.workspace = true
 serde.workspace = true
 wasm-encoder.workspace = true
@@ -16,5 +20,5 @@ wasmparser.workspace = true
 wasmtime.workspace = true
 
 [dev-dependencies]
-detwasm-verify = { path = "../detwasm-verify" }
+detwasm-verify = { path = "../detwasm-verify", version = "0.1.0" }
 wat.workspace = true

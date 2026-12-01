@@ -19,18 +19,23 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             musl: false
+            native: true
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             musl: true
+            native: true
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             musl: false
+            native: true
           - os: macos-latest
             target: aarch64-apple-darwin
             musl: false
+            native: true
           - os: macos-latest
             target: x86_64-apple-darwin
             musl: false
+            native: false
 
     steps:
       - uses: actions/checkout@v4
@@ -44,12 +49,29 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Configure build environment
+        run: |
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> "$GITHUB_ENV"
+          fi
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+          fi
+
       - name: Build detwasm CLI
-        env:
-          CC_x86_64_unknown_linux_musl: ${{ matrix.musl && 'musl-gcc' || '' }}
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.musl && 'musl-gcc' || '' }}
-          MACOSX_DEPLOYMENT_TARGET: ${{ runner.os == 'macOS' && '12.0' || '' }}
         run: cargo build --release --locked -p detwasm-cli --target ${{ matrix.target }}
+
+      - name: Smoke test binary
+        run: |
+          BIN="target/${{ matrix.target }}/release/detwasm"
+          if [ "${{ matrix.native }}" = "true" ]; then
+            "$BIN" --version
+            "$BIN" --help > /dev/null
+          fi
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            file "$BIN" | grep -q "statically linked"
+          fi
 
       - name: Package release archive
         run: |

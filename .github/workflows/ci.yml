@@ -22,7 +22,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-          targets: wasm32-unknown-unknown, wasm32-wasip2, wasm32-wasip3
+          targets: wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip2, wasm32-wasip3
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -31,7 +31,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy (enforce disallowed non-deterministic types)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run full workspace test suite
-        run: cargo test --workspace -- --nocapture
+        run: cargo test --locked --workspace -- --nocapture
