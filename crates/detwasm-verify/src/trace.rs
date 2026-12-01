@@ -27,6 +27,8 @@ pub const MAX_TRACE_ENTRIES: usize = 10_000_000;
 pub const MAX_SIDECAR_RECORDS: usize = 10_000_000;
 /// Hard safety cap on a single zstd sidecar record's uncompressed byte length (64 MiB).
 pub const MAX_SIDECAR_RECORD_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum cumulative decoded bytes across all records in a single `.dettrace.zst` sidecar (256 MiB).
+pub const MAX_SIDECAR_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
 /// Decoded 128-byte header of a `.dettrace` binary ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +167,10 @@ pub fn diff_traces(a: &[TraceEntry], b: &[TraceEntry]) -> Option<TraceDivergence
                 "node_id mismatch"
             } else if a[i].sim_time_ns != b[i].sim_time_ns {
                 "sim_time_ns mismatch"
+            } else if a[i].flags != b[i].flags {
+                "flags mismatch"
+            } else if a[i].payload_ref != b[i].payload_ref {
+                "payload_ref mismatch"
             } else if a[i].payload_hash != b[i].payload_hash {
                 "payload_hash mismatch"
             } else {
@@ -258,6 +264,30 @@ pub fn write_sidecar_zst(
     payloads: &[&[u8]],
     compression_level: i32,
 ) -> Result<Vec<(u64, [u8; 16])>, DetError> {
+    if payloads.len() > MAX_SIDECAR_RECORDS {
+        return Err(DetError::Simulation(format!(
+            "sidecar record count {} exceeds limit {}",
+            payloads.len(),
+            MAX_SIDECAR_RECORDS
+        )));
+    }
+    let mut total_bytes: usize = 0;
+    for payload in payloads {
+        if payload.len() > MAX_SIDECAR_RECORD_BYTES {
+            return Err(DetError::Simulation(format!(
+                "sidecar payload size {} exceeds limit {}",
+                payload.len(),
+                MAX_SIDECAR_RECORD_BYTES
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(payload.len());
+        if total_bytes > MAX_SIDECAR_TOTAL_BYTES {
+            return Err(DetError::Simulation(format!(
+                "sidecar cumulative payload size {} exceeds limit {}",
+                total_bytes, MAX_SIDECAR_TOTAL_BYTES
+            )));
+        }
+    }
     let file = File::create(path)?;
     let mut enc = zstd::stream::Encoder::new(BufWriter::new(file), compression_level)
         .map_err(|e| DetError::Simulation(format!("zstd encoder init: {e}")))?;
@@ -268,14 +298,17 @@ pub fn write_sidecar_zst(
     let mut offset: u64 = 16;
     let mut refs = Vec::with_capacity(payloads.len());
     for payload in payloads {
-        let len = payload.len() as u32;
+        let len = u32::try_from(payload.len())
+            .map_err(|_| DetError::Simulation("sidecar payload length exceeds u32".into()))?;
         enc.write_all(&len.to_le_bytes())?;
         enc.write_all(payload)?;
         refs.push((offset, payload_hash_128(payload)));
         offset = offset.saturating_add(4 + u64::from(len));
     }
-    enc.finish()
+    let mut inner = enc
+        .finish()
         .map_err(|e| DetError::Simulation(format!("zstd encoder finish: {e}")))?;
+    inner.flush()?;
     Ok(refs)
 }
 
@@ -306,7 +339,6 @@ pub fn read_sidecar_zst(path: &Path) -> Result<BTreeMap<u64, Vec<u8>>, DetError>
         )));
     }
 
-    const MAX_SIDECAR_TOTAL_BYTES: usize = 256 * 1024 * 1024;
     let mut map = BTreeMap::new();
     let mut offset: u64 = 16;
     let mut total_bytes: usize = 0;

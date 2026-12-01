@@ -32,6 +32,12 @@ pub trait LinearizabilityModel {
         input: &Self::Input,
         output: &Self::Output,
     ) -> Option<Self::State>;
+
+    /// Possible next states if an in-flight operation (with `output: None`) took effect
+    /// before its client crashed or timed out.
+    fn step_inflight(&self, _state: &Self::State, _input: &Self::Input) -> Vec<Self::State> {
+        Vec::new()
+    }
 }
 
 /// A single client operation interval in a concurrent history.
@@ -59,11 +65,18 @@ pub enum LinearizabilityResult {
         /// Ordered list of [`HistoryOp::id`] values witnessing linearizability.
         order: Vec<usize>,
     },
-    /// No valid linearization exists within the state budget.
+    /// No valid linearization exists (search space was exhausted completely).
     NonLinearizable {
         /// Length of the longest valid prefix explored before backtracking failed.
         max_prefix_len: usize,
-        /// Human-readable explanation (including whether the search budget was exhausted).
+        /// Human-readable explanation.
+        reason: String,
+    },
+    /// Search state budget was exhausted before proving or disproving linearizability.
+    Unknown {
+        /// Length of the longest valid prefix explored before the budget ran out.
+        max_prefix_len: usize,
+        /// Human-readable explanation of the budget exhaustion.
         reason: String,
     },
 }
@@ -111,21 +124,21 @@ impl LinearizabilityOracle {
             max_states,
         ) {
             LinearizabilityResult::Linearizable { order }
-        } else {
-            let reason = if visited.len() >= max_states {
-                format!(
+        } else if visited.len() >= max_states {
+            LinearizabilityResult::Unknown {
+                max_prefix_len: best_depth,
+                reason: format!(
                     "search budget exhausted ({max_states} states, longest valid prefix {best_depth}/{})",
                     completed_indices.len()
-                )
-            } else {
-                format!(
-                    "no valid linearization exists (longest valid prefix {best_depth}/{} completed ops)",
-                    completed_indices.len()
-                )
-            };
+                ),
+            }
+        } else {
             LinearizabilityResult::NonLinearizable {
                 max_prefix_len: best_depth,
-                reason,
+                reason: format!(
+                    "no valid linearization exists (longest valid prefix {best_depth}/{} completed ops)",
+                    completed_indices.len()
+                ),
             }
         }
     }
@@ -171,11 +184,11 @@ impl LinearizabilityOracle {
 
         for idx in candidates {
             let op = &ops[idx];
-            let Some(ref out) = op.output else {
-                // In-flight op with unknown output cannot be stepped unless it has an observed output.
-                continue;
+            let next_states: Vec<M::State> = match op.output {
+                Some(ref out) => model.step(state, &op.input, out).into_iter().collect(),
+                None => model.step_inflight(state, &op.input),
             };
-            if let Some(next_state) = model.step(state, &op.input, out) {
+            for next_state in next_states {
                 linearized[idx] = true;
                 order.push(op.id);
                 if order.len() > *best_depth {
@@ -296,6 +309,30 @@ impl LinearizabilityModel for KvRegisterModel {
             _ => None,
         }
     }
+
+    fn step_inflight(&self, state: &Self::State, input: &KvInput) -> Vec<Self::State> {
+        match input {
+            KvInput::Get { .. } => vec![state.clone()],
+            KvInput::Put { key, val } => {
+                let mut next = state.clone();
+                next.insert(*key, *val);
+                vec![next]
+            }
+            KvInput::Cas {
+                key,
+                expected,
+                new_val,
+            } => {
+                if state.get(key).copied() == *expected {
+                    let mut next = state.clone();
+                    next.insert(*key, *new_val);
+                    vec![next]
+                } else {
+                    vec![state.clone()]
+                }
+            }
+        }
+    }
 }
 
 /// Bounded virtual-time liveness violation emitted by [`EventuallyOracle`].
@@ -325,6 +362,7 @@ pub struct EventuallyOracle {
     /// When `true`, fault intervals do not accrue toward `bound_ns`.
     pub pause_during_active_faults: bool,
     last_observed: Option<SimTimeNs>,
+    prev_fault_active: bool,
     healthy_unmet_ns: u64,
 }
 
@@ -336,6 +374,7 @@ impl EventuallyOracle {
             bound_ns: bound_ms.saturating_mul(1_000_000),
             pause_during_active_faults,
             last_observed: None,
+            prev_fault_active: false,
             healthy_unmet_ns: 0,
         }
     }
@@ -350,18 +389,19 @@ impl EventuallyOracle {
         condition_met: bool,
         fault_active: bool,
     ) -> Option<LivenessViolation> {
-        let delta = match self.last_observed {
-            Some(prev) => now.0.saturating_sub(prev.0),
-            None => 0,
+        let (delta, interval_fault_active) = match self.last_observed {
+            Some(prev) => (now.0.saturating_sub(prev.0), self.prev_fault_active),
+            None => (0, fault_active),
         };
         self.last_observed = Some(now);
+        self.prev_fault_active = fault_active;
 
         if condition_met {
             self.healthy_unmet_ns = 0;
             return None;
         }
 
-        if !self.pause_during_active_faults || !fault_active {
+        if !self.pause_during_active_faults || !interval_fault_active {
             self.healthy_unmet_ns = self.healthy_unmet_ns.saturating_add(delta);
         }
 
@@ -514,7 +554,7 @@ pub fn kv_history_to_elle_txns(ops: &[HistoryOp<KvInput, KvOutput>]) -> Vec<Elle
                         key: i64::from(*key),
                         value: prev.map(|v| serde_json::json!(v)),
                     }],
-                    true,
+                    false,
                 ),
                 (KvInput::Cas { key, new_val, .. }, _) => (
                     vec![
@@ -551,10 +591,60 @@ pub fn kv_history_to_elle_txns(ops: &[HistoryOp<KvInput, KvOutput>]) -> Vec<Elle
 /// Serializes a slice of [`ElleTxnOp`] intervals into an `elle-cli` / `adya`-compatible
 /// JSON history array of chronological `"invoke"` and `"ok"`/`"fail"`/`"info"` events.
 pub fn format_elle_history_json(txns: &[ElleTxnOp]) -> Result<String, detwasm_types::DetError> {
+    // Compute max observed timestamp so indeterminate `:info` completions sit at `max_ts + 1`
+    // (preserving Jepsen/Elle real-time overlap with all concurrent operations).
+    let max_ts = txns
+        .iter()
+        .map(|t| {
+            t.return_ns
+                .map_or(t.invoke_ns.0, |r| r.0.max(t.invoke_ns.0))
+        })
+        .max()
+        .unwrap_or(0);
+    let info_ts = max_ts.saturating_add(1);
+
+    // Assign Jepsen-compliant process IDs so no process overlaps two invocations or is reused after `:info`.
+    let mut order: Vec<usize> = (0..txns.len()).collect();
+    order.sort_by_key(|&i| (txns[i].invoke_ns.0, i));
+    let mut next_synth_proc: u32 = txns
+        .iter()
+        .map(|t| t.client)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut busy_until: BTreeMap<u32, Option<u64>> = BTreeMap::new();
+    let mut assigned_proc: Vec<u32> = vec![0; txns.len()];
+    for &idx in &order {
+        let txn = &txns[idx];
+        let can_reuse = match busy_until.get(&txn.client) {
+            None => true,
+            Some(Some(prev_ret)) => *prev_ret < txn.invoke_ns.0,
+            Some(None) => false, // retired by prior `:info`
+        };
+        let proc_id = if can_reuse {
+            txn.client
+        } else {
+            let p = next_synth_proc;
+            next_synth_proc = next_synth_proc.saturating_add(1);
+            p
+        };
+        let is_info = txn.return_ns.is_none() || txn.status == ElleTxnStatus::Info;
+        busy_until.insert(
+            proc_id,
+            if is_info {
+                None
+            } else {
+                txn.return_ns.map(|r| r.0)
+            },
+        );
+        assigned_proc[idx] = proc_id;
+    }
+
     // Each event sorts deterministically by (timestamp_ns, is_completion, txn_idx) so
     // invocations strictly precede same-timestamp completions.
     let mut events: Vec<(u64, u8, usize, serde_json::Value)> = Vec::with_capacity(txns.len() * 2);
     for (idx, txn) in txns.iter().enumerate() {
+        let proc_id = assigned_proc[idx];
         let inv_vals: Vec<serde_json::Value> =
             txn.ops.iter().map(|m| m.to_json_array(true)).collect();
         events.push((
@@ -564,7 +654,7 @@ pub fn format_elle_history_json(txns: &[ElleTxnOp]) -> Result<String, detwasm_ty
             serde_json::json!({
                 "type": "invoke",
                 "f": "txn",
-                "process": txn.client,
+                "process": proc_id,
                 "time": txn.invoke_ns.0,
                 "value": inv_vals,
             }),
@@ -579,21 +669,21 @@ pub fn format_elle_history_json(txns: &[ElleTxnOp]) -> Result<String, detwasm_ty
                 serde_json::json!({
                     "type": txn.status.as_str(),
                     "f": "txn",
-                    "process": txn.client,
+                    "process": proc_id,
                     "time": ret_ns.0,
                     "value": ret_vals,
                 }),
             ));
         } else {
             events.push((
-                txn.invoke_ns.0.saturating_add(1),
+                info_ts,
                 1,
                 idx,
                 serde_json::json!({
                     "type": "info",
                     "f": "txn",
-                    "process": txn.client,
-                    "time": txn.invoke_ns.0.saturating_add(1),
+                    "process": proc_id,
+                    "time": info_ts,
                     "value": inv_vals,
                 }),
             ));
@@ -670,7 +760,8 @@ mod tests {
             LinearizabilityResult::Linearizable { order } => {
                 assert_eq!(order, vec![1, 0, 2]);
             }
-            LinearizabilityResult::NonLinearizable { reason, .. } => {
+            LinearizabilityResult::NonLinearizable { reason, .. }
+            | LinearizabilityResult::Unknown { reason, .. } => {
                 panic!("expected linearizable history, got: {reason}");
             }
         }
@@ -822,22 +913,20 @@ mod tests {
             },
         ];
         match LinearizabilityOracle::check(&KvRegisterModel, &ops, 1) {
-            LinearizabilityResult::NonLinearizable { reason, .. } => {
+            LinearizabilityResult::Unknown { reason, .. } => {
                 assert!(reason.contains("search budget exhausted"));
             }
-            other => panic!("expected budget exhaustion, got {other:?}"),
+            other => panic!("expected Unknown budget exhaustion, got {other:?}"),
         }
     }
 
     #[test]
     fn eventually_oracle_pauses_during_faults_and_fires_after_healthy_bound() {
         let mut oracle = EventuallyOracle::new("leader_elected", 500, true);
+        assert!(oracle.observe(SimTimeNs::from_ms(0), false, true).is_none());
+        // 2000ms under active partition (heals at t=2000ms) -> paused, must NOT violate.
         assert!(oracle
-            .observe(SimTimeNs::from_ms(0), false, false)
-            .is_none());
-        // 2000ms under active partition -> paused, must NOT violate.
-        assert!(oracle
-            .observe(SimTimeNs::from_ms(2000), false, true)
+            .observe(SimTimeNs::from_ms(2000), false, false)
             .is_none());
         // 400ms healthy -> still within 500ms bound.
         assert!(oracle

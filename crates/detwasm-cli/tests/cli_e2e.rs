@@ -102,8 +102,10 @@ fn cli_swarm_shrink_and_replay_pipeline() {
         .args([
             "swarm",
             wasm.to_str().unwrap(),
+            "--base-seed",
+            "80",
             "--seeds",
-            "30",
+            "50",
             "-j",
             "2",
             "--stop-on-first",
@@ -443,10 +445,22 @@ fn cli_wasip1_runs_core_module_with_determinism_check() {
 fn cli_shrink_rejects_zero_snap_interval_and_missing_repro() {
     // Passing --snap-interval 0 to shrink must be rejected cleanly by clap.
     let bad_zero = Command::new(detwasm_bin())
-        .args(["shrink", "nonexistent.detrepro", "--snap-interval", "0"])
+        .args([
+            "shrink",
+            "nonexistent.detrepro",
+            "-o",
+            "/tmp/detwasm_unused.detrepro",
+            "--snap-interval",
+            "0",
+        ])
         .output()
         .expect("shrink --snap-interval 0");
     assert!(!bad_zero.status.success());
+    let stderr = String::from_utf8_lossy(&bad_zero.stderr);
+    assert!(
+        stderr.contains("snap-interval") || stderr.contains("1.."),
+        "expected clap range error for --snap-interval 0, got: {stderr}"
+    );
 
     // Passing a missing .detrepro path must exit non-zero cleanly without panicking.
     let missing = Command::new(detwasm_bin())
@@ -473,11 +487,11 @@ fn cli_replay_perfetto_probe_and_trace_subcommand_pipeline() {
             "swarm",
             wasm.to_str().unwrap(),
             "--base-seed",
-            "1",
+            "80",
             "--seeds",
-            "32",
+            "50",
             "--steps",
-            "400",
+            "600",
             "--stop-on-first",
             "--out",
             repro.to_str().unwrap(),
@@ -509,10 +523,14 @@ fn cli_replay_perfetto_probe_and_trace_subcommand_pipeline() {
         .next()
         .unwrap();
 
-    // Verify zstd magic on .pftrace
+    // Verify Perfetto TracePacket.zstd_compressed_packets (field 133) envelope around Zstd payload
     let pf_bytes = std::fs::read(&pf_from_replay).unwrap();
     assert!(pf_bytes.len() > 16);
-    assert_eq!(&pf_bytes[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
+    assert_eq!(pf_bytes[0], 0x0A, "outer Trace.packet field 1 wire type 2");
+    assert!(
+        pf_bytes.windows(4).any(|w| w == [0x28, 0xB5, 0x2F, 0xFD]),
+        "expected embedded zstd frame inside TracePacket.zstd_compressed_packets"
+    );
 
     // 3. Replay with host-side --probe + --probe-mem and verify zero merkle perturbation
     let rep_probed = Command::new(detwasm_bin())
@@ -557,6 +575,61 @@ fn cli_replay_perfetto_probe_and_trace_subcommand_pipeline() {
         .expect("detwasm trace --perfetto");
     assert_eq!(tr.status.code(), Some(0));
     assert_eq!(pf_bytes, std::fs::read(&pf_from_trace).unwrap());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_run_pctcp_scheduler_and_trace_export_json() {
+    let wasm = workspace_root().join("guests/kv_raft.wasm");
+    assert!(wasm.exists(), "missing guests/kv_raft.wasm");
+    let tmp = temp_test_dir("pctcp_trace_json");
+    let trace_path = tmp.join("pctcp.dettrace");
+    let json_path = tmp.join("pctcp.json");
+
+    let run = Command::new(detwasm_bin())
+        .args([
+            "run",
+            wasm.to_str().unwrap(),
+            "--seed",
+            "42",
+            "--steps",
+            "120",
+            "--scheduler",
+            "pctcp",
+            "--pctcp-depth",
+            "3",
+            "--trace",
+            trace_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run pctcp");
+    assert!(
+        matches!(run.status.code(), Some(0) | Some(1)),
+        "unexpected pctcp exit: {:?} stderr={}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(trace_path.exists());
+
+    let tr = Command::new(detwasm_bin())
+        .args([
+            "trace",
+            trace_path.to_str().unwrap(),
+            "--export-json",
+            json_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("trace --export-json");
+    assert_eq!(
+        tr.status.code(),
+        Some(0),
+        "trace export-json failed: {}",
+        String::from_utf8_lossy(&tr.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert!(!parsed.as_array().unwrap().is_empty());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

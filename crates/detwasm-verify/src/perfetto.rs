@@ -10,10 +10,10 @@
 //! - `TrackEvent` slices for `PartitionOn`/`PartitionOff` and `NodeCrash`/`NodeRestart`
 //!   spans, instant markers for ticks/writes/commits/violations, and `flow_ids` for
 //!   inter-node message correlation,
-//! - Zstd stream compression (natively auto-detected by `ui.perfetto.dev` and Perfetto
-//!   `trace_processor`).
+//! - Zstd compression wrapped in `TracePacket.zstd_compressed_packets` (field 133,
+//!   natively decoded by `ui.perfetto.dev` and Perfetto `trace_processor`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -33,6 +33,7 @@ const TRACK_EVENT_TYPE_INSTANT: u64 = 3;
 const ROOT_CLUSTER_TRACK_UUID: u64 = 1;
 const FAULT_ORACLE_TRACK_UUID: u64 = 2;
 const NODE_TRACK_UUID_BASE: u64 = 100;
+const PARTITION_TRACK_UUID_BASE: u64 = 10_000;
 const TRUSTED_PACKET_SEQ_ID: u32 = 1;
 
 // Interned EventCategory IIDs (Perfetto requires non-zero IIDs).
@@ -79,6 +80,11 @@ impl ProtoWriter {
     fn write_uint64(&mut self, field_number: u32, v: u64) {
         self.write_tag(field_number, 0);
         self.write_varint(v);
+    }
+
+    fn write_fixed64(&mut self, field_number: u32, v: u64) {
+        self.write_tag(field_number, 1);
+        self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
     fn write_uint32(&mut self, field_number: u32, v: u32) {
@@ -158,10 +164,10 @@ fn write_track_descriptor_packet(
 }
 
 fn write_debug_uint(te: &mut ProtoWriter, name: &str, val: u64) {
-    // TrackEvent.debug_annotations = 4
+    // TrackEvent.debug_annotations = 4; DebugAnnotation.name = 10, uint_value = 3
     te.write_message(4, |da| {
         da.write_string(10, name);
-        da.write_uint64(4, val);
+        da.write_uint64(3, val);
     });
 }
 
@@ -231,10 +237,17 @@ pub fn encode_perfetto_protobuf(entries: &[TraceEntry]) -> Vec<u8> {
             Some(ROOT_CLUSTER_TRACK_UUID),
             &format!("Node {nid}"),
         );
+        write_track_descriptor_packet(
+            &mut trace,
+            PARTITION_TRACK_UUID_BASE + u64::from(*nid),
+            Some(FAULT_ORACLE_TRACK_UUID),
+            &format!("Node {nid} Partition"),
+        );
     }
 
-    // Track open partition & crash spans so every SLICE_BEGIN gets a matching SLICE_END.
-    let mut active_partitions: BTreeMap<u16, bool> = BTreeMap::new();
+    // Track open partition & crash spans so every SLICE_BEGIN gets a matching SLICE_END
+    // and concurrent per-node partitions never violate Perfetto's LIFO nesting rules.
+    let mut active_partitions: BTreeSet<u16> = BTreeSet::new();
     let mut active_crashes: BTreeSet<u16> = BTreeSet::new();
     let mut last_ts_ns: u64 = 0;
 
@@ -246,22 +259,33 @@ pub fn encode_perfetto_protobuf(entries: &[TraceEntry]) -> Vec<u8> {
         } else {
             NODE_TRACK_UUID_BASE + u64::from(e.node_id)
         };
+        let partition_track = if e.node_id == u16::MAX {
+            FAULT_ORACLE_TRACK_UUID
+        } else {
+            PARTITION_TRACK_UUID_BASE + u64::from(e.node_id)
+        };
 
         let (track_uuid, event_type, emit_name_and_cat) = match e.event_kind {
             trace_kind::PARTITION_ON => {
-                active_partitions.insert(e.node_id, true);
-                (FAULT_ORACLE_TRACK_UUID, TRACK_EVENT_TYPE_SLICE_BEGIN, true)
+                if active_partitions.insert(e.node_id) {
+                    (partition_track, TRACK_EVENT_TYPE_SLICE_BEGIN, true)
+                } else {
+                    (partition_track, TRACK_EVENT_TYPE_INSTANT, true)
+                }
             }
             trace_kind::PARTITION_OFF => {
-                if active_partitions.remove(&e.node_id).is_some() {
-                    (FAULT_ORACLE_TRACK_UUID, TRACK_EVENT_TYPE_SLICE_END, false)
+                if active_partitions.remove(&e.node_id) {
+                    (partition_track, TRACK_EVENT_TYPE_SLICE_END, false)
                 } else {
-                    (FAULT_ORACLE_TRACK_UUID, TRACK_EVENT_TYPE_INSTANT, true)
+                    (partition_track, TRACK_EVENT_TYPE_INSTANT, true)
                 }
             }
             trace_kind::NODE_CRASH => {
-                active_crashes.insert(e.node_id);
-                (node_track, TRACK_EVENT_TYPE_SLICE_BEGIN, true)
+                if active_crashes.insert(e.node_id) {
+                    (node_track, TRACK_EVENT_TYPE_SLICE_BEGIN, true)
+                } else {
+                    (node_track, TRACK_EVENT_TYPE_INSTANT, true)
+                }
             }
             trace_kind::NODE_RESTART => {
                 if active_crashes.remove(&e.node_id) {
@@ -290,7 +314,7 @@ pub fn encode_perfetto_protobuf(entries: &[TraceEntry]) -> Vec<u8> {
                 if e.event_kind == trace_kind::DELIVER_MSG {
                     let raw = u64::from_le_bytes(e.payload_hash[0..8].try_into().unwrap());
                     let flow_id = if raw == 0 { e.seq_id.max(1) } else { raw };
-                    te.write_uint64(47, flow_id);
+                    te.write_fixed64(47, flow_id);
                 }
 
                 write_debug_uint(te, "seq_id", e.seq_id);
@@ -309,14 +333,19 @@ pub fn encode_perfetto_protobuf(entries: &[TraceEntry]) -> Vec<u8> {
     }
 
     // Close any spans still open at end-of-trace so Perfetto renders clean bounded slices.
-    for _ in 0..active_partitions.len() {
+    for nid in active_partitions {
+        let track_uuid = if nid == u16::MAX {
+            FAULT_ORACLE_TRACK_UUID
+        } else {
+            PARTITION_TRACK_UUID_BASE + u64::from(nid)
+        };
         trace.write_message(1, |pkt| {
             pkt.write_uint64(8, last_ts_ns);
             pkt.write_uint32(10, TRUSTED_PACKET_SEQ_ID);
             pkt.write_uint32(13, SEQ_NEEDS_INCREMENTAL_STATE);
             pkt.write_message(11, |te| {
                 te.write_uint64(9, TRACK_EVENT_TYPE_SLICE_END);
-                te.write_uint64(11, FAULT_ORACLE_TRACK_UUID);
+                te.write_uint64(11, track_uuid);
             });
         });
     }
@@ -350,10 +379,16 @@ pub fn export_perfetto_pftrace(
     let raw = encode_perfetto_protobuf(entries);
     let compressed = zstd::stream::encode_all(raw.as_slice(), 3)
         .map_err(|e| DetError::Simulation(format!("perfetto zstd encode failed: {e}")))?;
+    // Wrap zstd-compressed Trace payload in TracePacket.zstd_compressed_packets (field 133).
+    let mut envelope = ProtoWriter::default();
+    envelope.write_message(1, |pkt| {
+        pkt.write_bytes(133, &compressed);
+    });
+    let wrapped = envelope.into_bytes();
     let mut f = File::create(path)?;
-    f.write_all(&compressed)?;
+    f.write_all(&wrapped)?;
     f.flush()?;
-    Ok((raw.len(), compressed.len()))
+    Ok((raw.len(), wrapped.len()))
 }
 
 #[cfg(test)]
@@ -370,6 +405,12 @@ mod tests {
             match wire_type {
                 0 => {
                     let val = read_varint(&mut data).expect("valid varint");
+                    out.push((field_num, wire_type, Vec::new(), val));
+                }
+                1 => {
+                    assert!(data.len() >= 8, "truncated fixed64 field");
+                    let val = u64::from_le_bytes(data[..8].try_into().unwrap());
+                    data = &data[8..];
                     out.push((field_num, wire_type, Vec::new(), val));
                 }
                 2 => {
@@ -434,16 +475,23 @@ mod tests {
 
         let disk_bytes = std::fs::read(&pftrace_path).unwrap();
         assert_eq!(disk_bytes.len(), zst_len);
-        // Verify Zstd frame magic (0xFD2FB528 little-endian: 28 B5 2F FD).
-        assert_eq!(&disk_bytes[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
+        // Verify TracePacket.zstd_compressed_packets (field 133) envelope around Zstd payload.
+        let outer = decode_wire_fields(&disk_bytes);
+        assert_eq!(outer.len(), 1);
+        assert_eq!((outer[0].0, outer[0].1), (1, 2));
+        let outer_pkt = decode_wire_fields(&outer[0].2);
+        assert_eq!(outer_pkt.len(), 1);
+        assert_eq!((outer_pkt[0].0, outer_pkt[0].1), (133, 2));
+        let zst_payload = &outer_pkt[0].2;
+        assert_eq!(&zst_payload[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
 
-        let decoded_proto = zstd::stream::decode_all(disk_bytes.as_slice()).unwrap();
+        let decoded_proto = zstd::stream::decode_all(zst_payload.as_slice()).unwrap();
         assert_eq!(decoded_proto.len(), raw_len);
 
         // Parse top-level Trace.packet (field 1) messages.
         let packets = decode_wire_fields(&decoded_proto);
-        // 1 interned packet + 4 track descriptors (root, faults, node0, node1) + 7 event packets = 12.
-        assert_eq!(packets.len(), 12);
+        // 1 interned packet + 6 track descriptors (root, faults, node0, node0-part, node1, node1-part) + 7 event packets = 14.
+        assert_eq!(packets.len(), 14);
         assert!(packets.iter().all(|(f, wt, _, _)| *f == 1 && *wt == 2));
 
         // Verify packet 0 has InternedData (field 12) and sequence_flags = 1 (field 13).
@@ -463,8 +511,9 @@ mod tests {
                     td_count += 1;
                 } else if f == 11 {
                     te_count += 1;
-                    for (tf, _, _, tv) in decode_wire_fields(&child) {
+                    for (tf, twt, _, tv) in decode_wire_fields(&child) {
                         if tf == 47 {
+                            assert_eq!(twt, 1, "flow_ids must use fixed64 wire type 1");
                             flow_count += 1;
                         }
                         if tf == 9 && tv == TRACK_EVENT_TYPE_SLICE_BEGIN {
@@ -477,7 +526,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(td_count, 4);
+        assert_eq!(td_count, 6);
         assert_eq!(te_count, 7);
         assert_eq!(flow_count, 1);
         assert_eq!(slice_begins, 2); // PARTITION_ON + NODE_CRASH
@@ -496,7 +545,7 @@ mod tests {
         let b = encode_perfetto_protobuf(&entries);
         assert_eq!(a, b);
         let packets = decode_wire_fields(&a);
-        // 1 intern + 3 tracks (root, faults, node0) + 2 events + 2 auto-closed spans = 8.
-        assert_eq!(packets.len(), 8);
+        // 1 intern + 4 tracks (root, faults, node0, node0-part) + 2 events + 2 auto-closed spans = 9.
+        assert_eq!(packets.len(), 9);
     }
 }

@@ -134,7 +134,7 @@ enum Command {
         wasm: Option<PathBuf>,
         #[arg(short = 'o', long)]
         out: PathBuf,
-        #[arg(long, default_value_t = 64)]
+        #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u64).range(1..))]
         snap_interval: u64,
         #[arg(long, default_value_t = 200)]
         budget: usize,
@@ -350,10 +350,14 @@ fn check_manifest_violation(
     }
     if manifest.check_kv_linearizability {
         let hist = parse_kv_history_from_outcomes(&report.outcomes);
-        if let LinearizabilityResult::NonLinearizable { reason, .. } =
-            LinearizabilityOracle::check(&KvRegisterModel, &hist, 10_000)
-        {
-            return Ok((report, Some(format!("NON-LINEARIZABLE: {reason}"))));
+        match LinearizabilityOracle::check(&KvRegisterModel, &hist, 10_000) {
+            LinearizabilityResult::Linearizable { .. } => {}
+            LinearizabilityResult::NonLinearizable { reason, .. } => {
+                return Ok((report, Some(format!("NON-LINEARIZABLE: {reason}"))));
+            }
+            LinearizabilityResult::Unknown { reason, .. } => {
+                return Ok((report, Some(format!("LINEARIZABILITY UNKNOWN: {reason}"))));
+            }
         }
     }
     if let Some((nid, code)) = report
@@ -787,6 +791,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 .iter()
                 .map(|sp| parse_probe_mem_spec(sp))
                 .collect::<Result<_, _>>()?;
+            for ms in &mem_slices {
+                if ms.node_id >= art.num_nodes {
+                    return Err(DetError::Simulation(format!(
+                        "--probe-mem node_id {} out of bounds for cluster of {} nodes",
+                        ms.node_id, art.num_nodes
+                    )));
+                }
+            }
             let need_trace = trace.is_some()
                 || export_json.is_some()
                 || perfetto.is_some()
@@ -808,15 +820,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             let rep = if probe_ranges.is_empty() {
                 c.run(art.max_steps, true)?
             } else {
-                c.run_with_probe(art.max_steps, true, |step, sim_time, entry, nodes| {
-                    let seq_id = entry.map(|e| e.seq_id).unwrap_or(step);
-                    if !probe_ranges.iter().any(|r| r.contains(seq_id)) {
+                c.run_with_probe(art.max_steps, true, |step, sim_time, entries, nodes| {
+                    let matching: Vec<_> = entries
+                        .iter()
+                        .filter(|e| probe_ranges.iter().any(|r| r.contains(e.seq_id)))
+                        .collect();
+                    if matching.is_empty() {
                         return;
                     }
-                    let event_kind = entry
-                        .map(|e| trace_kind::name(e.event_kind))
-                        .unwrap_or("Step");
-                    let target_node = entry.map(|e| e.node_id).unwrap_or(u16::MAX);
                     let mut globals_by_node = serde_json::Map::new();
                     for (idx, node) in nodes.iter_mut().enumerate() {
                         let globals: serde_json::Map<String, serde_json::Value> = node
@@ -839,15 +850,17 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                             }));
                         }
                     }
-                    probe_records.push(serde_json::json!({
-                        "step": step,
-                        "seq_id": seq_id,
-                        "sim_time_ns": sim_time.0,
-                        "node_id": target_node,
-                        "event_kind": event_kind,
-                        "globals": globals_by_node,
-                        "memory": mem_dumps,
-                    }));
+                    for entry in matching {
+                        probe_records.push(serde_json::json!({
+                            "step": step,
+                            "seq_id": entry.seq_id,
+                            "sim_time_ns": sim_time.0,
+                            "node_id": entry.node_id,
+                            "event_kind": trace_kind::name(entry.event_kind),
+                            "globals": globals_by_node,
+                            "memory": mem_dumps,
+                        }));
+                    }
                 })?
             };
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
