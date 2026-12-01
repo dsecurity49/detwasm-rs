@@ -8,7 +8,13 @@ No KVM, kernel modules, or hardware performance counters required.
 
 ## Install
 
-Download a prebuilt binary for Linux (`x86_64` GNU/musl, `aarch64`) or macOS (Apple Silicon, Intel) from the [GitHub Releases](https://github.com/dsecurity49/detwasm-rs/releases) page, or build from source:
+Install from [crates.io](https://crates.io/crates/detwasm-cli):
+
+```sh
+cargo install detwasm-cli
+```
+
+Or download a prebuilt binary for Linux (`x86_64` GNU/musl, `aarch64`) or macOS (Apple Silicon, Intel) from [GitHub Releases](https://github.com/dsecurity49/detwasm-rs/releases), or build from source:
 
 ```sh
 git clone https://github.com/dsecurity49/detwasm-rs.git
