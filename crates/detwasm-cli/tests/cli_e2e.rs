@@ -377,3 +377,81 @@ fn cli_cluster_wasip3_manifest_shrink_and_fixed() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_version_and_help_flags_succeed() {
+    let ver = Command::new(detwasm_bin())
+        .arg("--version")
+        .output()
+        .expect("detwasm --version");
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("detwasm"));
+
+    let help = Command::new(detwasm_bin())
+        .arg("--help")
+        .output()
+        .expect("detwasm --help");
+    assert!(help.status.success());
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    for sub in [
+        "run", "swarm", "shrink", "replay", "diff", "wasip1", "wasip2", "wasip3", "cluster",
+    ] {
+        assert!(
+            help_out.contains(sub),
+            "missing subcommand `{sub}` in --help"
+        );
+    }
+}
+
+#[test]
+fn cli_wasip1_runs_core_module_with_determinism_check() {
+    let tmp = temp_test_dir("wasip1_cli");
+    let wasm = tmp.join("minimal_p1.wasm");
+    // Minimal valid WASI Preview 1 core module exporting `memory` (1 page) and `_start () -> ()`.
+    let minimal_wasip1: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + v1
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // Type section: () -> ()
+        0x03, 0x02, 0x01, 0x00, // Function section: func 0 -> type 0
+        0x05, 0x03, 0x01, 0x00, 0x01, // Memory section: 1 page
+        0x07, 0x13, 0x02, // Export section: 2 exports
+        0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00, 0x06, b'_', b's', b't', b'a', b'r',
+        b't', 0x00, 0x00, 0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b, // Code section: empty body
+    ];
+    std::fs::write(&wasm, minimal_wasip1).unwrap();
+
+    let out = Command::new(detwasm_bin())
+        .args([
+            "wasip1",
+            wasm.to_str().unwrap(),
+            "--seed",
+            "7",
+            "--check-determinism",
+        ])
+        .output()
+        .expect("run detwasm wasip1");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_shrink_rejects_zero_snap_interval_and_missing_repro() {
+    // Passing --snap-interval 0 to shrink must be rejected cleanly by clap.
+    let bad_zero = Command::new(detwasm_bin())
+        .args(["shrink", "nonexistent.detrepro", "--snap-interval", "0"])
+        .output()
+        .expect("shrink --snap-interval 0");
+    assert!(!bad_zero.status.success());
+
+    // Passing a missing .detrepro path must exit non-zero cleanly without panicking.
+    let missing = Command::new(detwasm_bin())
+        .args(["replay", "/nonexistent/detwasm_missing.detrepro"])
+        .output()
+        .expect("replay missing");
+    assert!(!missing.status.success());
+}

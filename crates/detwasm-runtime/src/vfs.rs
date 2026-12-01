@@ -1,4 +1,12 @@
 #![deny(clippy::disallowed_types)]
+//! Deterministic in-memory virtual filesystem (`DetVfs`) with crash-consistency modeling.
+//!
+//! Models Linux page-cache vs. durable-storage separation at 512-byte sector granularity:
+//! - Writes land in the volatile page cache until `sync_file` / `sync_dir` flushes them.
+//! - `crash_power_loss` deterministically drops unsynced data, tears partial sectors using
+//!   the node's isolated disk PRNG, and enforces ALICE-style parent-directory `fsync` rules.
+//! - Supports symlinks with `ELOOP` cycle detection, deterministic `atime`/`mtime`/`ctime`,
+//!   byte quotas (`ENOSPC`), Linux `errseq_t` clean-page `EIO` injection, and BLAKE3 Merkle hashing.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -15,6 +23,7 @@ pub const DET_VFS_EPOCH_NS: u64 = 1_700_000_000_000_000_000;
 const MAX_SYMLINK_HOPS: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Deterministic POSIX-style error codes returned by [`DetVfs`] operations.
 pub enum VfsError {
     NotFound,
     AlreadyExists,
@@ -30,6 +39,7 @@ pub enum VfsError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Kind of inode stored inside [`DetVfs`].
 pub enum VfsFileType {
     RegularFile,
     Directory,
@@ -37,6 +47,7 @@ pub enum VfsFileType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Deterministic nanosecond timestamps (`atime`, `mtime`, `ctime`) for a VFS inode.
 pub struct VfsTimes {
     pub atime_ns: u64,
     pub mtime_ns: u64,
@@ -44,6 +55,7 @@ pub struct VfsTimes {
 }
 
 impl VfsTimes {
+    /// Initializes all three timestamps (`atime`, `mtime`, `ctime`) to `now_ns`.
     pub fn at(now_ns: u64) -> Self {
         Self {
             atime_ns: now_ns,
@@ -54,6 +66,7 @@ impl VfsTimes {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Metadata returned by [`DetVfs::stat`] and [`DetVfs::stat_with_follow`].
 pub struct VfsStat {
     pub ino: u64,
     pub file_type: VfsFileType,
@@ -64,12 +77,14 @@ pub struct VfsStat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Single sorted directory entry returned by [`DetVfs::readdir`].
 pub struct VfsDirEntry {
     pub name: String,
     pub file_type: VfsFileType,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Parameters controlling torn writes and unfsynced-file loss during [`DetVfs::crash_power_loss`].
 pub struct DiskFaultConfig {
     /// Probability (in parts-per-million) that an individual dirty 512 B sector from the
     /// volatile page cache makes it to durable storage during an abrupt power-loss crash.
@@ -93,6 +108,7 @@ impl Default for DiskFaultConfig {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Diagnostic summary of data loss and torn sectors from a simulated power loss.
 pub struct CrashDiskReport {
     pub files_dropped: usize,
     pub dirty_sectors_lost: usize,
@@ -110,6 +126,7 @@ struct CachedFile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Serializable deep snapshot of [`DetVfs`] for time-travel rollback.
 pub struct DetVfsSnapshot {
     durable_files: BTreeMap<String, Vec<u8>>,
     durable_dirs: BTreeSet<String>,
@@ -157,6 +174,7 @@ impl Default for DetVfs {
 }
 
 impl DetVfs {
+    /// Creates a fresh virtual filesystem containing only the synced root directory `/`.
     pub fn new() -> Self {
         let mut durable_dirs = BTreeSet::new();
         durable_dirs.insert("/".to_string());
@@ -210,6 +228,7 @@ impl DetVfs {
             .sum()
     }
 
+    /// Captures a complete, deterministic snapshot of both page-cache and durable layers.
     pub fn snapshot(&self) -> DetVfsSnapshot {
         DetVfsSnapshot {
             durable_files: self.durable_files.clone(),
@@ -229,6 +248,7 @@ impl DetVfs {
         }
     }
 
+    /// Restores [`DetVfs`] bit-for-bit from a previously captured [`DetVfsSnapshot`].
     pub fn restore(&mut self, snap: &DetVfsSnapshot) {
         self.durable_files = snap.durable_files.clone();
         self.durable_dirs = snap.durable_dirs.clone();
@@ -481,6 +501,7 @@ impl DetVfs {
             .unwrap_or_else(|| VfsTimes::at(DET_VFS_EPOCH_NS))
     }
 
+    /// Creates a new unsynced directory at `path` (parent must exist).
     pub fn mkdir(&mut self, path: &str) -> Result<(), VfsError> {
         let p = self.resolve_path_following(path, false)?;
         if self.entry_exists(&p) {
@@ -498,6 +519,7 @@ impl DetVfs {
         Ok(())
     }
 
+    /// Removes an empty directory at `path` (cannot remove `/`).
     pub fn rmdir(&mut self, path: &str) -> Result<(), VfsError> {
         let p = self.resolve_path_following(path, false)?;
         if p == "/" {
@@ -583,6 +605,7 @@ impl DetVfs {
         Ok(())
     }
 
+    /// Opens or creates a regular file at `path`, following trailing symlinks.
     pub fn open_file(
         &mut self,
         path: &str,
@@ -593,6 +616,7 @@ impl DetVfs {
         self.open_file_with_follow(path, create, exclusive, truncate, true)
     }
 
+    /// Opens or creates a regular file with explicit symlink-follow control.
     pub fn open_file_with_follow(
         &mut self,
         path: &str,
@@ -647,6 +671,7 @@ impl DetVfs {
         Ok(p)
     }
 
+    /// Reads up to `max_len` bytes starting at `offset` from the file's page-cache view.
     pub fn read_at(&self, path: &str, offset: u64, max_len: usize) -> Result<Vec<u8>, VfsError> {
         let p = self.resolve_path_following(path, true)?;
         if self.dir_exists(&p) {
@@ -702,6 +727,7 @@ impl DetVfs {
         Ok(())
     }
 
+    /// Writes `bytes` at `offset` into the volatile page cache, zero-filling sparse gaps.
     pub fn write_at(&mut self, path: &str, offset: u64, bytes: &[u8]) -> Result<usize, VfsError> {
         let p = self.resolve_path_following(path, true)?;
         if self.dir_exists(&p) {
@@ -756,12 +782,14 @@ impl DetVfs {
         Ok(bytes.len())
     }
 
+    /// Appends `bytes` to the end of the file's volatile page cache.
     pub fn append(&mut self, path: &str, bytes: &[u8]) -> Result<usize, VfsError> {
         let p = self.resolve_path_following(path, true)?;
         let cur_len = self.stat(&p)?.size;
         self.write_at(&p, cur_len, bytes)
     }
 
+    /// Truncates or zero-extends a file to `new_size` bytes while enforcing disk quotas.
     pub fn set_size(&mut self, path: &str, new_size: u64) -> Result<(), VfsError> {
         let p = self.resolve_path_following(path, true)?;
         if self.dir_exists(&p) {
@@ -805,10 +833,12 @@ impl DetVfs {
         Ok(())
     }
 
+    /// Returns [`VfsStat`] metadata for `path`, following symlinks.
     pub fn stat(&self, path: &str) -> Result<VfsStat, VfsError> {
         self.stat_with_follow(path, true)
     }
 
+    /// Returns [`VfsStat`] metadata with explicit symlink-follow control.
     pub fn stat_with_follow(&self, path: &str, follow_symlinks: bool) -> Result<VfsStat, VfsError> {
         let p = self.resolve_path_following(path, follow_symlinks)?;
         let ino = self.inodes.get(&p).copied().unwrap_or(1);
@@ -848,6 +878,7 @@ impl DetVfs {
         })
     }
 
+    /// Lists direct children of directory `path` in deterministic lexicographical order.
     pub fn readdir(&self, path: &str) -> Result<Vec<VfsDirEntry>, VfsError> {
         let dir = self.resolve_path_following(path, true)?;
         if !self.dir_exists(&dir) {
@@ -904,6 +935,7 @@ impl DetVfs {
             .collect())
     }
 
+    /// Removes a regular file or symbolic link (rejects directories with `IsDirectory`).
     pub fn unlink(&mut self, path: &str) -> Result<(), VfsError> {
         let p = self.resolve_path_following(path, false)?;
         let parent = Self::parent_dir(&p).to_string();
@@ -936,6 +968,7 @@ impl DetVfs {
         Ok(())
     }
 
+    /// Atomically renames a file, symlink, or directory subtree within [`DetVfs`].
     pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), VfsError> {
         let old_p = self.resolve_path_following(old_path, false)?;
         let new_p = self.resolve_path_following(new_path, false)?;
@@ -1461,5 +1494,121 @@ mod tests {
         vfs.crash_power_loss(&mut rng, &DiskFaultConfig::default());
         assert_eq!(vfs.readlink("/link.txt").unwrap(), "sub/target.txt");
         assert_eq!(vfs.readlink("/volatile_link"), Err(VfsError::NotFound));
+    }
+
+    #[test]
+    fn resolve_path_normalizes_and_blocks_sandbox_escape() {
+        assert_eq!(DetVfs::resolve_path("/", "a/./b//c").unwrap(), "/a/b/c");
+        assert_eq!(DetVfs::resolve_path("/a/b", "../c").unwrap(), "/a/c");
+        assert_eq!(DetVfs::resolve_path("/", "").unwrap(), "/");
+        // Traversing above root must fail with NotPermitted (sandbox escape guard).
+        assert_eq!(
+            DetVfs::resolve_path("/a", "../../etc/passwd"),
+            Err(VfsError::NotPermitted)
+        );
+    }
+
+    #[test]
+    fn mkdir_rmdir_and_readdir_enforce_posix_invariants_in_sorted_order() {
+        let mut vfs = DetVfs::new();
+        vfs.mkdir("/data").unwrap();
+        assert_eq!(vfs.mkdir("/data"), Err(VfsError::AlreadyExists));
+        assert_eq!(vfs.mkdir("/missing/child"), Err(VfsError::NotFound));
+        assert_eq!(vfs.rmdir("/"), Err(VfsError::NotPermitted));
+
+        // Create files out of alphabetical order; readdir must return canonical BTree order.
+        vfs.open_file("/data/z.txt", true, true, false).unwrap();
+        vfs.open_file("/data/a.txt", true, true, false).unwrap();
+        vfs.mkdir("/data/m_dir").unwrap();
+
+        let entries = vfs.readdir("/data").unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["a.txt", "m_dir", "z.txt"]);
+        assert_eq!(entries[1].file_type, VfsFileType::Directory);
+
+        // Non-empty directory cannot be removed.
+        assert_eq!(vfs.rmdir("/data"), Err(VfsError::NotEmpty));
+        vfs.unlink("/data/a.txt").unwrap();
+        vfs.unlink("/data/z.txt").unwrap();
+        vfs.rmdir("/data/m_dir").unwrap();
+        vfs.rmdir("/data").unwrap();
+        assert_eq!(vfs.stat("/data"), Err(VfsError::NotFound));
+    }
+
+    #[test]
+    fn open_sparse_write_append_set_size_and_enospc_quota() {
+        let mut vfs = DetVfs::new();
+        assert_eq!(
+            vfs.open_file("/absent.bin", false, false, false),
+            Err(VfsError::NotFound)
+        );
+        vfs.open_file("/f.bin", true, true, false).unwrap();
+        // O_EXCL rejects creating an existing file.
+        assert_eq!(
+            vfs.open_file("/f.bin", true, true, false),
+            Err(VfsError::AlreadyExists)
+        );
+
+        // Sparse write at offset 4 zero-fills bytes 0..4.
+        vfs.write_at("/f.bin", 4, b"hi").unwrap();
+        assert_eq!(vfs.read_at("/f.bin", 0, 16).unwrap(), b"\0\0\0\0hi");
+
+        // Append adds to end.
+        vfs.append("/f.bin", b"!").unwrap();
+        assert_eq!(vfs.read_at("/f.bin", 0, 16).unwrap(), b"\0\0\0\0hi!");
+
+        // set_size truncates and extends with zeros.
+        vfs.set_size("/f.bin", 2).unwrap();
+        assert_eq!(vfs.read_at("/f.bin", 0, 16).unwrap(), b"\0\0");
+        vfs.set_size("/f.bin", 5).unwrap();
+        assert_eq!(vfs.stat("/f.bin").unwrap().size, 5);
+
+        // set_size growing past quota fails with NoSpace and preserves size.
+        vfs.set_max_disk_bytes(Some(10));
+        assert_eq!(vfs.set_size("/f.bin", 100), Err(VfsError::NoSpace));
+        assert_eq!(vfs.stat("/f.bin").unwrap().size, 5);
+    }
+
+    #[test]
+    fn rename_files_and_directory_subtrees_and_reject_self_descendant() {
+        let mut vfs = DetVfs::new();
+        vfs.mkdir("/src").unwrap();
+        vfs.mkdir("/src/nested").unwrap();
+        vfs.open_file("/src/nested/k.txt", true, false, false)
+            .unwrap();
+        vfs.write_at("/src/nested/k.txt", 0, b"payload").unwrap();
+        vfs.sync_file("/src/nested/k.txt").unwrap();
+
+        // Moving a directory into its own descendant must be rejected.
+        assert_eq!(
+            vfs.rename("/src", "/src/nested/cycle"),
+            Err(VfsError::InvalidArgument)
+        );
+
+        // Moving the directory relocates all nested files cleanly.
+        vfs.rename("/src", "/dst").unwrap();
+        assert_eq!(vfs.stat("/src"), Err(VfsError::NotFound));
+        assert_eq!(vfs.read_at("/dst/nested/k.txt", 0, 32).unwrap(), b"payload");
+
+        // Atomic file overwrite replaces destination contents.
+        vfs.open_file("/dst/tmp", true, false, true).unwrap();
+        vfs.write_at("/dst/tmp", 0, b"v2").unwrap();
+        vfs.rename("/dst/tmp", "/dst/nested/k.txt").unwrap();
+        assert_eq!(vfs.read_at("/dst/nested/k.txt", 0, 32).unwrap(), b"v2");
+    }
+
+    #[test]
+    fn unlink_rejects_directories_and_sync_dir_merkle_changes() {
+        let mut vfs = DetVfs::new();
+        vfs.mkdir("/dir").unwrap();
+        assert_eq!(vfs.unlink("/dir"), Err(VfsError::IsDirectory));
+        vfs.open_file("/dir/x", true, false, false).unwrap();
+        let h_unsynced = vfs.merkle_root();
+        vfs.sync_dir("/dir").unwrap();
+        assert_ne!(
+            h_unsynced,
+            vfs.merkle_root(),
+            "dir_entry_synced bit must be included in merkle_root"
+        );
     }
 }

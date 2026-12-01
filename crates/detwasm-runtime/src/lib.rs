@@ -1,13 +1,34 @@
 #![deny(clippy::disallowed_types)]
+//! Deterministic WebAssembly execution runtime built on Wasmtime 50 (zero Tokio).
+//!
+//! `detwasm-runtime` is the sole crate in the workspace depending on `wasmtime`. It seals
+//! non-determinism (NaN canonicalization, fuel metering, disabled relaxed SIMD, fixed stack
+//! limits, zeroed async stacks, and `mprotect` CoW linear memory) and provides:
+//! - [`WasmActorNode`]: Core Actor runner implementing [`detwasm_sim::SimNode`] with
+//!   sub-millisecond `TrackedRegion` CoW snapshots and `funcref` table snapshotting.
+//! - [`wasi_p1`]: Pure-Rust deterministic WASI Preview 1 (`wasi_snapshot_preview1`) host.
+//! - [`wasi_p2`]: Deterministic WASI 0.2.12 Component Model single-node & multi-node cluster host.
+//! - [`wasi_p3`]: Deterministic WASI 0.3.0 async stream/future Component Model host.
+//! - [`vfs`] & [`sockets`]: In-memory crash-consistent [`vfs::DetVfs`] and [`sockets::DetSocketHub`].
+//! - [`harness::ClusterTestHarness`]: Ergonomic `cargo test` builder for multi-node WASI tests.
 
+/// Ergonomic `cargo test` harness for multi-node deterministic WASI clusters.
 pub mod harness;
+/// Load-time Wasm bytecode instrumentation for exporting private mutable globals and tables.
 pub mod instrument;
+/// Wasmtime `MemoryCreator` adapter backed by `detwasm-snap::TrackedRegion`.
 pub mod memory;
+/// In-memory deterministic virtual TCP, UDP, and DNS socket hub.
 pub mod sockets;
+/// Crash-consistent 512-byte sector virtual filesystem with ALICE-style `fsync` modeling.
 pub mod vfs;
+/// Shared WASI virtual clock, fault specification, and cluster manifest primitives.
 pub mod wasi_core;
+/// Pure-Rust deterministic WASI Preview 1 (`wasi_snapshot_preview1`) host.
 pub mod wasi_p1;
+/// Deterministic WASI 0.2.12 Component Model single-node and cluster host.
 pub mod wasi_p2;
+/// Deterministic WASI 0.3.0 async stream/future Component Model host.
 pub mod wasi_p3;
 
 use std::collections::BTreeMap;
@@ -47,7 +68,6 @@ impl Default for DetEngineOptions {
     }
 }
 
-/// Build a canonical, deterministic `wasmtime::Engine` with `detwasm-snap`'s custom `MemoryCreator`.
 /// Build a Wasmtime engine with NaN canonicalization, fuel metering, fixed-base
 /// linear memory, and no threads or relaxed SIMD for cross-run determinism.
 pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, DetError> {
@@ -341,14 +361,17 @@ impl WasmActorNode {
         ))
     }
 
+    /// Returns the underlying `mprotect` [`TrackedRegion`] backing linear memory.
     pub fn tracked_region(&self) -> &Arc<TrackedRegion> {
         &self.tracked
     }
 
+    /// Returns the active linear memory size in bytes.
     pub fn memory_byte_len(&self) -> usize {
         self.memory.data_size(&self.store)
     }
 
+    /// Invokes a zero-argument exported `() -> i32` function with the given fuel budget.
     pub fn call_exported_i32(&mut self, name: &str, fuel: u64) -> Result<i32, DetError> {
         self.store
             .set_fuel(fuel)
@@ -361,6 +384,7 @@ impl WasmActorNode {
             .map_err(|e| DetError::Runtime(e.to_string()))
     }
 
+    /// Invokes an exported `(i32) -> i32` function with the given fuel budget.
     pub fn call_exported_i32_arg(
         &mut self,
         name: &str,
@@ -378,6 +402,7 @@ impl WasmActorNode {
             .map_err(|e| DetError::Runtime(e.to_string()))
     }
 
+    /// Invokes a zero-argument exported `() -> ()` function with the given fuel budget.
     pub fn call_exported_void(&mut self, name: &str, fuel: u64) -> Result<(), DetError> {
         self.store
             .set_fuel(fuel)
@@ -755,5 +780,145 @@ pub fn run_wasi_manifest(
     match manifest.wasi_version {
         wasi_core::WasiVersion::P2 => wasi_p2::run_wasip2_manifest(base_dir, manifest),
         wasi_core::WasiVersion::P3 => wasi_p3::run_wasip3_manifest(base_dir, manifest),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use detwasm_sim::SimNode;
+    use detwasm_types::{NodeId, Seed64, SimTimeNs, StepOutcome, TrapReason};
+
+    fn actor_wat(body_tick: &str) -> Vec<u8> {
+        let src = format!(
+            r#"(module
+                (import "env" "clock_now" (func $clock (result i64)))
+                (import "env" "rand_u64" (func $rand (result i64)))
+                (import "env" "send_msg" (func $send (param i32 i32 i32 i32 i32) (result i32)))
+                (import "env" "log_commit" (func $commit (param i32 i32 i32)))
+                (memory (export "memory") 1 4)
+                (global $counter (mut i32) (i32.const 0))
+                (func (export "init") (param i32 i32 i32))
+                (func (export "on_tick") {body_tick})
+                (func (export "on_message") (param i32 i32 i32 i32 i32))
+                (func (export "on_client_write") (param i32 i32) (result i32) (i32.const 0))
+                (func (export "read_counter") (result i32) (global.get $counter))
+            )"#
+        );
+        wat::parse_str(&src).expect("parse actor wat")
+    }
+
+    #[test]
+    fn wasm_actor_snapshot_restore_reverts_memory_and_private_globals() {
+        let wasm = actor_wat(
+            r#"
+            (global.set $counter (i32.add (global.get $counter) (i32.const 1)))
+            (i32.store (i32.const 0) (global.get $counter))
+            "#,
+        );
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let module = WasmActorNode::compile_instrumented(&engine, &wasm).unwrap();
+        let seed = Seed64(77);
+        let mut node = WasmActorNode::new(
+            engine.clone(),
+            module.clone(),
+            NodeId(0),
+            IncarnationId(0),
+            seed.derive_node_rng(NodeId(0), IncarnationId(0)),
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+        node.call_init(1, 0).unwrap();
+
+        let (snap0, _) = node.capture_snapshot().unwrap();
+        node.call_tick(SimTimeNs::from_ms(10), 100_000).unwrap();
+        node.call_tick(SimTimeNs::from_ms(20), 100_000).unwrap();
+        assert_eq!(node.call_exported_i32("read_counter", 10_000).unwrap(), 2);
+
+        // Restoring snap0 must rewind private mutable global $counter and linear memory back to 0.
+        node.restore_snapshot(&snap0).unwrap();
+        assert_eq!(node.call_exported_i32("read_counter", 10_000).unwrap(), 0);
+    }
+
+    #[test]
+    fn wasm_actor_restore_handles_memory_grow_and_shrink_reinstantiation() {
+        let wasm = actor_wat(r#"(drop (memory.grow (i32.const 1)))"#);
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let module = WasmActorNode::compile_instrumented(&engine, &wasm).unwrap();
+        let seed = Seed64(88);
+        let mut node = WasmActorNode::new(
+            engine.clone(),
+            module.clone(),
+            NodeId(0),
+            IncarnationId(0),
+            seed.derive_node_rng(NodeId(0), IncarnationId(0)),
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+        node.call_init(1, 0).unwrap();
+
+        assert_eq!(node.memory_byte_len(), 65_536);
+        let (snap_1page, _) = node.capture_snapshot().unwrap();
+
+        node.call_tick(SimTimeNs::from_ms(10), 100_000).unwrap();
+        assert_eq!(node.memory_byte_len(), 131_072);
+        let (snap_2page, _) = node.capture_snapshot().unwrap();
+
+        // Shrinking from 2 pages -> 1 page re-instantiates cleanly.
+        node.restore_snapshot(&snap_1page).unwrap();
+        assert_eq!(node.memory_byte_len(), 65_536);
+
+        // Growing back from 1 page -> 2 pages via restore_snapshot syncs Wasmtime memory length.
+        node.restore_snapshot(&snap_2page).unwrap();
+        assert_eq!(node.memory_byte_len(), 131_072);
+    }
+
+    #[test]
+    fn wasm_actor_classifies_unreachable_divzero_oob_and_out_of_fuel_traps() {
+        let cases = [
+            ("(unreachable)", TrapReason::UnreachableCode),
+            (
+                "(drop (i32.div_s (i32.const 1) (i32.const 0)))",
+                TrapReason::IntegerDivisionByZero,
+            ),
+            (
+                "(i32.store (i32.const 999999) (i32.const 1))",
+                TrapReason::MemoryOutOfBounds,
+            ),
+        ];
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        for (body, expected) in cases {
+            let wasm = actor_wat(body);
+            let module = WasmActorNode::compile_instrumented(&engine, &wasm).unwrap();
+            let mut node = WasmActorNode::new(
+                engine.clone(),
+                module.clone(),
+                NodeId(0),
+                IncarnationId(0),
+                Seed64(1).derive_node_rng(NodeId(0), IncarnationId(0)),
+                16 * 1024 * 1024,
+            )
+            .unwrap();
+            let (outcome, _) = node.call_tick(SimTimeNs::ZERO, 100_000).unwrap();
+            match outcome {
+                StepOutcome::Trapped { reason, .. } => assert_eq!(reason, expected),
+                other => panic!("expected {expected:?}, got {other:?}"),
+            }
+        }
+
+        // Infinite loop reports FuelExhausted.
+        let loop_wasm = actor_wat("(loop $l (br $l))");
+        let module = WasmActorNode::compile_instrumented(&engine, &loop_wasm).unwrap();
+        let mut node = WasmActorNode::new(
+            engine.clone(),
+            module.clone(),
+            NodeId(0),
+            IncarnationId(0),
+            Seed64(1).derive_node_rng(NodeId(0), IncarnationId(0)),
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+        let (outcome, _) = node.call_tick(SimTimeNs::ZERO, 2_000).unwrap();
+        assert!(matches!(outcome, StepOutcome::FuelExhausted { .. }));
     }
 }

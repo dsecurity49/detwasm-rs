@@ -2,7 +2,7 @@
 //!
 //! Keeps virtual clocks, socket hub coordination, cooperative fiber wakeups, fault
 //! specifications, and cluster manifests decoupled from any specific WIT generation
-//! (WASI 0.2.12 vs. future WASI 0.3).
+//! (WASI 0.2.12 vs. WASI 0.3.0).
 
 use std::fmt;
 use std::future::Future;
@@ -21,13 +21,17 @@ pub const DET_WALL_EPOCH_SECS: u64 = 1_700_000_000;
 
 /// Shared single-threaded deterministic cluster state (uncontended `Mutex` satisfies `Send`).
 pub struct ClusterShared {
+    /// Current logical cluster virtual time.
     pub now: SimTimeNs,
+    /// Shared virtual TCP/UDP/DNS socket hub connecting all nodes.
     pub sockets: DetSocketHub,
+    /// Flag raised whenever any node completes socket I/O so peers get re-polled immediately.
     pub io_progress: bool,
     pub(crate) p3_wakers: Vec<Waker>,
 }
 
 impl ClusterShared {
+    /// Initializes shared cluster state at `start_time` with the provided [`DetSocketHub`].
     pub fn new(start_time: SimTimeNs, sockets: DetSocketHub) -> Self {
         Self {
             now: start_time,
@@ -37,7 +41,7 @@ impl ClusterShared {
         }
     }
 
-    /// Wake all pending WASI 0.3 stream/future tasks after socket I/O or virtual time advances.
+    /// Wakes all pending WASI 0.3 stream/future tasks after socket I/O or virtual time advances.
     pub(crate) fn wake_all_p3(&mut self) {
         for w in self.p3_wakers.drain(..) {
             w.wake();
@@ -93,14 +97,23 @@ impl std::error::Error for DetWasiExit {}
 /// Configuration for a deterministic WASI virtual host instance.
 #[derive(Debug, Clone)]
 pub struct DetWasiConfig {
+    /// Root simulation seed used to derive this node's isolated PRNG stream.
     pub seed: Seed64,
+    /// Dense node identifier within the cluster.
     pub node_id: NodeId,
+    /// Restart incarnation number (incremented on power-loss reboot).
     pub incarnation: u64,
+    /// Initial virtual monotonic clock timestamp.
     pub start_time: SimTimeNs,
+    /// Guest `argv` entries (including program name at index 0).
     pub args: Vec<String>,
+    /// Guest environment variables as `(key, value)` pairs.
     pub env: Vec<(String, String)>,
+    /// Pre-buffered deterministic `stdin` bytes.
     pub stdin: Vec<u8>,
+    /// Total Wasmtime instruction fuel budget granted to the guest.
     pub fuel_budget: u64,
+    /// Maximum linear memory cap in bytes.
     pub max_memory_bytes: usize,
 }
 
@@ -123,25 +136,36 @@ impl Default for DetWasiConfig {
 /// Backwards-compatible alias for WASI Preview 2 callers.
 pub type DetWasiP2Config = DetWasiConfig;
 
-/// Outcome of running a deterministic WASI command component.
+/// Outcome of running a deterministic WASI command component or module.
 #[derive(Debug, Clone)]
 pub struct WasiRunOutcome {
+    /// Node that produced this outcome.
     pub node_id: NodeId,
+    /// Process exit status (`0` on clean exit).
     pub exit_code: i32,
+    /// Final logical simulation timestamp when the node exited.
     pub final_time: SimTimeNs,
+    /// Number of virtual clock sleeps executed by the guest.
     pub virtual_sleeps: u64,
+    /// Total Wasm instruction fuel consumed.
     pub fuel_consumed: u64,
+    /// Captured `stdout` bytes.
     pub stdout: Vec<u8>,
+    /// Captured `stderr` bytes.
     pub stderr: Vec<u8>,
+    /// Final BLAKE3 Merkle root of the node's virtual filesystem.
     pub vfs_merkle_root: PageHash,
+    /// Final BLAKE3 Merkle root of the shared virtual socket hub.
     pub sockets_merkle_root: PageHash,
 }
 
 /// Backwards-compatible alias for WASI Preview 2 callers.
 pub type WasiP2RunOutcome = WasiRunOutcome;
 
-/// Build a deterministic `wasmtime::Engine` configured for Component Model WASI guests.
-/// Seals NaN canonicalization, fuel metering, stack size, and disables relaxed SIMD.
+/// Builds a deterministic `wasmtime::Engine` configured for Component Model WASI guests.
+///
+/// Seals NaN canonicalization, fuel metering, stack size, async stack zeroing, and disables
+/// relaxed SIMD and macOS Mach ports so execution is bit-exact across hosts.
 pub fn build_wasi_component_engine() -> Result<Engine, DetError> {
     let mut cfg = Config::new();
     cfg.wasm_component_model(true);
@@ -161,33 +185,54 @@ pub fn build_wasi_component_engine() -> Result<Engine, DetError> {
 /// Scheduled fault injected by a WASI cluster runner at an exact virtual timestamp.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WasiClusterFault {
+    /// Symmetrically isolate or heal `node` across all cluster peers.
     PartitionNode {
+        /// Virtual timestamp (ms) when the fault fires.
         at_ms: u64,
+        /// Target node ID.
         node: NodeId,
+        /// `true` to isolate; `false` to heal.
         isolated: bool,
     },
+    /// Partition or heal a directed link from `src` to `dst`.
     LinkPartition {
+        /// Virtual timestamp (ms) when the fault fires.
         at_ms: u64,
+        /// Source node ID.
         src: NodeId,
+        /// Destination node ID.
         dst: NodeId,
+        /// `true` to blackhole traffic; `false` to heal.
         partitioned: bool,
     },
     /// Drops the node's live Store and fiber, resets its sockets, crashes `DetVfs`
     /// back to durable storage with torn writes, and optionally restarts incarnation + 1.
     PowerLossCrash {
+        /// Virtual timestamp (ms) when power loss occurs.
         at_ms: u64,
+        /// Target node ID.
         node: NodeId,
+        /// Torn-write and sync-loss parameters applied to `DetVfs`.
         disk_cfg: DiskFaultConfig,
+        /// If `Some(args)`, immediately reboot the node with those arguments.
         restart_args: Option<Vec<String>>,
     },
-    /// Enforce or clear a virtual disk byte quota (`ENOSPC`) on `node`'s `DetVfs`.
+    /// Enforces or clears a virtual disk byte quota (`ENOSPC`) on `node`'s `DetVfs`.
     SetDiskQuota {
+        /// Virtual timestamp (ms) when the quota changes.
         at_ms: u64,
+        /// Target node ID.
         node: NodeId,
+        /// Byte limit (`None` clears the quota).
         max_bytes: Option<u64>,
     },
-    /// Arm Linux `errseq_t` clean-page `EIO` injection on the next `fsync`/`sync_all` for `node`.
-    InjectNextSyncEio { at_ms: u64, node: NodeId },
+    /// Arms Linux `errseq_t` clean-page `EIO` injection on the next `fsync`/`sync_all` for `node`.
+    InjectNextSyncEio {
+        /// Virtual timestamp (ms) when the `EIO` trigger is armed.
+        at_ms: u64,
+        /// Target node ID.
+        node: NodeId,
+    },
 }
 
 impl WasiClusterFault {
@@ -215,55 +260,72 @@ fn default_fuel() -> u64 {
     50_000_000
 }
 
-/// Declarative per-node specification inside a `WasiClusterManifest`.
+/// Declarative per-node specification inside a [`WasiClusterManifest`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WasiNodeSpec {
+    /// Zero-based node ID.
     pub id: u32,
+    /// Path to the WASI component `.wasm` binary.
     pub component: String,
+    /// Guest arguments passed after `argv[0]`.
     #[serde(default)]
     pub args: Vec<String>,
+    /// Guest environment variables.
     #[serde(default)]
     pub env: Vec<(String, String)>,
+    /// Instruction fuel budget for this node.
     #[serde(default = "default_fuel")]
     pub fuel: u64,
 }
 
-/// WASI adapter generation used by `WasiClusterManifest` and `ClusterTestHarness`.
+/// WASI adapter generation used by [`WasiClusterManifest`] and [`crate::harness::ClusterTestHarness`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WasiVersion {
+    /// WASI 0.2.12 (`wasi:cli@0.2.12`).
     #[default]
     P2,
+    /// WASI 0.3.0 (`wasi:cli@0.3.0-rc-*` async streams/futures).
     P3,
 }
 
 /// Declarative multi-node WASI cluster test manifest (`cluster.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WasiClusterManifest {
+    /// Root simulation seed.
     pub seed: u64,
+    /// Target WASI adapter generation (`p2` or `p3`).
     #[serde(default)]
     pub wasi_version: WasiVersion,
+    /// Default one-way virtual TCP latency in milliseconds.
     #[serde(default)]
     pub tcp_delay_ms: u64,
+    /// Per-socket TCP receive buffer cap in bytes for backpressure modeling.
     #[serde(default = "default_tcp_recv_buf")]
     pub tcp_recv_buf_bytes: usize,
+    /// Maximum cooperative scheduler rounds before aborting.
     #[serde(default = "default_max_rounds")]
     pub max_rounds: usize,
+    /// When `true`, parse KV operation logs from stdout and run Porcupine linearizability checks.
     #[serde(default)]
     pub check_kv_linearizability: bool,
+    /// Cluster node definitions.
     pub nodes: Vec<WasiNodeSpec>,
+    /// Explicit scheduled faults.
     #[serde(default)]
     pub faults: Vec<WasiClusterFault>,
 }
 
-/// Result of executing a `WasiClusterManifest`.
+/// Result of executing a [`WasiClusterManifest`].
 #[derive(Debug, Clone)]
 pub struct WasiClusterReport {
+    /// Per-node execution outcomes.
     pub outcomes: Vec<WasiRunOutcome>,
+    /// Final BLAKE3 Merkle root of the shared socket hub.
     pub final_sockets_merkle: PageHash,
 }
 
-/// Deterministically derive `count` cluster faults from `seed` using the isolated
+/// Deterministically derives `count` cluster faults from `seed` using the isolated
 /// fault PRNG stream so generated faults never perturb guest-internal RNG draws.
 pub fn synthesize_fuzz_faults(
     seed: Seed64,
@@ -334,7 +396,105 @@ pub fn synthesize_fuzz_faults(
     out
 }
 
-/// Sort scheduled cluster faults stably by virtual timestamp.
+/// Sorts scheduled cluster faults stably by virtual timestamp.
 pub fn sort_cluster_faults(faults: &mut [WasiClusterFault]) {
     faults.sort_by_key(WasiClusterFault::at_ns);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::Wake;
+
+    struct CountingWaker(AtomicUsize);
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn det_wasi_exit_formats_code() {
+        assert_eq!(DetWasiExit(42).to_string(), "wasi:cli/exit(42)");
+    }
+
+    #[test]
+    fn build_wasi_component_engine_succeeds() {
+        assert!(build_wasi_component_engine().is_ok());
+    }
+
+    #[test]
+    fn yield_once_pends_exactly_once_then_completes() {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = YieldOnce::new();
+        let mut pinned = Pin::new(&mut fut);
+        assert_eq!(pinned.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(pinned.as_mut().poll(&mut cx), Poll::Ready(()));
+    }
+
+    #[test]
+    fn cluster_shared_wakes_and_drains_p3_wakers() {
+        let mut shared = ClusterShared::new(SimTimeNs::ZERO, DetSocketHub::new());
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        shared.p3_wakers.push(Waker::from(Arc::clone(&counter)));
+        shared.p3_wakers.push(Waker::from(Arc::clone(&counter)));
+        shared.wake_all_p3();
+        assert_eq!(counter.0.load(Ordering::SeqCst), 2);
+        assert!(shared.p3_wakers.is_empty());
+    }
+
+    #[test]
+    fn synthesize_fuzz_faults_is_deterministic_sorted_and_non_self_linking() {
+        let nodes = vec![
+            (NodeId(0), vec!["server".into()]),
+            (NodeId(1), vec!["client".into()]),
+            (NodeId(2), vec!["peer".into()]),
+        ];
+        assert!(synthesize_fuzz_faults(Seed64(1), &nodes, 0, 100).is_empty());
+        assert!(synthesize_fuzz_faults(Seed64(1), &[], 5, 100).is_empty());
+
+        let f1 = synthesize_fuzz_faults(Seed64(777), &nodes, 12, 200);
+        let f2 = synthesize_fuzz_faults(Seed64(777), &nodes, 12, 200);
+        assert_eq!(f1, f2);
+        assert!(f1.len() >= 12);
+        for pair in f1.windows(2) {
+            assert!(pair[0].at_ns() <= pair[1].at_ns());
+        }
+        for f in &f1 {
+            if let WasiClusterFault::LinkPartition { src, dst, .. } = f {
+                assert_ne!(src, dst);
+            }
+        }
+    }
+
+    #[test]
+    fn sort_cluster_faults_orders_stably_by_timestamp_and_defaults_hold() {
+        let cfg = DetWasiConfig::default();
+        assert_eq!(cfg.fuel_budget, 50_000_000);
+        assert_eq!(cfg.max_memory_bytes, 64 * 1024 * 1024);
+        let mut faults = vec![
+            WasiClusterFault::InjectNextSyncEio {
+                at_ms: 50,
+                node: NodeId(0),
+            },
+            WasiClusterFault::SetDiskQuota {
+                at_ms: 10,
+                node: NodeId(1),
+                max_bytes: Some(1024),
+            },
+            WasiClusterFault::PartitionNode {
+                at_ms: 10,
+                node: NodeId(0),
+                isolated: true,
+            },
+        ];
+        sort_cluster_faults(&mut faults);
+        assert_eq!(faults[0].at_ns(), 10_000_000);
+        assert!(matches!(faults[0], WasiClusterFault::SetDiskQuota { .. }));
+        assert!(matches!(faults[1], WasiClusterFault::PartitionNode { .. }));
+        assert_eq!(faults[2].at_ns(), 50_000_000);
+    }
 }

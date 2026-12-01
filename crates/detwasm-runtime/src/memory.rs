@@ -1,4 +1,9 @@
 #![deny(clippy::disallowed_types)]
+//! Wasmtime `MemoryCreator` adapter backed by `detwasm-snap`'s `TrackedRegion`.
+//!
+//! Because Wasmtime's `MemoryCreator::new_memory` callback does not receive caller-supplied
+//! user data, the most recently allocated [`TrackedRegion`] is handed back to the single-threaded
+//! worker via a thread-local slot ([`take_last_created_region`]) immediately after instantiation.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -12,17 +17,21 @@ thread_local! {
     static LAST_CREATED_REGION: RefCell<Option<Arc<TrackedRegion>>> = const { RefCell::new(None) };
 }
 
+/// Takes and clears the most recently allocated [`TrackedRegion`] on the current thread.
 pub fn take_last_created_region() -> Option<Arc<TrackedRegion>> {
     LAST_CREATED_REGION.with(|cell| cell.borrow_mut().take())
 }
 
-/// Custom Wasmtime `MemoryCreator` backed by `detwasm-snap::TrackedRegion`.
+/// Custom Wasmtime [`MemoryCreator`] backed by `detwasm-snap::TrackedRegion`.
 pub struct DetMemoryCreator {
+    /// Default virtual address space reservation (bytes) when Wasmtime leaves reservation unspecified.
     pub default_reservation_bytes: usize,
+    /// Minimum trailing `PROT_NONE` guard size in bytes.
     pub guard_bytes: usize,
 }
 
 impl DetMemoryCreator {
+    /// Creates a shared [`DetMemoryCreator`] with the given reservation and guard sizes.
     pub fn new(default_reservation_bytes: usize, guard_bytes: usize) -> Arc<Self> {
         Arc::new(Self {
             default_reservation_bytes,
@@ -70,11 +79,16 @@ unsafe impl MemoryCreator for DetMemoryCreator {
         let align_up = |n: usize| n.div_ceil(os_page) * os_page;
 
         let init_len = align_up(minimum);
+        // Never shrink the virtual PROT_NONE reservation below Wasmtime's `reserved_size_in_bytes`:
+        // Cranelift omits explicit bounds checks within `[0, reserved + guard)` and relies on
+        // `PROT_NONE` faults to trap out-of-bounds accesses cleanly.
         let mut cap = reserved_size_in_bytes
             .unwrap_or(self.default_reservation_bytes)
             .max(init_len);
         if let Some(max_b) = maximum {
-            cap = cap.min(align_up(max_b)).max(init_len);
+            if reserved_size_in_bytes.is_none() {
+                cap = cap.min(align_up(max_b)).max(init_len);
+            }
         }
         cap = align_up(cap);
         let guard = align_up(guard_size_in_bytes.max(self.guard_bytes));
@@ -87,5 +101,34 @@ unsafe impl MemoryCreator for DetMemoryCreator {
         });
 
         Ok(Box::new(TrackedLinearMemory { region }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_creator_allocates_aligned_region_and_populates_tls_slot() {
+        let ps = detwasm_snap::host_os_page_size();
+        let creator = DetMemoryCreator::new(4 * ps, ps);
+        let mem_ty = MemoryType::new(1, Some(4));
+
+        // Non-aligned minimum (100 bytes) must round up to OS page size.
+        let mut mem = creator
+            .new_memory(mem_ty, 100, Some(4 * ps), None, 0)
+            .expect("new_memory");
+        assert_eq!(mem.byte_size(), ps);
+        assert_eq!(mem.byte_capacity(), 4 * ps);
+
+        let region = take_last_created_region().expect("TLS slot must hold region");
+        assert_eq!(region.base_ptr(), mem.as_ptr());
+        // Second take must observe an empty slot.
+        assert!(take_last_created_region().is_none());
+
+        // Growing within capacity succeeds; growing beyond capacity fails cleanly.
+        mem.grow_to(2 * ps).expect("grow_to 2*ps");
+        assert_eq!(mem.byte_size(), 2 * ps);
+        assert!(mem.grow_to(8 * ps).is_err());
     }
 }

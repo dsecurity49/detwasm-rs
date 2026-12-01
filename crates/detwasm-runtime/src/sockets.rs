@@ -1,4 +1,12 @@
 #![deny(clippy::disallowed_types)]
+//! Deterministic virtual TCP, UDP, and DNS socket hub (`DetSocketHub`).
+//!
+//! Replaces OS networking with an in-memory, `BTreeMap`-backed virtual fabric supporting:
+//! - Full WASI 0.2/0.3 multi-step TCP/UDP state machines (IPv4 & IPv6 family enforcement).
+//! - Configurable per-socket receive buffers (partial-write backpressure), virtual delivery
+//!   latency queues with FIFO ordering, and delayed FIN/EOF sequencing.
+//! - Symmetric node isolation, directed link partitions, node crash resets (`ECONNRESET`),
+//!   deterministic DNS resolution, and bit-exact snapshot/restore + BLAKE3 Merkle hashing.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -6,6 +14,7 @@ use detwasm_types::{NodeId, PageHash, SimTimeNs};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// Opaque deterministic identifier for a virtual TCP or UDP socket in [`DetSocketHub`].
 pub struct SocketId(pub u32);
 
 /// Virtual IPv4 or IPv6 address inside `DetSocketHub`.
@@ -45,6 +54,7 @@ impl VirtIp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// Virtual `(ip, port)` socket endpoint.
 pub struct VirtAddr {
     pub ip: VirtIp,
     pub port: u16,
@@ -67,6 +77,7 @@ impl VirtAddr {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Deterministic socket error codes mapped to WASI 0.2/0.3 network errors.
 pub enum SocketErr {
     InvalidState,
     AddressInUse,
@@ -109,6 +120,7 @@ pub enum TcpPhase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Per-socket TCP configuration options (keepalive, hop limit, buffer sizes, backlog).
 pub struct TcpSocketOptions {
     pub keep_alive_enabled: bool,
     pub keep_alive_idle_ns: u64,
@@ -165,12 +177,14 @@ pub enum UdpPhase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Single queued UDP datagram with its sender endpoint.
 pub struct UdpDatagram {
     pub data: Vec<u8>,
     pub remote: VirtAddr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Per-socket UDP configuration options (unicast hop limit, buffer sizes).
 pub struct UdpSocketOptions {
     pub unicast_hop_limit: u8,
     pub recv_buf_size: u64,
@@ -197,6 +211,7 @@ struct UdpSocketState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Deep deterministic snapshot of all sockets, in-flight queues, partitions, and DNS records.
 pub struct DetSocketHubSnapshot {
     next_id: u32,
     next_ephemeral_port: u16,
@@ -240,6 +255,7 @@ impl Default for DetSocketHub {
 }
 
 impl DetSocketHub {
+    /// Creates an empty [`DetSocketHub`] with default 64 KiB receive buffers and zero latency.
     pub fn new() -> Self {
         Self {
             next_id: 1,
@@ -257,6 +273,7 @@ impl DetSocketHub {
         }
     }
 
+    /// Captures a bit-exact [`DetSocketHubSnapshot`] for time-travel rollback.
     pub fn snapshot(&self) -> DetSocketHubSnapshot {
         DetSocketHubSnapshot {
             next_id: self.next_id,
@@ -274,6 +291,7 @@ impl DetSocketHub {
         }
     }
 
+    /// Restores [`DetSocketHub`] state from a previously captured snapshot.
     pub fn restore(&mut self, snap: &DetSocketHubSnapshot) {
         self.next_id = snap.next_id;
         self.next_ephemeral_port = snap.next_ephemeral_port;
@@ -289,6 +307,7 @@ impl DetSocketHub {
         self.dns_hosts = snap.dns_hosts.clone();
     }
 
+    /// Computes the canonical BLAKE3 Merkle digest of all sockets, queues, partitions, and DNS state.
     pub fn merkle_root(&self) -> PageHash {
         fn hash_addr(h: &mut blake3::Hasher, a: &VirtAddr) {
             match a.ip {
@@ -519,6 +538,7 @@ impl DetSocketHub {
         }
     }
 
+    /// Returns `true` if traffic from `src` to `dst` is currently blackholed.
     pub fn is_link_blocked(&self, src: NodeId, dst: NodeId) -> bool {
         if src == dst {
             return false;
@@ -548,10 +568,12 @@ impl DetSocketHub {
     // TCP Sockets
     // ========================================================================
 
+    /// Allocates a new unbound IPv4 TCP socket owned by `owner`.
     pub fn create_tcp(&mut self, owner: NodeId) -> SocketId {
         self.create_tcp_with_family(owner, false)
     }
 
+    /// Allocates a new unbound IPv4 or IPv6 TCP socket owned by `owner`.
     pub fn create_tcp_with_family(&mut self, owner: NodeId, is_v6: bool) -> SocketId {
         let id = SocketId(self.next_id);
         self.next_id += 1;
@@ -584,6 +606,7 @@ impl DetSocketHub {
         self.sockets.get(&id).map(|st| st.is_v6)
     }
 
+    /// Begins the WASI two-phase TCP bind onto `addr`.
     pub fn start_bind(&mut self, id: SocketId, addr: VirtAddr) -> Result<(), SocketErr> {
         let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
         if st.phase != TcpPhase::Unbound {
@@ -596,6 +619,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Completes TCP bind, allocating an ephemeral port when `port == 0`.
     pub fn finish_bind(&mut self, id: SocketId) -> Result<VirtAddr, SocketErr> {
         let req_addr = match self.sockets.get(&id).ok_or(SocketErr::NotFound)?.phase {
             TcpPhase::Binding { local } => local,
@@ -619,6 +643,7 @@ impl DetSocketHub {
         Ok(resolved)
     }
 
+    /// Begins the WASI two-phase TCP listen with the requested `backlog`.
     pub fn start_listen(&mut self, id: SocketId, backlog: usize) -> Result<(), SocketErr> {
         let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
         let local = match st.phase {
@@ -632,6 +657,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Transitions a bound TCP socket into the `Listening` state.
     pub fn finish_listen(&mut self, id: SocketId) -> Result<(), SocketErr> {
         let (local, backlog) = match self.sockets.get(&id).ok_or(SocketErr::NotFound)?.phase {
             TcpPhase::ListenPending { local, backlog } => (local, backlog),
@@ -644,6 +670,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Begins the WASI two-phase TCP connect to `remote`.
     pub fn start_connect(&mut self, id: SocketId, remote: VirtAddr) -> Result<(), SocketErr> {
         let (is_v6, phase) = {
             let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
@@ -667,6 +694,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Completes TCP connect, enforcing family match, listener backlog, and partitions.
     pub fn finish_connect(&mut self, id: SocketId) -> Result<(VirtAddr, VirtAddr), SocketErr> {
         let (local, remote) = match self.sockets.get(&id).ok_or(SocketErr::NotFound)?.phase {
             TcpPhase::Connecting { local, remote } => (local, remote),
@@ -739,6 +767,7 @@ impl DetSocketHub {
         Ok((local, remote))
     }
 
+    /// Accepts the next queued incoming connection, inheriting listener socket options.
     pub fn accept(&mut self, listener_id: SocketId) -> Result<SocketId, SocketErr> {
         let st = self
             .sockets
@@ -750,10 +779,12 @@ impl DetSocketHub {
         st.accept_queue.pop_front().ok_or(SocketErr::WouldBlock)
     }
 
+    /// Enqueues `data` on a connected TCP stream at `t = 0`.
     pub fn send(&mut self, id: SocketId, data: &[u8]) -> Result<usize, SocketErr> {
         self.send_at(id, data, SimTimeNs::ZERO)
     }
 
+    /// Enqueues `data` on a connected TCP stream at virtual time `now`, respecting backpressure.
     pub fn send_at(
         &mut self,
         id: SocketId,
@@ -813,6 +844,7 @@ impl DetSocketHub {
         Ok(to_write)
     }
 
+    /// Drains up to `max_len` bytes from a TCP socket's receive buffer (`Ok(vec![])` on EOF).
     pub fn recv(&mut self, id: SocketId, max_len: usize) -> Result<Vec<u8>, SocketErr> {
         let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
         if !matches!(st.phase, TcpPhase::Connected { .. }) {
@@ -837,6 +869,7 @@ impl DetSocketHub {
         Err(SocketErr::WouldBlock)
     }
 
+    /// Half-closes the read and/or write direction of a TCP socket (sequencing FIN after in-flight bytes).
     pub fn shutdown(&mut self, id: SocketId, read: bool, write: bool) -> Result<(), SocketErr> {
         let peer = {
             let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
@@ -862,6 +895,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Closes a TCP socket, releasing its bound port and signaling EOF/RST to its peer.
     pub fn close(&mut self, id: SocketId) {
         let Some(st) = self.sockets.get_mut(&id) else {
             return;
@@ -1700,5 +1734,148 @@ mod tests {
         let uopts = hub.udp_options(udp).unwrap();
         assert_eq!(uopts.unicast_hop_limit, 16);
         assert_eq!(uopts.recv_buf_size, 32768);
+    }
+
+    #[test]
+    fn tcp_ephemeral_port_duplicate_bind_and_connection_refused() {
+        let mut hub = DetSocketHub::new();
+        let s1 = hub.create_tcp(NodeId(0));
+        let s2 = hub.create_tcp(NodeId(0));
+        let cli = hub.create_tcp(NodeId(1));
+
+        // Port 0 assigns a deterministic ephemeral port > 0.
+        hub.start_bind(s1, VirtAddr::v4([127, 0, 0, 1], 0)).unwrap();
+        let bound = hub.finish_bind(s1).unwrap();
+        assert_ne!(bound.port, 0);
+
+        // Binding a second socket to the exact same address fails with AddressInUse.
+        hub.start_bind(s2, bound).unwrap();
+        assert_eq!(hub.finish_bind(s2), Err(SocketErr::AddressInUse));
+
+        // Connecting to a non-listening port fails with ConnectionRefused.
+        hub.start_connect(cli, VirtAddr::v4([127, 0, 0, 1], 55555))
+            .unwrap();
+        assert_eq!(hub.finish_connect(cli), Err(SocketErr::ConnectionRefused));
+
+        // Closing s1 releases its bound address for reuse.
+        hub.close(s1);
+        let s3 = hub.create_tcp(NodeId(0));
+        hub.start_bind(s3, bound).unwrap();
+        assert_eq!(hub.finish_bind(s3).unwrap(), bound);
+    }
+
+    #[test]
+    fn tcp_listener_backlog_enforcement_and_option_inheritance() {
+        let mut hub = DetSocketHub::new();
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([127, 0, 0, 1], 8800);
+        hub.set_tcp_keep_alive_enabled(srv, true).unwrap();
+        hub.set_tcp_hop_limit(srv, 42).unwrap();
+        hub.set_tcp_listen_backlog_size(srv, 1).unwrap();
+
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 1).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        // First client fits in backlog=1.
+        let c1 = hub.create_tcp(NodeId(1));
+        hub.start_connect(c1, addr).unwrap();
+        hub.finish_connect(c1).unwrap();
+
+        // Second client exceeds backlog=1 -> ConnectionRefused.
+        let c2 = hub.create_tcp(NodeId(2));
+        hub.start_connect(c2, addr).unwrap();
+        assert_eq!(hub.finish_connect(c2), Err(SocketErr::ConnectionRefused));
+
+        // Accepted socket must inherit listener options.
+        let accepted = hub.accept(srv).unwrap();
+        let opts = hub.tcp_options(accepted).unwrap();
+        assert!(opts.keep_alive_enabled);
+        assert_eq!(opts.hop_limit, 42);
+    }
+
+    #[test]
+    fn directed_link_partition_is_asymmetric() {
+        let mut hub = DetSocketHub::new();
+        let srv = hub.create_tcp(NodeId(0));
+        let cli = hub.create_tcp(NodeId(1));
+        let addr = VirtAddr::v4([127, 0, 0, 1], 8801);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+        hub.start_connect(cli, addr).unwrap();
+        hub.finish_connect(cli).unwrap();
+        let acc = hub.accept(srv).unwrap();
+
+        // Block 1 -> 0 only; 0 -> 1 must still succeed.
+        hub.set_link_partition(NodeId(1), NodeId(0), true);
+        assert!(hub.is_link_blocked(NodeId(1), NodeId(0)));
+        assert!(!hub.is_link_blocked(NodeId(0), NodeId(1)));
+        assert_eq!(hub.send(cli, b"blocked"), Err(SocketErr::WouldBlock));
+        assert_eq!(hub.send(acc, b"allowed").unwrap(), 7);
+        assert_eq!(hub.recv(cli, 32).unwrap(), b"allowed");
+    }
+
+    #[test]
+    fn dns_resolution_custom_hosts_and_snapshot_restore() {
+        let mut hub = DetSocketHub::new();
+        assert_eq!(
+            hub.resolve_dns("localhost").unwrap(),
+            vec![
+                VirtIp::V4([127, 0, 0, 1]),
+                VirtIp::V6([0, 0, 0, 0, 0, 0, 0, 1])
+            ]
+        );
+        assert_eq!(
+            hub.resolve_dns("10.0.0.5").unwrap(),
+            vec![VirtIp::V4([10, 0, 0, 5])]
+        );
+        assert_eq!(
+            hub.resolve_dns("unknown.internal"),
+            Err(SocketErr::NotFound)
+        );
+
+        let snap = hub.snapshot();
+        hub.register_dns_host("raft-0.local", vec![VirtIp::V4([10, 1, 0, 1])]);
+        assert_eq!(
+            hub.resolve_dns("raft-0.local").unwrap(),
+            vec![VirtIp::V4([10, 1, 0, 1])]
+        );
+
+        // Restoring pre-registration snapshot removes the custom DNS record.
+        hub.restore(&snap);
+        assert_eq!(hub.resolve_dns("raft-0.local"), Err(SocketErr::NotFound));
+    }
+
+    #[test]
+    fn udp_connected_stream_disconnect_and_close() {
+        let mut hub = DetSocketHub::new();
+        let a = hub.create_udp(NodeId(0));
+        let b = hub.create_udp(NodeId(1));
+        let addr_a = VirtAddr::v4([127, 0, 0, 1], 9100);
+        let addr_b = VirtAddr::v4([127, 0, 0, 1], 9101);
+
+        hub.udp_start_bind(a, addr_a).unwrap();
+        hub.udp_finish_bind(a).unwrap();
+        hub.udp_start_bind(b, addr_b).unwrap();
+        hub.udp_finish_bind(b).unwrap();
+
+        hub.udp_stream(a, Some(addr_b)).unwrap();
+        assert_eq!(hub.udp_local_addr(a).unwrap(), addr_a);
+        assert_eq!(hub.udp_remote_addr(a).unwrap(), addr_b);
+        hub.udp_stream(b, None).unwrap();
+
+        // Connected UDP sends without specifying per-datagram destination.
+        hub.udp_send(a, b"connected-dgram".to_vec(), None).unwrap();
+        let rx = hub.udp_recv(b, 4).unwrap();
+        assert_eq!(rx.len(), 1);
+        assert_eq!(rx[0].data, b"connected-dgram");
+
+        hub.udp_disconnect(a).unwrap();
+        assert_eq!(hub.udp_remote_addr(a), Err(SocketErr::InvalidState));
+        hub.udp_close(a);
+        hub.udp_close(b);
     }
 }

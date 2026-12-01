@@ -1,4 +1,10 @@
 #![deny(clippy::disallowed_types)]
+//! Load-time WebAssembly bytecode instrumentation for bit-exact state snapshotting.
+//!
+//! Core Wasm modules compiled from Rust/C/C++ keep mutable globals such as `__stack_pointer`
+//! and indirect call tables private by default. [`export_mutable_globals`] rewrites only the
+//! module's export section so `detwasm-runtime` can inspect and restore every mutable global,
+//! table, and `funcref` slot without touching guest code or altering instruction fuel counts.
 
 use detwasm_types::DetError;
 use wasm_encoder::{ExportKind, ExportSection, Module, RawSection};
@@ -7,7 +13,7 @@ use wasmparser::{ExternalKind, Parser, Payload};
 /// Prefix for synthesized exports of private mutable globals (e.g. `__stack_pointer`).
 pub const DETWASM_GLOBAL_EXPORT_PREFIX: &str = "__detwasm_g";
 
-/// Prefix for synthesized exports of private indirect-call / reference tables (Blueprint Hole #1).
+/// Prefix for synthesized exports of private indirect-call / reference tables.
 pub const DETWASM_TABLE_EXPORT_PREFIX: &str = "__detwasm_t";
 
 /// Prefix for synthesized exports of module functions when a module defines tables,
@@ -20,6 +26,8 @@ pub const DETWASM_FUNC_EXPORT_PREFIX: &str = "__detwasm_f";
 /// globals) and every private table has an export so `detwasm-snap` can capture and restore
 /// all guest state bit-for-bit. When the module contains tables, all functions are also
 /// exported by index (`__detwasm_f{i}`) for deterministic `funcref` slot snapshotting.
+///
+/// Rejects WebAssembly Component binaries (`Encoding::Component`) with [`DetError::Instrument`].
 pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
     let mut num_imported_globals: u32 = 0;
     let mut num_imported_tables: u32 = 0;
@@ -137,6 +145,7 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
         Vec::new()
     };
 
+    // Fast path: return original bytes untouched when nothing needs synthesizing.
     if missing_globals.is_empty() && missing_tables.is_empty() && extra_funcs.is_empty() {
         return Ok(wasm_bytes.to_vec());
     }
@@ -173,6 +182,8 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
         exports
     };
 
+    // Preserve Wasm section ordering: Export (id 7) must appear before Start..DataCount (ids 8..=12),
+    // while keeping Tag (id 13, exception handling) before Export when present.
     for (id, data) in raw_sections {
         if id == wasm_encoder::SectionId::Export as u8 {
             out.section(&build_export_section());
@@ -197,6 +208,18 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
 mod tests {
     use super::*;
 
+    fn collect_exports(wasm: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        for payload in Parser::new(0).parse_all(wasm) {
+            if let Payload::ExportSection(reader) = payload.expect("valid patched wasm") {
+                for exp in reader {
+                    names.push(exp.expect("export").name.to_string());
+                }
+            }
+        }
+        names
+    }
+
     #[test]
     fn exports_private_mutable_globals_and_private_tables() {
         let wat_src = r#"
@@ -210,20 +233,52 @@ mod tests {
         let raw = wat::parse_str(wat_src).expect("parse wat");
         let patched = export_mutable_globals(&raw).expect("instrument");
 
-        let mut exported_names = Vec::new();
-        for payload in Parser::new(0).parse_all(&patched) {
-            if let Payload::ExportSection(reader) = payload.expect("valid patched wasm") {
-                for exp in reader {
-                    let exp = exp.expect("export");
-                    exported_names.push(exp.name.to_string());
-                }
-            }
-        }
+        let exported_names = collect_exports(&patched);
         assert!(exported_names.contains(&"noop".to_string()));
         assert!(exported_names.contains(&format!("{DETWASM_GLOBAL_EXPORT_PREFIX}0")));
         assert!(exported_names.contains(&format!("{DETWASM_TABLE_EXPORT_PREFIX}0")));
         assert!(exported_names.contains(&format!("{DETWASM_FUNC_EXPORT_PREFIX}0")));
         // Immutable global 1 should NOT be exported.
         assert!(!exported_names.contains(&format!("{DETWASM_GLOBAL_EXPORT_PREFIX}1")));
+    }
+
+    #[test]
+    fn synthesizes_export_section_when_module_has_none() {
+        let wat_src = r#"
+            (module
+                (global (mut i64) (i64.const 123))
+                (func (nop))
+            )
+        "#;
+        let raw = wat::parse_str(wat_src).expect("parse wat");
+        let patched = export_mutable_globals(&raw).expect("instrument");
+        assert_eq!(
+            collect_exports(&patched),
+            vec![format!("{DETWASM_GLOBAL_EXPORT_PREFIX}0")]
+        );
+    }
+
+    #[test]
+    fn noop_fast_path_when_all_mutable_globals_already_exported() {
+        let wat_src = r#"
+            (module
+                (global (export "g") (mut i32) (i32.const 1))
+                (func (export "f") (nop))
+            )
+        "#;
+        let raw = wat::parse_str(wat_src).expect("parse wat");
+        let patched = export_mutable_globals(&raw).expect("instrument");
+        assert_eq!(raw, patched);
+    }
+
+    #[test]
+    fn rejects_component_binaries_and_corrupt_wasm() {
+        // Minimal Wasm Component binary header (`\0asm` + version 0x0001_000d).
+        let component = b"\0asm\x0d\x00\x01\x00";
+        let err = export_mutable_globals(component).expect_err("must reject component");
+        assert!(err.to_string().contains("Component"));
+
+        // Corrupt bytes must return DetError::Instrument, never panic.
+        assert!(export_mutable_globals(b"not-a-wasm-binary").is_err());
     }
 }

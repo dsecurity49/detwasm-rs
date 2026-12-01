@@ -26,7 +26,7 @@ struct HarnessNode {
     vfs: DetVfs,
 }
 
-/// Builder for running deterministic multi-node WASI Preview 2 tests directly in `cargo test`.
+/// Builder for running deterministic multi-node WASI Preview 2 / Preview 3 tests directly in `cargo test`.
 pub struct ClusterTestHarness {
     seed: Seed64,
     wasi_version: WasiVersion,
@@ -40,6 +40,7 @@ pub struct ClusterTestHarness {
 }
 
 impl ClusterTestHarness {
+    /// Creates a new harness seeded with `seed`, defaulting to WASI Preview 2 and 64 KiB TCP buffers.
     pub fn new(seed: Seed64) -> Self {
         Self {
             seed,
@@ -54,30 +55,36 @@ impl ClusterTestHarness {
         }
     }
 
+    /// Selects the WASI adapter generation ([`WasiVersion::P2`] or [`WasiVersion::P3`]).
     pub fn wasi_version(mut self, version: WasiVersion) -> Self {
         self.wasi_version = version;
         self
     }
 
+    /// Sets the default one-way simulated TCP delivery latency in virtual milliseconds.
     pub fn tcp_delay_ms(mut self, ms: u64) -> Self {
         self.tcp_delay_ms = ms;
         self
     }
 
+    /// Sets the per-socket TCP receive buffer cap in bytes for deterministic backpressure.
     pub fn tcp_recv_buf_bytes(mut self, bytes: usize) -> Self {
         self.tcp_recv_buf_bytes = bytes;
         self
     }
 
+    /// Caps the maximum number of cooperative scheduler rounds executed before returning.
     pub fn max_rounds(mut self, rounds: usize) -> Self {
         self.max_rounds = rounds;
         self
     }
 
+    /// Registers a cluster node with an empty virtual filesystem and no environment variables.
     pub fn node(self, id: NodeId, wasm_bytes: impl Into<Vec<u8>>, args: Vec<String>) -> Self {
         self.node_with_vfs(id, wasm_bytes, args, Vec::new(), DetVfs::new())
     }
 
+    /// Registers a cluster node with custom environment variables and an empty virtual filesystem.
     pub fn node_with_env(
         self,
         id: NodeId,
@@ -88,6 +95,7 @@ impl ClusterTestHarness {
         self.node_with_vfs(id, wasm_bytes, args, env, DetVfs::new())
     }
 
+    /// Registers a cluster node with explicit arguments, environment variables, and pre-populated [`DetVfs`].
     pub fn node_with_vfs(
         mut self,
         id: NodeId,
@@ -107,11 +115,13 @@ impl ClusterTestHarness {
         self
     }
 
+    /// Appends an explicit scheduled [`WasiClusterFault`] to the test run.
     pub fn fault(mut self, fault: WasiClusterFault) -> Self {
         self.faults.push(fault);
         self
     }
 
+    /// Enables deterministic synthesis of `count` random cluster faults within `1..=window_ms`.
     pub fn fuzz_faults(mut self, count: usize, window_ms: u64) -> Self {
         self.fuzz_faults = count;
         self.fuzz_window_ms = window_ms;
@@ -195,12 +205,12 @@ impl ClusterTestHarness {
         })
     }
 
-    /// Execute the configured cluster once using `self.seed`.
+    /// Executes the configured cluster once using `self.seed`.
     pub fn run(&self) -> Result<WasiClusterReport, DetError> {
         self.run_with_seed(self.seed)
     }
 
-    /// Execute the cluster twice from clean state and fail if any output, virtual time,
+    /// Executes the cluster twice from clean state and fails if any output, virtual time,
     /// VFS Merkle root, or socket Merkle root diverges.
     pub fn assert_deterministic(&self) -> Result<WasiClusterReport, DetError> {
         let r1 = self.run_with_seed(self.seed)?;
@@ -222,7 +232,7 @@ impl ClusterTestHarness {
         Ok(r1)
     }
 
-    /// Run `seeds` consecutive seeds starting at `self.seed` and invoke `check` on each
+    /// Runs `seeds` consecutive seeds starting at `self.seed` and invokes `check` on each
     /// report, returning an error tagged with the first failing seed.
     pub fn run_seeds<F>(&self, seeds: u64, mut check: F) -> Result<(), DetError>
     where

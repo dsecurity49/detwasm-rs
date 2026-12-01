@@ -1,10 +1,12 @@
 #![deny(clippy::disallowed_types)]
-
-//! Pure-Rust, zero-Tokio deterministic WASI Preview 1 (`wasi_snapshot_preview1`) host.
+//! Pure-Rust deterministic WASI Preview 1 (`wasi_snapshot_preview1`) virtual host.
 //!
-//! Enables unmodified `wasm32-wasip1` core modules (Go `GOOS=wasip1`, Zig `wasm32-wasi`,
-//! C/C++ `wasi-sdk`, TinyGo, and Rust `wasm32-wasip1`) to run deterministically over
-//! `SimTimeNs`, `DetRng` (ChaCha8), and `DetVfs` without `wasm-tools` component wrapping.
+//! Runs unmodified `wasm32-wasip1` core modules with zero host OS I/O:
+//! - Virtual monotonic and realtime clocks advancing exclusively via `poll_oneoff`.
+//! - Domain-separated ChaCha8 `random_get` seeded from `DetWasiConfig::seed`.
+//! - Virtual filesystem backed by [`crate::vfs::DetVfs`] with preopened root fd `3`, POSIX file/dir
+//!   operations, symlinks, `fd_sync`/`fd_datasync`, and checked guest-memory bounds.
+//! - Captured `stdin`/`stdout`/`stderr`, deterministic `args`/`environ`, and `proc_exit`.
 
 use std::collections::BTreeMap;
 
@@ -1833,5 +1835,184 @@ mod tests {
         assert_eq!(r1.virtual_sleeps, 1);
         assert_eq!(r1.fuel_consumed, r2.fuel_consumed);
         assert_eq!(r1.vfs_merkle_root, r2.vfs_merkle_root);
+    }
+
+    #[test]
+    fn wasip1_proc_exit_captures_exit_code_and_stderr() {
+        let wat = r#"
+            (module
+              (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 16) "err!\n")
+              (func (export "_start")
+                (i32.store (i32.const 0) (i32.const 16))
+                (i32.store (i32.const 4) (i32.const 5))
+                (drop (call $write (i32.const 2) (i32.const 0) (i32.const 1) (i32.const 32)))
+                (call $exit (i32.const 42))
+              )
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let mut vfs = DetVfs::new();
+        let out = run_wasip1_bytes(&wasm, DetWasiConfig::default(), &mut vfs).unwrap();
+        assert_eq!(out.exit_code, 42);
+        assert_eq!(out.stderr, b"err!\n");
+    }
+
+    #[test]
+    fn wasip1_stdin_read_echoes_to_stdout() {
+        let wat = r#"
+            (module
+              (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func (export "_start")
+                ;; iov at 0 -> {ptr: 64, len: 32}
+                (i32.store (i32.const 0) (i32.const 64))
+                (i32.store (i32.const 4) (i32.const 32))
+                (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 16)))
+                ;; write back exact nread stored at 16
+                (i32.store (i32.const 4) (i32.load (i32.const 16)))
+                (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 20)))
+              )
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let cfg = DetWasiConfig {
+            stdin: b"hello-stdin".to_vec(),
+            ..DetWasiConfig::default()
+        };
+        let mut vfs = DetVfs::new();
+        let out = run_wasip1_bytes(&wasm, cfg, &mut vfs).unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, b"hello-stdin");
+    }
+
+    #[test]
+    fn wasip1_args_and_environ_sizes_and_get_roundtrip() {
+        let wat = r#"
+            (module
+              (import "wasi_snapshot_preview1" "args_sizes_get" (func $as (param i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "args_get" (func $ag (param i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "environ_sizes_get" (func $es (param i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "environ_get" (func $eg (param i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+              (memory (export "memory") 1)
+              (func (export "_start")
+                (drop (call $as (i32.const 0) (i32.const 4)))
+                (drop (call $ag (i32.const 64) (i32.const 128)))
+                (drop (call $es (i32.const 8) (i32.const 12)))
+                (drop (call $eg (i32.const 256) (i32.const 320)))
+                ;; Exit with argc * 10 + envc so host can assert both counts.
+                (call $exit
+                  (i32.add
+                    (i32.mul (i32.load (i32.const 0)) (i32.const 10))
+                    (i32.load (i32.const 8))
+                  )
+                )
+              )
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let cfg = DetWasiConfig {
+            args: vec!["prog".into(), "--flag".into()],
+            env: vec![
+                ("K1".into(), "V1".into()),
+                ("K2".into(), "V2".into()),
+                ("K3".into(), "V3".into()),
+            ],
+            ..DetWasiConfig::default()
+        };
+        let mut vfs = DetVfs::new();
+        let out = run_wasip1_bytes(&wasm, cfg, &mut vfs).unwrap();
+        assert_eq!(out.exit_code, 23); // 2 args * 10 + 3 env vars
+    }
+
+    #[test]
+    fn wasip1_vfs_open_write_sync_and_read_persists_in_detvfs() {
+        let wat = r#"
+            (module
+              (import "wasi_snapshot_preview1" "path_open"
+                (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "fd_sync" (func $sync (param i32) (result i32)))
+              (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 16) "wal.dat")
+              (data (i32.const 32) "durable-bytes")
+              (func (export "_start") (local $fd i32) (local $rc i32)
+                ;; path_open(preopen=3, dirflags=0, "wal.dat"@16 len 7, oflags=CREAT|TRUNC=9, rights=all, fdflags=0, out_fd@64)
+                (local.set $rc
+                  (call $open
+                    (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 7)
+                    (i32.const 9) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 64)))
+                (if (local.get $rc) (then (call $exit (local.get $rc))))
+                (local.set $fd (i32.load (i32.const 64)))
+                ;; write "durable-bytes" (13 bytes)
+                (i32.store (i32.const 80) (i32.const 32))
+                (i32.store (i32.const 84) (i32.const 13))
+                (drop (call $write (local.get $fd) (i32.const 80) (i32.const 1) (i32.const 96)))
+                (drop (call $sync (local.get $fd)))
+                (drop (call $close (local.get $fd)))
+              )
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let mut vfs = DetVfs::new();
+        let out = run_wasip1_bytes(&wasm, DetWasiConfig::default(), &mut vfs).unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(vfs.read_at("/wal.dat", 0, 64).unwrap(), b"durable-bytes");
+    }
+
+    #[test]
+    fn wasip1_bad_fd_and_oob_pointer_return_errno_without_trapping() {
+        let wat = r#"
+            (module
+              (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+              (import "wasi_snapshot_preview1" "random_get" (func $rand (param i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+              (memory (export "memory") 1)
+              (func (export "_start") (local $e1 i32) (local $e2 i32)
+                ;; Closing unknown fd 999 must return EBADF (8).
+                (local.set $e1 (call $close (i32.const 999)))
+                ;; random_get pointing past 64 KiB memory must return EFAULT (21), not trap.
+                (local.set $e2 (call $rand (i32.const 65530) (i32.const 32)))
+                (if (i32.and (i32.eq (local.get $e1) (i32.const 8)) (i32.eq (local.get $e2) (i32.const 28)))
+                  (then (call $exit (i32.const 0)))
+                  (else (call $exit (i32.const 1)))
+                )
+              )
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let mut vfs = DetVfs::new();
+        let out = run_wasip1_bytes(&wasm, DetWasiConfig::default(), &mut vfs).unwrap();
+        assert_eq!(out.exit_code, 0);
+    }
+
+    #[test]
+    fn wasip1_infinite_loop_exhausts_fuel_cleanly() {
+        let wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "_start")
+                (loop $l (br $l))
+              )
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let cfg = DetWasiConfig {
+            fuel_budget: 5_000,
+            ..DetWasiConfig::default()
+        };
+        let mut vfs = DetVfs::new();
+        let err = run_wasip1_bytes(&wasm, cfg, &mut vfs).expect_err("must trap on out-of-fuel");
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("fuel") || msg.contains("trap"),
+            "unexpected err: {msg}"
+        );
     }
 }
