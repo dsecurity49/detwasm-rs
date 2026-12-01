@@ -1,8 +1,8 @@
 # DetWasm Technical Specification
 
-**Version**: 0.1.0  
+**Version**: 0.2.0  
 **Runtime Engine**: `wasmtime 50.0.3` (Cranelift backend, NaN canonicalization enabled, threads/shared-memory/relaxed-SIMD disabled)  
-**Supported Platforms**: Linux x86_64, Linux AArch64, macOS Apple Silicon
+**Supported Platforms**: Linux x86_64, Linux AArch64, macOS Apple Silicon, macOS Intel
 
 ## 1. Determinism Invariants
 

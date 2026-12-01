@@ -3,7 +3,7 @@
 //!
 //! Because Wasmtime's `MemoryCreator::new_memory` callback does not receive caller-supplied
 //! user data, the most recently allocated [`TrackedRegion`] is handed back to the single-threaded
-//! worker via a thread-local slot ([`take_last_created_region`]) immediately after instantiation.
+//! worker via a thread-local slot (`take_created_regions`) immediately after instantiation.
 
 use std::cell::RefCell;
 use std::sync::Arc;

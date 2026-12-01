@@ -33,5 +33,15 @@ jobs:
       - name: Clippy (enforce disallowed non-deterministic types)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: Check rustdoc (zero warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --workspace --no-deps
+
       - name: Run full workspace test suite
         run: cargo test --locked --workspace -- --nocapture
+
+      - name: Run runnable examples
+        run: |
+          cargo run --locked -p detwasm-runtime --example clock_drift_lease_split_brain
+          cargo run --locked -p detwasm-runtime --example wal_sstable_link_crash

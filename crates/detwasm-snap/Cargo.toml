@@ -4,11 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 description = "mprotect dirty-page CoW snapshot engine and 4 KiB BLAKE3 PageTree for detwasm-rs"
 
 [dependencies]
 blake3.workspace = true
-detwasm-types = { path = "../detwasm-types", version = "0.1.1" }
+detwasm-types = { path = "../detwasm-types", version = "0.2.0" }
 libc.workspace = true

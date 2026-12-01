@@ -4,12 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 description = "Single-threaded discrete-event simulator, virtual network, and fault tape for detwasm-rs"
 
 [dependencies]
 blake3.workspace = true
-detwasm-snap = { path = "../detwasm-snap", version = "0.1.1" }
-detwasm-types = { path = "../detwasm-types", version = "0.1.1" }
+detwasm-snap = { path = "../detwasm-snap", version = "0.2.0" }
+detwasm-types = { path = "../detwasm-types", version = "0.2.0" }
 serde.workspace = true

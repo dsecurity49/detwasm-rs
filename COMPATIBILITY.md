@@ -1,6 +1,6 @@
 # DetWasm Compatibility Matrix
 
-Support status and determinism guarantees for `detwasm-rs` `0.1.0`.
+Support status and determinism guarantees for `detwasm-rs` `0.2.0`.
 
 ## Determinism Tiers
 
@@ -20,11 +20,11 @@ Both adapters share `wasi_core`, `DetVfs`, and `DetSocketHub` with zero `tokio` 
 
 | Interface | WASI 0.2 | WASI 0.3 | Notes |
 | :--- | :--- | :--- | :--- |
-| **Clocks** (`monotonic`, `wall`/`system`, `timezone`) | Supported | Supported | Driven by `SimTimeNs`; fixed UTC epoch `1_700_000_000`. |
+| **Clocks** (`monotonic`, `wall`/`system`, `timezone`) | Supported | Supported | Driven by `SimTimeNs`; fixed UTC epoch `1_700_000_000`; per-node skew (`clock_offset_ns`) & drift (`clock_drift_ppm`). |
 | **Random** (`random`, `insecure`, `insecure-seed`) | Supported | Supported | Domain-separated `ChaCha8` (`DetRng`). |
 | **CLI & Stdio** (`args`, `env`, `exit`, `stdio`) | Supported | Supported | Captured buffers, cwd `"/"`, non-TTY terminals. |
 | **Filesystem** (`preopens`, `types`, `stat`, `set_times`) | Supported | Supported | Permissions, 512 B torn writes, `ENOSPC`, `EIO`, timestamps. |
 | **Symlinks** (`symlink_at`, `readlink_at`, `SYMLINK_FOLLOW`) | Supported | Supported | Loop detection (`ELOOP`); differential-tested vs Linux. |
-| **Hard Links** (`link_at`) | Unsupported | Unsupported | Returns `ErrorCode::Unsupported`. |
+| **Hard Links** (`link_at`) | Supported | Supported | Shared inodes, `nlink`, quota, and ALICE parent-dir `fsync` crash semantics (also WASI 0.1 `path_link`). |
 | **TCP & UDP** (IPv4 + IPv6, DNS, socket options) | Supported | Supported | Wildcard bind, backpressure, latency, partitions, per-socket options. |
 | **Fault Injection** (cluster manifests & harness) | Supported | Supported | `PartitionNode`, `LinkPartition`, `PowerLossCrash`, `SetDiskQuota`, `InjectNextSyncEio`. |

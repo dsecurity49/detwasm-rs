@@ -2,6 +2,13 @@
 
 All notable changes to `detwasm-rs` are documented in this file.
 
+## [0.2.0] - 2026-12-01
+- Added per-node virtual clock skew (`clock_offset_ns`) and linear drift (`clock_drift_ppm`) across WASI 0.1, 0.2.12, and 0.3.0 with monotonic inverse deadline conversion.
+- Implemented POSIX hard links (`DetVfs::link_at`) with shared inode identity, `nlink` tracking, quota accounting, and ALICE parent-dir `fsync` crash consistency across WASI 0.1/0.2/0.3.
+- Added native Perfetto `.pftrace` export (`TracePacket.zstd_compressed_packets`, per-node tracks, `fixed64` `flow_ids`), `detwasm trace` subcommand, zero-perturbation host-side `--probe`/`--probe-mem` replay inspection, and `elle-cli`-compatible JSON history export (`--export-elle`).
+- Added guest property & fault macros (`always!`, `sometimes!`, `unreachable!`, `buggify!`) in `detwasm-sansio`, a deterministic `PCTCP` priority-change-point scheduler (`--scheduler pctcp`), and happens-before novelty tracking.
+- Hardened `TrackedRegion` locking and signal-handler atomics, `SimCluster` snapshot/restore state and per-node partition isolation, WASI 0.3 concurrent timer tracking, WASI 0.2 typed stream error codes, `LinearizabilityResult::Unknown` budget reporting, and `#![warn(missing_docs)]` + runnable examples.
+
 ## [0.1.1] - 2026-12-01
 - Fixed Wasmtime linear-memory `PROT_NONE` reservation bounds in `DetMemoryCreator` so out-of-bounds guest accesses always trap with `MemoryOutOfBounds`.
 - Fixed `FailureSignature::matches` to match exact `key=<N>` tokens instead of substrings.
