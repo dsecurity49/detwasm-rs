@@ -1,4 +1,17 @@
 #![deny(clippy::disallowed_types)]
+#![warn(missing_docs)]
+//! Single-threaded discrete-event deterministic cluster simulator.
+//!
+//! [`SimCluster`] drives any collection of guest actors implementing [`SimNode`] through a
+//! strictly ordered min-heap of [`ScheduledEvent`]s keyed by `(deliver_at, seq_id)`.
+//!
+//! Key determinism invariants:
+//! - Network delivery, client workload, and fault injection use separate domain-separated
+//!   [`DetRng`] streams so removing faults during `ddmin` shrinking never perturbs unrelated
+//!   network delays or node PRNG draws.
+//! - Every node crash increments [`IncarnationId`], fencing stale in-flight timers and writes.
+//! - All maps and snapshot stores use `BTreeMap` (zero `HashMap`/`HashSet`), guaranteeing
+//!   identical iteration order and BLAKE3 Merkle roots across platforms.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap};
@@ -10,74 +23,112 @@ use detwasm_types::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Inter-node message routed through [`SimCluster`]'s simulated network.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetMessage {
+    /// Sender node ID.
     pub src: NodeId,
+    /// Destination node ID.
     pub dst: NodeId,
+    /// Protocol-defined message discriminant.
     pub msg_type: i32,
+    /// Protocol term, epoch, or view number.
     pub term: i32,
+    /// Protocol key or log index.
     pub key: i32,
+    /// Protocol value payload.
     pub val: i32,
 }
 
+/// Protocol commit logged by an actor during simulation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitRecord {
+    /// Logical simulation timestamp when the commit was logged.
     pub sim_time_ns: SimTimeNs,
+    /// Global event sequence ID of the step that emitted the commit.
     pub seq_id: SeqId,
+    /// Node that logged the commit.
     pub node: NodeId,
+    /// Term or epoch associated with the commit.
     pub term: i32,
+    /// Committed key.
     pub key: i32,
+    /// Committed value.
     pub val: i32,
 }
 
+/// Safety or invariant violation detected during simulation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvariantViolation {
+    /// Short machine-readable violation classifier (e.g., `"STALE_LEADER_SPLIT_BRAIN"`).
     pub kind: String,
+    /// Logical timestamp at which the violation was observed.
     pub sim_time_ns: SimTimeNs,
+    /// Global event sequence ID that triggered the violation.
     pub seq_id: SeqId,
+    /// Human-readable diagnostic details including offending nodes, terms, and keys.
     pub message: String,
 }
 
+/// Fault operation recorded on a fault tape or replayed during shrinking.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FaultOp {
-    PartitionNode { isolated: bool },
-    CrashNode { restart_delay_ms: u64 },
+    /// Isolate or heal a node across all peer links in [`PartitionMatrix`].
+    PartitionNode {
+        /// `true` to blackhole all peer traffic; `false` to heal.
+        isolated: bool,
+    },
+    /// Crash a node and schedule its restart after `restart_delay_ms`.
+    CrashNode {
+        /// Virtual milliseconds before the crashed node reboots with a new incarnation.
+        restart_delay_ms: u64,
+    },
 }
 
-/// Recorded or replayed deterministic fault event used by `FaultShrinker`.
+/// Recorded or replayed deterministic fault event consumed by `detwasm-verify`'s shrinker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledFault {
+    /// Step index at which this fault was originally scheduled.
     pub trigger_step: u64,
+    /// Logical timestamp when the fault takes effect.
     pub deliver_at: SimTimeNs,
+    /// Target node affected by the fault.
     pub target: NodeId,
+    /// Fault operation to inject.
     pub op: FaultOp,
 }
 
 /// Controls whether chaos faults are sampled stochastically (`Record`) or replayed from a tape (`Replay`).
 #[derive(Debug, Clone, Default)]
 pub enum FaultTapeMode {
+    /// Sample faults from `fault_rng` and append them to `recorded_faults`.
     #[default]
     Record,
+    /// Suppress stochastic fault sampling and inject only the provided tape.
     Replay(Vec<ScheduledFault>),
 }
 
-/// Antithesis-style reachability counters catching vacuous tests.
+/// Antithesis-style reachability counters that catch vacuous test runs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SometimesSummary {
+    /// Map from property name to total hit count.
     pub counts: BTreeMap<String, u64>,
 }
 
 impl SometimesSummary {
+    /// Increments the hit counter for reachability property `name`.
     pub fn hit(&mut self, name: &str) {
         *self.counts.entry(name.to_string()).or_insert(0) += 1;
     }
 
+    /// Merges counters from another run or worker thread into `self`.
     pub fn merge(&mut self, other: &SometimesSummary) {
         for (k, &v) in &other.counts {
             *self.counts.entry(k.clone()).or_insert(0) += v;
         }
     }
 
+    /// Returns all required property names whose hit count is still zero.
     pub fn missing(&self, required: &[&str]) -> Vec<String> {
         required
             .iter()
@@ -87,24 +138,48 @@ impl SometimesSummary {
     }
 }
 
+/// Discrete event payload scheduled in [`SimCluster::queue`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventKind {
+    /// Periodic actor timer tick.
     Tick,
+    /// Delivery of an inter-node message.
     DeliverMsg(NetMessage),
-    ClientWrite { key: i32, val: i32 },
-    CrashNode { restart_delay_ms: u64 },
+    /// External client write command.
+    ClientWrite {
+        /// Key to write.
+        key: i32,
+        /// Value to write.
+        val: i32,
+    },
+    /// Crash the target node and schedule a reboot after `restart_delay_ms`.
+    CrashNode {
+        /// Reboot delay in virtual milliseconds.
+        restart_delay_ms: u64,
+    },
+    /// Reboot a previously crashed node with an incremented [`IncarnationId`].
     RestartNode,
-    PartitionNode { isolated: bool },
+    /// Isolate or heal the target node in the partition matrix.
+    PartitionNode {
+        /// `true` to isolate; `false` to heal.
+        isolated: bool,
+    },
 }
 
 /// Discrete event ordered strictly by `(deliver_at, seq_id)` in the min-heap.
-/// `target_incarnation` fences out stale packets/timers after a node crash.
+///
+/// `target_incarnation` fences out stale packets and timers scheduled before a node crash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledEvent {
+    /// Logical delivery timestamp.
     pub deliver_at: SimTimeNs,
+    /// Strictly monotonic tie-breaker sequence ID.
     pub seq_id: SeqId,
+    /// Destination node.
     pub target: NodeId,
+    /// Optional expected incarnation; mismatched events are dropped as `STALE_DROPPED`.
     pub target_incarnation: Option<IncarnationId>,
+    /// Event payload.
     pub kind: EventKind,
 }
 
@@ -120,21 +195,33 @@ impl PartialOrd for ScheduledEvent {
     }
 }
 
+/// Current operational state of a simulated cluster node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeLifecycle {
+    /// Node is executing events normally.
     Running,
+    /// Node is powered off; ticks, messages, and client writes are silently dropped until reboot.
     Crashed,
 }
 
+/// Stochastic network, workload, and fault-injection parameters for [`SimCluster`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChaosConfig {
+    /// Probability (in parts per million) that an outbound message is dropped.
     pub drop_prob_ppm: u32,
+    /// Minimum one-way simulated network latency in milliseconds.
     pub min_delay_ms: u64,
+    /// Maximum one-way simulated network latency in milliseconds.
     pub max_delay_ms: u64,
+    /// Per-tick probability (ppm) of toggling a node's network isolation.
     pub partition_prob_ppm: u32,
+    /// Per-tick probability (ppm) of crashing a running node.
     pub crash_prob_ppm: u32,
+    /// Interval between scheduled actor ticks in virtual milliseconds.
     pub tick_interval_ms: u64,
+    /// Per-tick probability (ppm) of injecting a synthetic client write.
     pub client_write_prob_ppm: u32,
+    /// Deterministic Wasm instruction fuel quantum granted per actor callback.
     pub fuel_per_step: u64,
 }
 
@@ -153,14 +240,17 @@ impl Default for ChaosConfig {
     }
 }
 
-/// Dense N x N directed partition matrix (true = link open, false = blackholed).
+/// Dense `N x N` directed partition matrix (`true` = link open, `false` = blackholed).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartitionMatrix {
+    /// Number of nodes in the cluster.
     pub node_count: u32,
+    /// Row-major `node_count * node_count` connectivity table indexed by `src * N + dst`.
     pub open: Vec<bool>,
 }
 
 impl PartitionMatrix {
+    /// Creates a fully connected matrix where all directed links are open.
     pub fn all_open(node_count: u32) -> Self {
         Self {
             node_count,
@@ -168,10 +258,12 @@ impl PartitionMatrix {
         }
     }
 
+    /// Returns `true` if traffic from `src` to `dst` is permitted.
     pub fn is_open(&self, src: NodeId, dst: NodeId) -> bool {
         self.open[(src.0 * self.node_count + dst.0) as usize]
     }
 
+    /// Symmetrically isolates or heals `node` from all peers (leaving self-loop unchanged).
     pub fn set_isolated(&mut self, node: NodeId, isolated: bool) {
         let open = !isolated;
         for peer in 0..self.node_count {
@@ -184,30 +276,40 @@ impl PartitionMatrix {
     }
 }
 
+/// Buffered outbound messages and commits emitted by a single [`SimNode`] callback.
 #[derive(Debug, Default, Clone)]
 pub struct HostOutbox {
+    /// Outbound wire messages to route through the simulated network.
     pub sent_msgs: Vec<NetMessage>,
+    /// Protocol commits logged as `(term, key, val)`.
     pub commits: Vec<(i32, i32, i32)>,
 }
 
 /// Deterministic guest actor interface decoupled from any specific Wasm runtime.
 pub trait SimNode {
+    /// Returns this node's dense cluster ID.
     fn node_id(&self) -> NodeId;
+    /// Returns the node's current restart incarnation.
     fn incarnation(&self) -> IncarnationId;
+    /// Returns `true` when no guest frame is mid-execution and snapshotting is sound.
     fn is_quiescent(&self) -> bool;
 
+    /// Invokes the guest's one-time initialization hook.
     fn call_init(&mut self, num_nodes: u32, bug_mode: i32) -> Result<StepOutcome, DetError>;
+    /// Advances the guest on a scheduled timer tick.
     fn call_tick(
         &mut self,
         now: SimTimeNs,
         fuel: u64,
     ) -> Result<(StepOutcome, HostOutbox), DetError>;
+    /// Delivers a network message to the guest.
     fn call_msg(
         &mut self,
         now: SimTimeNs,
         msg: &NetMessage,
         fuel: u64,
     ) -> Result<(StepOutcome, HostOutbox), DetError>;
+    /// Delivers an external client write to the guest.
     fn call_client_write(
         &mut self,
         now: SimTimeNs,
@@ -216,82 +318,140 @@ pub trait SimNode {
         fuel: u64,
     ) -> Result<(StepOutcome, HostOutbox), DetError>;
 
+    /// Resets volatile guest state after a crash and installs a fresh incarnation + PRNG.
     fn simulate_crash_and_restart(
         &mut self,
         next_inc: IncarnationId,
         new_rng: DetRng,
     ) -> Result<(), DetError>;
 
+    /// Captures a quiescent CoW snapshot of the node and returns `(snapshot, dirty_4k_pages)`.
     fn capture_snapshot(&mut self) -> Result<(NodeSnapshot, usize), DetError>;
+    /// Restores the node to `snap` and returns the number of 4 KiB pages patched.
     fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError>;
 }
 
+/// Serializable snapshot of [`SimCluster`]'s host-side scheduling state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimStateSnapshot {
+    /// Logical clock at capture time.
     pub now: SimTimeNs,
+    /// Total steps executed prior to capture.
     pub steps_executed: u64,
+    /// Next global event sequence ID.
     pub next_seq: u64,
+    /// Exact network PRNG cursor.
     pub net_rng: DetRngState,
+    /// Exact fault PRNG cursor.
     pub fault_rng: DetRngState,
+    /// Network partition matrix.
     pub matrix: PartitionMatrix,
+    /// Per-node lifecycle state.
     pub lifecycle: Vec<NodeLifecycle>,
+    /// Sorted pending event queue.
     pub events: Vec<ScheduledEvent>,
+    /// Commits logged so far.
     pub commits: Vec<CommitRecord>,
+    /// Highest committed `(term, node, val)` per key for split-brain detection.
     pub highest_committed_term_by_key: BTreeMap<i32, (i32, NodeId, i32)>,
+    /// Next synthetic client write value.
     pub next_client_val: i32,
+    /// Cumulative fuel consumed across all nodes.
     pub total_fuel: u64,
+    /// Faults recorded so far.
     pub recorded_faults: Vec<ScheduledFault>,
+    /// Current cursor into the replay fault tape.
     pub replay_cursor: usize,
+    /// Reachability counters accumulated so far.
     pub sometimes: SometimesSummary,
 }
 
+/// Final summary returned by [`SimCluster::run`].
 #[derive(Debug, Clone)]
 pub struct RunReport {
+    /// Root simulation seed.
     pub seed: Seed64,
+    /// Number of discrete events executed.
     pub steps: u64,
+    /// Final logical simulation timestamp.
     pub sim_time_ns: SimTimeNs,
+    /// Cumulative Wasm fuel consumed across all nodes.
     pub total_fuel: u64,
+    /// All commits logged during the run.
     pub commits: Vec<CommitRecord>,
+    /// All safety/invariant violations detected during the run.
     pub violations: Vec<InvariantViolation>,
+    /// Stochastic faults recorded during the run (for `.detrepro` export or shrinking).
     pub recorded_faults: Vec<ScheduledFault>,
+    /// Reachability hit counters.
     pub sometimes: SometimesSummary,
+    /// Binary trace entries (populated when `enable_trace_recording(true)` was set).
     pub trace_entries: Vec<TraceEntry>,
+    /// Final cluster state BLAKE3 Merkle root.
     pub cluster_merkle_root: PageHash,
+    /// Rolling BLAKE3 digest of the entire executed event trace.
     pub trace_hash: PageHash,
 }
 
 /// Single-threaded discrete-event cluster simulator.
-/// Keeps `fault_rng` isolated from `net_rng` and per-node RNGs so ddmin fault
+///
+/// Keeps `fault_rng` isolated from `net_rng` and per-node RNGs so `ddmin` fault
 /// removal does not perturb unrelated random draws.
 pub struct SimCluster<N: SimNode> {
+    /// Root simulation seed.
     pub seed: Seed64,
+    /// Chaos, latency, and fuel configuration.
     pub chaos: ChaosConfig,
+    /// Current logical virtual time.
     pub now: SimTimeNs,
+    /// Total discrete steps executed since initialization.
     pub steps_executed: u64,
+    /// Strictly monotonic next sequence ID for newly pushed events.
     pub next_seq: u64,
+    /// Isolated PRNG governing network drops, delays, and client writes.
     pub net_rng: DetRng,
+    /// Isolated PRNG governing stochastic partition and crash injection.
     pub fault_rng: DetRng,
+    /// Current directed network connectivity matrix.
     pub matrix: PartitionMatrix,
+    /// Cluster guest actors indexed by `NodeId.0`.
     pub nodes: Vec<N>,
+    /// Per-node lifecycle status.
     pub lifecycle: Vec<NodeLifecycle>,
+    /// Deterministic min-heap of pending [`ScheduledEvent`]s.
     pub queue: BinaryHeap<Reverse<ScheduledEvent>>,
+    /// Chronological log of all protocol commits.
     pub commits: Vec<CommitRecord>,
+    /// Highest committed `(term, node, val)` seen per key for split-brain detection.
     pub highest_committed_term_by_key: BTreeMap<i32, (i32, NodeId, i32)>,
+    /// Detected safety violations.
     pub violations: Vec<InvariantViolation>,
+    /// Monotonic counter for synthetic client write payloads.
     pub next_client_val: i32,
+    /// Cumulative Wasm fuel consumed across all nodes.
     pub total_fuel: u64,
+    /// Streaming BLAKE3 hasher over all executed events.
     pub trace_hasher: blake3::Hasher,
+    /// Captured 80-byte `.dettrace` entries when `record_trace_entries` is enabled.
     pub trace_entries: Vec<TraceEntry>,
+    /// Whether to buffer full [`TraceEntry`] records in memory.
     pub record_trace_entries: bool,
     last_merkle_root: [u8; 32],
+    /// Active fault tape mode (`Record` vs `Replay`).
     pub fault_mode: FaultTapeMode,
+    /// Faults scheduled during `Record` mode.
     pub recorded_faults: Vec<ScheduledFault>,
+    /// Cursor into `FaultTapeMode::Replay` tape.
     pub replay_cursor: usize,
+    /// Reachability counters for Antithesis-style "sometimes" checks.
     pub sometimes: SometimesSummary,
+    /// Reference-counted CoW snapshot store for time-travel restore and shrinking.
     pub snapshots: SnapshotStore<SimStateSnapshot>,
 }
 
 impl<N: SimNode> SimCluster<N> {
+    /// Initializes a cluster in [`FaultTapeMode::Record`], calls `init` on every node,
+    /// and schedules staggered initial ticks at `10 + idx` ms.
     pub fn new(
         seed: Seed64,
         nodes: Vec<N>,
@@ -301,6 +461,7 @@ impl<N: SimNode> SimCluster<N> {
         Self::with_fault_mode(seed, nodes, chaos, bug_mode, FaultTapeMode::Record)
     }
 
+    /// Initializes a cluster with an explicit [`FaultTapeMode`].
     pub fn with_fault_mode(
         seed: Seed64,
         nodes: Vec<N>,
@@ -352,15 +513,18 @@ impl<N: SimNode> SimCluster<N> {
         Ok(cluster)
     }
 
+    /// Toggles buffering of 80-byte [`TraceEntry`] records for `.dettrace` export.
     pub fn enable_trace_recording(&mut self, enabled: bool) {
         self.record_trace_entries = enabled;
     }
 
+    /// Switches fault mode and resets `replay_cursor` to `0`.
     pub fn set_fault_mode(&mut self, mode: FaultTapeMode) {
         self.fault_mode = mode;
         self.replay_cursor = 0;
     }
 
+    /// Enqueues a discrete event at `deliver_at` and returns its assigned [`SeqId`].
     pub fn push_event(
         &mut self,
         deliver_at: SimTimeNs,
@@ -504,6 +668,9 @@ impl<N: SimNode> SimCluster<N> {
         }
     }
 
+    /// Pops and executes the next earliest discrete event in the cluster queue.
+    ///
+    /// Returns `Ok(false)` when the event queue is empty.
     pub fn step_once(&mut self) -> Result<bool, DetError> {
         self.inject_replay_faults_for_step(self.steps_executed);
 
@@ -523,6 +690,7 @@ impl<N: SimNode> SimCluster<N> {
         let current_step = self.steps_executed;
         self.steps_executed += 1;
 
+        // Fence stale events scheduled under a prior incarnation before a crash/restart.
         if let Some(expected_inc) = ev.target_incarnation {
             if self.nodes[idx].incarnation() != expected_inc {
                 self.sometimes.hit("stale_event_dropped");
@@ -548,7 +716,7 @@ impl<N: SimNode> SimCluster<N> {
                     .saturating_add(self.chaos.tick_interval_ms * 1_000_000);
                 self.push_event(next_tick, ev.target, Some(inc), EventKind::Tick);
 
-                // Client workload always runs identically in Record and Replay modes (uses net_rng, not fault_rng!)
+                // Client workload uses `net_rng` (not `fault_rng`) so fault replay/shrinking keeps workload identical.
                 if self.net_rng.chance_ppm(self.chaos.client_write_prob_ppm) {
                     let val = self.next_client_val;
                     self.next_client_val += 1;
@@ -560,7 +728,7 @@ impl<N: SimNode> SimCluster<N> {
                     );
                 }
 
-                // Stochastic fault injection ONLY in Record mode (Replay mode uses explicit tape!)
+                // Stochastic fault injection ONLY in Record mode (Replay mode uses explicit tape).
                 if matches!(self.fault_mode, FaultTapeMode::Record) {
                     if self.fault_rng.chance_ppm(self.chaos.partition_prob_ppm) {
                         let isolated = self.fault_rng.chance_ppm(500_000);
@@ -693,6 +861,8 @@ impl<N: SimNode> SimCluster<N> {
         }
     }
 
+    /// Executes up to `max_steps` events, optionally halting on the first invariant violation,
+    /// and returns a [`RunReport`] with the final cluster Merkle root and trace digest.
     pub fn run(&mut self, max_steps: u64, stop_on_violation: bool) -> Result<RunReport, DetError> {
         let mut steps = 0;
         while steps < max_steps {
@@ -723,6 +893,9 @@ impl<N: SimNode> SimCluster<N> {
         })
     }
 
+    /// Captures an atomic multi-node CoW snapshot into [`Self::snapshots`].
+    ///
+    /// Returns `(snapshot_id, total_dirty_4k_pages)`. Fails if any node is non-quiescent.
     pub fn snapshot(
         &mut self,
         parent: Option<SnapshotId>,
@@ -766,6 +939,8 @@ impl<N: SimNode> SimCluster<N> {
         Ok((id, total_dirty_pages))
     }
 
+    /// Rewinds the entire cluster (nodes, event queue, clocks, PRNGs, partitions, and counters)
+    /// to a previously captured [`SnapshotId`].
     pub fn restore(&mut self, target_id: SnapshotId) -> Result<usize, DetError> {
         let snap = self
             .snapshots
@@ -798,6 +973,7 @@ impl<N: SimNode> SimCluster<N> {
         Ok(patched_pages)
     }
 
+    /// Returns the default crash classification used for injected power-loss faults.
     pub fn crash_reason_stub() -> CrashReason {
         CrashReason::InjectedPowerLoss
     }
@@ -814,7 +990,10 @@ mod tests {
         inc: IncarnationId,
         rng: DetRng,
         msg_key_to_send: i32,
+        dst_override: Option<NodeId>,
+        commit_term: Option<i32>,
         delivered: Vec<NetMessage>,
+        quiescent: bool,
     }
 
     impl MockNode {
@@ -824,7 +1003,10 @@ mod tests {
                 inc: IncarnationId(0),
                 rng: seed.derive_node_rng(id, IncarnationId(0)),
                 msg_key_to_send,
+                dst_override: None,
+                commit_term: None,
                 delivered: Vec::new(),
+                quiescent: true,
             }
         }
     }
@@ -837,7 +1019,7 @@ mod tests {
             self.inc
         }
         fn is_quiescent(&self) -> bool {
-            true
+            self.quiescent
         }
         fn call_init(&mut self, _num_nodes: u32, _bug_mode: i32) -> Result<StepOutcome, DetError> {
             Ok(StepOutcome::Completed { consumed_fuel: 1 })
@@ -851,12 +1033,15 @@ mod tests {
             if self.id.0 == 0 {
                 out.sent_msgs.push(NetMessage {
                     src: self.id,
-                    dst: NodeId(1),
+                    dst: self.dst_override.unwrap_or(NodeId(1)),
                     msg_type: 1,
                     term: 1,
                     key: self.msg_key_to_send,
                     val: 99,
                 });
+            }
+            if let Some(term) = self.commit_term {
+                out.commits.push((term, 1, self.id.0 as i32));
             }
             Ok((StepOutcome::Completed { consumed_fuel: 10 }, out))
         }
@@ -875,14 +1060,15 @@ mod tests {
         fn call_client_write(
             &mut self,
             _now: SimTimeNs,
-            _key: i32,
-            _val: i32,
+            key: i32,
+            val: i32,
             _fuel: u64,
         ) -> Result<(StepOutcome, HostOutbox), DetError> {
-            Ok((
-                StepOutcome::Completed { consumed_fuel: 5 },
-                HostOutbox::default(),
-            ))
+            let mut out = HostOutbox::default();
+            if let Some(term) = self.commit_term {
+                out.commits.push((term, key, val));
+            }
+            Ok((StepOutcome::Completed { consumed_fuel: 5 }, out))
         }
         fn simulate_crash_and_restart(
             &mut self,
@@ -920,15 +1106,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn trace_hash_and_entries_capture_delivered_message_key() {
-        let chaos = ChaosConfig {
+    fn quiet_chaos() -> ChaosConfig {
+        ChaosConfig {
             drop_prob_ppm: 0,
             partition_prob_ppm: 0,
             crash_prob_ppm: 0,
             client_write_prob_ppm: 0,
             ..ChaosConfig::default()
-        };
+        }
+    }
+
+    #[test]
+    fn trace_hash_and_entries_capture_delivered_message_key() {
+        let chaos = quiet_chaos();
         let seed = Seed64(11);
         let mut c1 = SimCluster::new(
             seed,
@@ -975,13 +1165,6 @@ mod tests {
 
     #[test]
     fn incarnation_fencing_drops_stale_events_after_crash() {
-        let chaos = ChaosConfig {
-            drop_prob_ppm: 0,
-            partition_prob_ppm: 0,
-            crash_prob_ppm: 0,
-            client_write_prob_ppm: 0,
-            ..ChaosConfig::default()
-        };
         let seed = Seed64(22);
         let mut c = SimCluster::new(
             seed,
@@ -989,7 +1172,7 @@ mod tests {
                 MockNode::new(NodeId(0), seed, 1),
                 MockNode::new(NodeId(1), seed, 1),
             ],
-            chaos,
+            quiet_chaos(),
             0,
         )
         .unwrap();
@@ -1019,13 +1202,6 @@ mod tests {
 
     #[test]
     fn invalid_guest_target_returns_error_instead_of_host_panic() {
-        let chaos = ChaosConfig {
-            drop_prob_ppm: 0,
-            partition_prob_ppm: 0,
-            crash_prob_ppm: 0,
-            client_write_prob_ppm: 0,
-            ..ChaosConfig::default()
-        };
         let seed = Seed64(33);
         let mut c = SimCluster::new(
             seed,
@@ -1033,7 +1209,7 @@ mod tests {
                 MockNode::new(NodeId(0), seed, 1),
                 MockNode::new(NodeId(1), seed, 1),
             ],
-            chaos,
+            quiet_chaos(),
             0,
         )
         .unwrap();
@@ -1042,5 +1218,170 @@ mod tests {
             .step_once()
             .expect_err("out-of-bounds target must return DetError, not panic");
         assert!(err.to_string().contains("invalid event target"));
+    }
+
+    #[test]
+    fn partition_matrix_isolates_and_heals_symmetrically() {
+        let mut m = PartitionMatrix::all_open(3);
+        assert!(m.is_open(NodeId(0), NodeId(1)));
+        assert!(m.is_open(NodeId(1), NodeId(0)));
+
+        m.set_isolated(NodeId(1), true);
+        assert!(m.is_open(NodeId(1), NodeId(1))); // self-loop stays open
+        assert!(!m.is_open(NodeId(0), NodeId(1)));
+        assert!(!m.is_open(NodeId(1), NodeId(0)));
+        assert!(!m.is_open(NodeId(2), NodeId(1)));
+        assert!(m.is_open(NodeId(0), NodeId(2))); // unrelated link unaffected
+
+        m.set_isolated(NodeId(1), false);
+        assert!(m.is_open(NodeId(0), NodeId(1)));
+        assert!(m.is_open(NodeId(1), NodeId(2)));
+    }
+
+    #[test]
+    fn partitioned_node_blocks_delivery_until_healed() {
+        let seed = Seed64(44);
+        let mut c = SimCluster::new(
+            seed,
+            vec![
+                MockNode::new(NodeId(0), seed, 1),
+                MockNode::new(NodeId(1), seed, 1),
+            ],
+            quiet_chaos(),
+            0,
+        )
+        .unwrap();
+        // Isolate node 1 before node 0's first tick at t=10ms.
+        c.push_event(
+            SimTimeNs::from_ms(1),
+            NodeId(1),
+            None,
+            EventKind::PartitionNode { isolated: true },
+        );
+        c.run(8, false).unwrap();
+        assert!(c.nodes[1].delivered.is_empty());
+
+        // Heal node 1 and advance: subsequent messages must now arrive.
+        c.push_event(
+            c.now.saturating_add(1_000_000),
+            NodeId(1),
+            None,
+            EventKind::PartitionNode { isolated: false },
+        );
+        c.run(15, false).unwrap();
+        assert!(!c.nodes[1].delivered.is_empty());
+    }
+
+    #[test]
+    fn stale_leader_split_brain_violation_halts_when_stop_on_violation_true() {
+        let seed = Seed64(55);
+        // Node 0 ticks at t=10ms and commits term=5; Node 1 ticks at t=11ms and commits stale term=3.
+        let mut n0 = MockNode::new(NodeId(0), seed, 1);
+        n0.commit_term = Some(5);
+        let mut n1 = MockNode::new(NodeId(1), seed, 1);
+        n1.commit_term = Some(3);
+
+        let mut c = SimCluster::new(seed, vec![n0, n1], quiet_chaos(), 0).unwrap();
+        let rep = c.run(50, true).unwrap();
+        assert_eq!(rep.violations.len(), 1);
+        assert_eq!(rep.violations[0].kind, "STALE_LEADER_SPLIT_BRAIN");
+        assert!(rep.steps < 50, "must stop immediately on first violation");
+    }
+
+    #[test]
+    fn snapshot_and_restore_reproduces_identical_future_merkle_root() {
+        let seed = Seed64(77);
+        let mut c = SimCluster::new(
+            seed,
+            vec![
+                MockNode::new(NodeId(0), seed, 1),
+                MockNode::new(NodeId(1), seed, 1),
+                MockNode::new(NodeId(2), seed, 1),
+            ],
+            ChaosConfig::default(),
+            0,
+        )
+        .unwrap();
+        // Run 10 steps, take a snapshot, then run 30 more steps.
+        for _ in 0..10 {
+            c.step_once().unwrap();
+        }
+        let (sid, _) = c.snapshot(None).unwrap();
+        let r1 = c.run(30, false).unwrap();
+
+        // Restore to checkpoint and re-run 30 steps: cluster Merkle root & time must match bit-for-bit.
+        c.restore(sid).unwrap();
+        let r2 = c.run(30, false).unwrap();
+        assert_eq!(r1.sim_time_ns, r2.sim_time_ns);
+        assert_eq!(r1.cluster_merkle_root, r2.cluster_merkle_root);
+        assert_eq!(r1.total_fuel, r2.total_fuel);
+    }
+
+    #[test]
+    fn fault_tape_record_and_replay_match_exactly() {
+        let seed = Seed64(88);
+        let chaos = ChaosConfig {
+            partition_prob_ppm: 400_000,
+            crash_prob_ppm: 250_000,
+            ..ChaosConfig::default()
+        };
+        let mut rec = SimCluster::new(
+            seed,
+            vec![
+                MockNode::new(NodeId(0), seed, 1),
+                MockNode::new(NodeId(1), seed, 1),
+            ],
+            chaos.clone(),
+            0,
+        )
+        .unwrap();
+        let r_rec = rec.run(60, false).unwrap();
+        assert!(
+            !r_rec.recorded_faults.is_empty(),
+            "record run must capture stochastic faults"
+        );
+
+        let mut rep = SimCluster::with_fault_mode(
+            seed,
+            vec![
+                MockNode::new(NodeId(0), seed, 1),
+                MockNode::new(NodeId(1), seed, 1),
+            ],
+            chaos,
+            0,
+            FaultTapeMode::Replay(r_rec.recorded_faults.clone()),
+        )
+        .unwrap();
+        let r_rep = rep.run(60, false).unwrap();
+        assert_eq!(r_rec.sim_time_ns, r_rep.sim_time_ns);
+        assert_eq!(r_rec.total_fuel, r_rep.total_fuel);
+        assert_eq!(r_rec.cluster_merkle_root, r_rep.cluster_merkle_root);
+    }
+
+    #[test]
+    fn out_of_range_guest_outbox_destination_is_safely_ignored() {
+        let seed = Seed64(99);
+        let mut n0 = MockNode::new(NodeId(0), seed, 1);
+        n0.dst_override = Some(NodeId(42));
+        let mut c = SimCluster::new(
+            seed,
+            vec![n0, MockNode::new(NodeId(1), seed, 1)],
+            quiet_chaos(),
+            0,
+        )
+        .unwrap();
+        let rep = c.run(10, false).unwrap();
+        assert_eq!(rep.steps, 10);
+        assert!(c.nodes[1].delivered.is_empty());
+    }
+
+    #[test]
+    fn snapshot_rejects_non_quiescent_node_and_restore_rejects_unknown_id() {
+        let seed = Seed64(101);
+        let mut n0 = MockNode::new(NodeId(0), seed, 1);
+        n0.quiescent = false;
+        let mut c = SimCluster::new(seed, vec![n0], quiet_chaos(), 0).unwrap();
+        assert!(c.snapshot(None).is_err());
+        assert!(c.restore(SnapshotId(9999)).is_err());
     }
 }

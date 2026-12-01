@@ -1,40 +1,63 @@
 #![deny(clippy::disallowed_types)]
+#![warn(missing_docs)]
 //! Zero-dependency Sans-I/O protocol core SDK for `detwasm-rs`.
 //!
-//! Lets native Rust services keep their Tokio/C-FFI I/O shell on the host while compiling
+//! Lets native Rust services keep their Tokio or C-FFI I/O shell on the host while compiling
 //! only their pure state machine to `wasm32-unknown-unknown` for sealed determinism,
 //! `mprotect` CoW snapshots, parallel swarm fuzzing, and 3-phase `ddmin` shrinking.
+//!
+//! Implement [`DetStateMachine`] for your protocol core, test it natively with `MockHost`,
+//! and export the four C ABI entrypoints with [`export_det_state_machine!`] when targeting
+//! `wasm32-unknown-unknown`.
 
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 
-/// Wire message delivered between actors in `SimCluster`.
+/// Fixed-layout wire message delivered between actors in `SimCluster`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Msg {
+    /// Sender node ID.
     pub src: i32,
+    /// Protocol-defined message discriminant.
     pub msg_type: i32,
+    /// Protocol term, epoch, or view number.
     pub term: i32,
+    /// Protocol-defined key or slot index.
     pub key: i32,
+    /// Protocol-defined payload value.
     pub val: i32,
 }
 
-/// Deterministic host capabilities injected into a `DetStateMachine`.
-/// Implement natively for unit tests or use `WasmHost` when compiled to `wasm32`.
+/// Deterministic host capabilities injected into a [`DetStateMachine`].
+///
+/// Implement natively for unit tests (see `MockHost`) or use [`WasmHost`] when compiled
+/// to `wasm32-unknown-unknown`.
 pub trait DetHost {
+    /// Returns the current deterministic logical clock in milliseconds.
     fn now_ms(&mut self) -> i64;
+    /// Draws a deterministic 64-bit pseudorandom integer from the node's isolated stream.
     fn rand_u64(&mut self) -> u64;
+    /// Enqueues a wire message for delivery to `dst` through the simulated network.
     fn send(&mut self, dst: i32, msg_type: i32, term: i32, key: i32, val: i32);
+    /// Records a protocol commit event visible to `detwasm-verify` safety oracles.
     fn commit(&mut self, term: i32, key: i32, val: i32);
 }
 
 /// Pure, single-threaded Sans-I/O protocol state machine.
 pub trait DetStateMachine: Default {
+    /// Initializes node identity, cluster size, and optional fault/bug injection mode.
     fn init(&mut self, node_id: i32, num_nodes: i32, bug_mode: i32);
+    /// Advances timers, elections, heartbeats, or retry loops on a scheduled tick.
     fn on_tick<H: DetHost>(&mut self, host: &mut H);
+    /// Handles a single incoming [`Msg`] delivered by the simulated network.
     fn on_message<H: DetHost>(&mut self, host: &mut H, msg: Msg);
+    /// Handles an external client write request; returns a protocol-defined status code.
     fn on_client_write<H: DetHost>(&mut self, host: &mut H, key: i32, val: i32) -> i32;
 }
 
 /// Wasm host adapter backed by `detwasm-runtime`'s `"env"` Core Actor imports.
+///
+/// On non-`wasm32` targets all methods compile to harmless no-ops so crates that invoke
+/// [`export_det_state_machine!`] still build under native `cargo test`.
 #[derive(Default)]
 pub struct WasmHost;
 
@@ -99,7 +122,7 @@ impl DetHost for WasmHost {
     }
 }
 
-/// Single-threaded static cell wrapper used by `export_det_state_machine!`.
+/// Single-threaded static cell wrapper used by [`export_det_state_machine!`].
 #[doc(hidden)]
 pub struct StateCell<T>(core::cell::UnsafeCell<Option<T>>);
 
@@ -107,10 +130,12 @@ pub struct StateCell<T>(core::cell::UnsafeCell<Option<T>>);
 unsafe impl<T> Sync for StateCell<T> {}
 
 impl<T: Default> StateCell<T> {
+    /// Creates an uninitialized cell that lazily instantiates `T::default()` on first access.
     pub const fn new() -> Self {
         Self(core::cell::UnsafeCell::new(None))
     }
 
+    /// Borrows the inner state mutably for the duration of `f`.
     #[inline]
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         // SAFETY: Single-threaded Wasm execution guarantees exclusive access.
@@ -126,7 +151,8 @@ impl<T: Default> Default for StateCell<T> {
     }
 }
 
-/// Export the four `detwasm-runtime` Core Actor C ABI entrypoints for a `DetStateMachine`.
+/// Exports the four `detwasm-runtime` Core Actor C ABI entrypoints (`init`, `on_tick`,
+/// `on_message`, `on_client_write`) for a [`DetStateMachine`] type.
 #[macro_export]
 macro_rules! export_det_state_machine {
     ($ty:ty) => {
@@ -167,19 +193,26 @@ macro_rules! export_det_state_machine {
     };
 }
 
-/// In-memory deterministic `DetHost` for native `cargo test` unit testing of a `DetStateMachine`
-/// without compiling to WebAssembly.
+/// In-memory deterministic [`DetHost`] for native `cargo test` unit testing of a
+/// [`DetStateMachine`] without compiling to WebAssembly.
 #[cfg(any(test, feature = "std"))]
 #[derive(Debug, Default, Clone)]
 pub struct MockHost {
+    /// Simulated logical clock in milliseconds returned by [`DetHost::now_ms`].
     pub now_ms: i64,
+    /// Internal xorshift64* PRNG state (kept non-zero by [`MockHost::new`]).
     pub rng_state: u64,
+    /// Outbound messages captured as `(dst, msg_type, term, key, val)`.
     pub sent: std::vec::Vec<(i32, i32, i32, i32, i32)>,
+    /// Logged commits captured as `(term, key, val)`.
     pub commits: std::vec::Vec<(i32, i32, i32)>,
 }
 
 #[cfg(any(test, feature = "std"))]
 impl MockHost {
+    /// Creates a fresh `MockHost` starting at `t = 0 ms` with the given PRNG seed.
+    ///
+    /// A zero seed is clamped to `1` so xorshift64* never gets stuck at zero.
     pub fn new(seed: u64) -> Self {
         Self {
             now_ms: 0,
@@ -222,18 +255,27 @@ mod tests {
     #[derive(Default)]
     struct EchoActor {
         id: i32,
+        num_nodes: i32,
+        bug_mode: i32,
         ticks: i32,
     }
 
     impl DetStateMachine for EchoActor {
-        fn init(&mut self, node_id: i32, _num_nodes: i32, _bug_mode: i32) {
+        fn init(&mut self, node_id: i32, num_nodes: i32, bug_mode: i32) {
             self.id = node_id;
+            self.num_nodes = num_nodes;
+            self.bug_mode = bug_mode;
         }
 
         fn on_tick<H: DetHost>(&mut self, host: &mut H) {
             self.ticks += 1;
             let now = host.now_ms() as i32;
-            host.send(self.id + 1, 1, self.ticks, now, 0);
+            let next = if self.num_nodes > 0 {
+                (self.id + 1) % self.num_nodes
+            } else {
+                self.id + 1
+            };
+            host.send(next, 1, self.ticks, now, self.bug_mode);
         }
 
         fn on_message<H: DetHost>(&mut self, host: &mut H, msg: Msg) {
@@ -259,5 +301,80 @@ mod tests {
         let r1 = host.rand_u64();
         let mut host2 = MockHost::new(42);
         assert_eq!(r1, host2.rand_u64());
+    }
+
+    #[test]
+    fn mock_host_seed_zero_never_locks_up_prng() {
+        let mut host = MockHost::new(0);
+        let a = host.rand_u64();
+        let b = host.rand_u64();
+        assert_ne!(a, 0);
+        assert_ne!(b, 0);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn mock_host_distinct_seeds_diverge() {
+        let mut h1 = MockHost::new(1);
+        let mut h2 = MockHost::new(2);
+        assert_ne!(h1.rand_u64(), h2.rand_u64());
+    }
+
+    #[test]
+    fn state_cell_lazily_initializes_and_retains_mutations() {
+        let cell: StateCell<EchoActor> = StateCell::default();
+        cell.with(|a| a.init(2, 5, 1));
+        let (id, num, bug) = cell.with(|a| (a.id, a.num_nodes, a.bug_mode));
+        assert_eq!((id, num, bug), (2, 5, 1));
+    }
+
+    #[test]
+    fn wasm_host_native_fallback_is_safe_noop() {
+        let mut host = WasmHost;
+        assert_eq!(host.now_ms(), 0);
+        assert_eq!(host.rand_u64(), 0);
+        host.send(1, 2, 3, 4, 5);
+        host.commit(1, 2, 3);
+    }
+
+    #[test]
+    fn multi_actor_ring_routes_messages_deterministically() {
+        let mut actors = [
+            EchoActor::default(),
+            EchoActor::default(),
+            EchoActor::default(),
+        ];
+        for (i, a) in actors.iter_mut().enumerate() {
+            a.init(i as i32, 3, 0);
+        }
+        let mut host = MockHost::new(99);
+        host.now_ms = 50;
+        actors[0].on_tick(&mut host);
+        let (dst, msg_type, term, key, val) = host.sent.pop().unwrap();
+        assert_eq!(dst, 1);
+        actors[dst as usize].on_message(
+            &mut host,
+            Msg {
+                src: 0,
+                msg_type,
+                term,
+                key,
+                val,
+            },
+        );
+        assert_eq!(host.commits, std::vec![(1, 50, 0)]);
+    }
+
+    mod exported_abi_check {
+        use super::*;
+        crate::export_det_state_machine!(EchoActor);
+
+        #[test]
+        fn macro_exported_entrypoints_execute_cleanly() {
+            init(0, 3, 0);
+            on_tick();
+            on_message(1, 2, 3, 4, 5);
+            assert_eq!(on_client_write(10, 20), 1);
+        }
     }
 }

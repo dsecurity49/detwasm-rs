@@ -1,29 +1,49 @@
 #![deny(clippy::disallowed_types)]
+#![warn(missing_docs)]
+//! Persistent 64-way Merkle radix tree over canonical 4 KiB memory pages.
+//!
+//! Unmodified subtrees are shared via `Arc` across snapshots, and all-zero pages or
+//! subtrees collapse canonically to shared [`crate::page_tree::TrieNode::Zero`] sentinels so identical
+//! memory contents always yield identical BLAKE3 root hashes regardless of write history.
 
 use std::sync::{Arc, OnceLock};
 
 use detwasm_types::PageHash;
 
+/// Canonical snapshot page size in bytes (4 KiB, independent of host OS page size).
 pub const SNAP_PAGE_SIZE: usize = 4096;
+/// Radix bits consumed per tree level (`2^6 = 64` children per branch).
 pub const RADIX_BITS: usize = 6;
+/// Branching factor of each internal [`BranchNode`].
 pub const RADIX_FANOUT: usize = 1 << RADIX_BITS; // 64
-pub const TREE_DEPTH: usize = 4; // 64^4 * 4 KiB = 64 GiB addressable
+/// Fixed depth of the radix tree (`64^4 * 4 KiB = 64 GiB` addressable).
+pub const TREE_DEPTH: usize = 4;
 
+/// Non-zero 4 KiB memory leaf with its precomputed BLAKE3 digest.
 #[derive(Clone)]
 pub struct PageLeaf {
+    /// Domain-separated (`0x00 || data`) BLAKE3 digest of `data`.
     pub hash: PageHash,
+    /// Immutable 4 KiB page payload shared across snapshots.
     pub data: Arc<[u8; SNAP_PAGE_SIZE]>,
 }
 
+/// Internal 64-way Merkle branch node.
 #[derive(Clone)]
 pub struct BranchNode {
+    /// Domain-separated (`0x01 || level || child_hashes..`) BLAKE3 digest.
     pub hash: PageHash,
+    /// Fixed array of 64 child subtrees.
     pub children: Box<[Arc<TrieNode>; RADIX_FANOUT]>,
 }
 
+/// Node in the persistent Merkle page radix tree.
 pub enum TrieNode {
+    /// Canonical all-zero subtree at the given height (`0` = 4 KiB leaf, `TREE_DEPTH` = root).
     Zero(u8),
+    /// Non-zero 4 KiB leaf page.
     Leaf(PageLeaf),
+    /// Internal branch containing at least one non-zero descendant.
     Branch(BranchNode),
 }
 
@@ -36,12 +56,12 @@ fn zero_hashes() -> &'static [PageHash; TREE_DEPTH + 1] {
     static HASHES: OnceLock<[PageHash; TREE_DEPTH + 1]> = OnceLock::new();
     HASHES.get_or_init(|| {
         let mut h = [PageHash::ZERO; TREE_DEPTH + 1];
-        // Level 0: all-zero 4 KiB leaf
+        // Level 0: canonical all-zero 4 KiB leaf.
         let mut hasher = blake3::Hasher::new();
         hasher.update(&[0x00]);
         hasher.update(zero_page_bytes());
         h[0] = PageHash(*hasher.finalize().as_bytes());
-        // Levels 1..=TREE_DEPTH: internal zero subtrees
+        // Levels 1..=TREE_DEPTH: internal all-zero subtrees.
         for level in 1..=TREE_DEPTH {
             let mut ih = blake3::Hasher::new();
             ih.update(&[0x01, level as u8]);
@@ -76,6 +96,8 @@ fn hash_branch(level: u8, children: &[Arc<TrieNode>; RADIX_FANOUT]) -> PageHash 
     PageHash(*hasher.finalize().as_bytes())
 }
 
+/// Mixes `byte_len` into the final root digest so growing memory changes `root_hash`
+/// even when the newly added pages are all zeros.
 fn hash_tree_root(byte_len: usize, root_hash: PageHash) -> PageHash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&[0x02]);
@@ -85,6 +107,7 @@ fn hash_tree_root(byte_len: usize, root_hash: PageHash) -> PageHash {
 }
 
 impl TrieNode {
+    /// Returns the precomputed BLAKE3 hash of this subtree.
     pub fn hash(&self) -> PageHash {
         match self {
             TrieNode::Zero(lvl) => zero_hashes()[*lvl as usize],
@@ -101,12 +124,16 @@ impl TrieNode {
 /// Persistent CoW linear-memory snapshot for one Wasm node.
 #[derive(Clone)]
 pub struct PageTree {
+    /// Active linear memory length in bytes.
     pub byte_len: usize,
+    /// Root of the 64-way Merkle radix tree.
     pub root: Arc<TrieNode>,
+    /// Canonical BLAKE3 root digest incorporating both `byte_len` and `root.hash()`.
     pub root_hash: PageHash,
 }
 
 impl PageTree {
+    /// Creates an all-zero `PageTree` of `byte_len` bytes in O(1) time and memory.
     pub fn empty(byte_len: usize) -> Self {
         let root = zero_node(TREE_DEPTH as u8);
         let root_hash = hash_tree_root(byte_len, root.hash());
@@ -117,7 +144,7 @@ impl PageTree {
         }
     }
 
-    /// Look up the 4 KiB slice for `page_idx` (`None` means canonically all-zero).
+    /// Looks up the 4 KiB slice for `page_idx` (`None` means canonically all-zero or out of bounds).
     pub fn get_page(&self, page_idx: usize) -> Option<&[u8; SNAP_PAGE_SIZE]> {
         if page_idx >= self.byte_len.div_ceil(SNAP_PAGE_SIZE)
             || page_idx >= (1usize << (TREE_DEPTH * RADIX_BITS))
@@ -144,6 +171,7 @@ impl PageTree {
     }
 
     /// Batched O(D) bottom-up path-copy update.
+    ///
     /// `updates` MUST be sorted by `page_idx` ascending with unique `page_idx`.
     /// Each entry is `(page_idx, Some(bytes))` or `(page_idx, None)` for zeroed pages.
     pub fn apply_dirty_batch(
@@ -169,7 +197,8 @@ impl PageTree {
 
     /// O(D_diff) structural diff between `self` (current) and `target`, skipping any
     /// shared `Arc` or hash-identical subtrees.
-    /// Appends `(page_idx, target_data_or_none_if_zero)` to `out`.
+    ///
+    /// Appends `(page_idx, target_data_or_none_if_zero)` to `out` in ascending page order.
     pub fn diff_to(
         &self,
         target: &PageTree,
@@ -198,6 +227,7 @@ fn apply_batch_rec(
         return match &updates[0].1 {
             None => zero_node(0),
             Some(bytes) => {
+                // Canonicalize all-zero writes to the shared Zero sentinel.
                 if bytes.as_ref() == zero_page_bytes() {
                     zero_node(0)
                 } else {
@@ -216,6 +246,7 @@ fn apply_batch_rec(
         TrieNode::Leaf(_) => unreachable!("leaf at internal level"),
     };
 
+    // Partition the sorted update slice by radix slot so each dirty child is visited once.
     let shift = ((level - 1) as usize) * RADIX_BITS;
     let mask = RADIX_FANOUT - 1;
     let mut i = 0;
@@ -228,6 +259,7 @@ fn apply_batch_rec(
         children[slot] = apply_batch_rec(&children[slot], level - 1, &updates[start..i]);
     }
 
+    // Collapse branches whose descendants have all been zeroed back to canonical Zero.
     if children.iter().all(|c| c.is_zero()) {
         zero_node(level)
     } else {
@@ -285,6 +317,10 @@ fn diff_rec(
 mod tests {
     use super::*;
 
+    fn filled_page(byte: u8) -> Arc<[u8; SNAP_PAGE_SIZE]> {
+        Arc::new([byte; SNAP_PAGE_SIZE])
+    }
+
     #[test]
     fn page_tree_cow_sharing_and_diff() {
         let t0 = PageTree::empty(16 * 1024 * 1024); // 16 MiB (4096 pages)
@@ -311,5 +347,67 @@ mod tests {
         let t1 = t0.apply_dirty_batch(65536, &[(1, Some(Arc::new(p)))]);
         let t2 = t1.apply_dirty_batch(65536, &[(1, Some(Arc::new([0u8; SNAP_PAGE_SIZE])))]);
         assert_eq!(t0.root_hash, t2.root_hash);
+        assert!(matches!(*t2.root, TrieNode::Zero(_)));
+    }
+
+    #[test]
+    fn empty_trees_of_different_lengths_have_distinct_root_hashes() {
+        let small = PageTree::empty(65_536);
+        let large = PageTree::empty(131_072);
+        assert_ne!(small.root_hash, large.root_hash);
+    }
+
+    #[test]
+    fn out_of_bounds_get_page_returns_none() {
+        let t0 = PageTree::empty(2 * SNAP_PAGE_SIZE);
+        let t1 = t0.apply_dirty_batch(2 * SNAP_PAGE_SIZE, &[(0, Some(filled_page(0x11)))]);
+        assert!(t1.get_page(0).is_some());
+        assert!(t1.get_page(1).is_none());
+        assert!(t1.get_page(2).is_none());
+        assert!(t1.get_page(usize::MAX).is_none());
+    }
+
+    #[test]
+    fn noop_dirty_batch_preserves_root_arc_sharing() {
+        let t0 = PageTree::empty(65_536);
+        let t1 = t0.apply_dirty_batch(65_536, &[]);
+        assert!(Arc::ptr_eq(&t0.root, &t1.root));
+        assert_eq!(t0.root_hash, t1.root_hash);
+    }
+
+    #[test]
+    fn multi_branch_dirty_batch_across_radix_boundaries() {
+        let total = 5000 * SNAP_PAGE_SIZE;
+        let t0 = PageTree::empty(total);
+        // Pages spanning 64-way fanout boundaries at levels 1 and 2 (64, 4096).
+        let indices = [0usize, 1, 63, 64, 127, 128, 4095, 4096, 4999];
+        let batch: Vec<_> = indices
+            .iter()
+            .enumerate()
+            .map(|(i, &idx)| (idx, Some(filled_page((i + 1) as u8))))
+            .collect();
+        let t1 = t0.apply_dirty_batch(total, &batch);
+
+        for (i, &idx) in indices.iter().enumerate() {
+            assert_eq!(t1.get_page(idx).unwrap()[0], (i + 1) as u8);
+        }
+        assert!(t1.get_page(2).is_none());
+        assert!(t1.get_page(65).is_none());
+
+        // Forward diff from t0 -> t1 must emit every modified page in ascending order.
+        let mut forward = Vec::new();
+        t0.diff_to(&t1, &mut forward);
+        let diff_indices: Vec<usize> = forward.iter().map(|(idx, _)| *idx).collect();
+        assert_eq!(diff_indices, indices);
+
+        // Self-diff must be empty.
+        let mut self_diff = Vec::new();
+        t1.diff_to(&t1, &mut self_diff);
+        assert!(self_diff.is_empty());
+
+        // Zeroing all modified pages via `None` collapses the entire tree back to t0.
+        let clears: Vec<_> = indices.iter().map(|&idx| (idx, None)).collect();
+        let t2 = t1.apply_dirty_batch(total, &clears);
+        assert_eq!(t2.root_hash, t0.root_hash);
     }
 }

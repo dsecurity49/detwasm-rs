@@ -1,4 +1,11 @@
 #![deny(clippy::disallowed_types)]
+#![warn(missing_docs)]
+//! `mprotect` + POSIX signal-handler dirty-page tracking for Wasm linear memory.
+//!
+//! [`TrackedRegion`] reserves a fixed virtual address range with `PROT_NONE`, arms active
+//! linear memory pages as `PROT_READ` after each snapshot, and promotes faulted pages to
+//! `PROT_READ | PROT_WRITE` inside an async-signal-safe fault handler while setting a bit
+//! in a lock-free atomic bitmap.
 
 use std::io;
 use std::ptr::NonNull;
@@ -7,7 +14,7 @@ use std::sync::Arc;
 
 use crate::page_tree::{PageTree, SNAP_PAGE_SIZE};
 
-/// Query the host OS hardware page size (4 KiB on Linux x86_64, 16 KiB on Apple Silicon).
+/// Queries the host OS hardware page size (4 KiB on Linux x86_64, 16 KiB on Apple Silicon).
 pub fn host_os_page_size() -> usize {
     // SAFETY: sysconf(_SC_PAGESIZE) is thread-safe and always returns > 0 on POSIX.
     let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -15,11 +22,13 @@ pub fn host_os_page_size() -> usize {
     sz as usize
 }
 
-/// Async-signal-safe dirty-page tracker over a pinned mmap linear-memory region.
+/// Async-signal-safe dirty-page tracker over a pinned `mmap` linear-memory region.
 ///
-/// Layout:
-/// - `[base, base + active_len)` : active Wasm linear memory (PROT_READ when armed, PROT_READ|PROT_WRITE when dirty)
-/// - `[base + active_len, base + reserved + guard)` : PROT_NONE unmapped guard/growth reservation
+/// Virtual address layout:
+/// - `[base, base + active_len)` — active Wasm linear memory (`PROT_READ` when armed,
+///   `PROT_READ | PROT_WRITE` once dirtied).
+/// - `[base + active_len, base + reserved + guard)` — `PROT_NONE` growth reservation
+///   and Wasmtime out-of-bounds guard region.
 pub struct TrackedRegion {
     base: NonNull<u8>,
     total_mmap_len: usize,
@@ -29,7 +38,7 @@ pub struct TrackedRegion {
     active_len: AtomicUsize,
     /// Fixed pre-allocated bitmap (1 bit per OS page across `reserved_capacity`).
     dirty_bitmap: Box<[AtomicU64]>,
-    /// Tracks approximate VMA splits to coalesce to 64 KiB Wasm pages if nearing vm.max_map_count.
+    /// Tracks approximate VMA splits to coalesce to 64 KiB Wasm pages if nearing `vm.max_map_count`.
     dirty_vma_count: AtomicUsize,
     vma_high_water: usize,
 }
@@ -39,6 +48,11 @@ unsafe impl Send for TrackedRegion {}
 unsafe impl Sync for TrackedRegion {}
 
 impl TrackedRegion {
+    /// Reserves `reserved_capacity + guard_size` bytes via anonymous `mmap` and activates
+    /// the initial `initial_len` bytes as writable (`PROT_READ | PROT_WRITE`).
+    ///
+    /// All three lengths must be multiples of [`host_os_page_size()`] and
+    /// `initial_len <= reserved_capacity`.
     pub fn new(
         initial_len: usize,
         reserved_capacity: usize,
@@ -76,7 +90,7 @@ impl TrackedRegion {
             NonNull::new(ptr.cast::<u8>()).ok_or_else(|| io::Error::other("mmap returned null"))?;
 
         // Initial active bytes start as PROT_READ|PROT_WRITE so Wasm data-segment init works smoothly
-        // before the first `arm_readonly()` call.
+        // before the first `arm_all_readonly()` call.
         if initial_len > 0 {
             let rc = unsafe {
                 libc::mprotect(
@@ -120,25 +134,30 @@ impl TrackedRegion {
         Ok(region)
     }
 
+    /// Returns the pinned base pointer of the linear-memory mapping.
     pub fn base_ptr(&self) -> *mut u8 {
         self.base.as_ptr()
     }
 
+    /// Returns the currently active linear-memory length in bytes.
     pub fn active_len(&self) -> usize {
         self.active_len.load(Ordering::Acquire)
     }
 
+    /// Returns the maximum growth capacity reserved for this mapping in bytes.
     pub fn reserved_capacity(&self) -> usize {
         self.reserved_capacity
     }
 
+    /// Returns the host OS hardware page size in bytes.
     pub fn os_page_size(&self) -> usize {
         self.os_page_size
     }
 
-    /// Grow active linear memory without moving `base_ptr()`.
-    /// Newly mapped pages are set to `PROT_READ` (demand-zeroed by OS) so reads don't fault
-    /// and the first write triggers the normal dirty-page barrier.
+    /// Grows active linear memory without moving [`Self::base_ptr`].
+    ///
+    /// Newly mapped pages are set to `PROT_READ` (demand-zeroed by the OS) so reads
+    /// never fault and the first write triggers the normal dirty-page barrier.
     pub fn grow_to(&self, new_len: usize) -> io::Result<()> {
         let old_len = self.active_len.load(Ordering::Acquire);
         if new_len < old_len
@@ -169,7 +188,7 @@ impl TrackedRegion {
         Ok(())
     }
 
-    /// Arm the entire active region as `PROT_READ` and clear the dirty bitmap.
+    /// Arms the entire active region as `PROT_READ` and clears the dirty bitmap.
     pub fn arm_all_readonly(&self) -> io::Result<()> {
         let len = self.active_len.load(Ordering::Acquire);
         if len > 0 {
@@ -186,8 +205,10 @@ impl TrackedRegion {
         Ok(())
     }
 
-    /// Pre-dirty a byte range before host-side writes into `Memory::data_mut`
-    /// (prevents host-PC signal misses and avoids repeated signal round-trips).
+    /// Pre-dirties a byte range before host-side writes into Wasm memory.
+    ///
+    /// Prevents host-PC signal misses and avoids repeated `SIGSEGV` round-trips
+    /// during bulk host copies (such as WASI `fd_read` or socket receives).
     pub fn mark_range_writable(&self, offset: usize, len: usize) -> io::Result<()> {
         if len == 0 {
             return Ok(());
@@ -224,14 +245,15 @@ impl TrackedRegion {
         Ok(())
     }
 
-    /// Async-signal-safe write-fault handler for `StoreExt::set_signal_handler`.
+    /// Async-signal-safe write-fault handler for Wasmtime's `Store::set_signal_handler`.
     ///
-    /// Returns `true` iff `fault_addr` was an in-bounds active page that was promoted to RW.
-    /// Returns `false` for guard pages or unrelated addresses so Wasmtime traps cleanly.
+    /// Returns `true` iff `fault_addr` was an in-bounds active read-only page that was
+    /// promoted to `PROT_READ | PROT_WRITE`. Returns `false` for guard pages, already-dirty
+    /// pages (preventing infinite signal loops), or unrelated addresses so Wasmtime traps cleanly.
     ///
     /// # Safety
-    /// Must only be called from a POSIX signal handler context; performs zero allocations,
-    /// zero locks, and saves/restores thread-local `errno`.
+    /// Must only be called from a POSIX signal handler context (or single-threaded tests);
+    /// performs zero allocations, zero locks, and saves/restores thread-local `errno`.
     pub unsafe fn handle_write_fault(&self, fault_addr: usize) -> bool {
         let base = self.base.as_ptr() as usize;
         let active = self.active_len.load(Ordering::Acquire);
@@ -300,7 +322,7 @@ impl TrackedRegion {
         self.dirty_bitmap[word].fetch_or(1u64 << bit, Ordering::Relaxed);
     }
 
-    /// Drain dirty OS pages into `out` (sorted ascending) and clear bitmap bits.
+    /// Drains all dirty OS page indices into `out` (sorted ascending) and clears bitmap bits.
     pub fn drain_dirty_os_pages(&self, out: &mut Vec<usize>) {
         out.clear();
         for (word_idx, word) in self.dirty_bitmap.iter().enumerate() {
@@ -313,7 +335,8 @@ impl TrackedRegion {
         }
     }
 
-    /// Re-arm only the given sorted OS pages to `PROT_READ` (coalescing contiguous runs).
+    /// Re-arms only the given sorted OS pages to `PROT_READ`, coalescing contiguous runs
+    /// to minimize `mprotect` syscalls and VMA fragmentation.
     pub fn rearm_os_pages_readonly(&self, sorted_os_pages: &[usize]) -> io::Result<()> {
         if sorted_os_pages.is_empty() {
             return Ok(());
@@ -334,6 +357,7 @@ impl TrackedRegion {
                 libc::mprotect(self.base.as_ptr().add(offset).cast(), len, libc::PROT_READ)
             };
             if rc != 0 {
+                // Restore dirty bits for any pages that failed to re-arm so the next snapshot sees them.
                 let err = io::Error::last_os_error();
                 for &p in &sorted_os_pages[run_start_idx..] {
                     self.set_dirty_bit(p);
@@ -346,7 +370,9 @@ impl TrackedRegion {
         Ok(())
     }
 
-    /// Capture an incremental O(dirty pages) `PageTree` snapshot and re-arm dirty pages read-only.
+    /// Captures an incremental O(dirty pages) [`PageTree`] snapshot and re-arms dirty pages read-only.
+    ///
+    /// Returns `(new_tree, dirty_4k_page_count)`.
     pub fn snapshot_into_tree(&self, prev_tree: &PageTree) -> io::Result<(PageTree, usize)> {
         let active_len = self.active_len();
         let mut dirty_os_pages = Vec::new();
@@ -391,8 +417,10 @@ impl TrackedRegion {
         Ok((new_tree, dirty_4k_count))
     }
 
-    /// Restore live memory in-place to match `target` when `self.active_len() <= target.byte_len`.
-    /// Uses pointer-pruned `PageTree::diff_to` + any unflushed dirty pages for O(D_diff) restore.
+    /// Restores live memory in-place to match `target` when `self.active_len() <= target.byte_len`.
+    ///
+    /// Uses pointer-pruned [`PageTree::diff_to`] plus any unflushed dirty pages for O(D_diff)
+    /// restoration, then re-arms all touched pages as `PROT_READ`.
     pub fn restore_in_place(
         &self,
         current_tree: &PageTree,
@@ -486,5 +514,159 @@ unsafe fn write_errno(val: libc::c_int) {
     #[cfg(target_os = "macos")]
     {
         *libc::__error() = val;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page_aligned(n_pages: usize) -> usize {
+        n_pages * host_os_page_size()
+    }
+
+    #[test]
+    fn creation_accessors_and_initial_dirty_bitmap() {
+        let init = page_aligned(4);
+        let cap = page_aligned(16);
+        let guard = page_aligned(4);
+        let region = TrackedRegion::new(init, cap, guard).unwrap();
+        assert_eq!(region.active_len(), init);
+        assert_eq!(region.reserved_capacity(), cap);
+        assert_eq!(region.os_page_size(), host_os_page_size());
+        assert!(!region.base_ptr().is_null());
+
+        let mut dirty = Vec::new();
+        region.drain_dirty_os_pages(&mut dirty);
+        assert_eq!(dirty, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn grow_to_validates_bounds_and_alignment() {
+        let ps = host_os_page_size();
+        let region = TrackedRegion::new(2 * ps, 4 * ps, ps).unwrap();
+
+        // Same size is a no-op.
+        region.grow_to(2 * ps).unwrap();
+        // Valid growth succeeds without moving base_ptr.
+        let base_before = region.base_ptr();
+        region.grow_to(4 * ps).unwrap();
+        assert_eq!(region.base_ptr(), base_before);
+        assert_eq!(region.active_len(), 4 * ps);
+
+        // Shrink, unaligned, and over-capacity must fail with InvalidInput.
+        assert!(region.grow_to(3 * ps).is_err());
+        assert!(region.grow_to(4 * ps + 1).is_err());
+        assert!(region.grow_to(5 * ps).is_err());
+    }
+
+    #[test]
+    fn mark_range_writable_checks_bounds_and_overflow() {
+        let ps = host_os_page_size();
+        let region = TrackedRegion::new(2 * ps, 4 * ps, ps).unwrap();
+        region.arm_all_readonly().unwrap();
+
+        // Zero-length range is a no-op and sets no dirty bits.
+        region.mark_range_writable(0, 0).unwrap();
+        let mut dirty = Vec::new();
+        region.drain_dirty_os_pages(&mut dirty);
+        assert!(dirty.is_empty());
+
+        // Cross-page range marks both pages dirty.
+        region.mark_range_writable(ps - 8, 16).unwrap();
+        region.drain_dirty_os_pages(&mut dirty);
+        assert_eq!(dirty, vec![0, 1]);
+
+        // Out-of-bounds and usize overflow must return errors.
+        assert!(region.mark_range_writable(2 * ps, 1).is_err());
+        assert!(region.mark_range_writable(usize::MAX, 4).is_err());
+    }
+
+    #[test]
+    fn snapshot_and_restore_in_place_reverts_dirty_and_committed_pages() {
+        let ps = host_os_page_size();
+        let init = 4 * ps;
+        let region = TrackedRegion::new(init, 8 * ps, ps).unwrap();
+
+        // Write sentinel patterns to page 0 and page 2, then snapshot `t1`.
+        unsafe {
+            *region.base_ptr().add(0) = 0xAA;
+            *region.base_ptr().add(2 * ps + 7) = 0xBB;
+        }
+        let empty = PageTree::empty(init);
+        let (t1, dirty_1) = region.snapshot_into_tree(&empty).unwrap();
+        assert!(dirty_1 >= 2);
+
+        // Mutate page 0 and page 1, snapshot `t2`.
+        region.mark_range_writable(0, 2 * ps).unwrap();
+        unsafe {
+            *region.base_ptr().add(0) = 0xCC;
+            *region.base_ptr().add(ps + 3) = 0xDD;
+        }
+        let (t2, dirty_2) = region.snapshot_into_tree(&t1).unwrap();
+        assert!(dirty_2 >= 2);
+
+        // Also dirty page 3 WITHOUT snapshotting it (unflushed RAM write).
+        region.mark_range_writable(3 * ps, 16).unwrap();
+        unsafe {
+            *region.base_ptr().add(3 * ps) = 0xEE;
+        }
+
+        // Restore in-place back to `t1`: all three mutations must revert cleanly.
+        let restored = region.restore_in_place(&t2, &t1).unwrap();
+        assert!(restored >= 3);
+        unsafe {
+            assert_eq!(*region.base_ptr().add(0), 0xAA);
+            assert_eq!(*region.base_ptr().add(ps + 3), 0x00);
+            assert_eq!(*region.base_ptr().add(2 * ps + 7), 0xBB);
+            assert_eq!(*region.base_ptr().add(3 * ps), 0x00);
+        }
+    }
+
+    #[test]
+    fn restore_in_place_rejects_shrink_and_allows_grow() {
+        let ps = host_os_page_size();
+        let region = TrackedRegion::new(2 * ps, 6 * ps, ps).unwrap();
+        let empty2 = PageTree::empty(2 * ps);
+        let (t_small, _) = region.snapshot_into_tree(&empty2).unwrap();
+
+        region.grow_to(4 * ps).unwrap();
+        let (t_large, _) = region.snapshot_into_tree(&t_small).unwrap();
+
+        // Shrinking in-place from 4*ps -> 2*ps must fail cleanly.
+        assert!(region.restore_in_place(&t_large, &t_small).is_err());
+
+        // Growing in-place from 2*ps -> 4*ps on a fresh region must succeed.
+        let fresh = TrackedRegion::new(2 * ps, 6 * ps, ps).unwrap();
+        let (t_fresh, _) = fresh.snapshot_into_tree(&empty2).unwrap();
+        fresh.restore_in_place(&t_fresh, &t_large).unwrap();
+        assert_eq!(fresh.active_len(), 4 * ps);
+    }
+
+    #[test]
+    fn handle_write_fault_promotes_once_preserves_errno_and_rejects_guard() {
+        let ps = host_os_page_size();
+        let region = TrackedRegion::new(2 * ps, 4 * ps, ps).unwrap();
+        region.arm_all_readonly().unwrap();
+
+        let base = region.base_ptr() as usize;
+        unsafe {
+            // Set a recognizable errno value and verify the fault handler preserves it.
+            write_errno(libc::EINVAL);
+            assert!(region.handle_write_fault(base + 128));
+            assert_eq!(read_errno(), libc::EINVAL);
+
+            // Second fault on an already-dirty page must return false to avoid signal loops.
+            assert!(!region.handle_write_fault(base + 128));
+
+            // Writing to the promoted page must now succeed.
+            *region.base_ptr().add(128) = 0x77;
+            assert_eq!(*region.base_ptr().add(128), 0x77);
+
+            // Faults below base or in reserved/guard regions must return false.
+            assert!(!region.handle_write_fault(base.saturating_sub(1)));
+            assert!(!region.handle_write_fault(base + 2 * ps));
+            assert!(!region.handle_write_fault(base + 4 * ps));
+        }
     }
 }

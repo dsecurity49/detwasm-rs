@@ -1,6 +1,22 @@
 #![deny(clippy::disallowed_types)]
+#![warn(missing_docs)]
+//! Multi-core deterministic swarm fuzzing, snapshot-accelerated `ddmin` fault shrinking,
+//! `.dettrace` binary ledger tooling, and formal verification oracles.
+//!
+//! Key components:
+//! - [`run_swarm`]: OS-thread parallel seed exploration with scheduling-deterministic
+//!   `stop_on_first` lowest-seed selection.
+//! - [`shrink_fault_tape`]: 3-phase Zeller `ddmin` shrinker accelerated by `detwasm-snap`
+//!   CoW checkpoints (prefix truncation, 1-minimal fault deletion, and binary-search delay
+//!   minimization).
+//! - [`ReproArtifact`]: Portable JSON `.detrepro` bundle pinned to the exact guest Wasm
+//!   BLAKE3 digest.
+//! - [`oracle`]: Porcupine-style linearizability checker and bounded virtual-time liveness oracle.
+//! - [`trace`]: 80-byte `.dettrace` binary ledger and zstd payload sidecar I/O.
 
+/// Linearizability and bounded virtual-time liveness oracles.
 pub mod oracle;
+/// Binary `.dettrace` ledger I/O, trace diffing, JSON export, and zstd sidecars.
 pub mod trace;
 
 use std::collections::BTreeMap;
@@ -19,32 +35,45 @@ use serde::{Deserialize, Serialize};
 /// Portable `.detrepro` artifact for reproducing or shrinking a failing seed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReproArtifact {
+    /// Original path to the guest Wasm binary.
     pub wasm_path: String,
+    /// Hex-encoded BLAKE3 digest of the exact guest Wasm binary.
     pub wasm_blake3: String,
+    /// Failing root simulation seed.
     pub seed: Seed64,
+    /// Cluster node count.
     pub num_nodes: u32,
+    /// Guest bug-injection mode flag.
     pub bug_mode: i32,
+    /// Step horizon used when the failure occurred.
     pub max_steps: u64,
+    /// Chaos configuration active during the failing run.
     pub chaos: ChaosConfig,
+    /// Recorded (or shrunk) deterministic fault tape.
     pub fault_tape: Vec<ScheduledFault>,
+    /// Number of faults originally recorded before shrinking.
     pub original_fault_count: usize,
+    /// First safety violation observed on this seed.
     pub violation: InvariantViolation,
+    /// Hex-encoded cluster Merkle root at failure.
     pub merkle_root: String,
 }
 
 impl ReproArtifact {
+    /// Serializes this `.detrepro` artifact as pretty-printed JSON.
     pub fn save(&self, path: &Path) -> Result<(), DetError> {
         let f = File::create(path)?;
         serde_json::to_writer_pretty(f, self)
             .map_err(|e| DetError::Simulation(format!("save repro: {e}")))
     }
 
+    /// Loads and deserializes a `.detrepro` artifact from disk.
     pub fn load(path: &Path) -> Result<Self, DetError> {
         let f = File::open(path)?;
         serde_json::from_reader(f).map_err(|e| DetError::Simulation(format!("load repro: {e}")))
     }
 
-    /// Verify that `wasm_bytes` matches the recorded `wasm_blake3` digest before replay or shrink.
+    /// Verifies that `wasm_bytes` matches the recorded `wasm_blake3` digest before replay or shrink.
     pub fn verify_wasm_bytes(&self, wasm_bytes: &[u8]) -> Result<(), DetError> {
         let actual = PageHash(*blake3::hash(wasm_bytes).as_bytes()).to_hex();
         if actual != self.wasm_blake3 {
@@ -57,35 +86,53 @@ impl ReproArtifact {
     }
 }
 
+/// Configuration for parallel multi-seed swarm exploration via [`run_swarm`].
 #[derive(Debug, Clone)]
 pub struct SwarmConfig {
+    /// Starting seed value (`base_seed + offset` for `offset in 0..total_seeds`).
     pub base_seed: u64,
+    /// Total number of consecutive seeds to explore.
     pub total_seeds: u64,
+    /// Number of OS worker threads (clamped to `>= 1`).
     pub workers: usize,
+    /// Maximum discrete simulation steps executed per seed.
     pub max_steps_per_seed: u64,
+    /// When `true`, deterministically stops once the lowest failing seed is confirmed.
     pub stop_on_first: bool,
+    /// Reachability property names that must be hit at least once across the swarm.
     pub required_sometimes: Vec<String>,
 }
 
+/// Details of a single failing seed discovered during [`run_swarm`].
 #[derive(Debug, Clone)]
 pub struct SwarmFailure {
+    /// Failing seed.
     pub seed: Seed64,
+    /// Step count at which the violation was observed.
     pub steps: u64,
+    /// First safety violation triggered on this seed.
     pub violation: InvariantViolation,
+    /// Full fault tape recorded for subsequent shrinking.
     pub recorded_faults: Vec<ScheduledFault>,
+    /// Cluster Merkle root at failure.
     pub merkle_root: PageHash,
 }
 
+/// Aggregated outcome of [`run_swarm`].
 #[derive(Debug, Clone)]
 pub struct SwarmReport {
+    /// Total seeds executed across all workers.
     pub seeds_executed: u64,
+    /// Failures sorted deterministically by ascending [`Seed64`].
     pub failures: Vec<SwarmFailure>,
+    /// Merged reachability counters across all executed seeds.
     pub sometimes: SometimesSummary,
+    /// Any `required_sometimes` properties that remained unhit (`0` hits).
     pub missing_sometimes: Vec<String>,
 }
 
 /// Multi-core parallel swarm runner: each OS worker thread runs an independent single-threaded
-/// `SimCluster<N>` with zero shared mutable simulation state.
+/// [`SimCluster`] with zero shared mutable simulation state.
 pub fn run_swarm<N, F>(cfg: &SwarmConfig, factory: F) -> Result<SwarmReport, DetError>
 where
     N: SimNode,
@@ -191,11 +238,14 @@ where
 /// the same failure class and target property rather than drifting to an unrelated bug.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailureSignature {
+    /// Violation kind string (`InvariantViolation::kind`).
     pub kind: String,
+    /// Optional normalized `key=<N>` token extracted from the violation message.
     pub key_clause: Option<String>,
 }
 
 impl FailureSignature {
+    /// Extracts a normalized failure signature from a baseline [`InvariantViolation`].
     pub fn from_violation(v: &InvariantViolation) -> Self {
         // Extract normalized `key=<N>` clause when present so KV/Raft bugs stay bound to the same key.
         let key_clause = v
@@ -209,21 +259,26 @@ impl FailureSignature {
         }
     }
 
+    /// Returns `true` iff `v` matches both the violation kind and (when present) exact `key=<N>` token.
     pub fn matches(&self, v: &InvariantViolation) -> bool {
         if v.kind != self.kind {
             return false;
         }
         match &self.key_clause {
-            Some(kc) => v.message.contains(kc.as_str()),
+            Some(kc) => v.message.split_whitespace().any(|tok| tok == kc.as_str()),
             None => true,
         }
     }
 }
 
+/// Tuning parameters for [`shrink_fault_tape`].
 #[derive(Debug, Clone)]
 pub struct ShrinkConfig {
+    /// Baseline step interval between cached CoW snapshots (`0` disables periodic checkpoints).
     pub snap_interval: u64,
+    /// Hard cap on candidate evaluations before returning the best reduction found so far.
     pub max_evals: usize,
+    /// Extra steps allowed beyond the baseline failure step in case fault removal shifts timing.
     pub step_slack: u64,
 }
 
@@ -237,13 +292,20 @@ impl Default for ShrinkConfig {
     }
 }
 
+/// Result returned by [`shrink_fault_tape`].
 #[derive(Debug, Clone)]
 pub struct ShrinkResult {
+    /// Length of the original input fault tape.
     pub original_faults: usize,
+    /// 1-minimal fault tape that still reproduces the target failure signature.
     pub minimal_faults: Vec<ScheduledFault>,
+    /// Number of candidate replays evaluated.
     pub evals: usize,
+    /// Number of CoW checkpoints cached along the baseline run.
     pub snapshots_cached: usize,
+    /// Cumulative simulation steps skipped by restoring cached checkpoints.
     pub steps_skipped_via_snap: u64,
+    /// Violation reproduced by `minimal_faults`.
     pub reproduced_violation: InvariantViolation,
 }
 
@@ -308,7 +370,7 @@ fn eval_candidate<N: SimNode>(
     Ok(None)
 }
 
-/// Snapshot-accelerated Zeller `ddmin` fault shrinker.
+/// Snapshot-accelerated 3-phase Zeller `ddmin` fault shrinker.
 ///
 /// Uses `detwasm-snap` CoW checkpoints along the baseline execution so candidate fault tapes
 /// jump straight to the latest checkpoint `<= first_divergence_step` instead of replaying from 0.
@@ -506,8 +568,12 @@ where
 mod tests {
     use super::*;
     use crate::trace::{diff_traces, export_trace_json, read_dettrace, write_dettrace};
-    use detwasm_sim::FaultOp;
-    use detwasm_types::{trace_kind, NodeId, SimTimeNs, TraceEntry};
+    use detwasm_sim::{FaultOp, HostOutbox, NetMessage};
+    use detwasm_snap::{NodeSnapshot, PageTree};
+    use detwasm_types::{
+        trace_kind, DetRng, IncarnationId, NodeId, SeqId, SimTimeNs, StepOutcome, TraceEntry,
+    };
+    use std::sync::Arc;
 
     fn fault(step: u64, node: u32) -> ScheduledFault {
         ScheduledFault {
@@ -533,6 +599,120 @@ mod tests {
         }
     }
 
+    /// Minimal synthetic actor used to test `run_swarm` and `shrink_fault_tape` without Wasmtime.
+    struct SyntheticNode {
+        id: NodeId,
+        inc: IncarnationId,
+        rng: DetRng,
+        /// Emits a stale-term commit once `inc >= trigger_inc`.
+        trigger_inc: u64,
+        fail_seed: Option<u64>,
+        seed: Seed64,
+    }
+
+    impl SyntheticNode {
+        fn new(id: NodeId, seed: Seed64, trigger_inc: u64, fail_seed: Option<u64>) -> Self {
+            Self {
+                id,
+                inc: IncarnationId(0),
+                rng: seed.derive_node_rng(id, IncarnationId(0)),
+                trigger_inc,
+                fail_seed,
+                seed,
+            }
+        }
+    }
+
+    impl SimNode for SyntheticNode {
+        fn node_id(&self) -> NodeId {
+            self.id
+        }
+        fn incarnation(&self) -> IncarnationId {
+            self.inc
+        }
+        fn is_quiescent(&self) -> bool {
+            true
+        }
+        fn call_init(&mut self, _num_nodes: u32, _bug_mode: i32) -> Result<StepOutcome, DetError> {
+            Ok(StepOutcome::Completed { consumed_fuel: 1 })
+        }
+        fn call_tick(
+            &mut self,
+            _now: SimTimeNs,
+            _fuel: u64,
+        ) -> Result<(StepOutcome, HostOutbox), DetError> {
+            let mut out = HostOutbox::default();
+            if self.id.0 == 0 {
+                // Node 0 always commits key=1 at term=10.
+                out.commits.push((10, 1, 100));
+            } else if self.id.0 == 1 {
+                let seed_hit = self.fail_seed.is_some_and(|fs| self.seed.0 >= fs);
+                if self.inc.0 >= self.trigger_inc || seed_hit {
+                    // Stale term=2 after term=10 triggers STALE_LEADER_SPLIT_BRAIN.
+                    out.commits.push((2, 1, 200));
+                }
+            }
+            Ok((StepOutcome::Completed { consumed_fuel: 5 }, out))
+        }
+        fn call_msg(
+            &mut self,
+            _now: SimTimeNs,
+            _msg: &NetMessage,
+            _fuel: u64,
+        ) -> Result<(StepOutcome, HostOutbox), DetError> {
+            Ok((
+                StepOutcome::Completed { consumed_fuel: 1 },
+                HostOutbox::default(),
+            ))
+        }
+        fn call_client_write(
+            &mut self,
+            _now: SimTimeNs,
+            _key: i32,
+            _val: i32,
+            _fuel: u64,
+        ) -> Result<(StepOutcome, HostOutbox), DetError> {
+            Ok((
+                StepOutcome::Completed { consumed_fuel: 1 },
+                HostOutbox::default(),
+            ))
+        }
+        fn simulate_crash_and_restart(
+            &mut self,
+            next_inc: IncarnationId,
+            new_rng: DetRng,
+        ) -> Result<(), DetError> {
+            self.inc = next_inc;
+            self.rng = new_rng;
+            Ok(())
+        }
+        fn capture_snapshot(&mut self) -> Result<(NodeSnapshot, usize), DetError> {
+            let mem = PageTree::empty(4096);
+            let globals = BTreeMap::new();
+            let tables = BTreeMap::new();
+            let rng = self.rng.snapshot();
+            let state_hash =
+                NodeSnapshot::compute_hash(self.id, self.inc, &mem, &globals, &tables, &rng);
+            Ok((
+                NodeSnapshot {
+                    node_id: self.id,
+                    incarnation: self.inc,
+                    memory: mem,
+                    globals: Arc::new(globals),
+                    tables: Arc::new(tables),
+                    rng,
+                    state_hash,
+                },
+                0,
+            ))
+        }
+        fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError> {
+            self.inc = snap.incarnation;
+            self.rng = DetRng::restore(&snap.rng);
+            Ok(0)
+        }
+    }
+
     #[test]
     fn divergence_step_handles_same_step_faults_and_prefixes() {
         let base = vec![fault(10, 0), fault(10, 1), fault(25, 2)];
@@ -544,6 +724,181 @@ mod tests {
         assert_eq!(first_divergence_step(&base, &[]), 10);
         // Identical tapes return u64::MAX.
         assert_eq!(first_divergence_step(&base, &base), u64::MAX);
+    }
+
+    #[test]
+    fn failure_signature_matches_exact_key_clause_without_prefix_collision() {
+        let v1 = InvariantViolation {
+            kind: "STALE_LEADER_SPLIT_BRAIN".into(),
+            sim_time_ns: SimTimeNs::ZERO,
+            seq_id: SeqId(1),
+            message: "Node 1 committed key=1 val=10 in stale term=1".into(),
+        };
+        let v10 = InvariantViolation {
+            kind: "STALE_LEADER_SPLIT_BRAIN".into(),
+            sim_time_ns: SimTimeNs::ZERO,
+            seq_id: SeqId(2),
+            message: "Node 1 committed key=10 val=10 in stale term=1".into(),
+        };
+        let sig = FailureSignature::from_violation(&v1);
+        assert_eq!(sig.key_clause.as_deref(), Some("key=1"));
+        assert!(sig.matches(&v1));
+        assert!(
+            !sig.matches(&v10),
+            "key=1 must NOT match key=10 via substring"
+        );
+    }
+
+    #[test]
+    fn repro_artifact_save_load_and_digest_verification() {
+        let good_bytes = b"\0asm\x01\x00\x00\x00";
+        let digest = PageHash(*blake3::hash(good_bytes).as_bytes()).to_hex();
+        let art = ReproArtifact {
+            wasm_path: "guest.wasm".into(),
+            wasm_blake3: digest,
+            seed: Seed64(1),
+            num_nodes: 3,
+            bug_mode: 1,
+            max_steps: 100,
+            chaos: ChaosConfig::default(),
+            fault_tape: vec![fault(5, 1)],
+            original_fault_count: 4,
+            violation: InvariantViolation {
+                kind: "TEST".into(),
+                sim_time_ns: SimTimeNs::ZERO,
+                seq_id: SeqId(0),
+                message: "boom".into(),
+            },
+            merkle_root: PageHash::ZERO.to_hex(),
+        };
+        let path = std::env::temp_dir().join(format!("detwasm_repro_{}.json", std::process::id()));
+        art.save(&path).unwrap();
+        let loaded = ReproArtifact::load(&path).unwrap();
+        assert_eq!(loaded.seed, Seed64(1));
+        assert_eq!(loaded.fault_tape.len(), 1);
+        assert!(loaded.verify_wasm_bytes(good_bytes).is_ok());
+        assert!(loaded.verify_wasm_bytes(b"different-wasm").is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn run_swarm_stop_on_first_deterministically_returns_lowest_failing_seed() {
+        let cfg = SwarmConfig {
+            base_seed: 100,
+            total_seeds: 20,
+            workers: 4,
+            max_steps_per_seed: 10,
+            stop_on_first: true,
+            required_sometimes: vec!["commit_recorded".into()],
+        };
+        let chaos = ChaosConfig {
+            drop_prob_ppm: 0,
+            partition_prob_ppm: 0,
+            crash_prob_ppm: 0,
+            client_write_prob_ppm: 0,
+            ..ChaosConfig::default()
+        };
+        // Seeds >= 107 fail across 4 concurrent workers; `stop_on_first` must ALWAYS return 107.
+        let report = run_swarm(&cfg, |seed| {
+            SimCluster::new(
+                seed,
+                vec![
+                    SyntheticNode::new(NodeId(0), seed, u64::MAX, None),
+                    SyntheticNode::new(NodeId(1), seed, u64::MAX, Some(107)),
+                ],
+                chaos.clone(),
+                0,
+            )
+        })
+        .unwrap();
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].seed, Seed64(107));
+        assert!(report.missing_sometimes.is_empty());
+    }
+
+    #[test]
+    fn shrink_fault_tape_reduces_noise_and_minimizes_restart_delay() {
+        let seed = Seed64(500);
+        let chaos = ChaosConfig {
+            drop_prob_ppm: 0,
+            partition_prob_ppm: 0,
+            crash_prob_ppm: 0,
+            client_write_prob_ppm: 0,
+            ..ChaosConfig::default()
+        };
+        // Only crashing Node 1 (which bumps its incarnation to 1) triggers the bug;
+        // the other 4 faults are pure noise, and restart_delay_ms can shrink from 80 -> 0.
+        let noisy_tape = vec![
+            ScheduledFault {
+                trigger_step: 1,
+                deliver_at: SimTimeNs::from_ms(12),
+                target: NodeId(0),
+                op: FaultOp::PartitionNode { isolated: true },
+            },
+            ScheduledFault {
+                trigger_step: 2,
+                deliver_at: SimTimeNs::from_ms(13),
+                target: NodeId(0),
+                op: FaultOp::PartitionNode { isolated: false },
+            },
+            ScheduledFault {
+                trigger_step: 4,
+                deliver_at: SimTimeNs::from_ms(15),
+                target: NodeId(1),
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 80,
+                },
+            },
+            ScheduledFault {
+                trigger_step: 6,
+                deliver_at: SimTimeNs::from_ms(20),
+                target: NodeId(0),
+                op: FaultOp::PartitionNode { isolated: true },
+            },
+            ScheduledFault {
+                trigger_step: 50,
+                deliver_at: SimTimeNs::from_ms(200),
+                target: NodeId(0),
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 40,
+                },
+            },
+        ];
+
+        let res = shrink_fault_tape(
+            |mode| {
+                SimCluster::with_fault_mode(
+                    seed,
+                    vec![
+                        SyntheticNode::new(NodeId(0), seed, u64::MAX, None),
+                        SyntheticNode::new(NodeId(1), seed, 1, None),
+                    ],
+                    chaos.clone(),
+                    0,
+                    mode,
+                )
+            },
+            &noisy_tape,
+            "STALE_LEADER_SPLIT_BRAIN",
+            100,
+            &ShrinkConfig {
+                snap_interval: 2,
+                max_evals: 100,
+                step_slack: 20,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(res.original_faults, 5);
+        assert_eq!(res.minimal_faults.len(), 1);
+        assert_eq!(res.minimal_faults[0].target, NodeId(1));
+        assert_eq!(
+            res.minimal_faults[0].op,
+            FaultOp::CrashNode {
+                restart_delay_ms: 0
+            }
+        );
+        assert!(res.snapshots_cached >= 2);
     }
 
     #[test]
@@ -581,32 +936,6 @@ mod tests {
         let _ = std::fs::remove_file(&path_a);
         let _ = std::fs::remove_file(&path_b);
         let _ = std::fs::remove_file(&path_json);
-    }
-
-    #[test]
-    fn repro_artifact_rejects_mismatched_wasm_digest() {
-        let good_bytes = b"\0asm\x01\x00\x00\x00";
-        let digest = PageHash(*blake3::hash(good_bytes).as_bytes()).to_hex();
-        let art = ReproArtifact {
-            wasm_path: "guest.wasm".into(),
-            wasm_blake3: digest,
-            seed: Seed64(1),
-            num_nodes: 3,
-            bug_mode: 1,
-            max_steps: 100,
-            chaos: ChaosConfig::default(),
-            fault_tape: Vec::new(),
-            original_fault_count: 0,
-            violation: InvariantViolation {
-                kind: "TEST".into(),
-                sim_time_ns: SimTimeNs::ZERO,
-                seq_id: detwasm_types::SeqId(0),
-                message: "boom".into(),
-            },
-            merkle_root: String::new(),
-        };
-        assert!(art.verify_wasm_bytes(good_bytes).is_ok());
-        assert!(art.verify_wasm_bytes(b"different-wasm").is_err());
     }
 
     #[test]

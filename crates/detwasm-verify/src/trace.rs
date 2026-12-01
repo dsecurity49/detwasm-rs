@@ -1,4 +1,11 @@
 #![deny(clippy::disallowed_types)]
+#![warn(missing_docs)]
+//! Binary `.dettrace` ledger reader/writer, trace diffing, JSON export, and zstd sidecars.
+//!
+//! A `.dettrace` file consists of a 128-byte little-endian header followed by tightly packed
+//! 80-byte [`detwasm_types::TraceEntry`] records. Optional variable-length event payloads are stored in a
+//! companion `.dettrace.zst` zstd stream indexed by uncompressed byte offset and verified
+//! against each entry's 128-bit BLAKE3 `payload_hash`.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -8,39 +15,63 @@ use std::path::Path;
 use detwasm_types::{trace_kind, DetError, PageHash, Seed64, TraceEntry};
 use serde::{Deserialize, Serialize};
 
+/// 8-byte file magic prefix for `.dettrace` binary ledgers.
 pub const DETTRACE_MAGIC: &[u8; 8] = b"DETWASM1";
+/// Current `.dettrace` binary format version.
 pub const DETTRACE_VERSION: u32 = 1;
+/// Fixed byte size of the `.dettrace` file header.
 pub const DETTRACE_HEADER_LEN: usize = 128;
+/// Hard safety cap on trace entries accepted by [`read_dettrace`] to prevent OOM on corrupt files.
 pub const MAX_TRACE_ENTRIES: usize = 10_000_000;
+/// Hard safety cap on zstd sidecar record count accepted by [`read_sidecar_zst`].
 pub const MAX_SIDECAR_RECORDS: usize = 10_000_000;
+/// Hard safety cap on a single zstd sidecar record's uncompressed byte length (64 MiB).
 pub const MAX_SIDECAR_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
+/// Decoded 128-byte header of a `.dettrace` binary ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetTraceHeader {
+    /// Format version (must equal [`DETTRACE_VERSION`]).
     pub version: u32,
+    /// Root simulation seed that produced this trace.
     pub seed: Seed64,
+    /// BLAKE3 digest of the guest Wasm binary under test.
     pub wasm_blake3: PageHash,
+    /// Total number of 80-byte [`TraceEntry`] records following the header.
     pub entry_count: u64,
 }
 
+/// Complete in-memory representation of a `.dettrace` file.
 #[derive(Debug, Clone)]
 pub struct DetTraceFile {
+    /// Decoded file header.
     pub header: DetTraceHeader,
+    /// Ordered sequence of 80-byte trace records.
     pub entries: Vec<TraceEntry>,
 }
 
+/// Exact first point of divergence between two `.dettrace` event streams.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceDivergence {
+    /// Zero-based entry index where the two traces first differed.
     pub index: usize,
+    /// Sequence ID in the left trace (if present at `index`).
     pub left_seq: Option<u64>,
+    /// Sequence ID in the right trace (if present at `index`).
     pub right_seq: Option<u64>,
+    /// Event kind label in the left trace.
     pub left_kind: Option<String>,
+    /// Event kind label in the right trace.
     pub right_kind: Option<String>,
+    /// Simulation timestamp (ns) in the left trace.
     pub left_time_ns: Option<u64>,
+    /// Simulation timestamp (ns) in the right trace.
     pub right_time_ns: Option<u64>,
+    /// Human-readable classification of the first differing field.
     pub reason: String,
 }
 
+/// Writes a `.dettrace` binary ledger with its 128-byte header and packed 80-byte records.
 pub fn write_dettrace(
     path: &Path,
     seed: Seed64,
@@ -61,6 +92,10 @@ pub fn write_dettrace(
     Ok(())
 }
 
+/// Reads and strictly validates a `.dettrace` binary ledger from disk.
+///
+/// Rejects invalid magic/version, truncated headers, excessive entry counts, and any
+/// mismatch between `entry_count * 80 + 128` and the on-disk file length.
 pub fn read_dettrace(path: &Path) -> Result<DetTraceFile, DetError> {
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
@@ -102,6 +137,7 @@ pub fn read_dettrace(path: &Path) -> Result<DetTraceFile, DetError> {
         )));
     }
 
+    // Allocate aligned `TraceEntry` backing directly so `bytemuck::cast_slice_mut` is sound.
     let mut entries = vec![bytemuck::Zeroable::zeroed(); entry_count];
     r.read_exact(bytemuck::cast_slice_mut(&mut entries))?;
 
@@ -116,7 +152,9 @@ pub fn read_dettrace(path: &Path) -> Result<DetTraceFile, DetError> {
     })
 }
 
-/// Find the exact first `TraceEntry` index where two `.dettrace` streams diverge.
+/// Finds the exact first [`TraceEntry`] index where two `.dettrace` streams diverge.
+///
+/// Returns `None` if both slices are identical in length and content.
 pub fn diff_traces(a: &[TraceEntry], b: &[TraceEntry]) -> Option<TraceDivergence> {
     let min_len = a.len().min(b.len());
     for i in 0..min_len {
@@ -173,6 +211,7 @@ struct JsonTraceRow<'a> {
     payload_hash_hex: String,
 }
 
+/// Exports a `.dettrace` entry slice as pretty-printed JSON for external inspection.
 pub fn export_trace_json(path: &Path, entries: &[TraceEntry]) -> Result<(), DetError> {
     let rows: Vec<JsonTraceRow<'_>> = entries
         .iter()
@@ -199,9 +238,10 @@ pub fn export_trace_json(path: &Path, entries: &[TraceEntry]) -> Result<(), DetE
     Ok(())
 }
 
+/// 8-byte magic prefix for zstd-compressed `.dettrace.zst` payload sidecars.
 pub const SIDECAR_MAGIC: &[u8; 8] = b"DETSIDE1";
 
-/// Compute canonical 128-bit BLAKE3 prefix hash stored in `TraceEntry::payload_hash`.
+/// Computes the canonical 128-bit BLAKE3 prefix hash stored in [`TraceEntry::payload_hash`].
 pub fn payload_hash_128(payload: &[u8]) -> [u8; 16] {
     let full = blake3::hash(payload);
     let mut out = [0u8; 16];
@@ -209,7 +249,7 @@ pub fn payload_hash_128(payload: &[u8]) -> [u8; 16] {
     out
 }
 
-/// Write a zstd-compressed `.dettrace.zst` payload sidecar file.
+/// Writes a zstd-compressed `.dettrace.zst` payload sidecar file.
 ///
 /// Returns `(payload_ref_offset, payload_hash_128)` for each payload in input order,
 /// where `payload_ref_offset` is the uncompressed stream byte offset of that record.
@@ -239,7 +279,10 @@ pub fn write_sidecar_zst(
     Ok(refs)
 }
 
-/// Read a zstd-compressed `.dettrace.zst` payload sidecar into an offset-indexed `BTreeMap`.
+/// Reads a zstd-compressed `.dettrace.zst` payload sidecar into an offset-indexed `BTreeMap`.
+///
+/// Enforces per-record (`64 MiB`) and cumulative (`256 MiB`) decompression caps to defend
+/// against zstd decompression bombs in untrusted trace archives.
 pub fn read_sidecar_zst(path: &Path) -> Result<BTreeMap<u64, Vec<u8>>, DetError> {
     let file = File::open(path)?;
     let mut dec = zstd::stream::Decoder::new(BufReader::new(file))
@@ -295,7 +338,7 @@ pub fn read_sidecar_zst(path: &Path) -> Result<BTreeMap<u64, Vec<u8>>, DetError>
     Ok(map)
 }
 
-/// Verify a sidecar payload against a `TraceEntry`'s 128-bit `payload_hash`.
+/// Verifies a sidecar payload against a [`TraceEntry`]'s 128-bit `payload_hash`.
 pub fn verify_sidecar_payload(payload: &[u8], expected_hash: &[u8; 16]) -> bool {
     payload_hash_128(payload) == *expected_hash
 }
@@ -303,6 +346,127 @@ pub fn verify_sidecar_payload(payload: &[u8], expected_hash: &[u8; 16]) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_entry(seq: u64, node: u16, kind: u16, t_ns: u64) -> TraceEntry {
+        TraceEntry {
+            sim_time_ns: t_ns,
+            seq_id: seq,
+            node_id: node,
+            event_kind: kind,
+            flags: 0,
+            payload_ref: 0,
+            payload_hash: payload_hash_128(&seq.to_le_bytes()),
+            state_merkle_root: [seq as u8; 32],
+        }
+    }
+
+    #[test]
+    fn dettrace_write_read_roundtrip_and_json_export() {
+        let dir = std::env::temp_dir();
+        let trace_path = dir.join(format!("detwasm_rt_{}.dettrace", std::process::id()));
+        let json_path = dir.join(format!("detwasm_rt_{}.json", std::process::id()));
+
+        let entries = vec![
+            sample_entry(0, 0, trace_kind::TICK, 10_000_000),
+            sample_entry(1, 1, trace_kind::DELIVER_MSG, 25_000_000),
+            sample_entry(2, 0, trace_kind::COMMIT, 30_000_000),
+        ];
+        let wasm_hash = PageHash([0x5A; 32]);
+        write_dettrace(&trace_path, Seed64(4242), wasm_hash, &entries).unwrap();
+
+        let loaded = read_dettrace(&trace_path).unwrap();
+        assert_eq!(loaded.header.version, DETTRACE_VERSION);
+        assert_eq!(loaded.header.seed, Seed64(4242));
+        assert_eq!(loaded.header.wasm_blake3, wasm_hash);
+        assert_eq!(loaded.header.entry_count, 3);
+        assert_eq!(loaded.entries, entries);
+
+        export_trace_json(&json_path, &loaded.entries).unwrap();
+        let json_text = std::fs::read_to_string(&json_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[2]["event_kind"], "Commit");
+        assert_eq!(arr[2]["sim_time_ms"], 30);
+
+        let _ = std::fs::remove_file(&trace_path);
+        let _ = std::fs::remove_file(&json_path);
+    }
+
+    #[test]
+    fn diff_traces_classifies_every_divergence_reason() {
+        let base = vec![
+            sample_entry(0, 0, trace_kind::TICK, 10),
+            sample_entry(1, 1, trace_kind::DELIVER_MSG, 20),
+        ];
+        assert!(diff_traces(&base, &base).is_none());
+
+        // event_kind mismatch
+        let mut alt = base.clone();
+        alt[1].event_kind = trace_kind::COMMIT;
+        let d = diff_traces(&base, &alt).unwrap();
+        assert_eq!(d.index, 1);
+        assert_eq!(d.reason, "event_kind mismatch");
+
+        // node_id mismatch
+        let mut alt = base.clone();
+        alt[1].node_id = 2;
+        assert_eq!(diff_traces(&base, &alt).unwrap().reason, "node_id mismatch");
+
+        // sim_time_ns mismatch
+        let mut alt = base.clone();
+        alt[1].sim_time_ns = 99;
+        assert_eq!(
+            diff_traces(&base, &alt).unwrap().reason,
+            "sim_time_ns mismatch"
+        );
+
+        // payload_hash mismatch
+        let mut alt = base.clone();
+        alt[1].payload_hash[0] ^= 0xFF;
+        assert_eq!(
+            diff_traces(&base, &alt).unwrap().reason,
+            "payload_hash mismatch"
+        );
+
+        // state_merkle_root mismatch
+        let mut alt = base.clone();
+        alt[1].state_merkle_root[0] ^= 0x01;
+        assert_eq!(
+            diff_traces(&base, &alt).unwrap().reason,
+            "state_merkle_root or seq_id mismatch"
+        );
+
+        // length mismatch
+        let shorter = vec![base[0]];
+        let d = diff_traces(&base, &shorter).unwrap();
+        assert_eq!(d.index, 1);
+        assert!(d.reason.contains("trace length mismatch"));
+    }
+
+    #[test]
+    fn dettrace_rejects_truncated_bad_magic_and_bad_version() {
+        let dir = std::env::temp_dir();
+        let p = dir.join(format!("detwasm_bad_hdr_{}.dettrace", std::process::id()));
+
+        // Truncated header (< 128 bytes).
+        std::fs::write(&p, b"DETWASM1").unwrap();
+        assert!(read_dettrace(&p).is_err());
+
+        // Invalid magic.
+        let mut hdr = [0u8; DETTRACE_HEADER_LEN];
+        hdr[0..8].copy_from_slice(b"NOTMAGIC");
+        std::fs::write(&p, hdr).unwrap();
+        assert!(read_dettrace(&p).is_err());
+
+        // Unsupported version.
+        hdr[0..8].copy_from_slice(DETTRACE_MAGIC);
+        hdr[8..12].copy_from_slice(&99u32.to_le_bytes());
+        std::fs::write(&p, hdr).unwrap();
+        assert!(read_dettrace(&p).is_err());
+
+        let _ = std::fs::remove_file(&p);
+    }
 
     #[test]
     fn zstd_sidecar_roundtrip_and_blake3_verification() {
@@ -326,6 +490,36 @@ mod tests {
         );
         assert!(verify_sidecar_payload(&loaded[&refs[0].0], &refs[0].1));
         assert!(!verify_sidecar_payload(b"tampered", &refs[0].1));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sidecar_rejects_bad_magic_and_truncated_payload() {
+        let path = std::env::temp_dir().join(format!(
+            "detwasm_bad_sidecar_{}.dettrace.zst",
+            std::process::id()
+        ));
+        // Valid zstd frame but wrong magic.
+        {
+            let f = File::create(&path).unwrap();
+            let mut enc = zstd::stream::Encoder::new(f, 1).unwrap();
+            enc.write_all(b"BADMAGIC").unwrap();
+            enc.finish().unwrap();
+        }
+        assert!(read_sidecar_zst(&path).is_err());
+
+        // Valid magic + count=1 + length=100, but only 5 bytes follow.
+        {
+            let f = File::create(&path).unwrap();
+            let mut enc = zstd::stream::Encoder::new(f, 1).unwrap();
+            enc.write_all(SIDECAR_MAGIC).unwrap();
+            enc.write_all(&1u64.to_le_bytes()).unwrap();
+            enc.write_all(&100u32.to_le_bytes()).unwrap();
+            enc.write_all(b"short").unwrap();
+            enc.finish().unwrap();
+        }
+        assert!(read_sidecar_zst(&path).is_err());
 
         let _ = std::fs::remove_file(&path);
     }
