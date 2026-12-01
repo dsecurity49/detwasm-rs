@@ -371,6 +371,37 @@ impl WasmActorNode {
         self.memory.data_size(&self.store)
     }
 
+    /// Reads a slice of the guest's linear memory strictly on the host side.
+    ///
+    /// Executes zero Wasm instructions and consumes zero fuel or RNG state, guaranteeing
+    /// zero-perturbation retroactive probing during replay.
+    pub fn probe_memory(&self, offset: usize, len: usize) -> Vec<u8> {
+        let data = self.memory.data(&self.store);
+        if offset >= data.len() || len == 0 {
+            return Vec::new();
+        }
+        let end = offset.saturating_add(len).min(data.len());
+        data[offset..end].to_vec()
+    }
+
+    /// Reads all tracked mutable Wasm globals strictly on the host side (zero fuel/RNG impact).
+    pub fn probe_globals(&mut self) -> Vec<(String, String)> {
+        let mut out = Vec::with_capacity(self.mutable_globals.len());
+        for (name, g) in &self.mutable_globals {
+            let formatted = match g.get(&mut self.store) {
+                Val::I32(v) => format!("i32({v})"),
+                Val::I64(v) => format!("i64({v})"),
+                Val::F32(bits) => format!("f32(0x{bits:08x})"),
+                Val::F64(bits) => format!("f64(0x{bits:016x})"),
+                Val::V128(v) => format!("v128(0x{:032x})", v.as_u128()),
+                other => format!("{other:?}"),
+            };
+            out.push((name.clone(), formatted));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     /// Invokes a zero-argument exported `() -> i32` function with the given fuel budget.
     pub fn call_exported_i32(&mut self, name: &str, fuel: u64) -> Result<i32, DetError> {
         self.store
@@ -920,5 +951,85 @@ mod tests {
         .unwrap();
         let (outcome, _) = node.call_tick(SimTimeNs::ZERO, 2_000).unwrap();
         assert!(matches!(outcome, StepOutcome::FuelExhausted { .. }));
+    }
+
+    #[test]
+    fn host_side_probing_causes_zero_fuel_rng_or_merkle_perturbation() {
+        let wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (global $ticks (mut i32) (i32.const 0))
+              (data (i32.const 0) "detwasm-probe")
+              (func (export "det_init") (param i32 i32 i32))
+              (func (export "det_on_tick") (param i64)
+                (global.set $ticks (i32.add (global.get $ticks) (i32.const 1)))
+                (i32.store (i32.const 64) (global.get $ticks))
+              )
+              (func (export "det_on_msg") (param i32 i32 i32))
+              (func (export "det_on_client_write") (param i32 i32))
+              (func (export "det_on_crash"))
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let module = WasmActorNode::compile_instrumented(&engine, &wasm).unwrap();
+        let make_cluster = || {
+            let seed = Seed64(77);
+            let nodes = (0..2)
+                .map(|i| {
+                    let nid = NodeId(i);
+                    let rng = seed.derive_node_rng(nid, IncarnationId(0));
+                    WasmActorNode::new(
+                        engine.clone(),
+                        module.clone(),
+                        nid,
+                        IncarnationId(0),
+                        rng,
+                        4 * 1024 * 1024,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let mut c = detwasm_sim::SimCluster::with_fault_mode(
+                seed,
+                nodes,
+                detwasm_sim::ChaosConfig::default(),
+                0,
+                detwasm_sim::FaultTapeMode::Record,
+            )
+            .unwrap();
+            c.enable_trace_recording(true);
+            c
+        };
+
+        let mut c_plain = make_cluster();
+        let r_plain = c_plain.run(30, false).unwrap();
+
+        let mut c_probed = make_cluster();
+        let mut captured = 0usize;
+        let mut saw_magic = false;
+        let mut saw_globals = false;
+        let r_probed = c_probed
+            .run_with_probe(30, false, |_step, _t, _entry, nodes| {
+                captured += 1;
+                for n in nodes.iter_mut() {
+                    let globals = n.probe_globals();
+                    if !globals.is_empty() {
+                        saw_globals = true;
+                    }
+                    if n.probe_memory(0, 13) == b"detwasm-probe" {
+                        saw_magic = true;
+                    }
+                }
+            })
+            .unwrap();
+
+        assert!(captured > 0);
+        assert!(saw_magic);
+        assert!(saw_globals);
+        assert_eq!(r_plain.steps, r_probed.steps);
+        assert_eq!(r_plain.total_fuel, r_probed.total_fuel);
+        assert_eq!(r_plain.cluster_merkle_root, r_probed.cluster_merkle_root);
+        assert_eq!(r_plain.trace_hash, r_probed.trace_hash);
     }
 }

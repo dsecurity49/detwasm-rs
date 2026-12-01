@@ -21,9 +21,12 @@ use detwasm_runtime::{
 };
 use detwasm_sim::{ChaosConfig, FaultTapeMode, SimCluster};
 use detwasm_types::{DetError, IncarnationId, NodeId, PageHash, Seed64, SimTimeNs};
+use detwasm_types::trace_kind;
 use detwasm_verify::oracle::{
-    HistoryOp, KvInput, KvOutput, KvRegisterModel, LinearizabilityOracle, LinearizabilityResult,
+    export_elle_history_json, kv_history_to_elle_txns, HistoryOp, KvInput, KvOutput,
+    KvRegisterModel, LinearizabilityOracle, LinearizabilityResult,
 };
+use detwasm_verify::perfetto::export_perfetto_pftrace;
 use detwasm_verify::trace::{diff_traces, export_trace_json, read_dettrace, write_dettrace};
 use detwasm_verify::{run_swarm, shrink_fault_tape, ReproArtifact, ShrinkConfig, SwarmConfig};
 
@@ -76,13 +79,35 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Replay a saved .detrepro artifact and optionally export JSON trace
+    /// Replay a saved .detrepro artifact with optional Perfetto/JSON export and host-side probing
     Replay {
         repro: PathBuf,
         #[arg(long)]
         wasm: Option<PathBuf>,
         #[arg(long)]
         trace: Option<PathBuf>,
+        #[arg(long)]
+        export_json: Option<PathBuf>,
+        /// Export a native zstd-compressed Perfetto `.pftrace` timeline
+        #[arg(long)]
+        perfetto: Option<PathBuf>,
+        /// Host-side retroactive probe at seq_id or inclusive range `start..=end` (repeatable, zero fuel/RNG perturbation)
+        #[arg(long = "probe")]
+        probes: Vec<String>,
+        /// Optional linear-memory slice to read during --probe as `node:offset:len` (repeatable)
+        #[arg(long = "probe-mem")]
+        probe_mem: Vec<String>,
+        /// Optional path to write captured host-side probe records as JSON
+        #[arg(long)]
+        probe_out: Option<PathBuf>,
+    },
+    /// Convert a `.dettrace` binary ledger into native Perfetto `.pftrace` or JSON
+    Trace {
+        trace: PathBuf,
+        /// Export a native zstd-compressed Perfetto `.pftrace` timeline
+        #[arg(long)]
+        perfetto: Option<PathBuf>,
+        /// Export a pretty-printed JSON trace summary
         #[arg(long)]
         export_json: Option<PathBuf>,
     },
@@ -158,6 +183,9 @@ enum Command {
         /// Override manifest WASI version (`p2` or `p3`)
         #[arg(long)]
         wasi: Option<String>,
+        /// Export parsed cluster client history in `elle-cli` / `adya`-compatible JSON format
+        #[arg(long)]
+        export_elle: Option<PathBuf>,
     },
     /// Run an unmodified wasm32-wasip3 component under deterministic virtual clocks, RNG, and VFS
     Wasip3 {
@@ -413,6 +441,104 @@ fn hash_file_bytes(bytes: &[u8]) -> PageHash {
     PageHash(*blake3::hash(bytes).as_bytes())
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeRange {
+    start: u64,
+    end: u64,
+}
+
+impl ProbeRange {
+    fn contains(&self, seq_id: u64) -> bool {
+        seq_id >= self.start && seq_id <= self.end
+    }
+}
+
+fn parse_probe_spec(spec: &str) -> Result<ProbeRange, DetError> {
+    if let Some((a, b)) = spec.split_once("..=") {
+        let start = a
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| DetError::Simulation(format!("invalid --probe range start `{spec}`")))?;
+        let end = b
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| DetError::Simulation(format!("invalid --probe range end `{spec}`")))?;
+        if end < start {
+            return Err(DetError::Simulation(format!(
+                "invalid --probe range `{spec}`: end < start"
+            )));
+        }
+        return Ok(ProbeRange { start, end });
+    }
+    if let Some((a, b)) = spec.split_once("..") {
+        let start = a
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| DetError::Simulation(format!("invalid --probe range start `{spec}`")))?;
+        let end_excl = b
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| DetError::Simulation(format!("invalid --probe range end `{spec}`")))?;
+        if end_excl <= start {
+            return Err(DetError::Simulation(format!(
+                "invalid --probe range `{spec}`: empty exclusive range"
+            )));
+        }
+        return Ok(ProbeRange {
+            start,
+            end: end_excl - 1,
+        });
+    }
+    let single = spec
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| DetError::Simulation(format!("invalid --probe seq_id `{spec}`")))?;
+    Ok(ProbeRange {
+        start: single,
+        end: single,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeMemSlice {
+    node_id: u32,
+    offset: usize,
+    len: usize,
+}
+
+fn parse_probe_mem_spec(spec: &str) -> Result<ProbeMemSlice, DetError> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() != 3 {
+        return Err(DetError::Simulation(format!(
+            "invalid --probe-mem `{spec}` (expected node:offset:len)"
+        )));
+    }
+    let node_id = parts[0]
+        .parse::<u32>()
+        .map_err(|_| DetError::Simulation(format!("invalid node_id in --probe-mem `{spec}`")))?;
+    let offset = parts[1]
+        .parse::<usize>()
+        .map_err(|_| DetError::Simulation(format!("invalid offset in --probe-mem `{spec}`")))?;
+    let len = parts[2]
+        .parse::<usize>()
+        .map_err(|_| DetError::Simulation(format!("invalid len in --probe-mem `{spec}`")))?;
+    Ok(ProbeMemSlice {
+        node_id,
+        offset,
+        len,
+    })
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match dispatch(cli) {
@@ -585,12 +711,29 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             wasm,
             trace,
             export_json,
+            perfetto,
+            probes,
+            probe_mem,
+            probe_out,
         } => {
             let art = ReproArtifact::load(&repro)?;
             let wasm_path = wasm.unwrap_or_else(|| PathBuf::from(&art.wasm_path));
             let wasm_bytes = std::fs::read(&wasm_path)?;
             art.verify_wasm_bytes(&wasm_bytes)?;
             let wasm_hash = hash_file_bytes(&wasm_bytes);
+
+            let probe_ranges: Vec<ProbeRange> = probes
+                .iter()
+                .map(|sp| parse_probe_spec(sp))
+                .collect::<Result<_, _>>()?;
+            let mem_slices: Vec<ProbeMemSlice> = probe_mem
+                .iter()
+                .map(|sp| parse_probe_mem_spec(sp))
+                .collect::<Result<_, _>>()?;
+            let need_trace = trace.is_some()
+                || export_json.is_some()
+                || perfetto.is_some()
+                || !probe_ranges.is_empty();
 
             #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
@@ -602,8 +745,54 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 art.chaos.clone(),
                 FaultTapeMode::Replay(art.fault_tape.clone()),
             )?;
-            c.enable_trace_recording(trace.is_some() || export_json.is_some());
-            let rep = c.run(art.max_steps, true)?;
+            c.enable_trace_recording(need_trace);
+
+            let mut probe_records: Vec<serde_json::Value> = Vec::new();
+            let rep = if probe_ranges.is_empty() {
+                c.run(art.max_steps, true)?
+            } else {
+                c.run_with_probe(art.max_steps, true, |step, sim_time, entry, nodes| {
+                    let seq_id = entry.map(|e| e.seq_id).unwrap_or(step);
+                    if !probe_ranges.iter().any(|r| r.contains(seq_id)) {
+                        return;
+                    }
+                    let event_kind = entry
+                        .map(|e| trace_kind::name(e.event_kind))
+                        .unwrap_or("Step");
+                    let target_node = entry.map(|e| e.node_id).unwrap_or(u16::MAX);
+                    let mut globals_by_node = serde_json::Map::new();
+                    for (idx, node) in nodes.iter_mut().enumerate() {
+                        let globals: serde_json::Map<String, serde_json::Value> = node
+                            .probe_globals()
+                            .into_iter()
+                            .map(|(k, v)| (k, serde_json::Value::String(v)))
+                            .collect();
+                        globals_by_node
+                            .insert(format!("node_{idx}"), serde_json::Value::Object(globals));
+                    }
+                    let mut mem_dumps = Vec::new();
+                    for ms in &mem_slices {
+                        if let Some(node) = nodes.get(ms.node_id as usize) {
+                            let bytes = node.probe_memory(ms.offset, ms.len);
+                            mem_dumps.push(serde_json::json!({
+                                "node_id": ms.node_id,
+                                "offset": ms.offset,
+                                "len": bytes.len(),
+                                "hex": bytes_to_hex(&bytes),
+                            }));
+                        }
+                    }
+                    probe_records.push(serde_json::json!({
+                        "step": step,
+                        "seq_id": seq_id,
+                        "sim_time_ns": sim_time.0,
+                        "node_id": target_node,
+                        "event_kind": event_kind,
+                        "globals": globals_by_node,
+                        "memory": mem_dumps,
+                    }));
+                })?
+            };
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
             if let Some(ref tp) = trace {
@@ -611,6 +800,31 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             }
             if let Some(ref jp) = export_json {
                 export_trace_json(jp, &rep.trace_entries)?;
+            }
+            if let Some(ref pf) = perfetto {
+                let (raw_b, zst_b) = export_perfetto_pftrace(pf, &rep.trace_entries)?;
+                println!(
+                    "  perfetto exported={} ({} entries, {}B proto -> {}B zstd)",
+                    pf.display(),
+                    rep.trace_entries.len(),
+                    raw_b,
+                    zst_b
+                );
+            }
+            if !probe_records.is_empty() {
+                println!("  probed {} matching seq_id(s) (host-side, 0 fuel/RNG perturbation)", probe_records.len());
+                for rec in &probe_records {
+                    println!(
+                        "    probe seq_id={} t={}ns kind={} node={}",
+                        rec["seq_id"], rec["sim_time_ns"], rec["event_kind"], rec["node_id"]
+                    );
+                }
+            }
+            if let Some(ref po) = probe_out {
+                let body = serde_json::to_string_pretty(&probe_records)
+                    .map_err(|e| DetError::Simulation(format!("encode probe json: {e}")))?;
+                std::fs::write(po, body)?;
+                println!("  probe report written={}", po.display());
             }
 
             println!(
@@ -625,6 +839,44 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             if let Some(v) = rep.violations.first() {
                 println!("  REPRODUCED [{}]: {}", v.kind, v.message);
                 return Ok(ExitCode::from(1));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Trace {
+            trace,
+            perfetto,
+            export_json,
+        } => {
+            let tf = read_dettrace(&trace)?;
+            if let Some(ref pf) = perfetto {
+                let (raw_b, zst_b) = export_perfetto_pftrace(pf, &tf.entries)?;
+                println!(
+                    "trace seed={} entries={} perfetto={} ({}B proto -> {}B zstd)",
+                    tf.header.seed.0,
+                    tf.entries.len(),
+                    pf.display(),
+                    raw_b,
+                    zst_b
+                );
+            }
+            if let Some(ref jp) = export_json {
+                export_trace_json(jp, &tf.entries)?;
+                println!(
+                    "trace seed={} entries={} json={}",
+                    tf.header.seed.0,
+                    tf.entries.len(),
+                    jp.display()
+                );
+            }
+            if perfetto.is_none() && export_json.is_none() {
+                println!(
+                    "trace seed={} version={} entries={} wasm_blake3={}",
+                    tf.header.seed.0,
+                    tf.header.version,
+                    tf.entries.len(),
+                    &tf.header.wasm_blake3.to_hex()[..16]
+                );
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -867,6 +1119,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             fuzz_faults,
             fuzz_window_ms,
             wasi,
+            export_elle,
         } => {
             if seeds == 0 {
                 return Err(DetError::Simulation("--seeds must be >= 1".to_string()));
@@ -924,6 +1177,17 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                         o.fuel_consumed,
                         &o.vfs_merkle_root.to_hex()[..16],
                         out_s.trim(),
+                    );
+                }
+
+                if let Some(ref elle_path) = export_elle {
+                    let history = parse_kv_history_from_outcomes(&rep1.outcomes);
+                    let txns = kv_history_to_elle_txns(&history);
+                    export_elle_history_json(elle_path, &txns)?;
+                    println!(
+                        "  elle history exported={} ({} ops)",
+                        elle_path.display(),
+                        txns.len()
                     );
                 }
 
@@ -1045,6 +1309,16 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     &fail_rep.final_sockets_merkle.to_hex()[..16],
                     reason,
                 );
+                if let Some(ref elle_path) = export_elle {
+                    let history = parse_kv_history_from_outcomes(&fail_rep.outcomes);
+                    let txns = kv_history_to_elle_txns(&history);
+                    export_elle_history_json(elle_path, &txns)?;
+                    println!(
+                        "  elle history exported={} ({} ops)",
+                        elle_path.display(),
+                        txns.len()
+                    );
+                }
                 if let Some(out_path) = shrink_out {
                     let orig_faults = fail_spec.faults.len();
                     let (min_spec, evals) = shrink_manifest_faults(base_dir, fail_spec, reason)?;
@@ -1144,4 +1418,29 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_probe_and_mem_specs() {
+        assert_eq!(parse_probe_spec("42").unwrap(), ProbeRange { start: 42, end: 42 });
+        assert_eq!(parse_probe_spec("10..=20").unwrap(), ProbeRange { start: 10, end: 20 });
+        assert_eq!(parse_probe_spec("10..20").unwrap(), ProbeRange { start: 10, end: 19 });
+        assert!(parse_probe_spec("20..=10").is_err());
+        assert!(parse_probe_spec("10..10").is_err());
+
+        assert_eq!(
+            parse_probe_mem_spec("1:64:16").unwrap(),
+            ProbeMemSlice {
+                node_id: 1,
+                offset: 64,
+                len: 16
+            }
+        );
+        assert!(parse_probe_mem_spec("1:64").is_err());
+    }
+
 }

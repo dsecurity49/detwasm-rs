@@ -455,3 +455,105 @@ fn cli_shrink_rejects_zero_snap_interval_and_missing_repro() {
         .expect("replay missing");
     assert!(!missing.status.success());
 }
+
+#[test]
+fn cli_replay_perfetto_probe_and_trace_subcommand_pipeline() {
+    let wasm = workspace_root().join("guests/kv_raft.wasm");
+    assert!(wasm.exists(), "missing guests/kv_raft.wasm");
+    let tmp = temp_test_dir("perfetto_probe_cli");
+    let repro = tmp.join("bug.detrepro");
+    let trace_path = tmp.join("run.dettrace");
+    let pf_from_replay = tmp.join("replay.pftrace");
+    let pf_from_trace = tmp.join("trace.pftrace");
+    let probe_json = tmp.join("probes.json");
+
+    // 1. Find a failing seed via swarm and save .detrepro
+    let swarm = Command::new(detwasm_bin())
+        .args([
+            "swarm",
+            wasm.to_str().unwrap(),
+            "--base-seed",
+            "1",
+            "--seeds",
+            "32",
+            "--steps",
+            "400",
+            "--stop-on-first",
+            "--out",
+            repro.to_str().unwrap(),
+        ])
+        .output()
+        .expect("swarm");
+    assert_eq!(swarm.status.code(), Some(1));
+    assert!(repro.exists());
+
+    // 2. Replay plain to capture baseline merkle root + .dettrace + .pftrace
+    let rep_plain = Command::new(detwasm_bin())
+        .args([
+            "replay",
+            repro.to_str().unwrap(),
+            "--trace",
+            trace_path.to_str().unwrap(),
+            "--perfetto",
+            pf_from_replay.to_str().unwrap(),
+        ])
+        .output()
+        .expect("replay plain");
+    assert_eq!(rep_plain.status.code(), Some(1));
+    let plain_stdout = String::from_utf8_lossy(&rep_plain.stdout);
+    let plain_merkle = plain_stdout
+        .split("merkle=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+
+    // Verify zstd magic on .pftrace
+    let pf_bytes = std::fs::read(&pf_from_replay).unwrap();
+    assert!(pf_bytes.len() > 16);
+    assert_eq!(&pf_bytes[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
+
+    // 3. Replay with host-side --probe + --probe-mem and verify zero merkle perturbation
+    let rep_probed = Command::new(detwasm_bin())
+        .args([
+            "replay",
+            repro.to_str().unwrap(),
+            "--probe",
+            "1..=5",
+            "--probe-mem",
+            "0:0:16",
+            "--probe-out",
+            probe_json.to_str().unwrap(),
+        ])
+        .output()
+        .expect("replay probed");
+    assert_eq!(rep_probed.status.code(), Some(1));
+    let probed_stdout = String::from_utf8_lossy(&rep_probed.stdout);
+    let probed_merkle = probed_stdout
+        .split("merkle=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert_eq!(plain_merkle, probed_merkle, "host-side probing perturbed replay");
+    let probes: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&probe_json).unwrap()).unwrap();
+    assert!(!probes.as_array().unwrap().is_empty());
+
+    // 4. Convert .dettrace -> .pftrace via `detwasm trace --perfetto` and assert byte-exact match
+    let tr = Command::new(detwasm_bin())
+        .args([
+            "trace",
+            trace_path.to_str().unwrap(),
+            "--perfetto",
+            pf_from_trace.to_str().unwrap(),
+        ])
+        .output()
+        .expect("detwasm trace --perfetto");
+    assert_eq!(tr.status.code(), Some(0));
+    assert_eq!(pf_bytes, std::fs::read(&pf_from_trace).unwrap());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

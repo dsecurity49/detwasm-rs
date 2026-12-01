@@ -864,12 +864,36 @@ impl<N: SimNode> SimCluster<N> {
     /// Executes up to `max_steps` events, optionally halting on the first invariant violation,
     /// and returns a [`RunReport`] with the final cluster Merkle root and trace digest.
     pub fn run(&mut self, max_steps: u64, stop_on_violation: bool) -> Result<RunReport, DetError> {
+        self.run_with_probe(max_steps, stop_on_violation, |_, _, _, _| {})
+    }
+
+    /// Executes up to `max_steps` events while invoking a strictly host-side `on_step`
+    /// callback after each event with `(step_index, sim_time_ns, last_trace_entry, nodes)`.
+    ///
+    /// Because `on_step` runs exclusively on the host between discrete events, read-only
+    /// inspection of guest memory or globals produces zero fuel, RNG, or schedule perturbation.
+    pub fn run_with_probe<F>(
+        &mut self,
+        max_steps: u64,
+        stop_on_violation: bool,
+        mut on_step: F,
+    ) -> Result<RunReport, DetError>
+    where
+        F: FnMut(u64, SimTimeNs, Option<&TraceEntry>, &mut [N]),
+    {
         let mut steps = 0;
         while steps < max_steps {
+            let prev_trace_len = self.trace_entries.len();
             if !self.step_once()? {
                 break;
             }
             steps += 1;
+            let last_entry = if self.trace_entries.len() > prev_trace_len {
+                self.trace_entries.last()
+            } else {
+                None
+            };
+            on_step(steps, self.now, last_entry, &mut self.nodes);
             if stop_on_violation && !self.violations.is_empty() {
                 break;
             }

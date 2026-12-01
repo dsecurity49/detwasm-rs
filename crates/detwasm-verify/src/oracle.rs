@@ -378,6 +378,249 @@ impl EventuallyOracle {
     }
 }
 
+
+/// Single micro-operation inside an `elle-cli` / `adya`-compatible transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ElleMicroOp {
+    /// Read a register or list key (`["r", key, value]`).
+    Read {
+        /// Key identifier (string or integer serialized as JSON).
+        key: i64,
+        /// Observed value (`None` serializes as JSON `null` for reads before completion or missing keys).
+        value: Option<serde_json::Value>,
+    },
+    /// Write a register key (`["w", key, value]`).
+    Write {
+        /// Key identifier.
+        key: i64,
+        /// Value written to the key.
+        value: serde_json::Value,
+    },
+    /// Append an element to a list key (`["append", key, value]`).
+    Append {
+        /// List key identifier.
+        key: i64,
+        /// Value appended to the list.
+        value: serde_json::Value,
+    },
+}
+
+impl ElleMicroOp {
+    fn to_json_array(&self, hide_read_value: bool) -> serde_json::Value {
+        match self {
+            ElleMicroOp::Read { key, value } => {
+                let v = if hide_read_value {
+                    serde_json::Value::Null
+                } else {
+                    value.clone().unwrap_or(serde_json::Value::Null)
+                };
+                serde_json::json!(["r", key, v])
+            }
+            ElleMicroOp::Write { key, value } => serde_json::json!(["w", key, value]),
+            ElleMicroOp::Append { key, value } => serde_json::json!(["append", key, value]),
+        }
+    }
+}
+
+/// Terminal outcome of a transactional operation in an `elle-cli` / `adya` history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ElleTxnStatus {
+    /// Transaction committed and returned (`"ok"`).
+    Ok,
+    /// Transaction deterministically aborted (`"fail"`).
+    Fail,
+    /// Transaction outcome unknown due to crash/timeout (`"info"`).
+    Info,
+}
+
+impl ElleTxnStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            ElleTxnStatus::Ok => "ok",
+            ElleTxnStatus::Fail => "fail",
+            ElleTxnStatus::Info => "info",
+        }
+    }
+}
+
+/// Transactional operation interval exportable to `elle-cli` / `adya` JSON histories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElleTxnOp {
+    /// Client process identifier.
+    pub client: u32,
+    /// Logical virtual invocation timestamp (nanoseconds).
+    pub invoke_ns: SimTimeNs,
+    /// Logical virtual completion timestamp (`None` if crashed/in-flight -> `"info"`).
+    pub return_ns: Option<SimTimeNs>,
+    /// Completion status when `return_ns` is `Some`.
+    pub status: ElleTxnStatus,
+    /// Ordered list of read/write/append micro-operations inside this transaction.
+    pub ops: Vec<ElleMicroOp>,
+}
+
+/// Converts a KV register [`HistoryOp`] slice into single-statement `rw-register`
+/// [`ElleTxnOp`] records suitable for `elle-cli` or `adya`.
+pub fn kv_history_to_elle_txns(ops: &[HistoryOp<KvInput, KvOutput>]) -> Vec<ElleTxnOp> {
+    ops.iter()
+        .map(|op| {
+            let (micros, explicit_fail) = match (&op.input, &op.output) {
+                (KvInput::Put { key, val }, _) => (
+                    vec![ElleMicroOp::Write {
+                        key: i64::from(*key),
+                        value: serde_json::json!(*val),
+                    }],
+                    false,
+                ),
+                (KvInput::Get { key }, Some(KvOutput::Value(Some(v)))) => (
+                    vec![ElleMicroOp::Read {
+                        key: i64::from(*key),
+                        value: Some(serde_json::json!(*v)),
+                    }],
+                    false,
+                ),
+                (KvInput::Get { key }, _) => (
+                    vec![ElleMicroOp::Read {
+                        key: i64::from(*key),
+                        value: None,
+                    }],
+                    false,
+                ),
+                (KvInput::Cas { key, new_val, .. }, Some(KvOutput::CasResult { swapped: true, prev })) => (
+                    vec![
+                        ElleMicroOp::Read {
+                            key: i64::from(*key),
+                            value: prev.map(|v| serde_json::json!(v)),
+                        },
+                        ElleMicroOp::Write {
+                            key: i64::from(*key),
+                            value: serde_json::json!(*new_val),
+                        },
+                    ],
+                    false,
+                ),
+                (KvInput::Cas { key, .. }, Some(KvOutput::CasResult { swapped: false, prev })) => (
+                    vec![ElleMicroOp::Read {
+                        key: i64::from(*key),
+                        value: prev.map(|v| serde_json::json!(v)),
+                    }],
+                    true,
+                ),
+                (KvInput::Cas { key, new_val, .. }, _) => (
+                    vec![
+                        ElleMicroOp::Read {
+                            key: i64::from(*key),
+                            value: None,
+                        },
+                        ElleMicroOp::Write {
+                            key: i64::from(*key),
+                            value: serde_json::json!(*new_val),
+                        },
+                    ],
+                    false,
+                ),
+            };
+            let status = if explicit_fail {
+                ElleTxnStatus::Fail
+            } else if op.return_ns.is_some() && op.output.is_some() {
+                ElleTxnStatus::Ok
+            } else {
+                ElleTxnStatus::Info
+            };
+            ElleTxnOp {
+                client: op.client,
+                invoke_ns: op.invoke_ns,
+                return_ns: op.return_ns,
+                status,
+                ops: micros,
+            }
+        })
+        .collect()
+}
+
+/// Serializes a slice of [`ElleTxnOp`] intervals into an `elle-cli` / `adya`-compatible
+/// JSON history array of chronological `"invoke"` and `"ok"`/`"fail"`/`"info"` events.
+pub fn format_elle_history_json(txns: &[ElleTxnOp]) -> Result<String, detwasm_types::DetError> {
+    // Each event sorts deterministically by (timestamp_ns, is_completion, txn_idx) so
+    // invocations strictly precede same-timestamp completions.
+    let mut events: Vec<(u64, u8, usize, serde_json::Value)> = Vec::with_capacity(txns.len() * 2);
+    for (idx, txn) in txns.iter().enumerate() {
+        let inv_vals: Vec<serde_json::Value> = txn
+            .ops
+            .iter()
+            .map(|m| m.to_json_array(true))
+            .collect();
+        events.push((
+            txn.invoke_ns.0,
+            0,
+            idx,
+            serde_json::json!({
+                "type": "invoke",
+                "f": "txn",
+                "process": txn.client,
+                "time": txn.invoke_ns.0,
+                "value": inv_vals,
+            }),
+        ));
+        if let Some(ret_ns) = txn.return_ns {
+            let ret_vals: Vec<serde_json::Value> = txn
+                .ops
+                .iter()
+                .map(|m| m.to_json_array(false))
+                .collect();
+            events.push((
+                ret_ns.0,
+                1,
+                idx,
+                serde_json::json!({
+                    "type": txn.status.as_str(),
+                    "f": "txn",
+                    "process": txn.client,
+                    "time": ret_ns.0,
+                    "value": ret_vals,
+                }),
+            ));
+        } else {
+            events.push((
+                txn.invoke_ns.0.saturating_add(1),
+                1,
+                idx,
+                serde_json::json!({
+                    "type": "info",
+                    "f": "txn",
+                    "process": txn.client,
+                    "time": txn.invoke_ns.0.saturating_add(1),
+                    "value": inv_vals,
+                }),
+            ));
+        }
+    }
+    events.sort_by_key(|(ts, phase, idx, _)| (*ts, *phase, *idx));
+
+    let indexed: Vec<serde_json::Value> = events
+        .into_iter()
+        .enumerate()
+        .map(|(index, (_, _, _, mut obj))| {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("index".to_string(), serde_json::json!(index));
+            }
+            obj
+        })
+        .collect();
+
+    serde_json::to_string_pretty(&indexed)
+        .map_err(|e| detwasm_types::DetError::Simulation(format!("elle json encode failed: {e}")))
+}
+
+/// Writes an `elle-cli` / `adya`-compatible JSON history file to `path`.
+pub fn export_elle_history_json(
+    path: &std::path::Path,
+    txns: &[ElleTxnOp],
+) -> Result<(), detwasm_types::DetError> {
+    let json = format_elle_history_json(txns)?;
+    std::fs::write(path, json)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,5 +864,75 @@ mod tests {
             .observe(SimTimeNs::from_ms(600), false, true)
             .expect("must fire when pause_during_active_faults is false");
         assert_eq!(v.healthy_elapsed_ns, 350_000_000);
+    }
+
+    #[test]
+    fn elle_history_json_export_formats_rw_register_and_list_append_chronologically() {
+        let kv_ops = vec![
+            HistoryOp {
+                id: 0,
+                client: 1,
+                invoke_ns: SimTimeNs::from_ms(10),
+                return_ns: Some(SimTimeNs::from_ms(20)),
+                input: KvInput::Put { key: 7, val: 42 },
+                output: Some(KvOutput::Ack),
+            },
+            HistoryOp {
+                id: 1,
+                client: 2,
+                invoke_ns: SimTimeNs::from_ms(15),
+                return_ns: Some(SimTimeNs::from_ms(25)),
+                input: KvInput::Get { key: 7 },
+                output: Some(KvOutput::Value(Some(42))),
+            },
+            HistoryOp {
+                id: 2,
+                client: 3,
+                invoke_ns: SimTimeNs::from_ms(30),
+                return_ns: None,
+                input: KvInput::Put { key: 7, val: 99 },
+                output: None,
+            },
+        ];
+        let txns = kv_history_to_elle_txns(&kv_ops);
+        let json = format_elle_history_json(&txns).unwrap();
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed[0]["index"], 0);
+        assert_eq!(parsed[0]["type"], "invoke");
+        assert_eq!(parsed[0]["f"], "txn");
+        assert_eq!(parsed[0]["value"], serde_json::json!([["w", 7, 42]]));
+        // Client 2's invoke at 15ms has null read value before completion.
+        assert_eq!(parsed[1]["type"], "invoke");
+        assert_eq!(parsed[1]["value"], serde_json::json!([["r", 7, null]]));
+        // Client 2's ok at 25ms carries observed value 42.
+        assert_eq!(parsed[3]["type"], "ok");
+        assert_eq!(parsed[3]["value"], serde_json::json!([["r", 7, 42]]));
+        // Client 3 crashed -> info entry.
+        assert_eq!(parsed[5]["type"], "info");
+
+        // Also verify list-append transactions serialize cleanly.
+        let append_txns = vec![ElleTxnOp {
+            client: 0,
+            invoke_ns: SimTimeNs(100),
+            return_ns: Some(SimTimeNs(200)),
+            status: ElleTxnStatus::Ok,
+            ops: vec![
+                ElleMicroOp::Append {
+                    key: 1,
+                    value: serde_json::json!(10),
+                },
+                ElleMicroOp::Read {
+                    key: 1,
+                    value: Some(serde_json::json!([10])),
+                },
+            ],
+        }];
+        let append_json = format_elle_history_json(&append_txns).unwrap();
+        let append_parsed: Vec<serde_json::Value> = serde_json::from_str(&append_json).unwrap();
+        assert_eq!(
+            append_parsed[1]["value"],
+            serde_json::json!([["append", 1, 10], ["r", 1, [10]]])
+        );
     }
 }

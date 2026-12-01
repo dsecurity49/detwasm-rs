@@ -18,6 +18,8 @@
 pub mod oracle;
 /// Binary `.dettrace` ledger I/O, trace diffing, JSON export, and zstd sidecars.
 pub mod trace;
+/// Native Perfetto `.pftrace` (protobuf + zstd) trace exporter.
+pub mod perfetto;
 
 use std::collections::BTreeMap;
 use std::fs::File;
