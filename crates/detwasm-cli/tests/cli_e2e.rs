@@ -537,7 +537,10 @@ fn cli_replay_perfetto_probe_and_trace_subcommand_pipeline() {
         .split_whitespace()
         .next()
         .unwrap();
-    assert_eq!(plain_merkle, probed_merkle, "host-side probing perturbed replay");
+    assert_eq!(
+        plain_merkle, probed_merkle,
+        "host-side probing perturbed replay"
+    );
     let probes: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&probe_json).unwrap()).unwrap();
     assert!(!probes.as_array().unwrap().is_empty());

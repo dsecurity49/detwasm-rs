@@ -23,18 +23,24 @@ use wasmtime::{Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder};
 use crate::sockets::{DetSocketHub, SocketErr, SocketId, VirtAddr, VirtIp};
 use crate::vfs::{CrashDiskReport, DetVfs, VfsError, VfsFileType};
 use crate::wasi_core::{
-    build_wasi_component_engine, noop_waker, ClusterShared, DetWasiConfig, DetWasiExit,
-    apply_monotonic_drift, apply_wall_clock_skew, local_monotonic_to_global_ns, WasiClusterFault,
-    WasiClusterManifest, WasiClusterReport, WasiRunOutcome,
+    apply_monotonic_drift, apply_wall_clock_skew, build_wasi_component_engine,
+    local_monotonic_to_global_ns, noop_waker, ClusterShared, DetWasiConfig, DetWasiExit,
+    WasiClusterFault, WasiClusterManifest, WasiClusterReport, WasiRunOutcome,
 };
 
+/// Host resource marker for WASI 0.3 `terminal-input`.
 pub struct ResP3TerminalIn;
+/// Host resource marker for WASI 0.3 `terminal-output`.
 pub struct ResP3TerminalOut;
+/// Host resource marker for WASI 0.3 `filesystem/types.descriptor`.
 pub struct ResP3Descriptor;
+/// Host resource marker for WASI 0.3 `sockets/types.tcp-socket`.
 pub struct ResP3TcpSocket;
+/// Host resource marker for WASI 0.3 `sockets/types.udp-socket`.
 pub struct ResP3UdpSocket;
 
-#[allow(clippy::disallowed_types)]
+/// Generated Wasmtime component bindings for WASI 0.3.0-rc-2026-03-15 interfaces.
+#[allow(clippy::disallowed_types, missing_docs)]
 pub mod bindings {
     wasmtime::component::bindgen!({
         path: "wit_p3",
@@ -86,18 +92,29 @@ struct P3DescriptorBacking {
 
 /// Deterministic WASI 0.3 host state owned by a `wasmtime::Store`.
 pub struct DetWasiP3Host {
+    /// Dense cluster node identifier.
     pub node_id: NodeId,
     clock_offset_ns: i64,
     clock_drift_ppm: i32,
+    /// Per-node deterministic PRNG stream.
     pub rng: DetRng,
+    /// Guest command-line arguments.
     pub args: Vec<String>,
+    /// Guest environment variables.
     pub env: Vec<(String, String)>,
+    /// Pre-buffered deterministic stdin bytes.
     pub stdin: Vec<u8>,
+    /// Captured guest stdout bytes.
     pub stdout: Arc<Mutex<Vec<u8>>>,
+    /// Captured guest stderr bytes.
     pub stderr: Arc<Mutex<Vec<u8>>>,
+    /// Per-node deterministic crash-consistent virtual filesystem.
     pub vfs: Arc<Mutex<DetVfs>>,
+    /// Shared cluster-wide virtual clock and simulated socket hub.
     pub shared: Arc<Mutex<ClusterShared>>,
+    /// Total virtual monotonic sleep operations performed by this node.
     pub virtual_sleeps: u64,
+    /// Guest exit code once `wasi:cli/exit` or `wasi:cli/run` completes.
     pub exit_code: Option<i32>,
     limits: StoreLimits,
     cluster_mode: bool,
@@ -109,6 +126,7 @@ pub struct DetWasiP3Host {
 }
 
 impl DetWasiP3Host {
+    /// Constructs a new WASI 0.3.0 host state bound to `vfs` and `shared` cluster resources.
     pub fn new(cfg: DetWasiConfig, vfs: DetVfs, shared: Arc<Mutex<ClusterShared>>) -> Self {
         let rng = cfg
             .seed
@@ -166,19 +184,11 @@ impl DetWasiP3Host {
     }
 
     fn local_monotonic_ns(&self) -> u64 {
-        apply_monotonic_drift(
-            self.now_ns(),
-            self.clock_offset_ns,
-            self.clock_drift_ppm,
-        )
+        apply_monotonic_drift(self.now_ns(), self.clock_offset_ns, self.clock_drift_ppm)
     }
 
     fn wall_clock_ns(&self) -> u64 {
-        apply_wall_clock_skew(
-            self.now_ns(),
-            self.clock_offset_ns,
-            self.clock_drift_ppm,
-        )
+        apply_wall_clock_skew(self.now_ns(), self.clock_offset_ns, self.clock_drift_ppm)
     }
 
     fn advance_time_to(&mut self, target_ns: u64) {
@@ -507,11 +517,7 @@ impl clocks::monotonic_clock::HostWithStore<DetWasiP3Host> for P3HostData {
         let (cluster_mode, global_when) = accessor.with(|mut store| {
             let host = store.get();
             host.virtual_sleeps += 1;
-            let gw = local_monotonic_to_global_ns(
-                when,
-                host.clock_offset_ns,
-                host.clock_drift_ppm,
-            );
+            let gw = local_monotonic_to_global_ns(when, host.clock_offset_ns, host.clock_drift_ppm);
             if !host.cluster_mode {
                 host.advance_time_to(gw);
             }
@@ -543,7 +549,8 @@ impl clocks::monotonic_clock::HostWithStore<DetWasiP3Host> for P3HostData {
         accessor: &Accessor<DetWasiP3Host, Self>,
         how_long: clocks::types::Duration,
     ) -> wasmtime::Result<()> {
-        let target = accessor.with(|mut store| store.get().local_monotonic_ns().saturating_add(how_long));
+        let target =
+            accessor.with(|mut store| store.get().local_monotonic_ns().saturating_add(how_long));
         Self::wait_until(accessor, target).await
     }
 }
@@ -1272,7 +1279,8 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             let wall_ns = host.wall_clock_ns();
             let mut vfs = host.vfs.lock().unwrap();
             vfs.set_clock_ns(wall_ns);
-            vfs.link_at(&old_full, &new_full, follow).map_err(map_vfs_err)
+            vfs.link_at(&old_full, &new_full, follow)
+                .map_err(map_vfs_err)
         }))
     }
 
@@ -2597,10 +2605,12 @@ pub struct DetWasiP3Cluster {
     shared: Arc<Mutex<ClusterShared>>,
     nodes: Vec<(DetWasiConfig, Component, DetVfs)>,
     faults: Vec<WasiClusterFault>,
+    /// Disk power-loss reports emitted for each injected `CrashAndRestart` fault.
     pub crash_reports: Vec<(NodeId, CrashDiskReport)>,
 }
 
 impl DetWasiP3Cluster {
+    /// Creates an empty deterministic WASI 0.3.0 multi-node cluster.
     pub fn new(engine: Engine, start_time: SimTimeNs, sockets: DetSocketHub) -> Self {
         Self {
             engine,
@@ -2611,10 +2621,12 @@ impl DetWasiP3Cluster {
         }
     }
 
+    /// Registers a WASI 0.3.0 node component and its initial [`DetVfs`] state.
     pub fn add_node(&mut self, cfg: DetWasiConfig, component: Component, vfs: DetVfs) {
         self.nodes.push((cfg, component, vfs));
     }
 
+    /// Schedules a deterministic cluster fault (partition, crash/reboot, ENOSPC, or EIO).
     pub fn schedule_fault(&mut self, fault: WasiClusterFault) {
         self.faults.push(fault);
     }
@@ -2687,6 +2699,7 @@ impl DetWasiP3Cluster {
         Ok(Box::pin(fut))
     }
 
+    /// Runs all registered WASI 0.3.0 nodes cooperatively under a single-threaded manual future poller.
     pub fn run(
         mut self,
         max_rounds: usize,

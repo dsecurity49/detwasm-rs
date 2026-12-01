@@ -23,10 +23,10 @@ use crate::vfs::{CrashDiskReport, DetVfs, VfsDirEntry, VfsError, VfsFileType};
 
 /// Fixed deterministic wall-clock epoch (2023-11-14T22:13:20Z) used as virtual time 0.
 pub use crate::wasi_core::{
-    build_wasi_component_engine, ClusterShared, DetWasiConfig, DetWasiExit, DetWasiP2Config,
+    apply_monotonic_drift, apply_wall_clock_skew, build_wasi_component_engine,
+    local_monotonic_to_global_ns, ClusterShared, DetWasiConfig, DetWasiExit, DetWasiP2Config,
     WasiClusterFault, WasiClusterManifest, WasiClusterReport, WasiNodeSpec, WasiP2RunOutcome,
-    apply_monotonic_drift, apply_wall_clock_skew, local_monotonic_to_global_ns, WasiRunOutcome,
-    DET_WALL_EPOCH_SECS,
+    WasiRunOutcome, DET_WALL_EPOCH_SECS,
 };
 use crate::wasi_core::{noop_waker, YieldOnce};
 
@@ -35,20 +35,35 @@ const NO_DEADLINE: u64 = u64::MAX;
 
 /// Marker types for WASI 0.2 component resources managed by `DetWasiP2Host`.
 pub struct ResError;
+/// Host resource marker for `wasi:io/poll.pollable`.
 pub struct ResPollable;
+/// Host resource marker for `wasi:io/streams.input-stream`.
 pub struct ResInputStream;
+/// Host resource marker for `wasi:io/streams.output-stream`.
 pub struct ResOutputStream;
+/// Host resource marker for `wasi:filesystem/types.descriptor`.
 pub struct ResDescriptor;
+/// Host resource marker for `wasi:filesystem/types.directory-entry-stream`.
 pub struct ResDirStream;
+/// Host resource marker for `wasi:sockets/network.network`.
 pub struct ResNetwork;
+/// Host resource marker for `wasi:sockets/tcp.tcp-socket`.
 pub struct ResTcpSocket;
+/// Host resource marker for `wasi:sockets/udp.udp-socket`.
 pub struct ResUdpSocket;
+/// Host resource marker for `wasi:sockets/udp.incoming-datagram-stream`.
 pub struct ResIncomingDgram;
+/// Host resource marker for `wasi:sockets/udp.outgoing-datagram-stream`.
 pub struct ResOutgoingDgram;
+/// Host resource marker for `wasi:sockets/ip-name-lookup.resolve-address-stream`.
 pub struct ResResolveStream;
+/// Host resource marker for `wasi:cli/terminal-input.terminal-input`.
 pub struct ResTerminalIn;
+/// Host resource marker for `wasi:cli/terminal-output.terminal-output`.
 pub struct ResTerminalOut;
 
+/// Generated Wasmtime component bindings for WASI 0.2.12 interfaces.
+#[allow(missing_docs)]
 pub mod bindings {
     wasmtime::component::bindgen!({
         path: "wit",
@@ -146,18 +161,29 @@ struct NodeWaitHandle {
 
 /// Deterministic WASI Preview 2 host state owned by a `wasmtime::Store`.
 pub struct DetWasiP2Host {
+    /// Dense cluster node identifier.
     pub node_id: NodeId,
     clock_offset_ns: i64,
     clock_drift_ppm: i32,
+    /// Shared cluster-wide virtual clock and simulated socket hub.
     pub shared: Arc<Mutex<ClusterShared>>,
+    /// Per-node isolated ChaCha8 PRNG stream.
     pub rng: DetRng,
+    /// Per-node deterministic crash-consistent virtual filesystem.
     pub vfs: Arc<Mutex<DetVfs>>,
+    /// Guest command-line arguments.
     pub args: Vec<String>,
+    /// Guest environment variables.
     pub env: Vec<(String, String)>,
+    /// Pre-buffered deterministic stdin bytes.
     pub stdin_buf: Vec<u8>,
+    /// Captured guest stdout bytes.
     pub stdout_buf: Vec<u8>,
+    /// Captured guest stderr bytes.
     pub stderr_buf: Vec<u8>,
+    /// Guest exit code once `wasi:cli/exit` or `_start` completes.
     pub exit_code: Option<i32>,
+    /// Total virtual monotonic sleep operations performed by this node.
     pub virtual_sleeps: u64,
 
     wait_handle: Arc<NodeWaitHandle>,
@@ -230,19 +256,11 @@ impl DetWasiP2Host {
     }
 
     fn local_monotonic_ns(&self) -> u64 {
-        apply_monotonic_drift(
-            self.now_ns(),
-            self.clock_offset_ns,
-            self.clock_drift_ppm,
-        )
+        apply_monotonic_drift(self.now_ns(), self.clock_offset_ns, self.clock_drift_ppm)
     }
 
     fn wall_clock_ns(&self) -> u64 {
-        apply_wall_clock_skew(
-            self.now_ns(),
-            self.clock_offset_ns,
-            self.clock_drift_ppm,
-        )
+        apply_wall_clock_skew(self.now_ns(), self.clock_offset_ns, self.clock_drift_ppm)
     }
 
     fn alloc_rep(&mut self) -> u32 {
@@ -787,11 +805,8 @@ impl clocks::monotonic_clock::Host for DetWasiP2Host {
         &mut self,
         when: clocks::monotonic_clock::Instant,
     ) -> wasmtime::Result<Resource<ResPollable>> {
-        let global_deadline = local_monotonic_to_global_ns(
-            when,
-            self.clock_offset_ns,
-            self.clock_drift_ppm,
-        );
+        let global_deadline =
+            local_monotonic_to_global_ns(when, self.clock_offset_ns, self.clock_drift_ppm);
         Ok(self.push_pollable(PollableBacking::Timer {
             deadline_ns: global_deadline,
         }))
@@ -802,11 +817,8 @@ impl clocks::monotonic_clock::Host for DetWasiP2Host {
         when: clocks::monotonic_clock::Duration,
     ) -> wasmtime::Result<Resource<ResPollable>> {
         let local_target = self.local_monotonic_ns().saturating_add(when);
-        let global_deadline = local_monotonic_to_global_ns(
-            local_target,
-            self.clock_offset_ns,
-            self.clock_drift_ppm,
-        );
+        let global_deadline =
+            local_monotonic_to_global_ns(local_target, self.clock_offset_ns, self.clock_drift_ppm);
         Ok(self.push_pollable(PollableBacking::Timer {
             deadline_ns: global_deadline,
         }))
@@ -1416,7 +1428,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let wall_ns = self.wall_clock_ns();
         let mut vfs = self.vfs.lock().unwrap();
         vfs.set_clock_ns(wall_ns);
-        Ok(vfs.link_at(&old_full, &new_full, follow).map_err(map_vfs_err))
+        Ok(vfs
+            .link_at(&old_full, &new_full, follow)
+            .map_err(map_vfs_err))
     }
 
     fn open_at(
@@ -2657,10 +2671,12 @@ pub struct DetWasiP2Cluster {
     shared: Arc<Mutex<ClusterShared>>,
     nodes: Vec<(DetWasiP2Config, Component, DetVfs)>,
     faults: Vec<WasiClusterFault>,
+    /// Disk power-loss reports emitted for each injected `CrashAndRestart` fault.
     pub crash_reports: Vec<(NodeId, CrashDiskReport)>,
 }
 
 impl DetWasiP2Cluster {
+    /// Creates an empty deterministic WASI 0.2.12 multi-node cluster.
     pub fn new(engine: Engine, start_time: SimTimeNs, sockets: DetSocketHub) -> Self {
         Self {
             engine,
@@ -2671,14 +2687,17 @@ impl DetWasiP2Cluster {
         }
     }
 
+    /// Registers a WASI 0.2.12 node component and its initial [`DetVfs`] state.
     pub fn add_node(&mut self, cfg: DetWasiP2Config, component: Component, vfs: DetVfs) {
         self.nodes.push((cfg, component, vfs));
     }
 
+    /// Schedules a deterministic cluster fault (partition, crash/reboot, ENOSPC, or EIO).
     pub fn schedule_fault(&mut self, fault: WasiClusterFault) {
         self.faults.push(fault);
     }
 
+    /// Returns a handle to the cluster's shared virtual clock and [`DetSocketHub`].
     pub fn shared_sockets(&self) -> Arc<Mutex<ClusterShared>> {
         self.shared.clone()
     }

@@ -20,15 +20,19 @@ pub struct SocketId(pub u32);
 /// Virtual IPv4 or IPv6 address inside `DetSocketHub`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum VirtIp {
+    /// IPv4 address octets.
     V4([u8; 4]),
+    /// IPv6 address segments.
     V6([u16; 8]),
 }
 
 impl VirtIp {
+    /// Returns `true` if this address is IPv6.
     pub fn is_v6(self) -> bool {
         matches!(self, VirtIp::V6(_))
     }
 
+    /// Returns `127.0.0.1` or `::1` depending on `is_v6`.
     pub fn loopback(is_v6: bool) -> Self {
         if is_v6 {
             VirtIp::V6([0, 0, 0, 0, 0, 0, 0, 1])
@@ -37,6 +41,7 @@ impl VirtIp {
         }
     }
 
+    /// Returns `0.0.0.0` or `::` depending on `is_v6`.
     pub fn unspecified(is_v6: bool) -> Self {
         if is_v6 {
             VirtIp::V6([0; 8])
@@ -45,6 +50,7 @@ impl VirtIp {
         }
     }
 
+    /// Returns `true` if this address is `0.0.0.0` or `::`.
     pub fn is_unspecified(self) -> bool {
         match self {
             VirtIp::V4(o) => o == [0, 0, 0, 0],
@@ -56,11 +62,14 @@ impl VirtIp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 /// Virtual `(ip, port)` socket endpoint.
 pub struct VirtAddr {
+    /// Virtual IP address.
     pub ip: VirtIp,
+    /// Virtual TCP/UDP port number.
     pub port: u16,
 }
 
 impl VirtAddr {
+    /// Constructs an IPv4 [`VirtAddr`].
     pub fn v4(ip: [u8; 4], port: u16) -> Self {
         Self {
             ip: VirtIp::V4(ip),
@@ -68,6 +77,7 @@ impl VirtAddr {
         }
     }
 
+    /// Constructs an IPv6 [`VirtAddr`].
     pub fn v6(ip: [u16; 8], port: u16) -> Self {
         Self {
             ip: VirtIp::V6(ip),
@@ -79,56 +89,91 @@ impl VirtAddr {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 /// Deterministic socket error codes mapped to WASI 0.2/0.3 network errors.
 pub enum SocketErr {
+    /// Socket is not in a valid FSM state for the requested operation.
     InvalidState,
+    /// Local `(ip, port)` is already bound by another live socket.
     AddressInUse,
+    /// Remote endpoint has no listening socket on the target port.
     ConnectionRefused,
+    /// Connection was reset by peer crash or partition timeout.
     ConnectionReset,
+    /// Operation cannot complete immediately; caller must poll and retry.
     WouldBlock,
+    /// Unknown [`SocketId`] or DNS hostname not found.
     NotFound,
+    /// Invalid option value, address family mismatch, or bad argument.
     InvalidArgument,
+    /// Socket has already been closed or shut down.
     Closed,
 }
 
 /// Explicit WASI 0.2 TCP socket phase FSM (Blueprint Hole #7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TcpPhase {
+    /// Newly created socket not yet bound to any address.
     Unbound,
+    /// Async bind started; awaiting `finish_bind`.
     Binding {
+        /// Pending local address.
         local: VirtAddr,
     },
+    /// Bound to a local address, ready to `listen` or `connect`.
     Bound {
+        /// Bound local address.
         local: VirtAddr,
     },
+    /// Async listen started; awaiting `finish_listen`.
     ListenPending {
+        /// Bound local address.
         local: VirtAddr,
+        /// Pending accept-queue backlog limit.
         backlog: usize,
     },
+    /// Actively accepting incoming TCP connections.
     Listening {
+        /// Listening local address.
         local: VirtAddr,
+        /// Maximum queued pending connections.
         backlog: usize,
     },
+    /// Outbound TCP handshake in progress; awaiting `finish_connect`.
     Connecting {
+        /// Local endpoint address.
         local: VirtAddr,
+        /// Target remote endpoint address.
         remote: VirtAddr,
     },
+    /// Full-duplex established TCP stream linked to `peer`.
     Connected {
+        /// Local endpoint address.
         local: VirtAddr,
+        /// Remote endpoint address.
         remote: VirtAddr,
+        /// Peer socket handle inside [`DetSocketHub`].
         peer: SocketId,
     },
+    /// Closed TCP socket.
     Closed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 /// Per-socket TCP configuration options (keepalive, hop limit, buffer sizes, backlog).
 pub struct TcpSocketOptions {
+    /// Whether TCP keep-alive probes are enabled.
     pub keep_alive_enabled: bool,
+    /// Idle duration before sending the first keep-alive probe (ns).
     pub keep_alive_idle_ns: u64,
+    /// Interval between subsequent keep-alive probes (ns).
     pub keep_alive_interval_ns: u64,
+    /// Number of unacknowledged keep-alive probes before dropping the connection.
     pub keep_alive_count: u32,
+    /// IP TTL / hop limit (`1..=255`).
     pub hop_limit: u8,
+    /// Receive buffer capacity hint (bytes).
     pub recv_buf_size: u64,
+    /// Send buffer capacity hint (bytes).
     pub send_buf_size: u64,
+    /// Maximum pending connection backlog for listening sockets.
     pub listen_backlog_size: u64,
 }
 
@@ -165,29 +210,41 @@ struct TcpSocketState {
 /// Explicit WASI 0.2 UDP socket phase FSM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UdpPhase {
+    /// Newly created UDP socket not yet bound.
     Unbound,
+    /// Async bind started; awaiting `udp_finish_bind`.
     Binding {
+        /// Pending local address.
         local: VirtAddr,
     },
+    /// Bound UDP socket optionally connected to a single `remote` peer.
     Bound {
+        /// Bound local address.
         local: VirtAddr,
+        /// Optional connected remote peer address.
         remote: Option<VirtAddr>,
     },
+    /// Closed UDP socket.
     Closed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// Single queued UDP datagram with its sender endpoint.
 pub struct UdpDatagram {
+    /// Datagram payload bytes.
     pub data: Vec<u8>,
+    /// Sender or destination address.
     pub remote: VirtAddr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 /// Per-socket UDP configuration options (unicast hop limit, buffer sizes).
 pub struct UdpSocketOptions {
+    /// IP unicast TTL / hop limit (`1..=255`).
     pub unicast_hop_limit: u8,
+    /// Receive buffer capacity hint (bytes).
     pub recv_buf_size: u64,
+    /// Send buffer capacity hint (bytes).
     pub send_buf_size: u64,
 }
 
@@ -596,12 +653,14 @@ impl DetSocketHub {
         id
     }
 
+    /// Returns `true` if `id` is a TCP socket in `Listening` state.
     pub fn is_listening(&self, id: SocketId) -> bool {
         self.sockets
             .get(&id)
             .is_some_and(|st| matches!(st.phase, TcpPhase::Listening { .. }))
     }
 
+    /// Returns `Some(true)` if TCP socket `id` uses IPv6, `Some(false)` for IPv4, or `None` if unknown.
     pub fn tcp_is_v6(&self, id: SocketId) -> Option<bool> {
         self.sockets.get(&id).map(|st| st.is_v6)
     }
@@ -940,6 +999,7 @@ impl DetSocketHub {
         }
     }
 
+    /// Returns `true` if `id` has a pending async transition, accept, readable data, or EOF ready.
     pub fn is_ready(&self, id: SocketId) -> bool {
         if let Some(st) = self.sockets.get(&id) {
             return match st.phase {
@@ -967,6 +1027,7 @@ impl DetSocketHub {
         true
     }
 
+    /// Returns the bound local address of TCP socket `id`.
     pub fn local_addr(&self, id: SocketId) -> Result<VirtAddr, SocketErr> {
         let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
         match st.phase {
@@ -979,6 +1040,7 @@ impl DetSocketHub {
         }
     }
 
+    /// Returns the connected remote peer address of TCP socket `id`.
     pub fn remote_addr(&self, id: SocketId) -> Result<VirtAddr, SocketErr> {
         let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
         match st.phase {
@@ -991,10 +1053,12 @@ impl DetSocketHub {
     // UDP Sockets
     // ========================================================================
 
+    /// Allocates a new unbound IPv4 UDP socket owned by `owner`.
     pub fn create_udp(&mut self, owner: NodeId) -> SocketId {
         self.create_udp_with_family(owner, false)
     }
 
+    /// Allocates a new unbound UDP socket for the requested IP address family.
     pub fn create_udp_with_family(&mut self, owner: NodeId, is_v6: bool) -> SocketId {
         let id = SocketId(self.next_id);
         self.next_id += 1;
@@ -1011,10 +1075,12 @@ impl DetSocketHub {
         id
     }
 
+    /// Returns `Some(true)` if UDP socket `id` uses IPv6, `Some(false)` for IPv4, or `None` if unknown.
     pub fn udp_is_v6(&self, id: SocketId) -> Option<bool> {
         self.udp_sockets.get(&id).map(|st| st.is_v6)
     }
 
+    /// Begins an async WASI UDP bind on `addr`.
     pub fn udp_start_bind(&mut self, id: SocketId, addr: VirtAddr) -> Result<(), SocketErr> {
         let st = self.udp_sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
         if st.phase != UdpPhase::Unbound {
@@ -1027,6 +1093,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Completes a pending UDP bind, assigning an ephemeral port if port `0` was requested.
     pub fn udp_finish_bind(&mut self, id: SocketId) -> Result<VirtAddr, SocketErr> {
         let req_addr = match self.udp_sockets.get(&id).ok_or(SocketErr::NotFound)?.phase {
             UdpPhase::Binding { local } => local,
@@ -1053,6 +1120,7 @@ impl DetSocketHub {
         Ok(resolved)
     }
 
+    /// Transitions a bound UDP socket into streaming mode (optionally connected to `remote`).
     pub fn udp_stream(&mut self, id: SocketId, remote: Option<VirtAddr>) -> Result<(), SocketErr> {
         let st = self.udp_sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
         if let Some(r) = remote {
@@ -1072,6 +1140,7 @@ impl DetSocketHub {
         }
     }
 
+    /// Clears the connected remote peer on a bound UDP socket.
     pub fn udp_disconnect(&mut self, id: SocketId) -> Result<(), SocketErr> {
         let st = self.udp_sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
         match st.phase {
@@ -1089,6 +1158,7 @@ impl DetSocketHub {
         }
     }
 
+    /// Returns the bound local address of UDP socket `id`.
     pub fn udp_local_addr(&self, id: SocketId) -> Result<VirtAddr, SocketErr> {
         let st = self.udp_sockets.get(&id).ok_or(SocketErr::NotFound)?;
         match st.phase {
@@ -1097,6 +1167,7 @@ impl DetSocketHub {
         }
     }
 
+    /// Returns the connected remote peer address of UDP socket `id`.
     pub fn udp_remote_addr(&self, id: SocketId) -> Result<VirtAddr, SocketErr> {
         let st = self.udp_sockets.get(&id).ok_or(SocketErr::NotFound)?;
         match st.phase {
@@ -1107,6 +1178,7 @@ impl DetSocketHub {
         }
     }
 
+    /// Sends a UDP datagram, enforcing directed link partitions and deterministic delivery.
     pub fn udp_send(
         &mut self,
         id: SocketId,
@@ -1176,6 +1248,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Pops up to `max_results` queued incoming UDP datagrams.
     pub fn udp_recv(
         &mut self,
         id: SocketId,
@@ -1195,6 +1268,7 @@ impl DetSocketHub {
         Ok(out)
     }
 
+    /// Closes UDP socket `id` and releases its bound local port.
     pub fn udp_close(&mut self, id: SocketId) {
         if let Some(st) = self.udp_sockets.get_mut(&id) {
             let old = std::mem::replace(&mut st.phase, UdpPhase::Closed);
@@ -1256,6 +1330,7 @@ impl DetSocketHub {
     // Per-socket options (WASI 0.2 & 0.3)
     // ========================================================================
 
+    /// Returns the current [`TcpSocketOptions`] for TCP socket `id`.
     pub fn tcp_options(&self, id: SocketId) -> Result<TcpSocketOptions, SocketErr> {
         let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
         if matches!(st.phase, TcpPhase::Closed) {
@@ -1264,6 +1339,7 @@ impl DetSocketHub {
         Ok(st.options)
     }
 
+    /// Enables or disables TCP keep-alive probes on socket `id`.
     pub fn set_tcp_keep_alive_enabled(&mut self, id: SocketId, val: bool) -> Result<(), SocketErr> {
         let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
         if matches!(st.phase, TcpPhase::Closed) {
@@ -1273,6 +1349,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Sets the TCP keep-alive idle duration in nanoseconds (`> 0`).
     pub fn set_tcp_keep_alive_idle_time(&mut self, id: SocketId, ns: u64) -> Result<(), SocketErr> {
         if ns == 0 {
             return Err(SocketErr::InvalidArgument);
@@ -1285,6 +1362,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Sets the TCP keep-alive probe interval in nanoseconds (`> 0`).
     pub fn set_tcp_keep_alive_interval(&mut self, id: SocketId, ns: u64) -> Result<(), SocketErr> {
         if ns == 0 {
             return Err(SocketErr::InvalidArgument);
@@ -1297,6 +1375,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Sets the TCP keep-alive probe retry count (`> 0`).
     pub fn set_tcp_keep_alive_count(&mut self, id: SocketId, count: u32) -> Result<(), SocketErr> {
         if count == 0 {
             return Err(SocketErr::InvalidArgument);
@@ -1309,6 +1388,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Sets the IP hop limit / TTL (`1..=255`) for TCP socket `id`.
     pub fn set_tcp_hop_limit(&mut self, id: SocketId, hop_limit: u8) -> Result<(), SocketErr> {
         if hop_limit == 0 {
             return Err(SocketErr::InvalidArgument);
@@ -1321,6 +1401,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Sets the receive buffer size hint (`> 0`) for TCP socket `id`.
     pub fn set_tcp_recv_buf_size(&mut self, id: SocketId, size: u64) -> Result<(), SocketErr> {
         if size == 0 {
             return Err(SocketErr::InvalidArgument);
@@ -1333,6 +1414,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Sets the send buffer size hint (`> 0`) for TCP socket `id`.
     pub fn set_tcp_send_buf_size(&mut self, id: SocketId, size: u64) -> Result<(), SocketErr> {
         if size == 0 {
             return Err(SocketErr::InvalidArgument);
@@ -1345,6 +1427,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Sets the pending connection backlog limit (`> 0`) for TCP socket `id`.
     pub fn set_tcp_listen_backlog_size(
         &mut self,
         id: SocketId,
@@ -1405,6 +1488,7 @@ impl DetSocketHub {
             .ok_or(SocketErr::NotFound)
     }
 
+    /// Returns the current [`UdpSocketOptions`] for UDP socket `id`.
     pub fn udp_options(&self, id: SocketId) -> Result<UdpSocketOptions, SocketErr> {
         let st = self.udp_sockets.get(&id).ok_or(SocketErr::NotFound)?;
         if matches!(st.phase, UdpPhase::Closed) {
@@ -1413,6 +1497,7 @@ impl DetSocketHub {
         Ok(st.options)
     }
 
+    /// Sets the IP unicast hop limit / TTL (`1..=255`) for UDP socket `id`.
     pub fn set_udp_unicast_hop_limit(
         &mut self,
         id: SocketId,
@@ -1429,6 +1514,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Sets the receive buffer size hint (`> 0`) for UDP socket `id`.
     pub fn set_udp_recv_buf_size(&mut self, id: SocketId, size: u64) -> Result<(), SocketErr> {
         if size == 0 {
             return Err(SocketErr::InvalidArgument);
@@ -1441,6 +1527,7 @@ impl DetSocketHub {
         Ok(())
     }
 
+    /// Sets the send buffer size hint (`> 0`) for UDP socket `id`.
     pub fn set_udp_send_buf_size(&mut self, id: SocketId, size: u64) -> Result<(), SocketErr> {
         if size == 0 {
             return Err(SocketErr::InvalidArgument);

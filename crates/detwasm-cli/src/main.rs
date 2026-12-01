@@ -21,8 +21,8 @@ use detwasm_runtime::{
     build_deterministic_engine, run_wasi_manifest, DetEngineOptions, WasmActorNode,
 };
 use detwasm_sim::{ChaosConfig, FaultTapeMode, SchedulerMode, SimCluster};
-use detwasm_types::{DetError, IncarnationId, NodeId, PageHash, Seed64, SimTimeNs};
 use detwasm_types::trace_kind;
+use detwasm_types::{DetError, IncarnationId, NodeId, PageHash, Seed64, SimTimeNs};
 use detwasm_verify::oracle::{
     export_elle_history_json, kv_history_to_elle_txns, HistoryOp, KvInput, KvOutput,
     KvRegisterModel, LinearizabilityOracle, LinearizabilityResult,
@@ -468,7 +468,6 @@ fn hash_file_bytes(bytes: &[u8]) -> PageHash {
     PageHash(*blake3::hash(bytes).as_bytes())
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProbeRange {
     start: u64,
@@ -590,6 +589,7 @@ fn main() -> ExitCode {
     }
 }
 
+// CLI exit code contract: 0 = pass, 1 = safety violation / error, 2 = unreached `sometimes!` property, 3 = non-determinism detected.
 fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
     match cli.cmd {
         Command::Run {
@@ -869,7 +869,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 );
             }
             if !probe_records.is_empty() {
-                println!("  probed {} matching seq_id(s) (host-side, 0 fuel/RNG perturbation)", probe_records.len());
+                println!(
+                    "  probed {} matching seq_id(s) (host-side, 0 fuel/RNG perturbation)",
+                    probe_records.len()
+                );
                 for rec in &probe_records {
                     println!(
                         "    probe seq_id={} t={}ns kind={} node={}",
@@ -1483,9 +1486,18 @@ mod tests {
 
     #[test]
     fn parse_probe_and_mem_specs() {
-        assert_eq!(parse_probe_spec("42").unwrap(), ProbeRange { start: 42, end: 42 });
-        assert_eq!(parse_probe_spec("10..=20").unwrap(), ProbeRange { start: 10, end: 20 });
-        assert_eq!(parse_probe_spec("10..20").unwrap(), ProbeRange { start: 10, end: 19 });
+        assert_eq!(
+            parse_probe_spec("42").unwrap(),
+            ProbeRange { start: 42, end: 42 }
+        );
+        assert_eq!(
+            parse_probe_spec("10..=20").unwrap(),
+            ProbeRange { start: 10, end: 20 }
+        );
+        assert_eq!(
+            parse_probe_spec("10..20").unwrap(),
+            ProbeRange { start: 10, end: 19 }
+        );
         assert!(parse_probe_spec("20..=10").is_err());
         assert!(parse_probe_spec("10..10").is_err());
 
@@ -1499,5 +1511,4 @@ mod tests {
         );
         assert!(parse_probe_mem_spec("1:64").is_err());
     }
-
 }

@@ -446,7 +446,6 @@ pub fn sort_cluster_faults(faults: &mut [WasiClusterFault]) {
     faults.sort_by_key(WasiClusterFault::at_ns);
 }
 
-
 /// Structured property observations parsed from WASI 0.2/0.3 guest stdout/stderr markers.
 ///
 /// Unmodified WASI guests can emit single-line markers without custom WIT imports:
@@ -604,7 +603,10 @@ mod tests {
         assert!(apply_monotonic_drift(g, 0, 50_000) >= 1_050_000_000);
 
         // -10% slow clock (-100_000 ppm) reads 900ms at global 1000ms.
-        assert_eq!(apply_monotonic_drift(1_000_000_000, 0, -100_000), 900_000_000);
+        assert_eq!(
+            apply_monotonic_drift(1_000_000_000, 0, -100_000),
+            900_000_000
+        );
         // Negative wall-clock offset shifts below DET_WALL_EPOCH_SECS cleanly without clamping to 0.
         let wall_neg = apply_wall_clock_skew(0, -500_000_000, 0);
         assert_eq!(wall_neg, DET_WALL_EPOCH_SECS * 1_000_000_000 - 500_000_000);

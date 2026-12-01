@@ -260,7 +260,6 @@ macro_rules! export_det_state_machine {
     };
 }
 
-
 /// Asserts that `cond` always holds for property `id` on `host`.
 #[macro_export]
 macro_rules! always {

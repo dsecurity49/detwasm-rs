@@ -1,4 +1,5 @@
 #![deny(clippy::disallowed_types)]
+#![warn(missing_docs)]
 //! Deterministic WebAssembly execution runtime built on Wasmtime 50 (zero Tokio).
 //!
 //! `detwasm-runtime` is the sole crate in the workspace depending on `wasmtime`. It seals
@@ -51,9 +52,13 @@ use crate::memory::{take_last_created_region, DetMemoryCreator};
 /// Validated deterministic Wasmtime engine configuration.
 #[derive(Debug, Clone)]
 pub struct DetEngineOptions {
+    /// Virtual address space reserved per linear memory (bytes).
     pub memory_reservation_bytes: u64,
+    /// Unmapped guard region after linear memory to trap OOB accesses (bytes).
     pub memory_guard_bytes: u64,
+    /// Maximum native Wasm stack size (bytes).
     pub max_wasm_stack_bytes: usize,
+    /// Whether Wasm relaxed-SIMD instructions are permitted (disabled by default for determinism).
     pub allow_relaxed_simd: bool,
 }
 
@@ -102,10 +107,15 @@ pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, Det
 
 /// Host state held inside `wasmtime::Store<ActorHostState>`.
 pub struct ActorHostState {
+    /// Dense cluster node identifier.
     pub node_id: NodeId,
+    /// Current deterministic virtual timestamp.
     pub now: SimTimeNs,
+    /// Isolated per-node ChaCha8 PRNG stream.
     pub rng: DetRng,
+    /// Buffered outbound messages, commits, and property observations for the current step.
     pub outbox: HostOutbox,
+    /// Wasmtime linear memory and table resource limits.
     pub limits: StoreLimits,
 }
 
@@ -141,6 +151,7 @@ impl WasmActorNode {
             .map_err(|e| DetError::Runtime(format!("Module::new failed: {e}")))
     }
 
+    /// Instantiates a fresh deterministic Wasm actor backed by an `mprotect`-tracked memory region.
     pub fn new(
         engine: Engine,
         module: Module,
@@ -277,23 +288,24 @@ impl WasmActorNode {
             )
             .map_err(|e| DetError::Runtime(e.to_string()))?;
 
-        let read_guest_str = |caller: &mut Caller<'_, ActorHostState>, ptr: i32, len: i32| -> String {
-            let Ok(off) = usize::try_from(ptr) else {
-                return "<invalid-ptr>".to_string();
+        let read_guest_str =
+            |caller: &mut Caller<'_, ActorHostState>, ptr: i32, len: i32| -> String {
+                let Ok(off) = usize::try_from(ptr) else {
+                    return "<invalid-ptr>".to_string();
+                };
+                let Ok(n) = usize::try_from(len) else {
+                    return "<invalid-len>".to_string();
+                };
+                let n = n.min(256);
+                let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory") else {
+                    return "<no-memory>".to_string();
+                };
+                let data = mem.data(&*caller);
+                let Some(slice) = off.checked_add(n).and_then(|end| data.get(off..end)) else {
+                    return "<oob-prop-id>".to_string();
+                };
+                String::from_utf8_lossy(slice).into_owned()
             };
-            let Ok(n) = usize::try_from(len) else {
-                return "<invalid-len>".to_string();
-            };
-            let n = n.min(256);
-            let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory") else {
-                return "<no-memory>".to_string();
-            };
-            let data = mem.data(&*caller);
-            let Some(slice) = off.checked_add(n).and_then(|end| data.get(off..end)) else {
-                return "<oob-prop-id>".to_string();
-            };
-            String::from_utf8_lossy(slice).into_owned()
-        };
 
         linker
             .func_wrap(

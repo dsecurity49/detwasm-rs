@@ -16,10 +16,10 @@
 
 /// Linearizability and bounded virtual-time liveness oracles.
 pub mod oracle;
-/// Binary `.dettrace` ledger I/O, trace diffing, JSON export, and zstd sidecars.
-pub mod trace;
 /// Native Perfetto `.pftrace` (protobuf + zstd) trace exporter.
 pub mod perfetto;
+/// Binary `.dettrace` ledger I/O, trace diffing, JSON export, and zstd sidecars.
+pub mod trace;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;

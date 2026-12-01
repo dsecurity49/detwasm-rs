@@ -378,7 +378,6 @@ impl EventuallyOracle {
     }
 }
 
-
 /// Single micro-operation inside an `elle-cli` / `adya`-compatible transaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ElleMicroOp {
@@ -485,7 +484,13 @@ pub fn kv_history_to_elle_txns(ops: &[HistoryOp<KvInput, KvOutput>]) -> Vec<Elle
                     }],
                     false,
                 ),
-                (KvInput::Cas { key, new_val, .. }, Some(KvOutput::CasResult { swapped: true, prev })) => (
+                (
+                    KvInput::Cas { key, new_val, .. },
+                    Some(KvOutput::CasResult {
+                        swapped: true,
+                        prev,
+                    }),
+                ) => (
                     vec![
                         ElleMicroOp::Read {
                             key: i64::from(*key),
@@ -498,7 +503,13 @@ pub fn kv_history_to_elle_txns(ops: &[HistoryOp<KvInput, KvOutput>]) -> Vec<Elle
                     ],
                     false,
                 ),
-                (KvInput::Cas { key, .. }, Some(KvOutput::CasResult { swapped: false, prev })) => (
+                (
+                    KvInput::Cas { key, .. },
+                    Some(KvOutput::CasResult {
+                        swapped: false,
+                        prev,
+                    }),
+                ) => (
                     vec![ElleMicroOp::Read {
                         key: i64::from(*key),
                         value: prev.map(|v| serde_json::json!(v)),
@@ -544,11 +555,8 @@ pub fn format_elle_history_json(txns: &[ElleTxnOp]) -> Result<String, detwasm_ty
     // invocations strictly precede same-timestamp completions.
     let mut events: Vec<(u64, u8, usize, serde_json::Value)> = Vec::with_capacity(txns.len() * 2);
     for (idx, txn) in txns.iter().enumerate() {
-        let inv_vals: Vec<serde_json::Value> = txn
-            .ops
-            .iter()
-            .map(|m| m.to_json_array(true))
-            .collect();
+        let inv_vals: Vec<serde_json::Value> =
+            txn.ops.iter().map(|m| m.to_json_array(true)).collect();
         events.push((
             txn.invoke_ns.0,
             0,
@@ -562,11 +570,8 @@ pub fn format_elle_history_json(txns: &[ElleTxnOp]) -> Result<String, detwasm_ty
             }),
         ));
         if let Some(ret_ns) = txn.return_ns {
-            let ret_vals: Vec<serde_json::Value> = txn
-                .ops
-                .iter()
-                .map(|m| m.to_json_array(false))
-                .collect();
+            let ret_vals: Vec<serde_json::Value> =
+                txn.ops.iter().map(|m| m.to_json_array(false)).collect();
             events.push((
                 ret_ns.0,
                 1,

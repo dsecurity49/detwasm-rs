@@ -25,32 +25,49 @@ const MAX_SYMLINK_HOPS: usize = 40;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 /// Deterministic POSIX-style error codes returned by [`DetVfs`] operations.
 pub enum VfsError {
+    /// Path or file descriptor does not exist (`ENOENT`).
     NotFound,
+    /// Destination path already exists (`EEXIST`).
     AlreadyExists,
+    /// Target path is a directory where a file was expected (`EISDIR`).
     IsDirectory,
+    /// Parent or target path is not a directory (`ENOTDIR`).
     NotDirectory,
+    /// Directory is not empty and cannot be removed (`ENOTEMPTY`).
     NotEmpty,
+    /// Path syntax is invalid or attempts to escape the VFS root (`EINVAL`).
     InvalidPath,
+    /// Operation is forbidden by descriptor permissions or VFS rules (`EACCES`/`EPERM`).
     NotPermitted,
+    /// Caller supplied an invalid offset, length, or flag (`EINVAL`).
     InvalidArgument,
+    /// Virtual disk quota or injected `ENOSPC` fault exceeded (`ENOSPC`).
     NoSpace,
+    /// Injected storage I/O error (`EIO`).
     Io,
+    /// Too many levels of symbolic links encountered (`ELOOP`).
     Loop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 /// Kind of inode stored inside [`DetVfs`].
 pub enum VfsFileType {
+    /// Regular byte-addressed file.
     RegularFile,
+    /// Directory containing child entries.
     Directory,
+    /// Symbolic link pointing to a target path string.
     SymbolicLink,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 /// Deterministic nanosecond timestamps (`atime`, `mtime`, `ctime`) for a VFS inode.
 pub struct VfsTimes {
+    /// Last access timestamp (virtual wall-clock nanoseconds).
     pub atime_ns: u64,
+    /// Last content modification timestamp (virtual wall-clock nanoseconds).
     pub mtime_ns: u64,
+    /// Last metadata change timestamp (virtual wall-clock nanoseconds).
     pub ctime_ns: u64,
 }
 
@@ -87,7 +104,9 @@ pub struct VfsStat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// Single sorted directory entry returned by [`DetVfs::readdir`].
 pub struct VfsDirEntry {
+    /// Entry basename within its parent directory.
     pub name: String,
+    /// Kind of VFS node referenced by this directory entry.
     pub file_type: VfsFileType,
 }
 
@@ -118,8 +137,11 @@ impl Default for DiskFaultConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 /// Diagnostic summary of data loss and torn sectors from a simulated power loss.
 pub struct CrashDiskReport {
+    /// Number of un-synced files discarded because their parent directory was never `sync_dir`'d.
     pub files_dropped: usize,
+    /// Number of un-fsynced 512-byte sectors rolled back to their last durable image.
     pub dirty_sectors_lost: usize,
+    /// Number of un-fsynced 512-byte sectors probabilistically persisted as torn writes.
     pub torn_sectors_persisted: usize,
 }
 
@@ -689,6 +711,7 @@ impl DetVfs {
         Ok(())
     }
 
+    /// Updates a path's access and/or modification timestamps deterministically.
     pub fn set_times(
         &mut self,
         path: &str,
@@ -1781,8 +1804,14 @@ mod tests {
         vfs.set_max_disk_bytes(None);
 
         vfs.mkdir("/sub").unwrap();
-        assert_eq!(vfs.link_at("/sub", "/sub2", true), Err(VfsError::IsDirectory));
-        assert_eq!(vfs.link_at("/wal.log", "/wal.bak", true), Err(VfsError::AlreadyExists));
+        assert_eq!(
+            vfs.link_at("/sub", "/sub2", true),
+            Err(VfsError::IsDirectory)
+        );
+        assert_eq!(
+            vfs.link_at("/wal.log", "/wal.bak", true),
+            Err(VfsError::AlreadyExists)
+        );
 
         vfs.unlink("/wal.log").unwrap();
         assert_eq!(vfs.stat("/wal.log"), Err(VfsError::NotFound));
@@ -1809,13 +1838,22 @@ mod tests {
         let mut rng = Seed64(5).derive_disk_rng(NodeId(0));
         vfs_unsynced.crash_power_loss(&mut rng, &strict);
         assert_eq!(vfs_unsynced.stat("/sst_01_live"), Err(VfsError::NotFound));
-        assert_eq!(vfs_unsynced.read_at("/sst_01", 0, 32).unwrap(), b"immutable-sstable");
+        assert_eq!(
+            vfs_unsynced.read_at("/sst_01", 0, 32).unwrap(),
+            b"immutable-sstable"
+        );
 
         vfs.sync_dir("/").unwrap();
         let mut rng2 = Seed64(5).derive_disk_rng(NodeId(0));
         vfs.crash_power_loss(&mut rng2, &strict);
-        assert_eq!(vfs.read_at("/sst_01_live", 0, 32).unwrap(), b"immutable-sstable");
-        assert_eq!(vfs.stat("/sst_01").unwrap().ino, vfs.stat("/sst_01_live").unwrap().ino);
+        assert_eq!(
+            vfs.read_at("/sst_01_live", 0, 32).unwrap(),
+            b"immutable-sstable"
+        );
+        assert_eq!(
+            vfs.stat("/sst_01").unwrap().ino,
+            vfs.stat("/sst_01_live").unwrap().ino
+        );
         assert_eq!(vfs.stat("/sst_01_live").unwrap().nlink, 2);
     }
 }

@@ -119,7 +119,6 @@ impl ClusterTestHarness {
         self
     }
 
-
     /// Configures deterministic clock skew (`offset_ns`) and linear drift (`drift_ppm`)
     /// on the most recently added node.
     pub fn with_last_node_clock(mut self, offset_ns: i64, drift_ppm: i32) -> Self {

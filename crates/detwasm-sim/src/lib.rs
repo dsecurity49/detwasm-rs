@@ -561,7 +561,9 @@ impl<N: SimNode> SimCluster<N> {
     ) -> Result<Self, DetError> {
         let num_nodes = nodes.len() as u32;
         let pctcp = match chaos.scheduler {
-            SchedulerMode::Pctcp { depth, .. } => PctcpState::new(seed, num_nodes as usize, depth, 600),
+            SchedulerMode::Pctcp { depth, .. } => {
+                PctcpState::new(seed, num_nodes as usize, depth, 600)
+            }
             SchedulerMode::Fifo => PctcpState::default(),
         };
         let mut cluster = Self {
@@ -1596,7 +1598,11 @@ mod tests {
     #[test]
     fn pctcp_scheduler_is_deterministic_explores_distinct_orders_and_snapshots_cleanly() {
         let make = |seed: u64, scheduler: SchedulerMode| {
-            let nodes = vec![MockNode::new(NodeId(0), Seed64(seed), 1), MockNode::new(NodeId(1), Seed64(seed), 1), MockNode::new(NodeId(2), Seed64(seed), 1)];
+            let nodes = vec![
+                MockNode::new(NodeId(0), Seed64(seed), 1),
+                MockNode::new(NodeId(1), Seed64(seed), 1),
+                MockNode::new(NodeId(2), Seed64(seed), 1),
+            ];
             let chaos = ChaosConfig {
                 scheduler,
                 ..ChaosConfig::default()
@@ -1630,7 +1636,10 @@ mod tests {
     fn guest_property_outbox_records_always_sometimes_and_unreachable() {
         let mut c = SimCluster::new(
             Seed64(7),
-            vec![MockNode::new(NodeId(0), Seed64(7), 1), MockNode::new(NodeId(1), Seed64(7), 1)],
+            vec![
+                MockNode::new(NodeId(0), Seed64(7), 1),
+                MockNode::new(NodeId(1), Seed64(7), 1),
+            ],
             ChaosConfig::default(),
             0,
         )

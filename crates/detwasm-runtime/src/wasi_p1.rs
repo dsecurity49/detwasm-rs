@@ -67,6 +67,7 @@ struct P1Fd {
     writable: bool,
 }
 
+/// Deterministic WASI Preview 1 (`wasi_snapshot_preview1`) host state for a single core module.
 pub struct DetWasiP1Host {
     cfg: DetWasiConfig,
     rng: DetRng,
@@ -122,11 +123,19 @@ impl DetWasiP1Host {
     }
 
     fn local_monotonic_ns(&self) -> u64 {
-        apply_monotonic_drift(self.now_ns, self.cfg.clock_offset_ns, self.cfg.clock_drift_ppm)
+        apply_monotonic_drift(
+            self.now_ns,
+            self.cfg.clock_offset_ns,
+            self.cfg.clock_drift_ppm,
+        )
     }
 
     fn wall_clock_ns(&self) -> u64 {
-        apply_wall_clock_skew(self.now_ns, self.cfg.clock_offset_ns, self.cfg.clock_drift_ppm)
+        apply_wall_clock_skew(
+            self.now_ns,
+            self.cfg.clock_offset_ns,
+            self.cfg.clock_drift_ppm,
+        )
     }
 
     fn sync_vfs_clock(&mut self) {
@@ -433,7 +442,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     return ERRNO_INVAL as u32;
                 };
                 let t = match clock_id {
-                    0 => caller.data().wall_clock_ns(), // CLOCKID_REALTIME
+                    0 => caller.data().wall_clock_ns(),          // CLOCKID_REALTIME
                     1..=3 => caller.data().local_monotonic_ns(), // MONOTONIC / PROCESS / THREAD
                     _ => return ERRNO_INVAL as u32,
                 };
@@ -558,7 +567,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         let local_now = host.local_monotonic_ns();
                         let local_wake = if (flags & 1) != 0 {
                             if clock_id == 0 {
-                                let wall_off = i128::from(timeout) - i128::from(epoch_ns) - i128::from(host.cfg.clock_offset_ns);
+                                let wall_off = i128::from(timeout)
+                                    - i128::from(epoch_ns)
+                                    - i128::from(host.cfg.clock_offset_ns);
                                 wall_off.max(0) as u64
                             } else {
                                 timeout
@@ -1729,8 +1740,18 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     return ERRNO_INVAL as u32;
                 };
                 let (Some(old_base), Some(new_base)) = (
-                    caller.data().fds.get(&old_fd).filter(|e| e.is_dir).map(|e| e.path.clone()),
-                    caller.data().fds.get(&new_fd).filter(|e| e.is_dir).map(|e| e.path.clone()),
+                    caller
+                        .data()
+                        .fds
+                        .get(&old_fd)
+                        .filter(|e| e.is_dir)
+                        .map(|e| e.path.clone()),
+                    caller
+                        .data()
+                        .fds
+                        .get(&new_fd)
+                        .filter(|e| e.is_dir)
+                        .map(|e| e.path.clone()),
                 ) else {
                     return ERRNO_BADF as u32;
                 };
