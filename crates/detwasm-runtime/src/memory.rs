@@ -12,14 +12,23 @@ use detwasm_snap::TrackedRegion;
 use wasmtime::{LinearMemory, MemoryCreator, MemoryType};
 
 thread_local! {
-    /// Scoped slot capturing the newly allocated `TrackedRegion` during `Instance::new`.
-    /// Eliminates the `MemoryCreator::new_memory` missing-`NodeId` gap cleanly on single-threaded workers.
-    static LAST_CREATED_REGION: RefCell<Option<Arc<TrackedRegion>>> = const { RefCell::new(None) };
+    /// Scoped buffer capturing newly allocated `TrackedRegion`s during `Instance::new`.
+    static CREATED_REGIONS: RefCell<Vec<Arc<TrackedRegion>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Clears any stale `TrackedRegion` handles buffered on this thread before instantiation.
+pub fn clear_created_regions() {
+    CREATED_REGIONS.with(|cell| cell.borrow_mut().clear());
+}
+
+/// Takes all [`TrackedRegion`]s created during the most recent `Instance::new` on this thread.
+pub fn take_created_regions() -> Vec<Arc<TrackedRegion>> {
+    CREATED_REGIONS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
 }
 
 /// Takes and clears the most recently allocated [`TrackedRegion`] on the current thread.
 pub fn take_last_created_region() -> Option<Arc<TrackedRegion>> {
-    LAST_CREATED_REGION.with(|cell| cell.borrow_mut().take())
+    CREATED_REGIONS.with(|cell| cell.borrow_mut().pop())
 }
 
 /// Custom Wasmtime [`MemoryCreator`] backed by `detwasm-snap::TrackedRegion`.
@@ -76,9 +85,12 @@ unsafe impl MemoryCreator for DetMemoryCreator {
         guard_size_in_bytes: usize,
     ) -> Result<Box<dyn LinearMemory>, String> {
         let os_page = detwasm_snap::host_os_page_size();
-        let align_up = |n: usize| n.div_ceil(os_page) * os_page;
+        let align_up = |n: usize| -> Result<usize, String> {
+            n.checked_next_multiple_of(os_page)
+                .ok_or_else(|| format!("DetMemoryCreator alignment overflow for {n} bytes"))
+        };
 
-        let init_len = align_up(minimum);
+        let init_len = align_up(minimum)?;
         // Never shrink the virtual PROT_NONE reservation below Wasmtime's `reserved_size_in_bytes`:
         // Cranelift omits explicit bounds checks within `[0, reserved + guard)` and relies on
         // `PROT_NONE` faults to trap out-of-bounds accesses cleanly.
@@ -87,17 +99,17 @@ unsafe impl MemoryCreator for DetMemoryCreator {
             .max(init_len);
         if let Some(max_b) = maximum {
             if reserved_size_in_bytes.is_none() {
-                cap = cap.min(align_up(max_b)).max(init_len);
+                cap = cap.min(align_up(max_b)?).max(init_len);
             }
         }
-        cap = align_up(cap);
-        let guard = align_up(guard_size_in_bytes.max(self.guard_bytes));
+        cap = align_up(cap)?;
+        let guard = align_up(guard_size_in_bytes.max(self.guard_bytes))?;
 
         let region = TrackedRegion::new(init_len, cap, guard)
             .map_err(|e| format!("TrackedRegion::new failed: {e}"))?;
 
-        LAST_CREATED_REGION.with(|cell| {
-            *cell.borrow_mut() = Some(Arc::clone(&region));
+        CREATED_REGIONS.with(|cell| {
+            cell.borrow_mut().push(Arc::clone(&region));
         });
 
         Ok(Box::new(TrackedLinearMemory { region }))

@@ -10,7 +10,7 @@
 use std::io;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::page_tree::{PageTree, SNAP_PAGE_SIZE};
 
@@ -41,9 +41,13 @@ pub struct TrackedRegion {
     /// Tracks approximate VMA splits to coalesce to 64 KiB Wasm pages if nearing `vm.max_map_count`.
     dirty_vma_count: AtomicUsize,
     vma_high_water: usize,
+    /// Serializes host-side memory/metadata mutations (grow, snapshot, restore, mprotect)
+    /// so `&self` methods are sound under `Sync`, while `handle_write_fault` remains lock-free.
+    host_lock: Mutex<()>,
 }
 
-// SAFETY: `TrackedRegion` owns its mmap region and synchronizes all mutable metadata via atomics.
+// SAFETY: `TrackedRegion` owns its mmap region, serializes all host-side memory/metadata
+// operations via `host_lock`, and uses lock-free atomics for the async-signal-safe fault handler.
 unsafe impl Send for TrackedRegion {}
 unsafe impl Sync for TrackedRegion {}
 
@@ -59,16 +63,28 @@ impl TrackedRegion {
         guard_size: usize,
     ) -> io::Result<Arc<Self>> {
         let os_page_size = host_os_page_size();
-        assert!(os_page_size.is_power_of_two());
-        assert!(os_page_size >= SNAP_PAGE_SIZE);
-        assert!(initial_len <= reserved_capacity);
-        assert_eq!(initial_len % os_page_size, 0);
-        assert_eq!(reserved_capacity % os_page_size, 0);
-        assert_eq!(guard_size % os_page_size, 0);
+        if !os_page_size.is_power_of_two()
+            || os_page_size < SNAP_PAGE_SIZE
+            || initial_len > reserved_capacity
+            || !initial_len.is_multiple_of(os_page_size)
+            || !reserved_capacity.is_multiple_of(os_page_size)
+            || !guard_size.is_multiple_of(os_page_size)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid TrackedRegion size or alignment",
+            ));
+        }
 
         let total_mmap_len = reserved_capacity
             .checked_add(guard_size)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "mmap size overflow"))?;
+        if total_mmap_len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "total_mmap_len must be > 0",
+            ));
+        }
 
         // Reserve the entire virtual address range as PROT_NONE so `base` never relocates on grow.
         // SAFETY: anonymous private mapping with PROT_NONE.
@@ -123,6 +139,7 @@ impl TrackedRegion {
             dirty_bitmap,
             dirty_vma_count: AtomicUsize::new(0),
             vma_high_water: 4096,
+            host_lock: Mutex::new(()),
         });
 
         // Mark initial pages dirty until first snapshot arms them read-only.
@@ -159,6 +176,11 @@ impl TrackedRegion {
     /// Newly mapped pages are set to `PROT_READ` (demand-zeroed by the OS) so reads
     /// never fault and the first write triggers the normal dirty-page barrier.
     pub fn grow_to(&self, new_len: usize) -> io::Result<()> {
+        let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.grow_to_locked(new_len)
+    }
+
+    fn grow_to_locked(&self, new_len: usize) -> io::Result<()> {
         let old_len = self.active_len.load(Ordering::Acquire);
         if new_len < old_len
             || new_len > self.reserved_capacity
@@ -190,6 +212,7 @@ impl TrackedRegion {
 
     /// Arms the entire active region as `PROT_READ` and clears the dirty bitmap.
     pub fn arm_all_readonly(&self) -> io::Result<()> {
+        let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
         let len = self.active_len.load(Ordering::Acquire);
         if len > 0 {
             // SAFETY: `[0, len)` is mapped within our region.
@@ -210,6 +233,11 @@ impl TrackedRegion {
     /// Prevents host-PC signal misses and avoids repeated `SIGSEGV` round-trips
     /// during bulk host copies (such as WASI `fd_read` or socket receives).
     pub fn mark_range_writable(&self, offset: usize, len: usize) -> io::Result<()> {
+        let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.mark_range_writable_locked(offset, len)
+    }
+
+    fn mark_range_writable_locked(&self, offset: usize, len: usize) -> io::Result<()> {
         if len == 0 {
             return Ok(());
         }
@@ -312,14 +340,18 @@ impl TrackedRegion {
     fn is_dirty_bit_set(&self, os_page: usize) -> bool {
         let word = os_page >> 6;
         let bit = os_page & 63;
-        (self.dirty_bitmap[word].load(Ordering::Acquire) & (1u64 << bit)) != 0
+        self.dirty_bitmap
+            .get(word)
+            .is_some_and(|w| (w.load(Ordering::Acquire) & (1u64 << bit)) != 0)
     }
 
     #[inline]
     fn set_dirty_bit(&self, os_page: usize) {
         let word = os_page >> 6;
         let bit = os_page & 63;
-        self.dirty_bitmap[word].fetch_or(1u64 << bit, Ordering::Relaxed);
+        if let Some(w) = self.dirty_bitmap.get(word) {
+            w.fetch_or(1u64 << bit, Ordering::Release);
+        }
     }
 
     /// Drains all dirty OS page indices into `out` (sorted ascending) and clears bitmap bits.
@@ -338,8 +370,20 @@ impl TrackedRegion {
     /// Re-arms only the given sorted OS pages to `PROT_READ`, coalescing contiguous runs
     /// to minimize `mprotect` syscalls and VMA fragmentation.
     pub fn rearm_os_pages_readonly(&self, sorted_os_pages: &[usize]) -> io::Result<()> {
+        let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.rearm_os_pages_readonly_locked(sorted_os_pages)
+    }
+
+    fn rearm_os_pages_readonly_locked(&self, sorted_os_pages: &[usize]) -> io::Result<()> {
         if sorted_os_pages.is_empty() {
             return Ok(());
+        }
+        let active_pages = self.active_len() >> self.os_page_shift;
+        if sorted_os_pages.iter().any(|&p| p >= active_pages) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rearm_os_pages_readonly page index out of active bounds",
+            ));
         }
         let mut i = 0;
         while i < sorted_os_pages.len() {
@@ -352,12 +396,11 @@ impl TrackedRegion {
             }
             let offset = start << self.os_page_shift;
             let len = (end - start + 1) << self.os_page_shift;
-            // SAFETY: all pages lie within `[0, active_len)`.
+            // SAFETY: validated `start <= end < active_pages`, so `[offset, offset + len)` lies within `[0, active_len)`.
             let rc = unsafe {
                 libc::mprotect(self.base.as_ptr().add(offset).cast(), len, libc::PROT_READ)
             };
             if rc != 0 {
-                // Restore dirty bits for any pages that failed to re-arm so the next snapshot sees them.
                 let err = io::Error::last_os_error();
                 for &p in &sorted_os_pages[run_start_idx..] {
                     self.set_dirty_bit(p);
@@ -374,6 +417,7 @@ impl TrackedRegion {
     ///
     /// Returns `(new_tree, dirty_4k_page_count)`.
     pub fn snapshot_into_tree(&self, prev_tree: &PageTree) -> io::Result<(PageTree, usize)> {
+        let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
         let active_len = self.active_len();
         let mut dirty_os_pages = Vec::new();
         self.drain_dirty_os_pages(&mut dirty_os_pages);
@@ -413,7 +457,9 @@ impl TrackedRegion {
 
         let dirty_4k_count = updates.len();
         let new_tree = prev_tree.apply_dirty_batch(active_len, &updates);
-        self.rearm_os_pages_readonly(&dirty_os_pages)?;
+        let active_os_pages = active_len >> self.os_page_shift;
+        dirty_os_pages.retain(|&p| p < active_os_pages);
+        self.rearm_os_pages_readonly_locked(&dirty_os_pages)?;
         Ok((new_tree, dirty_4k_count))
     }
 
@@ -426,6 +472,7 @@ impl TrackedRegion {
         current_tree: &PageTree,
         target: &PageTree,
     ) -> io::Result<usize> {
+        let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cur_len = self.active_len();
         if cur_len > target.byte_len {
             return Err(io::Error::new(
@@ -434,13 +481,15 @@ impl TrackedRegion {
             ));
         }
         if cur_len < target.byte_len {
-            self.grow_to(target.byte_len)?;
+            self.grow_to_locked(target.byte_len)?;
         }
 
         // Collect all 4 KiB pages that differ between `current_tree` and `target`,
         // PLUS any pages currently dirtied in RAM since `current_tree` was taken.
         let mut diff_pages = Vec::new();
         current_tree.diff_to(target, &mut diff_pages);
+        let target_4k_pages = target.byte_len.div_ceil(SNAP_PAGE_SIZE);
+        diff_pages.retain(|(p4k, _)| *p4k < target_4k_pages);
 
         let mut dirty_os_pages = Vec::new();
         self.drain_dirty_os_pages(&mut dirty_os_pages);
@@ -462,7 +511,7 @@ impl TrackedRegion {
             let byte_off = p4k * SNAP_PAGE_SIZE;
             let os_page = byte_off >> self.os_page_shift;
             touched_os_pages.push(os_page);
-            self.mark_range_writable(byte_off, SNAP_PAGE_SIZE)?;
+            self.mark_range_writable_locked(byte_off, SNAP_PAGE_SIZE)?;
             // SAFETY: `byte_off + SNAP_PAGE_SIZE <= active_len` and page was just marked RW.
             unsafe {
                 let dst = self.base.as_ptr().add(byte_off);
@@ -476,7 +525,9 @@ impl TrackedRegion {
         touched_os_pages.extend_from_slice(&dirty_os_pages);
         touched_os_pages.sort_unstable();
         touched_os_pages.dedup();
-        self.rearm_os_pages_readonly(&touched_os_pages)?;
+        let active_os_pages = self.active_len() >> self.os_page_shift;
+        touched_os_pages.retain(|&p| p < active_os_pages);
+        self.rearm_os_pages_readonly_locked(&touched_os_pages)?;
         for w in self.dirty_bitmap.iter() {
             w.store(0, Ordering::Relaxed);
         }

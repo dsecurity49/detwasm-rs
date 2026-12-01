@@ -47,7 +47,7 @@ use wasmtime::{
 };
 
 use crate::instrument::{export_mutable_globals, DETWASM_FUNC_EXPORT_PREFIX};
-use crate::memory::{take_last_created_region, DetMemoryCreator};
+use crate::memory::DetMemoryCreator;
 
 /// Validated deterministic Wasmtime engine configuration.
 #[derive(Debug, Clone)]
@@ -113,6 +113,8 @@ pub struct ActorHostState {
     pub now: SimTimeNs,
     /// Isolated per-node ChaCha8 PRNG stream.
     pub rng: DetRng,
+    /// Isolated PRNG stream exclusively for `env::det_buggify` so fault biasing never perturbs `env::rand_u64`.
+    pub fault_rng: DetRng,
     /// Buffered outbound messages, commits, and property observations for the current step.
     pub outbox: HostOutbox,
     /// Wasmtime linear memory and table resource limits.
@@ -220,10 +222,16 @@ impl WasmActorNode {
             .instances(4)
             .build();
 
+        let fault_rng = detwasm_types::Seed64(
+            u64::from_le_bytes(rng.snapshot().seed[0..8].try_into().unwrap())
+                ^ (u64::from(node_id.0) << 32),
+        )
+        .derive_fault_rng();
         let host_state = ActorHostState {
             node_id,
             now: SimTimeNs::ZERO,
             rng,
+            fault_rng,
             outbox: HostOutbox::default(),
             limits,
         };
@@ -290,21 +298,22 @@ impl WasmActorNode {
 
         let read_guest_str =
             |caller: &mut Caller<'_, ActorHostState>, ptr: i32, len: i32| -> String {
-                let Ok(off) = usize::try_from(ptr) else {
-                    return "<invalid-ptr>".to_string();
-                };
-                let Ok(n) = usize::try_from(len) else {
+                let off = ptr as u32 as usize;
+                let Ok(raw_len) = usize::try_from(len) else {
                     return "<invalid-len>".to_string();
                 };
-                let n = n.min(256);
                 let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory") else {
                     return "<no-memory>".to_string();
                 };
                 let data = mem.data(&*caller);
-                let Some(slice) = off.checked_add(n).and_then(|end| data.get(off..end)) else {
+                let Some(raw_end) = off.checked_add(raw_len) else {
                     return "<oob-prop-id>".to_string();
                 };
-                String::from_utf8_lossy(slice).into_owned()
+                if raw_end > data.len() {
+                    return "<oob-prop-id>".to_string();
+                }
+                let capped = raw_len.min(256);
+                String::from_utf8_lossy(&data[off..off + capped]).into_owned()
             };
 
         linker
@@ -356,22 +365,30 @@ impl WasmActorNode {
                     if p >= 1_000_000 {
                         return 1;
                     }
-                    i32::from(caller.data_mut().rng.chance_ppm(p))
+                    i32::from(caller.data_mut().fault_rng.chance_ppm(p))
                 },
             )
             .map_err(|e| DetError::Runtime(e.to_string()))?;
 
-        let instance = linker
-            .instantiate(&mut store, module)
-            .map_err(|e| DetError::Runtime(format!("instantiate failed: {e}")))?;
-
-        let tracked = take_last_created_region().ok_or_else(|| {
-            DetError::Runtime("DetMemoryCreator did not produce a TrackedRegion".into())
-        })?;
+        memory::clear_created_regions();
+        let inst_res = linker.instantiate(&mut store, module);
+        let regions = memory::take_created_regions();
+        let instance =
+            inst_res.map_err(|e| DetError::Runtime(format!("instantiate failed: {e}")))?;
 
         let memory = instance
             .get_memory(&mut store, "memory")
             .ok_or_else(|| DetError::Runtime("guest missing exported `memory`".into()))?;
+        let mem_ptr = memory.data_ptr(&store);
+        let tracked = regions
+            .into_iter()
+            .find(|r| r.base_ptr() == mem_ptr)
+            .ok_or_else(|| {
+                DetError::Runtime(
+                    "DetMemoryCreator did not produce a TrackedRegion matching exported `memory`"
+                        .into(),
+                )
+            })?;
 
         // Wire Wasmtime's per-store signal handler directly to `TrackedRegion::handle_write_fault`.
         // SAFETY: `TrackedRegion::handle_write_fault` is strictly async-signal-safe (zero allocs, zero locks).
@@ -541,8 +558,7 @@ impl WasmActorNode {
     {
         self.quiescent = false;
         self.store.data_mut().now = now;
-        self.store.data_mut().outbox.sent_msgs.clear();
-        self.store.data_mut().outbox.commits.clear();
+        self.store.data_mut().outbox = HostOutbox::default();
         self.store
             .set_fuel(fuel)
             .map_err(|e| DetError::Runtime(format!("set_fuel failed: {e}")))?;
@@ -1044,14 +1060,13 @@ mod tests {
               (memory (export "memory") 1)
               (global $ticks (mut i32) (i32.const 0))
               (data (i32.const 0) "detwasm-probe")
-              (func (export "det_init") (param i32 i32 i32))
-              (func (export "det_on_tick") (param i64)
+              (func (export "init") (param i32 i32 i32))
+              (func (export "on_tick")
                 (global.set $ticks (i32.add (global.get $ticks) (i32.const 1)))
                 (i32.store (i32.const 64) (global.get $ticks))
               )
-              (func (export "det_on_msg") (param i32 i32 i32))
-              (func (export "det_on_client_write") (param i32 i32))
-              (func (export "det_on_crash"))
+              (func (export "on_message") (param i32 i32 i32 i32 i32))
+              (func (export "on_client_write") (param i32 i32) (result i32) (i32.const 0))
             )
         "#;
         let wasm = wat::parse_str(wat).unwrap();
@@ -1109,6 +1124,10 @@ mod tests {
             .unwrap();
 
         assert!(captured > 0);
+        assert!(
+            r_plain.total_fuel > 0,
+            "probe test guest must actually execute"
+        );
         assert!(saw_magic);
         assert!(saw_globals);
         assert_eq!(r_plain.steps, r_probed.steps);

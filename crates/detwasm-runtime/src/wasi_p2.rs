@@ -159,6 +159,19 @@ struct NodeWaitHandle {
     waiting_io: AtomicBool,
 }
 
+enum HostErrorKind {
+    Fs(VfsError, String),
+    Net(SocketErr, String),
+}
+
+impl HostErrorKind {
+    fn message(&self) -> &str {
+        match self {
+            Self::Fs(_, m) | Self::Net(_, m) => m,
+        }
+    }
+}
+
 /// Deterministic WASI Preview 2 host state owned by a `wasmtime::Store`.
 pub struct DetWasiP2Host {
     /// Dense cluster node identifier.
@@ -188,7 +201,7 @@ pub struct DetWasiP2Host {
 
     wait_handle: Arc<NodeWaitHandle>,
     next_rep: u32,
-    errors: BTreeMap<u32, String>,
+    errors: BTreeMap<u32, HostErrorKind>,
     pollables: BTreeMap<u32, PollableBacking>,
     in_streams: BTreeMap<u32, InputStreamBacking>,
     out_streams: BTreeMap<u32, OutputStreamBacking>,
@@ -269,9 +282,15 @@ impl DetWasiP2Host {
         r
     }
 
-    fn push_error(&mut self, msg: impl Into<String>) -> Resource<ResError> {
+    fn push_fs_error(&mut self, err: VfsError, msg: impl Into<String>) -> Resource<ResError> {
         let r = self.alloc_rep();
-        self.errors.insert(r, msg.into());
+        self.errors.insert(r, HostErrorKind::Fs(err, msg.into()));
+        Resource::new_own(r)
+    }
+
+    fn push_net_error(&mut self, err: SocketErr, msg: impl Into<String>) -> Resource<ResError> {
+        let r = self.alloc_rep();
+        self.errors.insert(r, HostErrorKind::Net(err, msg.into()));
         Resource::new_own(r)
     }
 
@@ -413,12 +432,25 @@ fn from_virt_addr(v: VirtAddr) -> sockets::network::IpSocketAddress {
 
 impl io::error::Host for DetWasiP2Host {}
 
+impl Drop for DetWasiP2Host {
+    fn drop(&mut self) {
+        if let Ok(mut sh) = self.shared.lock() {
+            for sid in self.tcp_sockets.values() {
+                sh.sockets.close(*sid);
+            }
+            for sid in self.udp_sockets.values() {
+                sh.sockets.close(*sid);
+            }
+        }
+    }
+}
+
 impl io::error::HostError for DetWasiP2Host {
     fn to_debug_string(&mut self, self_: Resource<ResError>) -> wasmtime::Result<String> {
         Ok(self
             .errors
             .get(&self_.rep())
-            .cloned()
+            .map(|e| e.message().to_string())
             .unwrap_or_else(|| "unknown error".to_string()))
     }
 
@@ -546,7 +578,7 @@ impl io::streams::HostInputStream for DetWasiP2Host {
                         Ok(Ok(bytes))
                     }
                     Err(e) => {
-                        let err = self.push_error(format!("vfs read error: {e:?}"));
+                        let err = self.push_fs_error(e, format!("vfs read error: {e:?}"));
                         Ok(Err(io::streams::StreamError::LastOperationFailed(err)))
                     }
                 }
@@ -558,7 +590,7 @@ impl io::streams::HostInputStream for DetWasiP2Host {
                     Ok(bytes) => Ok(Ok(bytes)),
                     Err(SocketErr::WouldBlock) => Ok(Ok(Vec::new())),
                     Err(e) => {
-                        let err = self.push_error(format!("socket recv error: {e:?}"));
+                        let err = self.push_net_error(e, format!("socket recv error: {e:?}"));
                         Ok(Err(io::streams::StreamError::LastOperationFailed(err)))
                     }
                 }
@@ -683,7 +715,7 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
                         Ok(Ok(()))
                     }
                     Err(e) => {
-                        let err = self.push_error(format!("vfs write error: {e:?}"));
+                        let err = self.push_fs_error(e, format!("vfs write error: {e:?}"));
                         Ok(Err(io::streams::StreamError::LastOperationFailed(err)))
                     }
                 }
@@ -701,7 +733,7 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
                 match res {
                     Ok(_) => Ok(Ok(())),
                     Err(e) => {
-                        let err = self.push_error(format!("socket send error: {e:?}"));
+                        let err = self.push_net_error(e, format!("socket send error: {e:?}"));
                         Ok(Err(io::streams::StreamError::LastOperationFailed(err)))
                     }
                 }
@@ -997,9 +1029,12 @@ impl filesystem::preopens::Host for DetWasiP2Host {
 impl filesystem::types::Host for DetWasiP2Host {
     fn filesystem_error_code(
         &mut self,
-        _err: Resource<ResError>,
+        err: Resource<ResError>,
     ) -> wasmtime::Result<Option<filesystem::types::ErrorCode>> {
-        Ok(Some(filesystem::types::ErrorCode::Io))
+        Ok(match self.errors.get(&err.rep()) {
+            Some(HostErrorKind::Fs(e, _)) => Some(map_vfs_err(*e)),
+            _ => None,
+        })
     }
 }
 
@@ -1428,9 +1463,13 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let wall_ns = self.wall_clock_ns();
         let mut vfs = self.vfs.lock().unwrap();
         vfs.set_clock_ns(wall_ns);
-        Ok(vfs
-            .link_at(&old_full, &new_full, follow)
-            .map_err(map_vfs_err))
+        Ok(vfs.link_at(&old_full, &new_full, follow).map_err(|e| {
+            if e == VfsError::IsDirectory {
+                filesystem::types::ErrorCode::NotPermitted
+            } else {
+                map_vfs_err(e)
+            }
+        }))
     }
 
     fn open_at(
@@ -1640,9 +1679,17 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         self_: Resource<ResDescriptor>,
         other: Resource<ResDescriptor>,
     ) -> wasmtime::Result<bool> {
-        let a = self.descriptors.get(&self_.rep()).map(|d| d.path.as_str());
-        let b = self.descriptors.get(&other.rep()).map(|d| d.path.as_str());
-        Ok(a.is_some() && a == b)
+        let (Some(a), Some(b)) = (
+            self.descriptors.get(&self_.rep()).map(|d| d.path.as_str()),
+            self.descriptors.get(&other.rep()).map(|d| d.path.as_str()),
+        ) else {
+            return Ok(false);
+        };
+        let vfs = self.vfs.lock().unwrap();
+        match (vfs.stat(a), vfs.stat(b)) {
+            (Ok(sa), Ok(sb)) => Ok(sa.ino == sb.ino),
+            _ => Ok(a == b),
+        }
     }
 
     fn metadata_hash(
@@ -1703,9 +1750,12 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
 impl sockets::network::Host for DetWasiP2Host {
     fn network_error_code(
         &mut self,
-        _err: Resource<ResError>,
+        err: Resource<ResError>,
     ) -> wasmtime::Result<Option<sockets::network::ErrorCode>> {
-        Ok(Some(sockets::network::ErrorCode::Unknown))
+        Ok(match self.errors.get(&err.rep()) {
+            Some(HostErrorKind::Net(e, _)) => Some(map_sock_err(*e)),
+            _ => None,
+        })
     }
 }
 

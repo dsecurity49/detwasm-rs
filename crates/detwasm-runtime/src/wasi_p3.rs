@@ -9,7 +9,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -118,7 +117,8 @@ pub struct DetWasiP3Host {
     pub exit_code: Option<i32>,
     limits: StoreLimits,
     cluster_mode: bool,
-    wait_deadline_ns: Arc<AtomicU64>,
+    wait_deadlines: Arc<Mutex<BTreeMap<u64, u64>>>,
+    next_timer_id: u64,
     next_rep: u32,
     descriptors: BTreeMap<u32, P3DescriptorBacking>,
     tcp_sockets: BTreeMap<u32, SocketId>,
@@ -150,7 +150,8 @@ impl DetWasiP3Host {
             exit_code: None,
             limits,
             cluster_mode: false,
-            wait_deadline_ns: Arc::new(AtomicU64::new(u64::MAX)),
+            wait_deadlines: Arc::new(Mutex::new(BTreeMap::new())),
+            next_timer_id: 1,
             next_rep: 1,
             descriptors: BTreeMap::new(),
             tcp_sockets: BTreeMap::new(),
@@ -164,12 +165,12 @@ impl DetWasiP3Host {
         cfg: DetWasiConfig,
         vfs: Arc<Mutex<DetVfs>>,
         shared: Arc<Mutex<ClusterShared>>,
-        wait_deadline_ns: Arc<AtomicU64>,
+        wait_deadlines: Arc<Mutex<BTreeMap<u64, u64>>>,
     ) -> Self {
         let mut h = Self::new(cfg, DetVfs::new(), shared);
         h.vfs = vfs;
         h.cluster_mode = true;
-        h.wait_deadline_ns = wait_deadline_ns;
+        h.wait_deadlines = wait_deadlines;
         h
     }
 
@@ -509,32 +510,71 @@ impl clocks::monotonic_clock::Host for DetWasiP3Host {
     }
 }
 
+impl Drop for DetWasiP3Host {
+    fn drop(&mut self) {
+        if let Ok(mut sh) = self.shared.lock() {
+            for sid in self.tcp_sockets.values() {
+                sh.sockets.close(*sid);
+            }
+            for sid in self.udp_sockets.values() {
+                sh.sockets.close(*sid);
+            }
+        }
+    }
+}
+
+struct TimerDeadlineGuard {
+    deadlines: Arc<Mutex<BTreeMap<u64, u64>>>,
+    timer_id: u64,
+}
+
+impl Drop for TimerDeadlineGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.deadlines.lock() {
+            map.remove(&self.timer_id);
+        }
+    }
+}
+
 impl clocks::monotonic_clock::HostWithStore<DetWasiP3Host> for P3HostData {
     async fn wait_until(
         accessor: &Accessor<DetWasiP3Host, Self>,
         when: clocks::monotonic_clock::Mark,
     ) -> wasmtime::Result<()> {
-        let (cluster_mode, global_when) = accessor.with(|mut store| {
-            let host = store.get();
-            host.virtual_sleeps += 1;
-            let gw = local_monotonic_to_global_ns(when, host.clock_offset_ns, host.clock_drift_ppm);
-            if !host.cluster_mode {
-                host.advance_time_to(gw);
-            }
-            (host.cluster_mode, gw)
-        });
+        let (cluster_mode, global_when, timer_id, deadlines, shared) =
+            accessor.with(|mut store| {
+                let host = store.get();
+                host.virtual_sleeps += 1;
+                let gw =
+                    local_monotonic_to_global_ns(when, host.clock_offset_ns, host.clock_drift_ppm);
+                if !host.cluster_mode {
+                    host.advance_time_to(gw);
+                }
+                let tid = host.next_timer_id;
+                host.next_timer_id = host.next_timer_id.wrapping_add(1).max(1);
+                (
+                    host.cluster_mode,
+                    gw,
+                    tid,
+                    host.wait_deadlines.clone(),
+                    host.shared.clone(),
+                )
+            });
         if !cluster_mode {
             return Ok(());
         }
-        let shared = accessor.with(|mut store| store.get().shared.clone());
+        let _guard = TimerDeadlineGuard {
+            deadlines: deadlines.clone(),
+            timer_id,
+        };
         loop {
             let done = accessor.with(|mut store| {
                 let host = store.get();
                 if host.now_ns() >= global_when {
-                    host.wait_deadline_ns.store(u64::MAX, Ordering::Release);
+                    deadlines.lock().unwrap().remove(&timer_id);
                     true
                 } else {
-                    host.wait_deadline_ns.store(global_when, Ordering::Release);
+                    deadlines.lock().unwrap().insert(timer_id, global_when);
                     false
                 }
             });
@@ -569,9 +609,12 @@ impl clocks::system_clock::Host for DetWasiP3Host {
     }
 }
 
+const MAX_RANDOM_BYTES: u64 = 1024 * 1024;
+
 impl random::random::Host for DetWasiP3Host {
     fn get_random_bytes(&mut self, len: u64) -> wasmtime::Result<Vec<u8>> {
-        let mut out = vec![0u8; len as usize];
+        let n = len.min(MAX_RANDOM_BYTES) as usize;
+        let mut out = vec![0u8; n];
         self.rng.fill_bytes(&mut out);
         Ok(out)
     }
@@ -583,7 +626,8 @@ impl random::random::Host for DetWasiP3Host {
 
 impl random::insecure::Host for DetWasiP3Host {
     fn get_insecure_random_bytes(&mut self, len: u64) -> wasmtime::Result<Vec<u8>> {
-        let mut out = vec![0u8; len as usize];
+        let n = len.min(MAX_RANDOM_BYTES) as usize;
+        let mut out = vec![0u8; n];
         self.rng.fill_bytes(&mut out);
         Ok(out)
     }
@@ -1279,8 +1323,13 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             let wall_ns = host.wall_clock_ns();
             let mut vfs = host.vfs.lock().unwrap();
             vfs.set_clock_ns(wall_ns);
-            vfs.link_at(&old_full, &new_full, follow)
-                .map_err(map_vfs_err)
+            vfs.link_at(&old_full, &new_full, follow).map_err(|e| {
+                if e == VfsError::IsDirectory {
+                    filesystem::types::ErrorCode::NotPermitted
+                } else {
+                    map_vfs_err(e)
+                }
+            })
         }))
     }
 
@@ -1495,7 +1544,13 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 host.descriptors.get(&self_.rep()),
                 host.descriptors.get(&other.rep()),
             ) {
-                (Some(a), Some(b)) => a.path == b.path,
+                (Some(a), Some(b)) => {
+                    let vfs = host.vfs.lock().unwrap();
+                    match (vfs.stat(&a.path), vfs.stat(&b.path)) {
+                        (Ok(sa), Ok(sb)) => sa.ino == sb.ino,
+                        _ => a.path == b.path,
+                    }
+                }
                 _ => false,
             }
         }))
@@ -1511,11 +1566,15 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             let Some(d) = host.descriptors.get(&self_.rep()) else {
                 return Err(filesystem::types::ErrorCode::BadDescriptor);
             };
-            let h = blake3::hash(d.path.as_bytes());
-            let b = h.as_bytes();
+            let st = host
+                .vfs
+                .lock()
+                .unwrap()
+                .stat(&d.path)
+                .map_err(map_vfs_err)?;
             Ok(filesystem::types::MetadataHashValue {
-                lower: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-                upper: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+                lower: st.ino,
+                upper: 0,
             })
         }))
     }
@@ -1523,7 +1582,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
     async fn metadata_hash_at(
         accessor: &Accessor<DetWasiP3Host, Self>,
         self_: Resource<ResP3Descriptor>,
-        _path_flags: filesystem::types::PathFlags,
+        path_flags: filesystem::types::PathFlags,
         path: String,
     ) -> wasmtime::Result<Result<filesystem::types::MetadataHashValue, filesystem::types::ErrorCode>>
     {
@@ -1532,12 +1591,20 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             let Some(d) = host.descriptors.get(&self_.rep()) else {
                 return Err(filesystem::types::ErrorCode::BadDescriptor);
             };
+            if !d.is_dir {
+                return Err(filesystem::types::ErrorCode::NotDirectory);
+            }
             let full = DetVfs::resolve_path(&d.path, &path).map_err(map_vfs_err)?;
-            let h = blake3::hash(full.as_bytes());
-            let b = h.as_bytes();
+            let follow = path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
+            let st = host
+                .vfs
+                .lock()
+                .unwrap()
+                .stat_with_follow(&full, follow)
+                .map_err(map_vfs_err)?;
             Ok(filesystem::types::MetadataHashValue {
-                lower: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-                upper: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+                lower: st.ino,
+                upper: 0,
             })
         }))
     }
@@ -2637,14 +2704,14 @@ impl DetWasiP3Cluster {
         cfg: DetWasiConfig,
         component: Component,
         vfs: Arc<Mutex<DetVfs>>,
-        wait_deadline_ns: Arc<AtomicU64>,
+        wait_deadlines: Arc<Mutex<BTreeMap<u64, u64>>>,
     ) -> Result<P3NodeFuture, DetError> {
         let mut linker: Linker<DetWasiP3Host> = Linker::new(&engine);
         bindings::DetwasmP3Command::add_to_linker::<_, P3HostData>(&mut linker, |s| s)
             .map_err(|e| DetError::Runtime(format!("link wasip3 cluster host: {e}")))?;
 
         let fuel_budget = cfg.fuel_budget;
-        let host = DetWasiP3Host::new_clustered(cfg, vfs, shared.clone(), wait_deadline_ns);
+        let host = DetWasiP3Host::new_clustered(cfg, vfs, shared.clone(), wait_deadlines);
         let mut store = Store::new(&engine, host);
         store.limiter(|s| &mut s.limits);
         store
@@ -2711,12 +2778,12 @@ impl DetWasiP3Cluster {
         let mut node_comps = Vec::with_capacity(n);
         let mut live_vfs: Vec<Arc<Mutex<DetVfs>>> = Vec::with_capacity(n);
         let mut tasks: Vec<Option<P3NodeFuture>> = Vec::with_capacity(n);
-        let mut deadlines: Vec<Arc<AtomicU64>> = Vec::with_capacity(n);
+        let mut deadlines: Vec<Arc<Mutex<BTreeMap<u64, u64>>>> = Vec::with_capacity(n);
         let mut outcomes: Vec<Option<WasiRunOutcome>> = (0..n).map(|_| None).collect();
 
         for (cfg, comp, vfs) in self.nodes.drain(..) {
             let shared_vfs = Arc::new(Mutex::new(vfs));
-            let dl = Arc::new(AtomicU64::new(u64::MAX));
+            let dl = Arc::new(Mutex::new(BTreeMap::new()));
             let fut = Self::spawn_node_task(
                 self.engine.clone(),
                 self.shared.clone(),
@@ -2787,7 +2854,7 @@ impl DetWasiP3Cluster {
                                 sh.wake_all_p3();
                             }
                             let was_active = tasks[pos].take().is_some();
-                            deadlines[pos].store(u64::MAX, Ordering::Release);
+                            deadlines[pos].lock().unwrap().clear();
                             let crash_seed = detwasm_types::Seed64(
                                 node_cfgs[pos].seed.0.wrapping_add(
                                     node_cfgs[pos]
@@ -2804,7 +2871,7 @@ impl DetWasiP3Cluster {
                             if let Some(new_args) = restart_args {
                                 node_cfgs[pos].incarnation += 1;
                                 node_cfgs[pos].args = new_args;
-                                let dl = Arc::new(AtomicU64::new(u64::MAX));
+                                let dl = Arc::new(Mutex::new(BTreeMap::new()));
                                 let fut = Self::spawn_node_task(
                                     self.engine.clone(),
                                     self.shared.clone(),
@@ -2853,7 +2920,7 @@ impl DetWasiP3Cluster {
                     match fut.as_mut().poll(&mut cx) {
                         Poll::Ready(Ok((out, _final_vfs))) => {
                             outcomes[i] = Some(out);
-                            deadlines[i].store(u64::MAX, Ordering::Release);
+                            deadlines[i].lock().unwrap().clear();
                             any_completed = true;
                             self.shared.lock().unwrap().wake_all_p3();
                         }
@@ -2892,7 +2959,9 @@ impl DetWasiP3Cluster {
             let mut next_ns = u64::MAX;
             for (i, dl) in deadlines.iter().enumerate() {
                 if tasks[i].is_some() {
-                    next_ns = next_ns.min(dl.load(Ordering::Acquire));
+                    if let Some(&min_dl) = dl.lock().unwrap().values().min() {
+                        next_ns = next_ns.min(min_dl);
+                    }
                 }
             }
             if let Some(pkt_ns) = self.shared.lock().unwrap().sockets.next_delivery_ns() {
@@ -2989,6 +3058,19 @@ pub fn run_wasip3_bytes(
         match pinned.as_mut().poll(&mut cx) {
             Poll::Ready(res) => break res?,
             Poll::Pending => {
+                {
+                    let mut sh = shared.lock().unwrap();
+                    let now = sh.now;
+                    sh.sockets.deliver_ready(now);
+                    if let Some(next_pkt) = sh.sockets.next_delivery_ns() {
+                        if next_pkt > sh.now.0 {
+                            let next_now = SimTimeNs(next_pkt);
+                            sh.now = next_now;
+                            sh.sockets.deliver_ready(next_now);
+                        }
+                    }
+                    sh.wake_all_p3();
+                }
                 rounds += 1;
                 if rounds > 100_000 {
                     return Err(DetError::Runtime(

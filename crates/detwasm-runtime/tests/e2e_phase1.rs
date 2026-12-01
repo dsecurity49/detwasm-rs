@@ -309,8 +309,8 @@ fn test_6_parallel_swarm_determinism_and_ddmin_shrinker_e2e() {
 
     let chaos = ChaosConfig::default();
     let cfg_1 = SwarmConfig {
-        base_seed: 1,
-        total_seeds: 30,
+        base_seed: 80,
+        total_seeds: 100,
         workers: 1,
         max_steps_per_seed: 600,
         stop_on_first: true,

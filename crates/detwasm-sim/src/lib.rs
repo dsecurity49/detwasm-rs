@@ -225,6 +225,7 @@ pub enum SchedulerMode {
 /// Deterministic PCTCP priority-chain scheduler state (snapshotted for CoW rewind).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct PctcpState {
+    depth: usize,
     chain_priorities: Vec<u32>,
     change_points: Vec<u64>,
     next_drop_idx: usize,
@@ -246,7 +247,13 @@ impl PctcpState {
             change_points.push(rng.gen_range_u64(1, bound));
         }
         change_points.sort_unstable();
+        for i in 1..change_points.len() {
+            if change_points[i] <= change_points[i - 1] {
+                change_points[i] = change_points[i - 1].saturating_add(1);
+            }
+        }
         Self {
+            depth: d,
             chain_priorities: prios,
             change_points,
             next_drop_idx: 0,
@@ -261,10 +268,13 @@ impl PctcpState {
     }
 
     fn on_step(&mut self, step: u64, active_node: NodeId) {
-        while self.next_drop_idx < self.change_points.len()
+        if self.next_drop_idx < self.change_points.len()
             && step >= self.change_points[self.next_drop_idx]
         {
-            let new_prio = self.next_drop_idx as u32;
+            let new_prio = self
+                .depth
+                .saturating_sub(2)
+                .saturating_sub(self.next_drop_idx) as u32;
             if let Some(slot) = self.chain_priorities.get_mut(active_node.0 as usize) {
                 *slot = new_prio;
             }
@@ -320,6 +330,9 @@ pub struct PartitionMatrix {
     pub node_count: u32,
     /// Row-major `node_count * node_count` connectivity table indexed by `src * N + dst`.
     pub open: Vec<bool>,
+    /// Per-node isolation flags so healing one node never un-isolates another isolated node.
+    #[serde(default)]
+    pub isolated: Vec<bool>,
 }
 
 impl PartitionMatrix {
@@ -327,24 +340,39 @@ impl PartitionMatrix {
     pub fn all_open(node_count: u32) -> Self {
         Self {
             node_count,
-            open: vec![true; (node_count * node_count) as usize],
+            open: vec![true; (node_count as usize).saturating_mul(node_count as usize)],
+            isolated: vec![false; node_count as usize],
         }
     }
 
     /// Returns `true` if traffic from `src` to `dst` is permitted.
     pub fn is_open(&self, src: NodeId, dst: NodeId) -> bool {
-        self.open[(src.0 * self.node_count + dst.0) as usize]
+        if src.0 >= self.node_count || dst.0 >= self.node_count {
+            return false;
+        }
+        let idx = (src.0 as usize) * (self.node_count as usize) + (dst.0 as usize);
+        self.open.get(idx).copied().unwrap_or(false)
     }
 
-    /// Symmetrically isolates or heals `node` from all peers (leaving self-loop unchanged).
+    /// Symmetrically isolates or heals `node` from all peers (leaving self-loop unchanged
+    /// and preserving isolation of any other currently isolated peer).
     pub fn set_isolated(&mut self, node: NodeId, isolated: bool) {
-        let open = !isolated;
-        for peer in 0..self.node_count {
-            if peer == node.0 {
+        if node.0 >= self.node_count {
+            return;
+        }
+        if self.isolated.len() != self.node_count as usize {
+            self.isolated.resize(self.node_count as usize, false);
+        }
+        self.isolated[node.0 as usize] = isolated;
+        let n = self.node_count as usize;
+        let u = node.0 as usize;
+        for peer in 0..n {
+            if peer == u {
                 continue;
             }
-            self.open[(node.0 * self.node_count + peer) as usize] = open;
-            self.open[(peer * self.node_count + node.0) as usize] = open;
+            let link_open = !self.isolated[u] && !self.isolated[peer];
+            self.open[u * n + peer] = link_open;
+            self.open[peer * n + u] = link_open;
         }
     }
 }
@@ -443,6 +471,9 @@ pub struct SimStateSnapshot {
     pub replay_cursor: usize,
     /// Reachability counters accumulated so far.
     pub sometimes: SometimesSummary,
+    violations: Vec<InvariantViolation>,
+    trace_entries_len: usize,
+    last_merkle_root: [u8; 32],
     pctcp: PctcpState,
     hb_novelty: BTreeSet<(u16, u16, u16, u16)>,
     last_node_event: BTreeMap<u16, (u16, u16)>,
@@ -537,6 +568,7 @@ pub struct SimCluster<N: SimNode> {
     pub hb_novelty: BTreeSet<(u16, u16, u16, u16)>,
     last_node_event: BTreeMap<u16, (u16, u16)>,
     last_global_event: Option<(u16, u16)>,
+    trace_hashers: BTreeMap<SnapshotId, blake3::Hasher>,
 }
 
 impl<N: SimNode> SimCluster<N> {
@@ -596,10 +628,12 @@ impl<N: SimNode> SimCluster<N> {
             hb_novelty: BTreeSet::new(),
             last_node_event: BTreeMap::new(),
             last_global_event: None,
+            trace_hashers: BTreeMap::new(),
         };
 
         for idx in 0..cluster.nodes.len() {
-            cluster.nodes[idx].call_init(num_nodes, bug_mode)?;
+            let init_out = cluster.nodes[idx].call_init(num_nodes, bug_mode)?;
+            cluster.account_fuel(&init_out);
             let id = NodeId(idx as u32);
             let inc = cluster.nodes[idx].incarnation();
             cluster.push_event(
@@ -697,7 +731,7 @@ impl<N: SimNode> SimCluster<N> {
             let delay_ms = self
                 .net_rng
                 .gen_range_u64(self.chaos.min_delay_ms, self.chaos.max_delay_ms);
-            let deliver_at = self.now.saturating_add(delay_ms * 1_000_000);
+            let deliver_at = self.now.saturating_add(delay_ms.saturating_mul(1_000_000));
             let dst = msg.dst;
             self.push_event(deliver_at, dst, None, EventKind::DeliverMsg(msg));
         }
@@ -766,7 +800,7 @@ impl<N: SimNode> SimCluster<N> {
         }
     }
 
-    fn inject_replay_faults_for_step(&mut self, current_step: u64) {
+    fn inject_replay_faults_for_step(&mut self, current_step: u64) -> Result<(), DetError> {
         let mut to_enqueue = Vec::new();
         if let FaultTapeMode::Replay(ref tape) = self.fault_mode {
             while self.replay_cursor < tape.len()
@@ -777,6 +811,14 @@ impl<N: SimNode> SimCluster<N> {
             }
         }
         for sf in to_enqueue {
+            let idx = sf.target.0 as usize;
+            if idx >= self.nodes.len() {
+                return Err(DetError::Simulation(format!(
+                    "replay fault targets invalid NodeId({}) for cluster of {} nodes",
+                    sf.target.0,
+                    self.nodes.len()
+                )));
+            }
             let deliver_at = sf.deliver_at.max(self.now);
             match sf.op {
                 FaultOp::PartitionNode { isolated } => {
@@ -788,7 +830,7 @@ impl<N: SimNode> SimCluster<N> {
                     );
                 }
                 FaultOp::CrashNode { restart_delay_ms } => {
-                    let inc = self.nodes[sf.target.0 as usize].incarnation();
+                    let inc = self.nodes[idx].incarnation();
                     self.push_event(
                         deliver_at,
                         sf.target,
@@ -798,6 +840,7 @@ impl<N: SimNode> SimCluster<N> {
                 }
             }
         }
+        Ok(())
     }
 
     fn pop_next_event(&mut self) -> Option<ScheduledEvent> {
@@ -837,7 +880,6 @@ impl<N: SimNode> SimCluster<N> {
                 for rem in candidates {
                     self.queue.push(Reverse(rem));
                 }
-                self.pctcp.on_step(self.steps_executed, chosen.target);
                 Some(chosen)
             }
         }
@@ -847,8 +889,6 @@ impl<N: SimNode> SimCluster<N> {
     ///
     /// Returns `Ok(false)` when the event queue is empty.
     pub fn step_once(&mut self) -> Result<bool, DetError> {
-        self.inject_replay_faults_for_step(self.steps_executed);
-
         let Some(mut ev) = self.pop_next_event() else {
             return Ok(false);
         };
@@ -872,13 +912,20 @@ impl<N: SimNode> SimCluster<N> {
             if self.nodes[idx].incarnation() != expected_inc {
                 self.sometimes.hit("stale_event_dropped");
                 self.record_trace(ev.seq_id, ev.target, trace_kind::STALE_DROPPED, &[]);
+                self.inject_replay_faults_for_step(current_step)?;
                 return Ok(true);
             }
+        }
+        if matches!(self.chaos.scheduler, SchedulerMode::Pctcp { .. })
+            && self.lifecycle[idx] == NodeLifecycle::Running
+        {
+            self.pctcp.on_step(current_step, ev.target);
         }
 
         match ev.kind {
             EventKind::Tick => {
                 if self.lifecycle[idx] == NodeLifecycle::Crashed {
+                    self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
                 self.record_trace(ev.seq_id, ev.target, trace_kind::TICK, &[]);
@@ -890,7 +937,7 @@ impl<N: SimNode> SimCluster<N> {
                 let inc = self.nodes[idx].incarnation();
                 let next_tick = self
                     .now
-                    .saturating_add(self.chaos.tick_interval_ms * 1_000_000);
+                    .saturating_add(self.chaos.tick_interval_ms.saturating_mul(1_000_000));
                 self.push_event(next_tick, ev.target, Some(inc), EventKind::Tick);
 
                 // Client workload uses `net_rng` (not `fault_rng`) so fault replay/shrinking keeps workload identical.
@@ -944,6 +991,7 @@ impl<N: SimNode> SimCluster<N> {
             }
             EventKind::DeliverMsg(msg) => {
                 if self.lifecycle[idx] == NodeLifecycle::Crashed {
+                    self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
                 let mut p = [0u8; 20];
@@ -960,6 +1008,7 @@ impl<N: SimNode> SimCluster<N> {
             }
             EventKind::ClientWrite { key, val } => {
                 if self.lifecycle[idx] == NodeLifecycle::Crashed {
+                    self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
                 let mut p = [0u8; 8];
@@ -993,6 +1042,7 @@ impl<N: SimNode> SimCluster<N> {
             }
             EventKind::CrashNode { restart_delay_ms } => {
                 if self.lifecycle[idx] == NodeLifecycle::Crashed {
+                    self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
                 self.sometimes.hit("node_crashed");
@@ -1004,13 +1054,18 @@ impl<N: SimNode> SimCluster<N> {
                 );
                 self.lifecycle[idx] = NodeLifecycle::Crashed;
                 self.push_event(
-                    self.now.saturating_add(restart_delay_ms * 1_000_000),
+                    self.now
+                        .saturating_add(restart_delay_ms.saturating_mul(1_000_000)),
                     ev.target,
                     None,
                     EventKind::RestartNode,
                 );
             }
             EventKind::RestartNode => {
+                if self.lifecycle[idx] != NodeLifecycle::Crashed {
+                    self.inject_replay_faults_for_step(current_step)?;
+                    return Ok(true);
+                }
                 self.sometimes.hit("node_restarted");
                 self.record_trace(ev.seq_id, ev.target, trace_kind::NODE_RESTART, &[]);
                 let next_inc = self.nodes[idx].incarnation().next();
@@ -1025,6 +1080,7 @@ impl<N: SimNode> SimCluster<N> {
                 );
             }
         }
+        self.inject_replay_faults_for_step(current_step)?;
         Ok(true)
     }
 
@@ -1056,7 +1112,7 @@ impl<N: SimNode> SimCluster<N> {
         mut on_step: F,
     ) -> Result<RunReport, DetError>
     where
-        F: FnMut(u64, SimTimeNs, Option<&TraceEntry>, &mut [N]),
+        F: FnMut(u64, SimTimeNs, &[TraceEntry], &mut [N]),
     {
         let mut steps = 0;
         while steps < max_steps {
@@ -1065,12 +1121,8 @@ impl<N: SimNode> SimCluster<N> {
                 break;
             }
             steps += 1;
-            let last_entry = if self.trace_entries.len() > prev_trace_len {
-                self.trace_entries.last()
-            } else {
-                None
-            };
-            on_step(steps, self.now, last_entry, &mut self.nodes);
+            let step_entries = &self.trace_entries[prev_trace_len..];
+            on_step(steps, self.now, step_entries, &mut self.nodes);
             if stop_on_violation && !self.violations.is_empty() {
                 break;
             }
@@ -1133,6 +1185,9 @@ impl<N: SimNode> SimCluster<N> {
             recorded_faults: self.recorded_faults.clone(),
             replay_cursor: self.replay_cursor,
             sometimes: self.sometimes.clone(),
+            violations: self.violations.clone(),
+            trace_entries_len: self.trace_entries.len(),
+            last_merkle_root: self.last_merkle_root,
             pctcp: self.pctcp.clone(),
             hb_novelty: self.hb_novelty.clone(),
             last_node_event: self.last_node_event.clone(),
@@ -1142,6 +1197,10 @@ impl<N: SimNode> SimCluster<N> {
         let id = self
             .snapshots
             .insert(parent, self.now, node_snaps, sim_state);
+        if let Some(snap) = self.snapshots.get(id) {
+            self.last_merkle_root = snap.cluster_hash.0;
+        }
+        self.trace_hashers.insert(id, self.trace_hasher.clone());
         Ok((id, total_dirty_pages))
     }
 
@@ -1175,11 +1234,16 @@ impl<N: SimNode> SimCluster<N> {
         self.recorded_faults = st.recorded_faults.clone();
         self.replay_cursor = st.replay_cursor;
         self.sometimes = st.sometimes.clone();
+        self.violations = st.violations.clone();
+        self.trace_entries.truncate(st.trace_entries_len);
+        self.last_merkle_root = st.last_merkle_root;
         self.pctcp = st.pctcp.clone();
         self.hb_novelty = st.hb_novelty.clone();
         self.last_node_event = st.last_node_event.clone();
         self.last_global_event = st.last_global_event;
-        self.violations.clear();
+        if let Some(h) = self.trace_hashers.get(&target_id) {
+            self.trace_hasher = h.clone();
+        }
         Ok(patched_pages)
     }
 
@@ -1566,6 +1630,7 @@ mod tests {
         assert_eq!(r_rec.sim_time_ns, r_rep.sim_time_ns);
         assert_eq!(r_rec.total_fuel, r_rep.total_fuel);
         assert_eq!(r_rec.cluster_merkle_root, r_rep.cluster_merkle_root);
+        assert_eq!(r_rec.trace_hash, r_rep.trace_hash);
     }
 
     #[test]
@@ -1630,6 +1695,7 @@ mod tests {
         c3.restore(sid).unwrap();
         let after_b = c3.run(40, false).unwrap();
         assert_eq!(after_a.cluster_merkle_root, after_b.cluster_merkle_root);
+        assert_eq!(after_a.trace_hash, after_b.trace_hash);
     }
 
     #[test]

@@ -65,12 +65,13 @@ impl NodeSnapshot {
         rng: &DetRngState,
     ) -> PageHash {
         let mut h = blake3::Hasher::new();
-        h.update(b"detwasm-node-snap-v1:");
+        h.update(b"detwasm-node-snap-v2:");
         h.update(&node_id.0.to_le_bytes());
         h.update(&incarnation.0.to_le_bytes());
         h.update(&memory.root_hash.0);
+        h.update(&(globals.len() as u64).to_le_bytes());
         for (k, v) in globals {
-            h.update(&(k.len() as u32).to_le_bytes());
+            h.update(&(k.len() as u64).to_le_bytes());
             h.update(k.as_bytes());
             match v {
                 DetVal::I32(x) => {
@@ -95,11 +96,12 @@ impl NodeSnapshot {
                 }
             }
         }
-        h.update(&(tables.len() as u32).to_le_bytes());
+        h.update(&(tables.len() as u64).to_le_bytes());
         for (name, tbl) in tables {
-            h.update(&(name.len() as u32).to_le_bytes());
+            h.update(&(name.len() as u64).to_le_bytes());
             h.update(name.as_bytes());
             h.update(&tbl.size.to_le_bytes());
+            h.update(&(tbl.slots.len() as u64).to_le_bytes());
             for slot in &tbl.slots {
                 match slot {
                     None => {
@@ -213,7 +215,10 @@ impl<S> SnapshotStore<S> {
     /// Increments the reference count for `id`, returning `false` if not present.
     pub fn retain(&mut self, id: SnapshotId) -> bool {
         if let Some(e) = self.entries.get_mut(&id) {
-            e.refcount += 1;
+            e.refcount = e
+                .refcount
+                .checked_add(1)
+                .expect("SnapshotStore refcount overflow");
             true
         } else {
             false

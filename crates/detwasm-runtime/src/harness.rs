@@ -182,8 +182,15 @@ impl ClusterTestHarness {
 
         let mut all_faults = self.faults.clone();
         if self.fuzz_faults > 0 {
-            let node_meta: Vec<(NodeId, Vec<String>)> =
-                self.nodes.iter().map(|n| (n.id, n.args.clone())).collect();
+            let node_meta: Vec<(NodeId, Vec<String>)> = self
+                .nodes
+                .iter()
+                .map(|n| {
+                    let mut full_args = vec![format!("node_{}.wasm", n.id.0)];
+                    full_args.extend(n.args.iter().cloned());
+                    (n.id, full_args)
+                })
+                .collect();
             all_faults.extend(synthesize_fuzz_faults(
                 seed,
                 &node_meta,
@@ -233,11 +240,15 @@ impl ClusterTestHarness {
         let r2 = self.run_with_seed(self.seed)?;
         let same_nodes = r1.outcomes.len() == r2.outcomes.len()
             && r1.outcomes.iter().zip(r2.outcomes.iter()).all(|(a, b)| {
-                a.exit_code == b.exit_code
+                a.node_id == b.node_id
+                    && a.exit_code == b.exit_code
                     && a.final_time == b.final_time
+                    && a.virtual_sleeps == b.virtual_sleeps
+                    && a.fuel_consumed == b.fuel_consumed
                     && a.stdout == b.stdout
                     && a.stderr == b.stderr
                     && a.vfs_merkle_root == b.vfs_merkle_root
+                    && a.sockets_merkle_root == b.sockets_merkle_root
             });
         if !same_nodes || r1.final_sockets_merkle != r2.final_sockets_merkle {
             return Err(DetError::Simulation(format!(

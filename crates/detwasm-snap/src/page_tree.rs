@@ -110,7 +110,10 @@ impl TrieNode {
     /// Returns the precomputed BLAKE3 hash of this subtree.
     pub fn hash(&self) -> PageHash {
         match self {
-            TrieNode::Zero(lvl) => zero_hashes()[*lvl as usize],
+            TrieNode::Zero(lvl) => {
+                let idx = (*lvl as usize).min(TREE_DEPTH);
+                zero_hashes()[idx]
+            }
             TrieNode::Leaf(leaf) => leaf.hash,
             TrieNode::Branch(br) => br.hash,
         }
@@ -182,15 +185,39 @@ impl PageTree {
         if updates.is_empty() && new_byte_len == self.byte_len {
             return self.clone();
         }
-        let new_root = if updates.is_empty() {
-            Arc::clone(&self.root)
+        let max_tree_pages = 1usize << (TREE_DEPTH * RADIX_BITS);
+        let new_pages = new_byte_len.div_ceil(SNAP_PAGE_SIZE).min(max_tree_pages);
+        let mut root = if new_byte_len < self.byte_len {
+            prune_tail_rec(&self.root, TREE_DEPTH as u8, 0, new_pages)
         } else {
-            apply_batch_rec(&self.root, TREE_DEPTH as u8, updates)
+            Arc::clone(&self.root)
         };
-        let root_hash = hash_tree_root(new_byte_len, new_root.hash());
+        if !updates.is_empty() {
+            let mut clean: Vec<(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)> = updates
+                .iter()
+                .filter(|(idx, _)| *idx < new_pages)
+                .map(|(idx, data)| (*idx, data.as_ref().map(Arc::clone)))
+                .collect();
+            clean.sort_by_key(|(idx, _)| *idx);
+            let mut deduped: Vec<(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)> =
+                Vec::with_capacity(clean.len());
+            for item in clean {
+                if let Some(last) = deduped.last_mut() {
+                    if last.0 == item.0 {
+                        *last = item;
+                        continue;
+                    }
+                }
+                deduped.push(item);
+            }
+            if !deduped.is_empty() {
+                root = apply_batch_rec(&root, TREE_DEPTH as u8, &deduped);
+            }
+        }
+        let root_hash = hash_tree_root(new_byte_len, root.hash());
         Self {
             byte_len: new_byte_len,
-            root: new_root,
+            root,
             root_hash,
         }
     }
@@ -213,6 +240,57 @@ impl PageTree {
             max_pages,
             out,
         );
+    }
+}
+
+fn prune_tail_rec(
+    node: &Arc<TrieNode>,
+    level: u8,
+    base_page: usize,
+    keep_pages: usize,
+) -> Arc<TrieNode> {
+    if node.is_zero() {
+        return Arc::clone(node);
+    }
+    let span = 1usize << ((level as usize) * RADIX_BITS);
+    if base_page >= keep_pages {
+        return zero_node(level);
+    }
+    if base_page + span <= keep_pages {
+        return Arc::clone(node);
+    }
+    if level == 0 {
+        return Arc::clone(node);
+    }
+    let TrieNode::Branch(br) = node.as_ref() else {
+        return Arc::clone(node);
+    };
+    let child_span = 1usize << (((level - 1) as usize) * RADIX_BITS);
+    let mut children = br.children.clone();
+    let mut changed = false;
+    for (slot, child) in children.iter_mut().enumerate() {
+        let child_base = base_page + slot * child_span;
+        if child_base >= keep_pages {
+            if !child.is_zero() {
+                *child = zero_node(level - 1);
+                changed = true;
+            }
+        } else if child_base + child_span > keep_pages {
+            let next = prune_tail_rec(child, level - 1, child_base, keep_pages);
+            if !Arc::ptr_eq(&next, child) {
+                *child = next;
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return Arc::clone(node);
+    }
+    if children.iter().all(|c| c.is_zero()) {
+        zero_node(level)
+    } else {
+        let hash = hash_branch(level, &children);
+        Arc::new(TrieNode::Branch(BranchNode { hash, children }))
     }
 }
 

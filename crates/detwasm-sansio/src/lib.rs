@@ -179,7 +179,11 @@ impl DetHost for WasmHost {
     fn buggify(&mut self, id: &str, ppm: u32) -> bool {
         #[cfg(target_arch = "wasm32")]
         unsafe {
-            ffi::det_buggify(id.as_ptr() as i32, id.len() as i32, ppm as i32) != 0
+            ffi::det_buggify(
+                id.as_ptr() as i32,
+                id.len() as i32,
+                ppm.min(1_000_000) as i32,
+            ) != 0
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -189,25 +193,52 @@ impl DetHost for WasmHost {
     }
 }
 
-/// Single-threaded static cell wrapper used by [`export_det_state_machine!`].
+/// Static state container used by [`export_det_state_machine!`].
+///
+/// Uses a `std::sync::Mutex` on native `std`/`test` builds for full thread safety, and a
+/// `core::cell::RefCell` on single-threaded `wasm32` / `no_std` targets to prevent re-entrant aliasing.
 #[doc(hidden)]
-pub struct StateCell<T>(core::cell::UnsafeCell<Option<T>>);
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
+pub struct StateCell<T>(std::sync::Mutex<Option<T>>);
 
-// SAFETY: Wasm actors are single-threaded inside `detwasm-runtime` (no wasm-threads).
+/// Static state container used by [`export_det_state_machine!`] on single-threaded Wasm / `no_std`.
+#[doc(hidden)]
+#[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
+pub struct StateCell<T>(core::cell::RefCell<Option<T>>);
+
+// SAFETY: Wasm actors are single-threaded inside `detwasm-runtime` (no wasm-threads),
+// and `RefCell` dynamically prevents re-entrant `&mut T` aliasing.
+#[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
 unsafe impl<T> Sync for StateCell<T> {}
 
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
 impl<T: Default> StateCell<T> {
     /// Creates an uninitialized cell that lazily instantiates `T::default()` on first access.
     pub const fn new() -> Self {
-        Self(core::cell::UnsafeCell::new(None))
+        Self(std::sync::Mutex::new(None))
     }
 
     /// Borrows the inner state mutably for the duration of `f`.
     #[inline]
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        // SAFETY: Single-threaded Wasm execution guarantees exclusive access.
-        let slot = unsafe { &mut *self.0.get() };
-        let state = slot.get_or_insert_with(T::default);
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.get_or_insert_with(T::default);
+        f(state)
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
+impl<T: Default> StateCell<T> {
+    /// Creates an uninitialized cell that lazily instantiates `T::default()` on first access.
+    pub const fn new() -> Self {
+        Self(core::cell::RefCell::new(None))
+    }
+
+    /// Borrows the inner state mutably for the duration of `f`.
+    #[inline]
+    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let mut guard = self.0.borrow_mut();
+        let state = guard.get_or_insert_with(T::default);
         f(state)
     }
 }
@@ -295,7 +326,7 @@ macro_rules! buggify {
 /// In-memory deterministic [`DetHost`] for native `cargo test` unit testing of a
 /// [`DetStateMachine`] without compiling to WebAssembly.
 #[cfg(any(test, feature = "std"))]
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct MockHost {
     /// Simulated logical clock in milliseconds returned by [`DetHost::now_ms`].
     pub now_ms: i64,
@@ -331,6 +362,13 @@ impl MockHost {
             unreachable_hits: std::vec::Vec::new(),
             buggify_enabled: true,
         }
+    }
+}
+
+#[cfg(any(test, feature = "std"))]
+impl Default for MockHost {
+    fn default() -> Self {
+        Self::new(1)
     }
 }
 

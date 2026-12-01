@@ -382,7 +382,9 @@ impl DetSocketHub {
             h.update(&a.port.to_le_bytes());
         }
         let mut h = blake3::Hasher::new();
-        h.update(b"detwasm-sockets-v5");
+        h.update(b"detwasm-sockets-v6");
+        h.update(&(self.max_recv_buf_bytes as u64).to_le_bytes());
+        h.update(&self.default_delay_ns.to_le_bytes());
         h.update(&self.next_id.to_le_bytes());
         h.update(&self.next_ephemeral_port.to_le_bytes());
 
@@ -605,8 +607,8 @@ impl DetSocketHub {
             || self.partitioned_links.contains(&(src, dst))
     }
 
-    fn alloc_ephemeral_addr(&mut self, ip: VirtIp, is_udp: bool) -> VirtAddr {
-        loop {
+    fn alloc_ephemeral_addr(&mut self, ip: VirtIp, is_udp: bool) -> Result<VirtAddr, SocketErr> {
+        for _ in 0..16_384 {
             let port = self.next_ephemeral_port;
             self.next_ephemeral_port = if port == u16::MAX { 49152 } else { port + 1 };
             let addr = VirtAddr { ip, port };
@@ -616,9 +618,10 @@ impl DetSocketHub {
                 self.bound_addrs.contains_key(&addr)
             };
             if !used {
-                return addr;
+                return Ok(addr);
             }
         }
+        Err(SocketErr::AddressInUse)
     }
 
     // ========================================================================
@@ -685,7 +688,7 @@ impl DetSocketHub {
             _ => return Err(SocketErr::InvalidState),
         };
         let resolved = if req_addr.port == 0 {
-            self.alloc_ephemeral_addr(req_addr.ip, false)
+            self.alloc_ephemeral_addr(req_addr.ip, false)?
         } else {
             if self.bound_addrs.contains_key(&req_addr) {
                 if let Some(st) = self.sockets.get_mut(&id) {
@@ -740,7 +743,7 @@ impl DetSocketHub {
         };
         let local = match phase {
             TcpPhase::Unbound => {
-                let addr = self.alloc_ephemeral_addr(VirtIp::loopback(is_v6), false);
+                let addr = self.alloc_ephemeral_addr(VirtIp::loopback(is_v6), false)?;
                 self.bound_addrs.insert(addr, id);
                 addr
             }
@@ -1100,7 +1103,7 @@ impl DetSocketHub {
             _ => return Err(SocketErr::InvalidState),
         };
         let resolved = if req_addr.port == 0 {
-            self.alloc_ephemeral_addr(req_addr.ip, true)
+            self.alloc_ephemeral_addr(req_addr.ip, true)?
         } else {
             if self.udp_bound.contains_key(&req_addr) {
                 if let Some(st) = self.udp_sockets.get_mut(&id) {
@@ -1124,7 +1127,7 @@ impl DetSocketHub {
     pub fn udp_stream(&mut self, id: SocketId, remote: Option<VirtAddr>) -> Result<(), SocketErr> {
         let st = self.udp_sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
         if let Some(r) = remote {
-            if r.ip.is_v6() != st.is_v6 {
+            if r.ip.is_v6() != st.is_v6 || r.ip.is_unspecified() || r.port == 0 {
                 return Err(SocketErr::InvalidArgument);
             }
         }
@@ -1440,7 +1443,7 @@ impl DetSocketHub {
         if matches!(st.phase, TcpPhase::Closed) {
             return Err(SocketErr::InvalidState);
         }
-        st.options.listen_backlog_size = size;
+        st.options.listen_backlog_size = size.min(4096);
         if let TcpPhase::Listening { backlog, .. } | TcpPhase::ListenPending { backlog, .. } =
             &mut st.phase
         {

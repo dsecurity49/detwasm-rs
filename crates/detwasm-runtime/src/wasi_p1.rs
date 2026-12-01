@@ -530,6 +530,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     return ERRNO_INVAL as u32;
                 }
                 let mut min_wake: Option<u64> = None;
+                let mut has_ready_fd = false;
                 let mut subs: Vec<(u64, u8, Option<u64>, u16)> =
                     Vec::with_capacity(nsubscriptions as usize);
                 let epoch_ns = DET_WALL_EPOCH_SECS.saturating_mul(1_000_000_000);
@@ -565,23 +566,27 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         let flags = u16::from_le_bytes(flags_b);
                         let host = caller.data();
                         let local_now = host.local_monotonic_ns();
-                        let local_wake = if (flags & 1) != 0 {
-                            if clock_id == 0 {
-                                let wall_off = i128::from(timeout)
-                                    - i128::from(epoch_ns)
-                                    - i128::from(host.cfg.clock_offset_ns);
-                                wall_off.max(0) as u64
-                            } else {
-                                timeout
-                            }
+                        let wake = if (flags & 1) != 0 && clock_id == 0 {
+                            let wall_off = i128::from(timeout)
+                                - i128::from(epoch_ns)
+                                - i128::from(host.cfg.clock_offset_ns);
+                            local_monotonic_to_global_ns(
+                                wall_off.max(0) as u64,
+                                0,
+                                host.cfg.clock_drift_ppm,
+                            )
                         } else {
-                            local_now.saturating_add(timeout)
+                            let local_wake = if (flags & 1) != 0 {
+                                timeout
+                            } else {
+                                local_now.saturating_add(timeout)
+                            };
+                            local_monotonic_to_global_ns(
+                                local_wake,
+                                host.cfg.clock_offset_ns,
+                                host.cfg.clock_drift_ppm,
+                            )
                         };
-                        let wake = local_monotonic_to_global_ns(
-                            local_wake,
-                            host.cfg.clock_offset_ns,
-                            host.cfg.clock_drift_ppm,
-                        );
                         min_wake = Some(min_wake.map_or(wake, |m| m.min(wake)));
                         subs.push((userdata, 0, Some(wake), ERRNO_SUCCESS));
                     } else if tag[0] == 1 || tag[0] == 2 {
@@ -589,6 +594,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                             return ERRNO_INVAL as u32;
                         };
                         let err = if fd <= 2 || caller.data().fds.contains_key(&fd) {
+                            has_ready_fd = true;
                             ERRNO_SUCCESS
                         } else {
                             ERRNO_BADF
@@ -598,11 +604,14 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         return ERRNO_INVAL as u32;
                     }
                 }
-                if let Some(wake) = min_wake {
-                    let host = caller.data_mut();
-                    if wake > host.now_ns {
-                        host.now_ns = wake;
-                        host.virtual_sleeps += 1;
+                if !has_ready_fd {
+                    if let Some(wake) = min_wake {
+                        let host = caller.data_mut();
+                        if wake > host.now_ns {
+                            host.now_ns = wake;
+                            host.virtual_sleeps += 1;
+                            host.sync_vfs_clock();
+                        }
                     }
                 }
                 let now_after = caller.data().now_ns;
@@ -995,6 +1004,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 };
                 if entry.is_dir {
                     return ERRNO_ISDIR as u32;
+                }
+                if !entry.readable {
+                    return ERRNO_ACCES as u32;
                 }
                 let mut total = 0usize;
                 for i in 0..iovs_len {

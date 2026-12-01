@@ -1089,11 +1089,11 @@ impl DetVfs {
             .ok_or(VfsError::NotFound)?;
         if f.created_unfsynced && !self.durable_files.contains_key(&p) {
             self.cache_files.remove(&p);
+            self.inodes.remove(&p);
+            self.times.remove(&p);
         } else {
             f.unlinked_unfsynced = true;
         }
-        self.inodes.remove(&p);
-        self.times.remove(&p);
         self.stamp_modified(&parent);
         Ok(())
     }
@@ -1107,6 +1107,20 @@ impl DetVfs {
         }
         if old_p == new_p {
             return Ok(());
+        }
+        if let (Some(&o_ino), Some(&n_ino)) = (self.inodes.get(&old_p), self.inodes.get(&new_p)) {
+            if o_ino == n_ino
+                && self
+                    .cache_files
+                    .get(&old_p)
+                    .is_some_and(|c| !c.unlinked_unfsynced)
+                && self
+                    .cache_files
+                    .get(&new_p)
+                    .is_some_and(|c| !c.unlinked_unfsynced)
+            {
+                return Ok(());
+            }
         }
         let old_parent = Self::parent_dir(&old_p).to_string();
         let new_parent = Self::parent_dir(&new_p).to_string();
@@ -1314,6 +1328,19 @@ impl DetVfs {
             self.fail_next_sync_eio = false;
             // Model Linux errseq_t trap: pages marked clean in cache despite failed durable flush.
             f.dirty_sectors.clear();
+            if let Some(&ino) = self.inodes.get(&p) {
+                let peers: Vec<String> = self
+                    .inodes
+                    .iter()
+                    .filter(|(other, &o_ino)| o_ino == ino && *other != &p)
+                    .map(|(other, _)| other.clone())
+                    .collect();
+                for peer in peers {
+                    if let Some(pf) = self.cache_files.get_mut(&peer) {
+                        pf.dirty_sectors.clear();
+                    }
+                }
+            }
             return Err(VfsError::Io);
         }
         let synced_data = f.data.clone();
@@ -1333,13 +1360,19 @@ impl DetVfs {
                 .map(|(peer, _)| peer.clone())
                 .collect();
             for peer in peers {
+                let mut should_persist_peer = self.durable_files.contains_key(&peer);
                 if let Some(pf) = self.cache_files.get_mut(&peer) {
                     pf.data = synced_data.clone();
                     pf.dirty_sectors.clear();
-                    pf.created_unfsynced = false;
                     pf.size_dirty = false;
+                    if pf.dir_entry_synced || should_persist_peer {
+                        pf.created_unfsynced = false;
+                        should_persist_peer = true;
+                    }
                 }
-                self.durable_files.insert(peer, synced_data.clone());
+                if should_persist_peer {
+                    self.durable_files.insert(peer, synced_data.clone());
+                }
             }
         }
         Ok(())
@@ -1401,6 +1434,34 @@ impl DetVfs {
             self.durable_symlinks.remove(&p);
         }
 
+        let live_in_dir: Vec<String> = self
+            .cache_files
+            .iter()
+            .filter(|(p, cf)| !cf.unlinked_unfsynced && Self::parent_dir(p) == dir)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for (p, cf) in &mut self.cache_files {
+            if !cf.unlinked_unfsynced && Self::parent_dir(p) == dir {
+                cf.dir_entry_synced = true;
+            }
+        }
+        for p in live_in_dir {
+            if !self.durable_files.contains_key(&p) {
+                if let Some(&ino) = self.inodes.get(&p) {
+                    let peer_durable_bytes = self.inodes.iter().find_map(|(other, &o_ino)| {
+                        if o_ino == ino && other != &p {
+                            self.durable_files.get(other).cloned()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(durable_bytes) = peer_durable_bytes {
+                        self.durable_files.insert(p, durable_bytes);
+                    }
+                }
+            }
+        }
+
         let unlinked: Vec<String> = self
             .cache_files
             .iter()
@@ -1410,29 +1471,8 @@ impl DetVfs {
         for p in unlinked {
             self.cache_files.remove(&p);
             self.durable_files.remove(&p);
-        }
-        let synced_entries: Vec<(String, Vec<u8>)> = self
-            .cache_files
-            .iter()
-            .filter(|(p, cf)| !cf.unlinked_unfsynced && Self::parent_dir(p) == dir)
-            .map(|(p, cf)| (p.clone(), cf.data.clone()))
-            .collect();
-        for (p, cf) in &mut self.cache_files {
-            if !cf.unlinked_unfsynced && Self::parent_dir(p) == dir {
-                cf.dir_entry_synced = true;
-            }
-        }
-        for (p, data) in synced_entries {
-            if !self.durable_files.contains_key(&p) {
-                if let Some(&ino) = self.inodes.get(&p) {
-                    let peer_durable = self.inodes.iter().any(|(other, &o_ino)| {
-                        o_ino == ino && other != &p && self.durable_files.contains_key(other)
-                    });
-                    if peer_durable {
-                        self.durable_files.insert(p, data);
-                    }
-                }
-            }
+            self.inodes.remove(&p);
+            self.times.remove(&p);
         }
         Ok(())
     }
@@ -1448,9 +1488,11 @@ impl DetVfs {
     ) -> CrashDiskReport {
         let mut report = CrashDiskReport::default();
 
+        let mut inode_torn_decisions: BTreeMap<u64, BTreeMap<usize, bool>> = BTreeMap::new();
+        let mut inode_counted: BTreeSet<u64> = BTreeSet::new();
+
         for (path, cf) in &self.cache_files {
             if cf.unlinked_unfsynced {
-                // Un-synced unlink reverts to the durable file on crash.
                 continue;
             }
             if cfg.require_parent_dir_sync && !cf.dir_entry_synced {
@@ -1470,13 +1512,21 @@ impl DetVfs {
             if cf.dirty_sectors.is_empty() {
                 continue;
             }
+            let ino = self.inodes.get(path).copied().unwrap_or(0);
+            let first_for_inode = ino == 0 || inode_counted.insert(ino);
             if cfg.torn_write_prob_ppm == 0 {
-                report.dirty_sectors_lost += cf.dirty_sectors.len();
+                if first_for_inode {
+                    report.dirty_sectors_lost += cf.dirty_sectors.len();
+                }
                 continue;
             }
+            let decisions = inode_torn_decisions.entry(ino).or_default();
             let durable = self.durable_files.entry(path.clone()).or_default();
             for &sec in &cf.dirty_sectors {
-                if disk_rng.chance_ppm(cfg.torn_write_prob_ppm) {
+                let persist = *decisions
+                    .entry(sec)
+                    .or_insert_with(|| disk_rng.chance_ppm(cfg.torn_write_prob_ppm));
+                if persist {
                     let start = sec * SECTOR_SIZE;
                     let end = (start + SECTOR_SIZE).min(cf.data.len());
                     if end > durable.len() {
@@ -1485,14 +1535,15 @@ impl DetVfs {
                     if start < end {
                         durable[start..end].copy_from_slice(&cf.data[start..end]);
                     }
-                    report.torn_sectors_persisted += 1;
-                } else {
+                    if first_for_inode {
+                        report.torn_sectors_persisted += 1;
+                    }
+                } else if first_for_inode {
                     report.dirty_sectors_lost += 1;
                 }
             }
         }
 
-        // Remount clean page_cache from durable_disk; drop all un-synced dir & symlink ops.
         self.pending_dirs.clear();
         self.pending_rmdirs.clear();
         self.pending_symlinks.clear();
@@ -1511,6 +1562,16 @@ impl DetVfs {
                 },
             );
         }
+        self.inodes.retain(|p, _| {
+            self.durable_files.contains_key(p)
+                || self.durable_dirs.contains(p)
+                || self.durable_symlinks.contains_key(p)
+        });
+        self.times.retain(|p, _| {
+            self.durable_files.contains_key(p)
+                || self.durable_dirs.contains(p)
+                || self.durable_symlinks.contains_key(p)
+        });
         report
     }
 }
