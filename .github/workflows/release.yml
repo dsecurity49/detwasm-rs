@@ -70,7 +70,7 @@ jobs:
             "$BIN" --help > /dev/null
           fi
           if [ "${{ matrix.musl }}" = "true" ]; then
-            file "$BIN" | grep -q "statically linked"
+            file "$BIN" | grep -qE "statically linked|static-pie linked"
           fi
 
       - name: Package release archive
