@@ -10,8 +10,24 @@ permissions:
   contents: write
 
 jobs:
+  preflight:
+    name: Publish Dry-Run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify workspace crate packaging and dependency order
+        run: cargo publish --workspace --dry-run --locked
+
   build:
     name: Build (${{ matrix.target }})
+    needs: preflight
     if: github.event_name != 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
@@ -115,8 +131,8 @@ jobs:
 
   publish-crates:
     name: Publish to crates.io
-    needs: release
-    if: always() && (github.event_name == 'workflow_dispatch' || needs.release.result == 'success')
+    needs: [preflight, release]
+    if: always() && needs.preflight.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.release.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
