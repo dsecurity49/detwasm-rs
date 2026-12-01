@@ -481,25 +481,23 @@ impl DetVfs {
             parts.push(seg);
             let cur = format!("/{}", parts.join("/"));
             let should_follow = !remaining.is_empty() || follow_final;
-            if should_follow {
-                if let Some(target) = self.symlink_target(&cur) {
-                    hops += 1;
-                    if hops > MAX_SYMLINK_HOPS {
-                        return Err(VfsError::Loop);
-                    }
-                    if target.starts_with('/') {
-                        parts.clear();
-                    } else {
-                        parts.pop();
-                    }
-                    let target_segs: Vec<String> = target
-                        .split('/')
-                        .filter(|s| !s.is_empty() && *s != ".")
-                        .map(ToString::to_string)
-                        .collect();
-                    for s in target_segs.into_iter().rev() {
-                        remaining.push_front(s);
-                    }
+            if should_follow && let Some(target) = self.symlink_target(&cur) {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return Err(VfsError::Loop);
+                }
+                if target.starts_with('/') {
+                    parts.clear();
+                } else {
+                    parts.pop();
+                }
+                let target_segs: Vec<String> = target
+                    .split('/')
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .map(ToString::to_string)
+                    .collect();
+                for s in target_segs.into_iter().rev() {
+                    remaining.push_front(s);
                 }
             }
         }
@@ -872,14 +870,14 @@ impl DetVfs {
             .ok_or(VfsError::NotFound)?
             .data
             .len();
-        if end > old_len {
-            if let Some(limit) = self.max_disk_bytes {
-                let needed = self
-                    .total_cached_bytes()
-                    .saturating_add((end - old_len) as u64);
-                if needed > limit {
-                    return Err(VfsError::NoSpace);
-                }
+        if end > old_len
+            && let Some(limit) = self.max_disk_bytes
+        {
+            let needed = self
+                .total_cached_bytes()
+                .saturating_add((end - old_len) as u64);
+            if needed > limit {
+                return Err(VfsError::NoSpace);
             }
         }
         let f = self
@@ -929,14 +927,14 @@ impl DetVfs {
             .ok_or(VfsError::NotFound)?
             .data
             .len();
-        if sz > old_len {
-            if let Some(limit) = self.max_disk_bytes {
-                let needed = self
-                    .total_cached_bytes()
-                    .saturating_add((sz - old_len) as u64);
-                if needed > limit {
-                    return Err(VfsError::NoSpace);
-                }
+        if sz > old_len
+            && let Some(limit) = self.max_disk_bytes
+        {
+            let needed = self
+                .total_cached_bytes()
+                .saturating_add((sz - old_len) as u64);
+            if needed > limit {
+                return Err(VfsError::NoSpace);
             }
         }
         let f = self
@@ -1029,20 +1027,22 @@ impl DetVfs {
             if self.pending_rmdirs.contains(d) || d == "/" {
                 continue;
             }
-            if let Some(rest) = d.strip_prefix(&prefix) {
-                if !rest.is_empty() && !rest.contains('/') {
-                    entries.insert(rest.to_string(), VfsFileType::Directory);
-                }
+            if let Some(rest) = d.strip_prefix(&prefix)
+                && !rest.is_empty()
+                && !rest.contains('/')
+            {
+                entries.insert(rest.to_string(), VfsFileType::Directory);
             }
         }
         for (p, cf) in &self.cache_files {
             if cf.unlinked_unfsynced {
                 continue;
             }
-            if let Some(rest) = p.strip_prefix(&prefix) {
-                if !rest.is_empty() && !rest.contains('/') {
-                    entries.insert(rest.to_string(), VfsFileType::RegularFile);
-                }
+            if let Some(rest) = p.strip_prefix(&prefix)
+                && !rest.is_empty()
+                && !rest.contains('/')
+            {
+                entries.insert(rest.to_string(), VfsFileType::RegularFile);
             }
         }
         for p in self
@@ -1053,10 +1053,11 @@ impl DetVfs {
             if self.pending_unlink_symlinks.contains(p) {
                 continue;
             }
-            if let Some(rest) = p.strip_prefix(&prefix) {
-                if !rest.is_empty() && !rest.contains('/') {
-                    entries.insert(rest.to_string(), VfsFileType::SymbolicLink);
-                }
+            if let Some(rest) = p.strip_prefix(&prefix)
+                && !rest.is_empty()
+                && !rest.contains('/')
+            {
+                entries.insert(rest.to_string(), VfsFileType::SymbolicLink);
             }
         }
         Ok(entries
@@ -1108,19 +1109,18 @@ impl DetVfs {
         if old_p == new_p {
             return Ok(());
         }
-        if let (Some(&o_ino), Some(&n_ino)) = (self.inodes.get(&old_p), self.inodes.get(&new_p)) {
-            if o_ino == n_ino
-                && self
-                    .cache_files
-                    .get(&old_p)
-                    .is_some_and(|c| !c.unlinked_unfsynced)
-                && self
-                    .cache_files
-                    .get(&new_p)
-                    .is_some_and(|c| !c.unlinked_unfsynced)
-            {
-                return Ok(());
-            }
+        if let (Some(&o_ino), Some(&n_ino)) = (self.inodes.get(&old_p), self.inodes.get(&new_p))
+            && o_ino == n_ino
+            && self
+                .cache_files
+                .get(&old_p)
+                .is_some_and(|c| !c.unlinked_unfsynced)
+            && self
+                .cache_files
+                .get(&new_p)
+                .is_some_and(|c| !c.unlinked_unfsynced)
+        {
+            return Ok(());
         }
         let old_parent = Self::parent_dir(&old_p).to_string();
         let new_parent = Self::parent_dir(&new_p).to_string();
@@ -1332,7 +1332,7 @@ impl DetVfs {
                 let peers: Vec<String> = self
                     .inodes
                     .iter()
-                    .filter(|(other, &o_ino)| o_ino == ino && *other != &p)
+                    .filter(|(other, o_ino)| **o_ino == ino && *other != &p)
                     .map(|(other, _)| other.clone())
                     .collect();
                 for peer in peers {
@@ -1446,18 +1446,18 @@ impl DetVfs {
             }
         }
         for p in live_in_dir {
-            if !self.durable_files.contains_key(&p) {
-                if let Some(&ino) = self.inodes.get(&p) {
-                    let peer_durable_bytes = self.inodes.iter().find_map(|(other, &o_ino)| {
-                        if o_ino == ino && other != &p {
-                            self.durable_files.get(other).cloned()
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(durable_bytes) = peer_durable_bytes {
-                        self.durable_files.insert(p, durable_bytes);
+            if !self.durable_files.contains_key(&p)
+                && let Some(&ino) = self.inodes.get(&p)
+            {
+                let peer_durable_bytes = self.inodes.iter().find_map(|(other, &o_ino)| {
+                    if o_ino == ino && other != &p {
+                        self.durable_files.get(other).cloned()
+                    } else {
+                        None
                     }
+                });
+                if let Some(durable_bytes) = peer_durable_bytes {
+                    self.durable_files.insert(p, durable_bytes);
                 }
             }
         }

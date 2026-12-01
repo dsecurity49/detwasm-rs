@@ -18,8 +18,8 @@ use wasmtime::{
 
 use crate::vfs::{DetVfs, VfsError, VfsFileType};
 use crate::wasi_core::{
-    apply_monotonic_drift, apply_wall_clock_skew, local_monotonic_to_global_ns, DetWasiConfig,
-    WasiRunOutcome, DET_WALL_EPOCH_SECS,
+    DET_WALL_EPOCH_SECS, DetWasiConfig, WasiRunOutcome, apply_monotonic_drift,
+    apply_wall_clock_skew, local_monotonic_to_global_ns,
 };
 
 // WASI Preview 1 errno values (standard `wasi_snapshot_preview1` ABI).
@@ -604,23 +604,21 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         return ERRNO_INVAL as u32;
                     }
                 }
-                if !has_ready_fd {
-                    if let Some(wake) = min_wake {
-                        let host = caller.data_mut();
-                        if wake > host.now_ns {
-                            host.now_ns = wake;
-                            host.virtual_sleeps += 1;
-                            host.sync_vfs_clock();
-                        }
+                if !has_ready_fd && let Some(wake) = min_wake {
+                    let host = caller.data_mut();
+                    if wake > host.now_ns {
+                        host.now_ns = wake;
+                        host.virtual_sleeps += 1;
+                        host.sync_vfs_clock();
                     }
                 }
                 let now_after = caller.data().now_ns;
                 let mut emitted: u32 = 0;
                 for &(userdata, ev_type, wake_opt, ev_err) in &subs {
-                    if let Some(wake) = wake_opt {
-                        if wake > now_after {
-                            continue;
-                        }
+                    if let Some(wake) = wake_opt
+                        && wake > now_after
+                    {
+                        continue;
                     }
                     let mut ev = [0u8; 32];
                     ev[0..8].copy_from_slice(&userdata.to_le_bytes());

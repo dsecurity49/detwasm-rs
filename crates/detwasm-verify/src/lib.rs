@@ -24,8 +24,8 @@ pub mod trace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use detwasm_sim::{
     ChaosConfig, FaultTapeMode, InvariantViolation, ScheduledFault, SimCluster, SimNode,
@@ -441,24 +441,25 @@ where
     };
 
     // First test empty tape (0 faults) in case the bug triggers without any injected faults.
-    if !current.is_empty() && state.evals < cfg.max_evals {
-        if let Some(v) = eval_candidate(
+    if !current.is_empty()
+        && state.evals < cfg.max_evals
+        && let Some(v) = eval_candidate(
             &[],
             full_tape,
             &target_sig,
             &mut cluster,
             &checkpoints,
             &mut state,
-        )? {
-            return Ok(ShrinkResult {
-                original_faults,
-                minimal_faults: Vec::new(),
-                evals: state.evals,
-                snapshots_cached: checkpoints.len(),
-                steps_skipped_via_snap: state.steps_skipped_via_snap,
-                reproduced_violation: v,
-            });
-        }
+        )?
+    {
+        return Ok(ShrinkResult {
+            original_faults,
+            minimal_faults: Vec::new(),
+            evals: state.evals,
+            snapshots_cached: checkpoints.len(),
+            steps_skipped_via_snap: state.steps_skipped_via_snap,
+            reproduced_violation: v,
+        });
     }
 
     // Phase 2: Zeller ddmin loop until 1-minimal.
@@ -580,7 +581,7 @@ mod tests {
     use detwasm_sim::{FaultOp, HostOutbox, NetMessage};
     use detwasm_snap::{NodeSnapshot, PageTree};
     use detwasm_types::{
-        trace_kind, DetRng, IncarnationId, NodeId, SeqId, SimTimeNs, StepOutcome, TraceEntry,
+        DetRng, IncarnationId, NodeId, SeqId, SimTimeNs, StepOutcome, TraceEntry, trace_kind,
     };
     use std::sync::Arc;
 
@@ -952,9 +953,10 @@ mod tests {
         let mut s = SometimesSummary::default();
         s.hit("commit_succeeded");
         s.hit("partition_applied");
-        assert!(s
-            .missing(&["commit_succeeded", "partition_applied"])
-            .is_empty());
+        assert!(
+            s.missing(&["commit_succeeded", "partition_applied"])
+                .is_empty()
+        );
         assert_eq!(
             s.missing(&["commit_succeeded", "node_restarted"]),
             vec!["node_restarted".to_string()]

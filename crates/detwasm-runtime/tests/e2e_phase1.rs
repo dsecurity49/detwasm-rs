@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use detwasm_runtime::{build_deterministic_engine, DetEngineOptions, WasmActorNode};
+use detwasm_runtime::{DetEngineOptions, WasmActorNode, build_deterministic_engine};
 use detwasm_sim::{ChaosConfig, SimCluster, SimNode};
 use detwasm_types::{IncarnationId, NodeId, Seed64};
 
@@ -305,7 +305,7 @@ fn test_5_wasm_table_mutation_and_grow_shrink_restore() {
 #[test]
 fn test_6_parallel_swarm_determinism_and_ddmin_shrinker_e2e() {
     use detwasm_sim::FaultTapeMode;
-    use detwasm_verify::{run_swarm, shrink_fault_tape, ShrinkConfig, SwarmConfig};
+    use detwasm_verify::{ShrinkConfig, SwarmConfig, run_swarm, shrink_fault_tape};
 
     let chaos = ChaosConfig::default();
     let cfg_1 = SwarmConfig {
@@ -416,7 +416,7 @@ fn test_6_parallel_swarm_determinism_and_ddmin_shrinker_e2e() {
 #[test]
 fn test_7_sansio_rust_state_machine_cow_swarm_and_ddmin_shrink() {
     use detwasm_sim::FaultTapeMode;
-    use detwasm_verify::{run_swarm, shrink_fault_tape, ShrinkConfig, SwarmConfig};
+    use detwasm_verify::{ShrinkConfig, SwarmConfig, run_swarm, shrink_fault_tape};
 
     let make_cluster_with_mode = |wasm_bytes: &[u8],
                                   seed: Seed64,

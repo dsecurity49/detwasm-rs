@@ -290,13 +290,13 @@ impl TrackedRegion {
         }
 
         // Save host errno (async-signal-safe).
-        let saved_errno = read_errno();
+        let saved_errno = unsafe { read_errno() };
 
         let rel = fault_addr - base;
         let os_page = rel >> self.os_page_shift;
         // If already marked dirty/RW, this is a non-write or spurious fault; let Wasmtime trap.
         if self.is_dirty_bit_set(os_page) {
-            write_errno(saved_errno);
+            unsafe { write_errno(saved_errno) };
             return false;
         }
         let vmas = self.dirty_vma_count.fetch_add(1, Ordering::Relaxed);
@@ -318,13 +318,15 @@ impl TrackedRegion {
                 (base + page_start, self.os_page_size, os_page, 1)
             };
 
-        let rc = libc::mprotect(
-            prot_start as *mut libc::c_void,
-            prot_len,
-            libc::PROT_READ | libc::PROT_WRITE,
-        );
+        let rc = unsafe {
+            libc::mprotect(
+                prot_start as *mut libc::c_void,
+                prot_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        };
 
-        write_errno(saved_errno);
+        unsafe { write_errno(saved_errno) };
 
         if rc != 0 {
             return false;
@@ -547,11 +549,11 @@ impl Drop for TrackedRegion {
 #[inline]
 unsafe fn read_errno() -> libc::c_int {
     #[cfg(target_os = "linux")]
-    {
+    unsafe {
         *libc::__errno_location()
     }
     #[cfg(target_os = "macos")]
-    {
+    unsafe {
         *libc::__error()
     }
 }
@@ -559,11 +561,11 @@ unsafe fn read_errno() -> libc::c_int {
 #[inline]
 unsafe fn write_errno(val: libc::c_int) {
     #[cfg(target_os = "linux")]
-    {
+    unsafe {
         *libc::__errno_location() = val;
     }
     #[cfg(target_os = "macos")]
-    {
+    unsafe {
         *libc::__error() = val;
     }
 }

@@ -202,11 +202,11 @@ impl PageTree {
             let mut deduped: Vec<(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)> =
                 Vec::with_capacity(clean.len());
             for item in clean {
-                if let Some(last) = deduped.last_mut() {
-                    if last.0 == item.0 {
-                        *last = item;
-                        continue;
-                    }
+                if let Some(last) = deduped.last_mut()
+                    && last.0 == item.0
+                {
+                    *last = item;
+                    continue;
                 }
                 deduped.push(item);
             }

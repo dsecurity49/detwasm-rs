@@ -616,18 +616,26 @@ mod tests {
 
     #[test]
     fn det_error_formats_all_variants() {
-        assert!(DetError::Snapshot("cow".into())
-            .to_string()
-            .contains("snapshot error"));
-        assert!(DetError::Runtime("trap".into())
-            .to_string()
-            .contains("runtime error"));
-        assert!(DetError::Simulation("topo".into())
-            .to_string()
-            .contains("simulation error"));
-        assert!(DetError::Instrument("sec".into())
-            .to_string()
-            .contains("instrumentation error"));
+        assert!(
+            DetError::Snapshot("cow".into())
+                .to_string()
+                .contains("snapshot error")
+        );
+        assert!(
+            DetError::Runtime("trap".into())
+                .to_string()
+                .contains("runtime error")
+        );
+        assert!(
+            DetError::Simulation("topo".into())
+                .to_string()
+                .contains("simulation error")
+        );
+        assert!(
+            DetError::Instrument("sec".into())
+                .to_string()
+                .contains("instrumentation error")
+        );
         let io_err: DetError = std::io::Error::new(std::io::ErrorKind::NotFound, "missing").into();
         assert!(io_err.to_string().contains("io error"));
     }

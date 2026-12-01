@@ -18,7 +18,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
-use detwasm_types::{trace_kind, DetError, TraceEntry};
+use detwasm_types::{DetError, TraceEntry, trace_kind};
 
 /// Perfetto `TracePacket` sequence flags bitmask.
 const SEQ_INCREMENTAL_STATE_CLEARED: u32 = 1;

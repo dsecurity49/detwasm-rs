@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use detwasm_runtime::sockets::DetSocketHub;
 use detwasm_runtime::vfs::{DetVfs, DiskFaultConfig};
 use detwasm_runtime::wasi_p2::{
-    build_wasip2_engine, run_wasip2_component, DetWasiP2Cluster, DetWasiP2Config, WasiClusterFault,
-    DET_WALL_EPOCH_SECS,
+    DET_WALL_EPOCH_SECS, DetWasiP2Cluster, DetWasiP2Config, WasiClusterFault, build_wasip2_engine,
+    run_wasip2_component,
 };
 use detwasm_types::{NodeId, Seed64, SimTimeNs};
 use wasmtime::component::Component;

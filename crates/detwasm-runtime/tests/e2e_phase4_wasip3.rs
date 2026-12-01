@@ -4,8 +4,8 @@ use std::sync::OnceLock;
 
 use detwasm_runtime::sockets::DetSocketHub;
 use detwasm_runtime::vfs::{DetVfs, DiskFaultConfig};
-use detwasm_runtime::wasi_core::{DetWasiConfig, DET_WALL_EPOCH_SECS};
-use detwasm_runtime::wasi_p3::{build_wasip3_engine, run_wasip3_bytes, DetWasiP3Cluster};
+use detwasm_runtime::wasi_core::{DET_WALL_EPOCH_SECS, DetWasiConfig};
+use detwasm_runtime::wasi_p3::{DetWasiP3Cluster, build_wasip3_engine, run_wasip3_bytes};
 use detwasm_types::Seed64;
 use detwasm_types::{NodeId, SimTimeNs};
 use wasmtime::component::Component;
@@ -204,29 +204,33 @@ fn test_wasip3_differential_conformance_against_native_host_fs() {
     let _ = std::fs::remove_dir_all(&native_dir);
     std::fs::create_dir_all(&native_dir).expect("create native temp dir");
 
-    assert!(Command::new("rustc")
-        .args([
-            "--edition=2021",
-            "-O",
-            src.to_str().unwrap(),
-            "-o",
-            native_bin.to_str().unwrap(),
-        ])
-        .status()
-        .expect("compile native fs conformance")
-        .success());
-    assert!(Command::new("rustc")
-        .args([
-            "--edition=2021",
-            "--target=wasm32-wasip3",
-            "-O",
-            src.to_str().unwrap(),
-            "-o",
-            wasm_bin.to_str().unwrap(),
-        ])
-        .status()
-        .expect("compile wasip3 fs conformance")
-        .success());
+    assert!(
+        Command::new("rustc")
+            .args([
+                "--edition=2021",
+                "-O",
+                src.to_str().unwrap(),
+                "-o",
+                native_bin.to_str().unwrap(),
+            ])
+            .status()
+            .expect("compile native fs conformance")
+            .success()
+    );
+    assert!(
+        Command::new("rustc")
+            .args([
+                "--edition=2021",
+                "--target=wasm32-wasip3",
+                "-O",
+                src.to_str().unwrap(),
+                "-o",
+                wasm_bin.to_str().unwrap(),
+            ])
+            .status()
+            .expect("compile wasip3 fs conformance")
+            .success()
+    );
 
     let native_out = Command::new(&native_bin)
         .arg(&native_dir)

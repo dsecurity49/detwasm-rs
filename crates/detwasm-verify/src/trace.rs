@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
-use detwasm_types::{trace_kind, DetError, PageHash, Seed64, TraceEntry};
+use detwasm_types::{DetError, PageHash, Seed64, TraceEntry, trace_kind};
 use serde::{Deserialize, Serialize};
 
 /// 8-byte file magic prefix for `.dettrace` binary ledgers.

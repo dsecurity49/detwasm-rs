@@ -11,8 +11,8 @@ use wasmtime::component::Component;
 use crate::sockets::DetSocketHub;
 use crate::vfs::DetVfs;
 use crate::wasi_core::{
-    build_wasi_component_engine, sort_cluster_faults, synthesize_fuzz_faults, DetWasiConfig,
-    WasiClusterFault, WasiClusterReport, WasiVersion,
+    DetWasiConfig, WasiClusterFault, WasiClusterReport, WasiVersion, build_wasi_component_engine,
+    sort_cluster_faults, synthesize_fuzz_faults,
 };
 use crate::wasi_p2::DetWasiP2Cluster;
 use crate::wasi_p3::DetWasiP3Cluster;

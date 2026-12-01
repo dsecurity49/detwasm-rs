@@ -46,7 +46,7 @@ use wasmtime::{
     Module, Mutability, Ref, Store, StoreLimits, StoreLimitsBuilder, Table, Trap, Val,
 };
 
-use crate::instrument::{export_mutable_globals, DETWASM_FUNC_EXPORT_PREFIX};
+use crate::instrument::{DETWASM_FUNC_EXPORT_PREFIX, export_mutable_globals};
 use crate::memory::DetMemoryCreator;
 
 /// Validated deterministic Wasmtime engine configuration.
@@ -411,12 +411,11 @@ impl WasmActorNode {
         // Collect all exported mutable globals in deterministic sorted name order.
         let mut globals_map: BTreeMap<String, Global> = BTreeMap::new();
         for exp in module.exports() {
-            if let wasmtime::ExternType::Global(gty) = exp.ty() {
-                if gty.mutability() == Mutability::Var {
-                    if let Some(g) = instance.get_global(&mut store, exp.name()) {
-                        globals_map.insert(exp.name().to_string(), g);
-                    }
-                }
+            if let wasmtime::ExternType::Global(gty) = exp.ty()
+                && gty.mutability() == Mutability::Var
+                && let Some(g) = instance.get_global(&mut store, exp.name())
+            {
+                globals_map.insert(exp.name().to_string(), g);
             }
         }
         let mutable_globals: Vec<(String, Global)> = globals_map.into_iter().collect();
@@ -428,21 +427,20 @@ impl WasmActorNode {
         for exp in module.exports() {
             match exp.ty() {
                 wasmtime::ExternType::Table(tty) => {
-                    if matches!(tty.element().heap_type(), wasmtime::HeapType::Func) {
-                        if let Some(t) = instance.get_table(&mut store, exp.name()) {
-                            tables_map.insert(exp.name().to_string(), t);
-                        }
+                    if matches!(tty.element().heap_type(), wasmtime::HeapType::Func)
+                        && let Some(t) = instance.get_table(&mut store, exp.name())
+                    {
+                        tables_map.insert(exp.name().to_string(), t);
                     }
                 }
                 wasmtime::ExternType::Func(_) => {
-                    if let Some(suffix) = exp.name().strip_prefix(DETWASM_FUNC_EXPORT_PREFIX) {
-                        if let Ok(f_idx) = suffix.parse::<u32>() {
-                            if let Some(f) = instance.get_func(&mut store, exp.name()) {
-                                let raw = f.to_raw(&mut store) as usize;
-                                func_by_idx.insert(f_idx, f);
-                                idx_by_raw.insert(raw, f_idx);
-                            }
-                        }
+                    if let Some(suffix) = exp.name().strip_prefix(DETWASM_FUNC_EXPORT_PREFIX)
+                        && let Ok(f_idx) = suffix.parse::<u32>()
+                        && let Some(f) = instance.get_func(&mut store, exp.name())
+                    {
+                        let raw = f.to_raw(&mut store) as usize;
+                        func_by_idx.insert(f_idx, f);
+                        idx_by_raw.insert(raw, f_idx);
                     }
                 }
                 _ => {}
@@ -651,10 +649,10 @@ impl WasmActorNode {
 
     fn any_table_exceeds(&self, saved: &BTreeMap<String, TableSnapshot>) -> bool {
         for (name, tbl) in &self.funcref_tables {
-            if let Some(ts) = saved.get(name) {
-                if (tbl.size(&self.store) as u32) > ts.size {
-                    return true;
-                }
+            if let Some(ts) = saved.get(name)
+                && (tbl.size(&self.store) as u32) > ts.size
+            {
+                return true;
             }
         }
         false

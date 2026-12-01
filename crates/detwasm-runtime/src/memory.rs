@@ -97,10 +97,10 @@ unsafe impl MemoryCreator for DetMemoryCreator {
         let mut cap = reserved_size_in_bytes
             .unwrap_or(self.default_reservation_bytes)
             .max(init_len);
-        if let Some(max_b) = maximum {
-            if reserved_size_in_bytes.is_none() {
-                cap = cap.min(align_up(max_b)?).max(init_len);
-            }
+        if let Some(max_b) = maximum
+            && reserved_size_in_bytes.is_none()
+        {
+            cap = cap.min(align_up(max_b)?).max(init_len);
         }
         cap = align_up(cap)?;
         let guard = align_up(guard_size_in_bytes.max(self.guard_bytes))?;

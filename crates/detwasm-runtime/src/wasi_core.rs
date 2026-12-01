@@ -490,8 +490,8 @@ pub fn parse_wasi_property_markers(stdout: &[u8], stderr: &[u8]) -> WasiProperty
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
 
     struct CountingWaker(AtomicUsize);

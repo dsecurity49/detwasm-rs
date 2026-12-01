@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use detwasm_types::{DetRngState, DetVal, IncarnationId, NodeId, PageHash, SimTimeNs, SnapshotId};
 pub use page_tree::{PageTree, SNAP_PAGE_SIZE};
-pub use tracked_region::{host_os_page_size, TrackedRegion};
+pub use tracked_region::{TrackedRegion, host_os_page_size};
 
 /// Serializable snapshot of a single Wasm `funcref` table (size + canonical function indices).
 #[derive(Debug, Clone, PartialEq, Eq)]

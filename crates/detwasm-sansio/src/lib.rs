@@ -78,7 +78,7 @@ pub struct WasmHost;
 #[cfg(target_arch = "wasm32")]
 mod ffi {
     #[link(wasm_import_module = "env")]
-    extern "C" {
+    unsafe extern "C" {
         pub fn clock_now() -> i64;
         pub fn rand_u64() -> i64;
         pub fn send_msg(dst: i32, msg_type: i32, term: i32, key: i32, val: i32) -> i32;
@@ -256,19 +256,19 @@ macro_rules! export_det_state_machine {
     ($ty:ty) => {
         static __DETWASM_STATE: $crate::StateCell<$ty> = $crate::StateCell::new();
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub extern "C" fn init(node_id: i32, num_nodes: i32, bug_mode: i32) {
             __DETWASM_STATE
                 .with(|s| <$ty as $crate::DetStateMachine>::init(s, node_id, num_nodes, bug_mode));
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub extern "C" fn on_tick() {
             let mut host = $crate::WasmHost;
             __DETWASM_STATE.with(|s| <$ty as $crate::DetStateMachine>::on_tick(s, &mut host));
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub extern "C" fn on_message(src: i32, msg_type: i32, term: i32, key: i32, val: i32) {
             let mut host = $crate::WasmHost;
             let msg = $crate::Msg {
@@ -282,7 +282,7 @@ macro_rules! export_det_state_machine {
                 .with(|s| <$ty as $crate::DetStateMachine>::on_message(s, &mut host, msg));
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub extern "C" fn on_client_write(key: i32, val: i32) -> i32 {
             let mut host = $crate::WasmHost;
             __DETWASM_STATE

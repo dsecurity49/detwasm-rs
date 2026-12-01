@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use detwasm_snap::{NodeSnapshot, SnapshotStore};
 use detwasm_types::{
-    trace_kind, CrashReason, DetError, DetRng, DetRngState, IncarnationId, NodeId, PageHash,
-    Seed64, SeqId, SimTimeNs, SnapshotId, StepOutcome, TraceEntry,
+    CrashReason, DetError, DetRng, DetRngState, IncarnationId, NodeId, PageHash, Seed64, SeqId,
+    SimTimeNs, SnapshotId, StepOutcome, TraceEntry, trace_kind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -695,10 +695,10 @@ impl<N: SimNode> SimCluster<N> {
         if let Some((pk, pn)) = self.last_node_event.insert(cur_node, (kind, cur_node)) {
             self.hb_novelty.insert((pk, pn, kind, cur_node));
         }
-        if let Some((gk, gn)) = self.last_global_event.replace((kind, cur_node)) {
-            if gn != cur_node || gk != kind {
-                self.hb_novelty.insert((gk, gn, kind, cur_node));
-            }
+        if let Some((gk, gn)) = self.last_global_event.replace((kind, cur_node))
+            && (gn != cur_node || gk != kind)
+        {
+            self.hb_novelty.insert((gk, gn, kind, cur_node));
         }
 
         if self.record_trace_entries {
@@ -745,10 +745,10 @@ impl<N: SimNode> SimCluster<N> {
             self.record_trace(seq, src, trace_kind::COMMIT, &p);
 
             if let Some(&(hi_term, hi_node, hi_val)) = self.highest_committed_term_by_key.get(&key)
+                && term < hi_term
             {
-                if term < hi_term {
-                    self.record_trace(seq, src, trace_kind::VIOLATION, &p);
-                    self.violations.push(InvariantViolation {
+                self.record_trace(seq, src, trace_kind::VIOLATION, &p);
+                self.violations.push(InvariantViolation {
                         kind: "STALE_LEADER_SPLIT_BRAIN".to_string(),
                         sim_time_ns: self.now,
                         seq_id: seq,
@@ -757,7 +757,6 @@ impl<N: SimNode> SimCluster<N> {
                             src.0, key, val, term, hi_node.0, hi_val, hi_term, self.now.as_ms()
                         ),
                     });
-                }
             }
             let replace = match self.highest_committed_term_by_key.get(&key) {
                 Some(&(hi_term, _, _)) => term >= hi_term,
@@ -908,13 +907,13 @@ impl<N: SimNode> SimCluster<N> {
         self.steps_executed += 1;
 
         // Fence stale events scheduled under a prior incarnation before a crash/restart.
-        if let Some(expected_inc) = ev.target_incarnation {
-            if self.nodes[idx].incarnation() != expected_inc {
-                self.sometimes.hit("stale_event_dropped");
-                self.record_trace(ev.seq_id, ev.target, trace_kind::STALE_DROPPED, &[]);
-                self.inject_replay_faults_for_step(current_step)?;
-                return Ok(true);
-            }
+        if let Some(expected_inc) = ev.target_incarnation
+            && self.nodes[idx].incarnation() != expected_inc
+        {
+            self.sometimes.hit("stale_event_dropped");
+            self.record_trace(ev.seq_id, ev.target, trace_kind::STALE_DROPPED, &[]);
+            self.inject_replay_faults_for_step(current_step)?;
+            return Ok(true);
         }
         if matches!(self.chaos.scheduler, SchedulerMode::Pctcp { .. })
             && self.lifecycle[idx] == NodeLifecycle::Running

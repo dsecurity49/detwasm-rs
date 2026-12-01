@@ -23,12 +23,12 @@ use crate::vfs::{CrashDiskReport, DetVfs, VfsDirEntry, VfsError, VfsFileType};
 
 /// Fixed deterministic wall-clock epoch (2023-11-14T22:13:20Z) used as virtual time 0.
 pub use crate::wasi_core::{
-    apply_monotonic_drift, apply_wall_clock_skew, build_wasi_component_engine,
-    local_monotonic_to_global_ns, ClusterShared, DetWasiConfig, DetWasiExit, DetWasiP2Config,
+    ClusterShared, DET_WALL_EPOCH_SECS, DetWasiConfig, DetWasiExit, DetWasiP2Config,
     WasiClusterFault, WasiClusterManifest, WasiClusterReport, WasiNodeSpec, WasiP2RunOutcome,
-    WasiRunOutcome, DET_WALL_EPOCH_SECS,
+    WasiRunOutcome, apply_monotonic_drift, apply_wall_clock_skew, build_wasi_component_engine,
+    local_monotonic_to_global_ns,
 };
-use crate::wasi_core::{noop_waker, YieldOnce};
+use crate::wasi_core::{YieldOnce, noop_waker};
 
 /// Sentinel value indicating a node is waiting with no timer deadline.
 const NO_DEADLINE: u64 = u64::MAX;
@@ -1536,16 +1536,16 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
                     .map(|p| (st, p))
             })
         };
-        if let Some((st, resolved)) = st_opt {
-            if st.file_type == VfsFileType::Directory {
-                return Ok(Ok(self.push_descriptor(DescriptorBacking {
-                    path: resolved,
-                    is_dir: true,
-                    readable: req_read && d.readable,
-                    writable: req_write && d.writable,
-                    mutate_directory: req_mutate_dir && d.mutate_directory,
-                })));
-            }
+        if let Some((st, resolved)) = st_opt
+            && st.file_type == VfsFileType::Directory
+        {
+            return Ok(Ok(self.push_descriptor(DescriptorBacking {
+                path: resolved,
+                is_dir: true,
+                readable: req_read && d.readable,
+                writable: req_write && d.writable,
+                mutate_directory: req_mutate_dir && d.mutate_directory,
+            })));
         }
         let open_res = {
             let mut vfs = self.vfs.lock().unwrap();
@@ -3136,10 +3136,12 @@ pub fn run_wasip2_manifest(
             c
         };
 
-        let mut full_args = vec![comp_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "guest.wasm".to_string())];
+        let mut full_args = vec![
+            comp_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "guest.wasm".to_string()),
+        ];
         full_args.extend(node.args.iter().cloned());
 
         cluster.add_node(

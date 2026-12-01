@@ -925,13 +925,17 @@ mod tests {
         let mut oracle = EventuallyOracle::new("leader_elected", 500, true);
         assert!(oracle.observe(SimTimeNs::from_ms(0), false, true).is_none());
         // 2000ms under active partition (heals at t=2000ms) -> paused, must NOT violate.
-        assert!(oracle
-            .observe(SimTimeNs::from_ms(2000), false, false)
-            .is_none());
+        assert!(
+            oracle
+                .observe(SimTimeNs::from_ms(2000), false, false)
+                .is_none()
+        );
         // 400ms healthy -> still within 500ms bound.
-        assert!(oracle
-            .observe(SimTimeNs::from_ms(2400), false, false)
-            .is_none());
+        assert!(
+            oracle
+                .observe(SimTimeNs::from_ms(2400), false, false)
+                .is_none()
+        );
         // +200ms healthy (total 600ms > 500ms) -> violation!
         let v = oracle
             .observe(SimTimeNs::from_ms(2600), false, false)
@@ -943,16 +947,22 @@ mod tests {
     #[test]
     fn eventually_oracle_resets_on_recovery_and_respects_pause_flag() {
         let mut oracle = EventuallyOracle::new("converged", 300, false);
-        assert!(oracle
-            .observe(SimTimeNs::from_ms(0), false, false)
-            .is_none());
+        assert!(
+            oracle
+                .observe(SimTimeNs::from_ms(0), false, false)
+                .is_none()
+        );
         // Recovery resets accumulated unmet time back to zero.
-        assert!(oracle
-            .observe(SimTimeNs::from_ms(250), true, false)
-            .is_none());
-        assert!(oracle
-            .observe(SimTimeNs::from_ms(500), false, true)
-            .is_none());
+        assert!(
+            oracle
+                .observe(SimTimeNs::from_ms(250), true, false)
+                .is_none()
+        );
+        assert!(
+            oracle
+                .observe(SimTimeNs::from_ms(500), false, true)
+                .is_none()
+        );
         // With pause_during_active_faults=false, fault intervals DO count toward the bound.
         let v = oracle
             .observe(SimTimeNs::from_ms(600), false, true)

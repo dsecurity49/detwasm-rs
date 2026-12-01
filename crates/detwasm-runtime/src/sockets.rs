@@ -947,12 +947,11 @@ impl DetSocketHub {
             }
             peer
         };
-        if write {
-            if let Some(p) = peer {
-                if let Some(peer_st) = self.sockets.get_mut(&p) {
-                    peer_st.peer_closed = true;
-                }
-            }
+        if write
+            && let Some(p) = peer
+            && let Some(peer_st) = self.sockets.get_mut(&p)
+        {
+            peer_st.peer_closed = true;
         }
         Ok(())
     }
@@ -982,10 +981,10 @@ impl DetSocketHub {
                 for srv_id in orphaned {
                     if let Some(srv) = self.sockets.get_mut(&srv_id) {
                         let p = std::mem::replace(&mut srv.phase, TcpPhase::Closed);
-                        if let TcpPhase::Connected { peer, .. } = p {
-                            if let Some(cli) = self.sockets.get_mut(&peer) {
-                                cli.peer_reset = true;
-                            }
+                        if let TcpPhase::Connected { peer, .. } = p
+                            && let Some(cli) = self.sockets.get_mut(&peer)
+                        {
+                            cli.peer_reset = true;
                         }
                     }
                 }
@@ -1126,10 +1125,10 @@ impl DetSocketHub {
     /// Transitions a bound UDP socket into streaming mode (optionally connected to `remote`).
     pub fn udp_stream(&mut self, id: SocketId, remote: Option<VirtAddr>) -> Result<(), SocketErr> {
         let st = self.udp_sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
-        if let Some(r) = remote {
-            if r.ip.is_v6() != st.is_v6 || r.ip.is_unspecified() || r.port == 0 {
-                return Err(SocketErr::InvalidArgument);
-            }
+        if let Some(r) = remote
+            && (r.ip.is_v6() != st.is_v6 || r.ip.is_unspecified() || r.port == 0)
+        {
+            return Err(SocketErr::InvalidArgument);
         }
         match st.phase {
             UdpPhase::Bound { local, .. } => {
@@ -1195,10 +1194,10 @@ impl DetSocketHub {
                 _ => return Err(SocketErr::InvalidState),
             }
         };
-        if let (Some(r), Some(d)) = (default_remote, dest_override) {
-            if d != r {
-                return Err(SocketErr::InvalidArgument);
-            }
+        if let (Some(r), Some(d)) = (default_remote, dest_override)
+            && d != r
+        {
+            return Err(SocketErr::InvalidArgument);
         }
         let dst = dest_override
             .or(default_remote)
@@ -1235,17 +1234,16 @@ impl DetSocketHub {
             },
             port: local.port,
         };
-        if let Some(dst_st) = self.udp_sockets.get_mut(&dst_id) {
-            if let UdpPhase::Bound { remote, .. } = dst_st.phase {
-                if remote.is_none() || remote == Some(sender_addr) {
-                    let queued: usize = dst_st.recv_queue.iter().map(|d| d.data.len()).sum();
-                    if queued.saturating_add(data.len()) <= dst_st.options.recv_buf_size as usize {
-                        dst_st.recv_queue.push_back(UdpDatagram {
-                            data,
-                            remote: sender_addr,
-                        });
-                    }
-                }
+        if let Some(dst_st) = self.udp_sockets.get_mut(&dst_id)
+            && let UdpPhase::Bound { remote, .. } = dst_st.phase
+            && (remote.is_none() || remote == Some(sender_addr))
+        {
+            let queued: usize = dst_st.recv_queue.iter().map(|d| d.data.len()).sum();
+            if queued.saturating_add(data.len()) <= dst_st.options.recv_buf_size as usize {
+                dst_st.recv_queue.push_back(UdpDatagram {
+                    data,
+                    remote: sender_addr,
+                });
             }
         }
         Ok(())
@@ -1321,10 +1319,10 @@ impl DetSocketHub {
             .map(|(&id, _)| id)
             .collect();
         for id in doomed_udp {
-            if let Some(st) = self.udp_sockets.remove(&id) {
-                if let UdpPhase::Bound { local, .. } = st.phase {
-                    self.udp_bound.remove(&local);
-                }
+            if let Some(st) = self.udp_sockets.remove(&id)
+                && let UdpPhase::Bound { local, .. } = st.phase
+            {
+                self.udp_bound.remove(&local);
             }
         }
     }

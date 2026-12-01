@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[allow(clippy::disallowed_types)]
 use std::time::Instant;
 
@@ -11,25 +11,25 @@ use clap::{Parser, Subcommand};
 use detwasm_runtime::sockets::DetSocketHub;
 use detwasm_runtime::vfs::DetVfs;
 use detwasm_runtime::wasi_core::{
-    parse_wasi_property_markers, sort_cluster_faults, synthesize_fuzz_faults, DetWasiConfig,
-    WasiVersion,
+    DetWasiConfig, WasiVersion, parse_wasi_property_markers, sort_cluster_faults,
+    synthesize_fuzz_faults,
 };
 use detwasm_runtime::wasi_p1::run_wasip1_bytes;
-use detwasm_runtime::wasi_p2::{run_wasip2_bytes, DetWasiP2Config, WasiClusterManifest};
+use detwasm_runtime::wasi_p2::{DetWasiP2Config, WasiClusterManifest, run_wasip2_bytes};
 use detwasm_runtime::wasi_p3::run_wasip3_bytes;
 use detwasm_runtime::{
-    build_deterministic_engine, run_wasi_manifest, DetEngineOptions, WasmActorNode,
+    DetEngineOptions, WasmActorNode, build_deterministic_engine, run_wasi_manifest,
 };
 use detwasm_sim::{ChaosConfig, FaultTapeMode, SchedulerMode, SimCluster};
 use detwasm_types::trace_kind;
 use detwasm_types::{DetError, IncarnationId, NodeId, PageHash, Seed64, SimTimeNs};
 use detwasm_verify::oracle::{
-    export_elle_history_json, kv_history_to_elle_txns, HistoryOp, KvInput, KvOutput,
-    KvRegisterModel, LinearizabilityOracle, LinearizabilityResult,
+    HistoryOp, KvInput, KvOutput, KvRegisterModel, LinearizabilityOracle, LinearizabilityResult,
+    export_elle_history_json, kv_history_to_elle_txns,
 };
 use detwasm_verify::perfetto::export_perfetto_pftrace;
 use detwasm_verify::trace::{diff_traces, export_trace_json, read_dettrace, write_dettrace};
-use detwasm_verify::{run_swarm, shrink_fault_tape, ReproArtifact, ShrinkConfig, SwarmConfig};
+use detwasm_verify::{ReproArtifact, ShrinkConfig, SwarmConfig, run_swarm, shrink_fault_tape};
 
 #[derive(Parser)]
 #[command(
@@ -1048,10 +1048,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             env,
         } => {
             let wasm_bytes = std::fs::read(&module)?;
-            let mut full_args = vec![module
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "guest.wasm".to_string())];
+            let mut full_args = vec![
+                module
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "guest.wasm".to_string()),
+            ];
             full_args.extend(args);
             let mut parsed_env = Vec::with_capacity(env.len());
             for kv in env {
@@ -1114,10 +1116,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             env,
         } => {
             let wasm_bytes = std::fs::read(&component)?;
-            let mut full_args = vec![component
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "guest.wasm".to_string())];
+            let mut full_args = vec![
+                component
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "guest.wasm".to_string()),
+            ];
             full_args.extend(args);
 
             let mut parsed_env = Vec::with_capacity(env.len());
@@ -1303,37 +1307,41 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             let t0 = Instant::now();
             std::thread::scope(|s| {
                 for _ in 0..workers {
-                    s.spawn(|| loop {
-                        if first_err.lock().unwrap().is_some() {
-                            break;
-                        }
-                        let offset = next_offset.fetch_add(1, Ordering::Relaxed);
-                        if offset >= seeds {
-                            break;
-                        }
-                        if stop_on_first && offset >= earliest_fail_offset.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let mut seed_spec = spec.clone();
-                        seed_spec.seed = base_seed.wrapping_add(offset);
-                        apply_fuzz_faults(&mut seed_spec, fuzz_faults, fuzz_window_ms);
-                        match check_manifest_violation(base_dir, &seed_spec) {
-                            Ok((rep, viol)) => {
-                                executed.fetch_add(1, Ordering::Relaxed);
-                                if let Some(reason) = viol {
-                                    earliest_fail_offset.fetch_min(offset, Ordering::Release);
-                                    failures
-                                        .lock()
-                                        .unwrap()
-                                        .push((offset, seed_spec, rep, reason));
-                                }
-                            }
-                            Err(e) => {
-                                let mut guard = first_err.lock().unwrap();
-                                if guard.is_none() {
-                                    *guard = Some(e);
-                                }
+                    s.spawn(|| {
+                        loop {
+                            if first_err.lock().unwrap().is_some() {
                                 break;
+                            }
+                            let offset = next_offset.fetch_add(1, Ordering::Relaxed);
+                            if offset >= seeds {
+                                break;
+                            }
+                            if stop_on_first
+                                && offset >= earliest_fail_offset.load(Ordering::Acquire)
+                            {
+                                break;
+                            }
+                            let mut seed_spec = spec.clone();
+                            seed_spec.seed = base_seed.wrapping_add(offset);
+                            apply_fuzz_faults(&mut seed_spec, fuzz_faults, fuzz_window_ms);
+                            match check_manifest_violation(base_dir, &seed_spec) {
+                                Ok((rep, viol)) => {
+                                    executed.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(reason) = viol {
+                                        earliest_fail_offset.fetch_min(offset, Ordering::Release);
+                                        failures
+                                            .lock()
+                                            .unwrap()
+                                            .push((offset, seed_spec, rep, reason));
+                                    }
+                                }
+                                Err(e) => {
+                                    let mut guard = first_err.lock().unwrap();
+                                    if guard.is_none() {
+                                        *guard = Some(e);
+                                    }
+                                    break;
+                                }
                             }
                         }
                     });
@@ -1426,10 +1434,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             env,
         } => {
             let wasm_bytes = std::fs::read(&component)?;
-            let mut full_args = vec![component
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "guest.wasm".to_string())];
+            let mut full_args = vec![
+                component
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "guest.wasm".to_string()),
+            ];
             full_args.extend(args);
 
             let mut parsed_env = Vec::with_capacity(env.len());

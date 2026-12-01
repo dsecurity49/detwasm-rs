@@ -22,9 +22,9 @@ use wasmtime::{Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder};
 use crate::sockets::{DetSocketHub, SocketErr, SocketId, VirtAddr, VirtIp};
 use crate::vfs::{CrashDiskReport, DetVfs, VfsError, VfsFileType};
 use crate::wasi_core::{
-    apply_monotonic_drift, apply_wall_clock_skew, build_wasi_component_engine,
-    local_monotonic_to_global_ns, noop_waker, ClusterShared, DetWasiConfig, DetWasiExit,
-    WasiClusterFault, WasiClusterManifest, WasiClusterReport, WasiRunOutcome,
+    ClusterShared, DetWasiConfig, DetWasiExit, WasiClusterFault, WasiClusterManifest,
+    WasiClusterReport, WasiRunOutcome, apply_monotonic_drift, apply_wall_clock_skew,
+    build_wasi_component_engine, local_monotonic_to_global_ns, noop_waker,
 };
 
 /// Host resource marker for WASI 0.3 `terminal-input`.
@@ -306,10 +306,10 @@ impl<D, T: Unpin + Send + Sync + 'static, E: Send + 'static> StreamProducer<D>
         let take = self.data.len().min(max_take);
         let chunk: Vec<T> = self.data.drain(..take).collect();
         destination.set_buffer(chunk.into());
-        if self.data.is_empty() {
-            if let Some(comp) = &self.completion {
-                CompletionState::finish(comp, None);
-            }
+        if self.data.is_empty()
+            && let Some(comp) = &self.completion
+        {
+            CompletionState::finish(comp, None);
         }
         Poll::Ready(Ok(StreamResult::Completed))
     }
@@ -2958,10 +2958,10 @@ impl DetWasiP3Cluster {
             // Advance shared virtual clock to the earliest timer, delayed TCP packet, or fault.
             let mut next_ns = u64::MAX;
             for (i, dl) in deadlines.iter().enumerate() {
-                if tasks[i].is_some() {
-                    if let Some(&min_dl) = dl.lock().unwrap().values().min() {
-                        next_ns = next_ns.min(min_dl);
-                    }
+                if tasks[i].is_some()
+                    && let Some(&min_dl) = dl.lock().unwrap().values().min()
+                {
+                    next_ns = next_ns.min(min_dl);
                 }
             }
             if let Some(pkt_ns) = self.shared.lock().unwrap().sockets.next_delivery_ns() {
@@ -3062,12 +3062,12 @@ pub fn run_wasip3_bytes(
                     let mut sh = shared.lock().unwrap();
                     let now = sh.now;
                     sh.sockets.deliver_ready(now);
-                    if let Some(next_pkt) = sh.sockets.next_delivery_ns() {
-                        if next_pkt > sh.now.0 {
-                            let next_now = SimTimeNs(next_pkt);
-                            sh.now = next_now;
-                            sh.sockets.deliver_ready(next_now);
-                        }
+                    if let Some(next_pkt) = sh.sockets.next_delivery_ns()
+                        && next_pkt > sh.now.0
+                    {
+                        let next_now = SimTimeNs(next_pkt);
+                        sh.now = next_now;
+                        sh.sockets.deliver_ready(next_now);
                     }
                     sh.wake_all_p3();
                 }
@@ -3140,10 +3140,12 @@ pub fn run_wasip3_manifest(
             c
         };
 
-        let mut full_args = vec![comp_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "guest.wasm".to_string())];
+        let mut full_args = vec![
+            comp_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "guest.wasm".to_string()),
+        ];
         full_args.extend(node.args.iter().cloned());
 
         cluster.add_node(
