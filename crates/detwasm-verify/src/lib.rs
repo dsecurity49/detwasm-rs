@@ -21,7 +21,7 @@ pub mod trace;
 /// Native Perfetto `.pftrace` (protobuf + zstd) trace exporter.
 pub mod perfetto;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -131,6 +131,8 @@ pub struct SwarmReport {
     pub sometimes: SometimesSummary,
     /// Any `required_sometimes` properties that remained unhit (`0` hits).
     pub missing_sometimes: Vec<String>,
+    /// Total unique happens-before causality pairs discovered across all seeds in the swarm.
+    pub hb_novelty_edges: usize,
 }
 
 /// Multi-core parallel swarm runner: each OS worker thread runs an independent single-threaded
@@ -150,12 +152,14 @@ where
     let executed = AtomicU64::new(0);
     let failures: Mutex<Vec<SwarmFailure>> = Mutex::new(Vec::new());
     let merged_sometimes: Mutex<SometimesSummary> = Mutex::new(SometimesSummary::default());
+    let merged_hb_novelty: Mutex<BTreeSet<(u16, u16, u16, u16)>> = Mutex::new(BTreeSet::new());
     let first_err: Mutex<Option<DetError>> = Mutex::new(None);
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
                 let mut local_sometimes = SometimesSummary::default();
+                let mut local_hb: BTreeSet<(u16, u16, u16, u16)> = BTreeSet::new();
                 let mut local_failures = Vec::new();
                 loop {
                     if fatal_err_flag.load(Ordering::Acquire) {
@@ -193,6 +197,7 @@ where
                     };
                     executed.fetch_add(1, Ordering::Relaxed);
                     local_sometimes.merge(&report.sometimes);
+                    local_hb.extend(report.hb_novelty.iter().copied());
                     if let Some(v) = report.violations.into_iter().next() {
                         local_failures.push(SwarmFailure {
                             seed,
@@ -210,6 +215,7 @@ where
                     failures.lock().unwrap().extend(local_failures);
                 }
                 merged_sometimes.lock().unwrap().merge(&local_sometimes);
+                merged_hb_novelty.lock().unwrap().extend(local_hb);
             });
         }
     });
@@ -233,6 +239,7 @@ where
         failures: all_failures,
         sometimes,
         missing_sometimes,
+        hb_novelty_edges: merged_hb_novelty.into_inner().unwrap().len(),
     })
 }
 

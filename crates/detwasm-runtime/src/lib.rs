@@ -277,6 +277,78 @@ impl WasmActorNode {
             )
             .map_err(|e| DetError::Runtime(e.to_string()))?;
 
+        let read_guest_str = |caller: &mut Caller<'_, ActorHostState>, ptr: i32, len: i32| -> String {
+            let Ok(off) = usize::try_from(ptr) else {
+                return "<invalid-ptr>".to_string();
+            };
+            let Ok(n) = usize::try_from(len) else {
+                return "<invalid-len>".to_string();
+            };
+            let n = n.min(256);
+            let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory") else {
+                return "<no-memory>".to_string();
+            };
+            let data = mem.data(&*caller);
+            let Some(slice) = off.checked_add(n).and_then(|end| data.get(off..end)) else {
+                return "<oob-prop-id>".to_string();
+            };
+            String::from_utf8_lossy(slice).into_owned()
+        };
+
+        linker
+            .func_wrap(
+                "env",
+                "det_always",
+                move |mut caller: Caller<'_, ActorHostState>, ptr: i32, len: i32, cond: i32| {
+                    if cond == 0 {
+                        let id = read_guest_str(&mut caller, ptr, len);
+                        caller.data_mut().outbox.always_violations.push(id);
+                    }
+                },
+            )
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "det_sometimes",
+                move |mut caller: Caller<'_, ActorHostState>, ptr: i32, len: i32, cond: i32| {
+                    if cond != 0 {
+                        let id = read_guest_str(&mut caller, ptr, len);
+                        caller.data_mut().outbox.sometimes_hits.push(id);
+                    }
+                },
+            )
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "det_unreachable",
+                move |mut caller: Caller<'_, ActorHostState>, ptr: i32, len: i32| {
+                    let id = read_guest_str(&mut caller, ptr, len);
+                    caller.data_mut().outbox.unreachable_hits.push(id);
+                },
+            )
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "det_buggify",
+                |mut caller: Caller<'_, ActorHostState>, _ptr: i32, _len: i32, ppm: i32| -> i32 {
+                    let p = ppm.clamp(0, 1_000_000) as u32;
+                    if p == 0 {
+                        return 0;
+                    }
+                    if p >= 1_000_000 {
+                        return 1;
+                    }
+                    i32::from(caller.data_mut().rng.chance_ppm(p))
+                },
+            )
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+
         let instance = linker
             .instantiate(&mut store, module)
             .map_err(|e| DetError::Runtime(format!("instantiate failed: {e}")))?;
@@ -1031,5 +1103,57 @@ mod tests {
         assert_eq!(r_plain.total_fuel, r_probed.total_fuel);
         assert_eq!(r_plain.cluster_merkle_root, r_probed.cluster_merkle_root);
         assert_eq!(r_plain.trace_hash, r_probed.trace_hash);
+    }
+
+    #[test]
+    fn guest_property_and_buggify_env_imports_work_inside_sim_cluster() {
+        let wat = r#"
+            (module
+              (import "env" "det_always" (func $always (param i32 i32 i32)))
+              (import "env" "det_sometimes" (func $sometimes (param i32 i32 i32)))
+              (import "env" "det_unreachable" (func $unreach (param i32 i32)))
+              (import "env" "det_buggify" (func $buggify (param i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "ok_inv")
+              (data (i32.const 16) "bad_inv")
+              (data (i32.const 32) "hit_sometimes")
+              (data (i32.const 64) "hit_buggify")
+              (data (i32.const 80) "dead_code")
+              (func (export "init") (param i32 i32 i32))
+              (func (export "on_tick")
+                (call $always (i32.const 0) (i32.const 6) (i32.const 1))
+                (call $sometimes (i32.const 32) (i32.const 13) (i32.const 1))
+                (if (call $buggify (i32.const 64) (i32.const 11) (i32.const 1000000))
+                  (then
+                    (call $always (i32.const 16) (i32.const 7) (i32.const 0))
+                    (call $unreach (i32.const 80) (i32.const 9))
+                  )
+                )
+              )
+              (func (export "on_message") (param i32 i32 i32 i32 i32))
+              (func (export "on_client_write") (param i32 i32) (result i32) (i32.const 0))
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let module = WasmActorNode::compile_instrumented(&engine, &wasm).unwrap();
+        let seed = Seed64(5);
+        let node = WasmActorNode::new(
+            engine,
+            module,
+            NodeId(0),
+            IncarnationId(0),
+            seed.derive_node_rng(NodeId(0), IncarnationId(0)),
+            4 * 1024 * 1024,
+        )
+        .unwrap();
+        let mut cluster =
+            detwasm_sim::SimCluster::new(seed, vec![node], detwasm_sim::ChaosConfig::default(), 0)
+                .unwrap();
+        let rep = cluster.run(5, true).unwrap();
+        assert_eq!(rep.sometimes.counts.get("hit_sometimes"), Some(&1));
+        assert_eq!(rep.violations.len(), 2);
+        assert_eq!(rep.violations[0].kind, "ALWAYS_VIOLATION:bad_inv");
+        assert_eq!(rep.violations[1].kind, "UNREACHABLE_HIT:dead_code");
     }
 }

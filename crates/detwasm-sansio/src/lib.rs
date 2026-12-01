@@ -40,6 +40,20 @@ pub trait DetHost {
     fn send(&mut self, dst: i32, msg_type: i32, term: i32, key: i32, val: i32);
     /// Records a protocol commit event visible to `detwasm-verify` safety oracles.
     fn commit(&mut self, term: i32, key: i32, val: i32);
+
+    /// Asserts a safety invariant that must hold on every evaluation (`cond == true`).
+    fn always(&mut self, _id: &str, _cond: bool) {}
+
+    /// Records a reachability property that should evaluate to `true` at least once across a swarm.
+    fn sometimes(&mut self, _id: &str, _cond: bool) {}
+
+    /// Marks a code path as unreachable; hitting it immediately records a safety violation.
+    fn unreachable(&mut self, _id: &str) {}
+
+    /// Deterministically biases a fault/branch with probability `ppm / 1_000_000`.
+    fn buggify(&mut self, _id: &str, _ppm: u32) -> bool {
+        false
+    }
 }
 
 /// Pure, single-threaded Sans-I/O protocol state machine.
@@ -69,6 +83,10 @@ mod ffi {
         pub fn rand_u64() -> i64;
         pub fn send_msg(dst: i32, msg_type: i32, term: i32, key: i32, val: i32) -> i32;
         pub fn log_commit(term: i32, key: i32, val: i32);
+        pub fn det_always(ptr: i32, len: i32, cond: i32);
+        pub fn det_sometimes(ptr: i32, len: i32, cond: i32);
+        pub fn det_unreachable(ptr: i32, len: i32);
+        pub fn det_buggify(ptr: i32, len: i32, ppm: i32) -> i32;
     }
 }
 
@@ -118,6 +136,55 @@ impl DetHost for WasmHost {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = (term, key, val);
+        }
+    }
+
+    #[inline]
+    fn always(&mut self, id: &str, cond: bool) {
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            ffi::det_always(id.as_ptr() as i32, id.len() as i32, i32::from(cond));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (id, cond);
+        }
+    }
+
+    #[inline]
+    fn sometimes(&mut self, id: &str, cond: bool) {
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            ffi::det_sometimes(id.as_ptr() as i32, id.len() as i32, i32::from(cond));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (id, cond);
+        }
+    }
+
+    #[inline]
+    fn unreachable(&mut self, id: &str) {
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            ffi::det_unreachable(id.as_ptr() as i32, id.len() as i32);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = id;
+        }
+    }
+
+    #[inline]
+    fn buggify(&mut self, id: &str, ppm: u32) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            ffi::det_buggify(id.as_ptr() as i32, id.len() as i32, ppm as i32) != 0
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (id, ppm);
+            false
         }
     }
 }
@@ -193,6 +260,39 @@ macro_rules! export_det_state_machine {
     };
 }
 
+
+/// Asserts that `cond` always holds for property `id` on `host`.
+#[macro_export]
+macro_rules! always {
+    ($host:expr, $id:expr, $cond:expr) => {
+        $crate::DetHost::always($host, $id, $cond)
+    };
+}
+
+/// Records that reachability property `id` was satisfied (`cond == true`) on `host`.
+#[macro_export]
+macro_rules! sometimes {
+    ($host:expr, $id:expr, $cond:expr) => {
+        $crate::DetHost::sometimes($host, $id, $cond)
+    };
+}
+
+/// Marks a branch as unreachable for property `id`; hitting it records a violation on `host`.
+#[macro_export]
+macro_rules! det_unreachable {
+    ($host:expr, $id:expr) => {
+        $crate::DetHost::unreachable($host, $id)
+    };
+}
+
+/// Deterministically triggers a rare fault/branch `id` with probability `ppm / 1_000_000`.
+#[macro_export]
+macro_rules! buggify {
+    ($host:expr, $id:expr, $ppm:expr) => {
+        $crate::DetHost::buggify($host, $id, $ppm)
+    };
+}
+
 /// In-memory deterministic [`DetHost`] for native `cargo test` unit testing of a
 /// [`DetStateMachine`] without compiling to WebAssembly.
 #[cfg(any(test, feature = "std"))]
@@ -206,6 +306,14 @@ pub struct MockHost {
     pub sent: std::vec::Vec<(i32, i32, i32, i32, i32)>,
     /// Logged commits captured as `(term, key, val)`.
     pub commits: std::vec::Vec<(i32, i32, i32)>,
+    /// Property IDs where [`DetHost::always`] observed `cond == false`.
+    pub always_failures: std::vec::Vec<std::string::String>,
+    /// Hit counters for [`DetHost::sometimes`] calls where `cond == true`.
+    pub sometimes_hits: std::collections::BTreeMap<std::string::String, u64>,
+    /// Property IDs where [`DetHost::unreachable`] was reached.
+    pub unreachable_hits: std::vec::Vec<std::string::String>,
+    /// Whether [`DetHost::buggify`] is active on this `MockHost` (defaults to `true` via [`MockHost::new`]).
+    pub buggify_enabled: bool,
 }
 
 #[cfg(any(test, feature = "std"))]
@@ -219,6 +327,10 @@ impl MockHost {
             rng_state: seed.max(1),
             sent: std::vec::Vec::new(),
             commits: std::vec::Vec::new(),
+            always_failures: std::vec::Vec::new(),
+            sometimes_hits: std::collections::BTreeMap::new(),
+            unreachable_hits: std::vec::Vec::new(),
+            buggify_enabled: true,
         }
     }
 }
@@ -245,6 +357,35 @@ impl DetHost for MockHost {
 
     fn commit(&mut self, term: i32, key: i32, val: i32) {
         self.commits.push((term, key, val));
+    }
+
+    fn always(&mut self, id: &str, cond: bool) {
+        if !cond {
+            self.always_failures.push(std::string::String::from(id));
+        }
+    }
+
+    fn sometimes(&mut self, id: &str, cond: bool) {
+        if cond {
+            *self
+                .sometimes_hits
+                .entry(std::string::String::from(id))
+                .or_insert(0) += 1;
+        }
+    }
+
+    fn unreachable(&mut self, id: &str) {
+        self.unreachable_hits.push(std::string::String::from(id));
+    }
+
+    fn buggify(&mut self, _id: &str, ppm: u32) -> bool {
+        if !self.buggify_enabled || ppm == 0 {
+            return false;
+        }
+        if ppm >= 1_000_000 {
+            return true;
+        }
+        (self.rand_u64() % 1_000_000) < u64::from(ppm)
     }
 }
 
@@ -376,5 +517,34 @@ mod tests {
             on_message(1, 2, 3, 4, 5);
             assert_eq!(on_client_write(10, 20), 1);
         }
+    }
+
+    #[test]
+    fn property_and_buggify_macros_work_deterministically_on_mock_host() {
+        let mut h1 = MockHost::new(42);
+        let mut h2 = MockHost::new(42);
+
+        always!(&mut h1, "term_monotonic", true);
+        always!(&mut h1, "no_split_brain", false);
+        sometimes!(&mut h1, "leader_stepped_down", true);
+        sometimes!(&mut h1, "leader_stepped_down", false);
+        det_unreachable!(&mut h1, "corrupt_state");
+
+        assert_eq!(h1.always_failures, vec!["no_split_brain"]);
+        assert_eq!(h1.sometimes_hits.get("leader_stepped_down"), Some(&1));
+        assert_eq!(h1.unreachable_hits, vec!["corrupt_state"]);
+
+        let mut hits1 = 0u32;
+        let mut hits2 = 0u32;
+        for _ in 0..200 {
+            if buggify!(&mut h1, "drop_vote", 250_000) {
+                hits1 += 1;
+            }
+            if buggify!(&mut h2, "drop_vote", 250_000) {
+                hits2 += 1;
+            }
+        }
+        assert_eq!(hits1, hits2);
+        assert!(hits1 > 10 && hits1 < 100);
     }
 }

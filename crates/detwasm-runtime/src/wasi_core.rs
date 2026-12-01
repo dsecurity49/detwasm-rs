@@ -446,6 +446,48 @@ pub fn sort_cluster_faults(faults: &mut [WasiClusterFault]) {
     faults.sort_by_key(WasiClusterFault::at_ns);
 }
 
+
+/// Structured property observations parsed from WASI 0.2/0.3 guest stdout/stderr markers.
+///
+/// Unmodified WASI guests can emit single-line markers without custom WIT imports:
+/// - `DETWASM_ALWAYS <id> <0|1>`
+/// - `DETWASM_SOMETIMES <id> <0|1>`
+/// - `DETWASM_UNREACHABLE <id>`
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WasiPropertyReport {
+    /// Property IDs where `DETWASM_ALWAYS <id> 0` was emitted.
+    pub always_violations: Vec<String>,
+    /// Property IDs where `DETWASM_SOMETIMES <id> 1` was emitted.
+    pub sometimes_hits: Vec<String>,
+    /// Property IDs where `DETWASM_UNREACHABLE <id>` was emitted.
+    pub unreachable_hits: Vec<String>,
+}
+
+/// Parses `DETWASM_ALWAYS`, `DETWASM_SOMETIMES`, and `DETWASM_UNREACHABLE` lines from
+/// WASI guest `stdout` and `stderr` buffers.
+pub fn parse_wasi_property_markers(stdout: &[u8], stderr: &[u8]) -> WasiPropertyReport {
+    let mut rep = WasiPropertyReport::default();
+    for buf in [stdout, stderr] {
+        let text = String::from_utf8_lossy(buf);
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            match parts.as_slice() {
+                ["DETWASM_ALWAYS", id, "0" | "false"] => {
+                    rep.always_violations.push((*id).to_string());
+                }
+                ["DETWASM_SOMETIMES", id, "1" | "true"] => {
+                    rep.sometimes_hits.push((*id).to_string());
+                }
+                ["DETWASM_UNREACHABLE", id] => {
+                    rep.unreachable_hits.push((*id).to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    rep
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +608,15 @@ mod tests {
         // Negative wall-clock offset shifts below DET_WALL_EPOCH_SECS cleanly without clamping to 0.
         let wall_neg = apply_wall_clock_skew(0, -500_000_000, 0);
         assert_eq!(wall_neg, DET_WALL_EPOCH_SECS * 1_000_000_000 - 500_000_000);
+    }
+
+    #[test]
+    fn parse_wasi_property_markers_extracts_always_sometimes_and_unreachable() {
+        let stdout = b"DETWASM_ALWAYS inv_ok 1\nDETWASM_ALWAYS lease_exclusive 0\nDETWASM_SOMETIMES recovery 1\n";
+        let stderr = b"DETWASM_UNREACHABLE corrupt_wal\n";
+        let rep = parse_wasi_property_markers(stdout, stderr);
+        assert_eq!(rep.always_violations, vec!["lease_exclusive"]);
+        assert_eq!(rep.sometimes_hits, vec!["recovery"]);
+        assert_eq!(rep.unreachable_hits, vec!["corrupt_wal"]);
     }
 }

@@ -11,7 +11,8 @@ use clap::{Parser, Subcommand};
 use detwasm_runtime::sockets::DetSocketHub;
 use detwasm_runtime::vfs::DetVfs;
 use detwasm_runtime::wasi_core::{
-    sort_cluster_faults, synthesize_fuzz_faults, DetWasiConfig, WasiVersion,
+    parse_wasi_property_markers, sort_cluster_faults, synthesize_fuzz_faults, DetWasiConfig,
+    WasiVersion,
 };
 use detwasm_runtime::wasi_p1::run_wasip1_bytes;
 use detwasm_runtime::wasi_p2::{run_wasip2_bytes, DetWasiP2Config, WasiClusterManifest};
@@ -19,7 +20,7 @@ use detwasm_runtime::wasi_p3::run_wasip3_bytes;
 use detwasm_runtime::{
     build_deterministic_engine, run_wasi_manifest, DetEngineOptions, WasmActorNode,
 };
-use detwasm_sim::{ChaosConfig, FaultTapeMode, SimCluster};
+use detwasm_sim::{ChaosConfig, FaultTapeMode, SchedulerMode, SimCluster};
 use detwasm_types::{DetError, IncarnationId, NodeId, PageHash, Seed64, SimTimeNs};
 use detwasm_types::trace_kind;
 use detwasm_verify::oracle::{
@@ -58,6 +59,12 @@ enum Command {
         trace: Option<PathBuf>,
         #[arg(long)]
         check_determinism: bool,
+        /// Event scheduling strategy (`fifo` or `pctcp`)
+        #[arg(long, default_value = "fifo")]
+        scheduler: String,
+        /// PCTCP bug depth when `--scheduler pctcp` is enabled
+        #[arg(long, default_value_t = 3)]
+        pctcp_depth: usize,
     },
     /// Run multi-core parallel swarm fuzzing across seeds
     Swarm {
@@ -78,6 +85,15 @@ enum Command {
         stop_on_first: bool,
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Event scheduling strategy (`fifo` or `pctcp`)
+        #[arg(long, default_value = "fifo")]
+        scheduler: String,
+        /// PCTCP bug depth when `--scheduler pctcp` is enabled
+        #[arg(long, default_value_t = 3)]
+        pctcp_depth: usize,
+        /// Additional required `sometimes!` property IDs (repeatable; fails CI if 0 hits)
+        #[arg(long = "require-sometimes")]
+        require_sometimes: Vec<String>,
     },
     /// Replay a saved .detrepro artifact with optional Perfetto/JSON export and host-side probing
     Replay {
@@ -321,6 +337,17 @@ fn check_manifest_violation(
         }
         Err(e) => return Err(e),
     };
+    for o in &report.outcomes {
+        let props = parse_wasi_property_markers(&o.stdout, &o.stderr);
+        if let Some(id) = props.always_violations.first() {
+            let msg = format!("ALWAYS_VIOLATION:{id} on node {}", o.node_id.0);
+            return Ok((report, Some(msg)));
+        }
+        if let Some(id) = props.unreachable_hits.first() {
+            let msg = format!("UNREACHABLE_HIT:{id} on node {}", o.node_id.0);
+            return Ok((report, Some(msg)));
+        }
+    }
     if manifest.check_kv_linearizability {
         let hist = parse_kv_history_from_outcomes(&report.outcomes);
         if let LinearizabilityResult::NonLinearizable { reason, .. } =
@@ -539,6 +566,19 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     s
 }
 
+fn parse_scheduler_mode(name: &str, depth: usize) -> Result<SchedulerMode, DetError> {
+    match name.to_ascii_lowercase().as_str() {
+        "fifo" => Ok(SchedulerMode::Fifo),
+        "pctcp" => Ok(SchedulerMode::Pctcp {
+            depth: depth.max(1),
+            window_ms: 40,
+        }),
+        other => Err(DetError::Simulation(format!(
+            "invalid --scheduler `{other}` (expected `fifo` or `pctcp`)"
+        ))),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match dispatch(cli) {
@@ -560,10 +600,15 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             steps,
             trace,
             check_determinism,
+            scheduler,
+            pctcp_depth,
         } => {
             let wasm_bytes = std::fs::read(&wasm)?;
             let wasm_hash = hash_file_bytes(&wasm_bytes);
-            let chaos = ChaosConfig::default();
+            let chaos = ChaosConfig {
+                scheduler: parse_scheduler_mode(&scheduler, pctcp_depth)?,
+                ..ChaosConfig::default()
+            };
 
             #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
@@ -602,13 +647,14 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             }
 
             println!(
-                "run seed={seed} steps={} t={}ms fuel={} commits={} violations={} faults={} elapsed={:.2}ms merkle={} trace={}",
+                "run seed={seed} steps={} t={}ms fuel={} commits={} violations={} faults={} hb_novelty={} elapsed={:.2}ms merkle={} trace={}",
                 r1.steps,
                 r1.sim_time_ns.as_ms(),
                 r1.total_fuel,
                 r1.commits.len(),
                 r1.violations.len(),
                 r1.recorded_faults.len(),
+                r1.hb_novelty.len(),
                 dt,
                 &r1.cluster_merkle_root.to_hex()[..16],
                 &r1.trace_hash.to_hex()[..16],
@@ -630,21 +676,31 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             steps,
             stop_on_first,
             out,
+            scheduler,
+            pctcp_depth,
+            require_sometimes,
         } => {
             let wasm_bytes = std::fs::read(&wasm)?;
             let wasm_hash = hash_file_bytes(&wasm_bytes);
-            let chaos = ChaosConfig::default();
+            let chaos = ChaosConfig {
+                scheduler: parse_scheduler_mode(&scheduler, pctcp_depth)?,
+                ..ChaosConfig::default()
+            };
             let cfg = SwarmConfig {
                 base_seed,
                 total_seeds: seeds,
                 workers: jobs,
                 max_steps_per_seed: steps,
                 stop_on_first,
-                required_sometimes: vec![
-                    "commit_recorded".to_string(),
-                    "partition_injected".to_string(),
-                    "node_crashed".to_string(),
-                ],
+                required_sometimes: {
+                    let mut req = vec![
+                        "commit_recorded".to_string(),
+                        "partition_injected".to_string(),
+                        "node_crashed".to_string(),
+                    ];
+                    req.extend(require_sometimes);
+                    req
+                },
             };
 
             #[allow(clippy::disallowed_types)]
@@ -662,12 +718,13 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
             println!(
-                "swarm workers={} executed={}/{} elapsed={:.1}ms failures={} sometimes={:?}",
+                "swarm workers={} executed={}/{} elapsed={:.1}ms failures={} hb_novelty={} sometimes={:?}",
                 jobs,
                 report.seeds_executed,
                 seeds,
                 dt,
                 report.failures.len(),
+                report.hb_novelty_edges,
                 report.sometimes.counts
             );
 

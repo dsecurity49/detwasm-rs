@@ -14,7 +14,7 @@
 //!   identical iteration order and BLAKE3 Merkle roots across platforms.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use detwasm_snap::{NodeSnapshot, SnapshotStore};
 use detwasm_types::{
@@ -204,6 +204,75 @@ pub enum NodeLifecycle {
     Crashed,
 }
 
+/// Event scheduling strategy used by [`SimCluster`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SchedulerMode {
+    /// Standard earliest-timestamp FIFO ordering (tie-broken by monotonic `seq_id`).
+    #[default]
+    Fifo,
+    /// Protocol-level chain-based Probabilistic Concurrency Testing (PCTCP, Ozkan et al. OOPSLA '18).
+    ///
+    /// Assigns deterministic random priorities to per-node chains and lowers the active chain's
+    /// priority at `depth - 1` random step points, reordering ready events within `window_ms`.
+    Pctcp {
+        /// Target bug depth (`d >= 1`; `d - 1` priority-change points are scheduled).
+        depth: usize,
+        /// Concurrent event reordering window in virtual milliseconds.
+        window_ms: u64,
+    },
+}
+
+/// Deterministic PCTCP priority-chain scheduler state (snapshotted for CoW rewind).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PctcpState {
+    chain_priorities: Vec<u32>,
+    change_points: Vec<u64>,
+    next_drop_idx: usize,
+}
+
+impl PctcpState {
+    fn new(seed: Seed64, num_nodes: usize, depth: usize, horizon_steps: u64) -> Self {
+        let mut rng = seed.derive_node_rng(NodeId(u32::MAX - 1), IncarnationId(0));
+        let n = num_nodes.max(1);
+        let d = depth.max(1);
+        let mut prios: Vec<u32> = (0..n).map(|i| (d + i) as u32).collect();
+        for i in (1..prios.len()).rev() {
+            let j = (rng.next_u64() as usize) % (i + 1);
+            prios.swap(i, j);
+        }
+        let mut change_points = Vec::with_capacity(d.saturating_sub(1));
+        let bound = horizon_steps.max(16);
+        for _ in 0..d.saturating_sub(1) {
+            change_points.push(rng.gen_range_u64(1, bound));
+        }
+        change_points.sort_unstable();
+        Self {
+            chain_priorities: prios,
+            change_points,
+            next_drop_idx: 0,
+        }
+    }
+
+    fn priority_of(&self, node: NodeId) -> u32 {
+        self.chain_priorities
+            .get(node.0 as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn on_step(&mut self, step: u64, active_node: NodeId) {
+        while self.next_drop_idx < self.change_points.len()
+            && step >= self.change_points[self.next_drop_idx]
+        {
+            let new_prio = self.next_drop_idx as u32;
+            if let Some(slot) = self.chain_priorities.get_mut(active_node.0 as usize) {
+                *slot = new_prio;
+            }
+            self.next_drop_idx += 1;
+        }
+    }
+}
+
 /// Stochastic network, workload, and fault-injection parameters for [`SimCluster`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChaosConfig {
@@ -223,6 +292,9 @@ pub struct ChaosConfig {
     pub client_write_prob_ppm: u32,
     /// Deterministic Wasm instruction fuel quantum granted per actor callback.
     pub fuel_per_step: u64,
+    /// Discrete-event scheduling strategy (`Fifo` by default, or `Pctcp`).
+    #[serde(default)]
+    pub scheduler: SchedulerMode,
 }
 
 impl Default for ChaosConfig {
@@ -236,6 +308,7 @@ impl Default for ChaosConfig {
             tick_interval_ms: 20,
             client_write_prob_ppm: 300_000,
             fuel_per_step: 500_000,
+            scheduler: SchedulerMode::Fifo,
         }
     }
 }
@@ -283,6 +356,12 @@ pub struct HostOutbox {
     pub sent_msgs: Vec<NetMessage>,
     /// Protocol commits logged as `(term, key, val)`.
     pub commits: Vec<(i32, i32, i32)>,
+    /// Guest `always!(id, false)` property failures reported during the step.
+    pub always_violations: Vec<String>,
+    /// Guest `sometimes!(id, true)` reachability hits reported during the step.
+    pub sometimes_hits: Vec<String>,
+    /// Guest `unreachable!(id)` hits reported during the step.
+    pub unreachable_hits: Vec<String>,
 }
 
 /// Deterministic guest actor interface decoupled from any specific Wasm runtime.
@@ -364,6 +443,10 @@ pub struct SimStateSnapshot {
     pub replay_cursor: usize,
     /// Reachability counters accumulated so far.
     pub sometimes: SometimesSummary,
+    pctcp: PctcpState,
+    hb_novelty: BTreeSet<(u16, u16, u16, u16)>,
+    last_node_event: BTreeMap<u16, (u16, u16)>,
+    last_global_event: Option<(u16, u16)>,
 }
 
 /// Final summary returned by [`SimCluster::run`].
@@ -391,6 +474,8 @@ pub struct RunReport {
     pub cluster_merkle_root: PageHash,
     /// Rolling BLAKE3 digest of the entire executed event trace.
     pub trace_hash: PageHash,
+    /// Unique happens-before event causality pairs `(prev_kind, prev_node, curr_kind, curr_node)`.
+    pub hb_novelty: BTreeSet<(u16, u16, u16, u16)>,
 }
 
 /// Single-threaded discrete-event cluster simulator.
@@ -447,6 +532,11 @@ pub struct SimCluster<N: SimNode> {
     pub sometimes: SometimesSummary,
     /// Reference-counted CoW snapshot store for time-travel restore and shrinking.
     pub snapshots: SnapshotStore<SimStateSnapshot>,
+    pctcp: PctcpState,
+    /// Unique happens-before causality pairs observed during this run.
+    pub hb_novelty: BTreeSet<(u16, u16, u16, u16)>,
+    last_node_event: BTreeMap<u16, (u16, u16)>,
+    last_global_event: Option<(u16, u16)>,
 }
 
 impl<N: SimNode> SimCluster<N> {
@@ -470,6 +560,10 @@ impl<N: SimNode> SimCluster<N> {
         fault_mode: FaultTapeMode,
     ) -> Result<Self, DetError> {
         let num_nodes = nodes.len() as u32;
+        let pctcp = match chaos.scheduler {
+            SchedulerMode::Pctcp { depth, .. } => PctcpState::new(seed, num_nodes as usize, depth, 600),
+            SchedulerMode::Fifo => PctcpState::default(),
+        };
         let mut cluster = Self {
             seed,
             chaos,
@@ -496,6 +590,10 @@ impl<N: SimNode> SimCluster<N> {
             replay_cursor: 0,
             sometimes: SometimesSummary::default(),
             snapshots: SnapshotStore::new(),
+            pctcp,
+            hb_novelty: BTreeSet::new(),
+            last_node_event: BTreeMap::new(),
+            last_global_event: None,
         };
 
         for idx in 0..cluster.nodes.len() {
@@ -556,6 +654,16 @@ impl<N: SimNode> SimCluster<N> {
         self.trace_hasher
             .update(&(payload_bytes.len() as u32).to_le_bytes());
         self.trace_hasher.update(payload_bytes);
+
+        let cur_node = target.0 as u16;
+        if let Some((pk, pn)) = self.last_node_event.insert(cur_node, (kind, cur_node)) {
+            self.hb_novelty.insert((pk, pn, kind, cur_node));
+        }
+        if let Some((gk, gn)) = self.last_global_event.replace((kind, cur_node)) {
+            if gn != cur_node || gk != kind {
+                self.hb_novelty.insert((gk, gn, kind, cur_node));
+            }
+        }
 
         if self.record_trace_entries {
             self.trace_entries.push(TraceEntry {
@@ -632,6 +740,28 @@ impl<N: SimNode> SimCluster<N> {
                 val,
             });
         }
+
+        for id in outbox.sometimes_hits {
+            self.sometimes.hit(&id);
+        }
+        for id in outbox.always_violations {
+            self.record_trace(seq, src, trace_kind::VIOLATION, id.as_bytes());
+            self.violations.push(InvariantViolation {
+                kind: format!("ALWAYS_VIOLATION:{id}"),
+                sim_time_ns: self.now,
+                seq_id: seq,
+                message: format!("guest always!(`{id}`) evaluated to false on node {}", src.0),
+            });
+        }
+        for id in outbox.unreachable_hits {
+            self.record_trace(seq, src, trace_kind::VIOLATION, id.as_bytes());
+            self.violations.push(InvariantViolation {
+                kind: format!("UNREACHABLE_HIT:{id}"),
+                sim_time_ns: self.now,
+                seq_id: seq,
+                message: format!("guest unreachable!(`{id}`) reached on node {}", src.0),
+            });
+        }
     }
 
     fn inject_replay_faults_for_step(&mut self, current_step: u64) {
@@ -668,16 +798,61 @@ impl<N: SimNode> SimCluster<N> {
         }
     }
 
+    fn pop_next_event(&mut self) -> Option<ScheduledEvent> {
+        match self.chaos.scheduler {
+            SchedulerMode::Fifo => self.queue.pop().map(|Reverse(ev)| ev),
+            SchedulerMode::Pctcp { window_ms, .. } => {
+                let first = self.queue.pop()?.0;
+                let window_end = first
+                    .deliver_at
+                    .saturating_add(window_ms.saturating_mul(1_000_000));
+                let mut candidates = vec![first];
+                while let Some(Reverse(peek)) = self.queue.peek() {
+                    if peek.deliver_at <= window_end {
+                        candidates.push(self.queue.pop().unwrap().0);
+                    } else {
+                        break;
+                    }
+                }
+                let mut best_idx = 0usize;
+                let mut best_key = (
+                    self.pctcp.priority_of(candidates[0].target),
+                    Reverse(candidates[0].deliver_at),
+                    Reverse(candidates[0].seq_id),
+                );
+                for (i, c) in candidates.iter().enumerate().skip(1) {
+                    let key = (
+                        self.pctcp.priority_of(c.target),
+                        Reverse(c.deliver_at),
+                        Reverse(c.seq_id),
+                    );
+                    if key > best_key {
+                        best_key = key;
+                        best_idx = i;
+                    }
+                }
+                let chosen = candidates.swap_remove(best_idx);
+                for rem in candidates {
+                    self.queue.push(Reverse(rem));
+                }
+                self.pctcp.on_step(self.steps_executed, chosen.target);
+                Some(chosen)
+            }
+        }
+    }
+
     /// Pops and executes the next earliest discrete event in the cluster queue.
     ///
     /// Returns `Ok(false)` when the event queue is empty.
     pub fn step_once(&mut self) -> Result<bool, DetError> {
         self.inject_replay_faults_for_step(self.steps_executed);
 
-        let Some(Reverse(ev)) = self.queue.pop() else {
+        let Some(mut ev) = self.pop_next_event() else {
             return Ok(false);
         };
-        debug_assert!(ev.deliver_at >= self.now);
+        if ev.deliver_at < self.now {
+            ev.deliver_at = self.now;
+        }
         self.now = ev.deliver_at;
         let idx = ev.target.0 as usize;
         if idx >= self.nodes.len() {
@@ -914,6 +1089,7 @@ impl<N: SimNode> SimCluster<N> {
             trace_entries: self.trace_entries.clone(),
             cluster_merkle_root: root,
             trace_hash: PageHash(*self.trace_hasher.finalize().as_bytes()),
+            hb_novelty: self.hb_novelty.clone(),
         })
     }
 
@@ -955,6 +1131,10 @@ impl<N: SimNode> SimCluster<N> {
             recorded_faults: self.recorded_faults.clone(),
             replay_cursor: self.replay_cursor,
             sometimes: self.sometimes.clone(),
+            pctcp: self.pctcp.clone(),
+            hb_novelty: self.hb_novelty.clone(),
+            last_node_event: self.last_node_event.clone(),
+            last_global_event: self.last_global_event,
         };
 
         let id = self
@@ -993,6 +1173,10 @@ impl<N: SimNode> SimCluster<N> {
         self.recorded_faults = st.recorded_faults.clone();
         self.replay_cursor = st.replay_cursor;
         self.sometimes = st.sometimes.clone();
+        self.pctcp = st.pctcp.clone();
+        self.hb_novelty = st.hb_novelty.clone();
+        self.last_node_event = st.last_node_event.clone();
+        self.last_global_event = st.last_global_event;
         self.violations.clear();
         Ok(patched_pages)
     }
@@ -1407,5 +1591,61 @@ mod tests {
         let mut c = SimCluster::new(seed, vec![n0], quiet_chaos(), 0).unwrap();
         assert!(c.snapshot(None).is_err());
         assert!(c.restore(SnapshotId(9999)).is_err());
+    }
+
+    #[test]
+    fn pctcp_scheduler_is_deterministic_explores_distinct_orders_and_snapshots_cleanly() {
+        let make = |seed: u64, scheduler: SchedulerMode| {
+            let nodes = vec![MockNode::new(NodeId(0), Seed64(seed), 1), MockNode::new(NodeId(1), Seed64(seed), 1), MockNode::new(NodeId(2), Seed64(seed), 1)];
+            let chaos = ChaosConfig {
+                scheduler,
+                ..ChaosConfig::default()
+            };
+            SimCluster::new(Seed64(seed), nodes, chaos, 0).unwrap()
+        };
+
+        let sched = SchedulerMode::Pctcp {
+            depth: 3,
+            window_ms: 40,
+        };
+        let mut c1 = make(99, sched);
+        let mut c2 = make(99, sched);
+        let r1 = c1.run(120, false).unwrap();
+        let r2 = c2.run(120, false).unwrap();
+        assert_eq!(r1.trace_hash, r2.trace_hash);
+        assert_eq!(r1.cluster_merkle_root, r2.cluster_merkle_root);
+        assert_eq!(r1.hb_novelty, r2.hb_novelty);
+        assert!(!r1.hb_novelty.is_empty());
+
+        let mut c3 = make(99, sched);
+        let _ = c3.run(40, false).unwrap();
+        let (sid, _) = c3.snapshot(None).unwrap();
+        let after_a = c3.run(40, false).unwrap();
+        c3.restore(sid).unwrap();
+        let after_b = c3.run(40, false).unwrap();
+        assert_eq!(after_a.cluster_merkle_root, after_b.cluster_merkle_root);
+    }
+
+    #[test]
+    fn guest_property_outbox_records_always_sometimes_and_unreachable() {
+        let mut c = SimCluster::new(
+            Seed64(7),
+            vec![MockNode::new(NodeId(0), Seed64(7), 1), MockNode::new(NodeId(1), Seed64(7), 1)],
+            ChaosConfig::default(),
+            0,
+        )
+        .unwrap();
+        let outbox = HostOutbox {
+            sent_msgs: Vec::new(),
+            commits: Vec::new(),
+            always_violations: vec!["inv_a".to_string()],
+            sometimes_hits: vec!["saw_recovery".to_string()],
+            unreachable_hits: vec!["impossible_branch".to_string()],
+        };
+        c.drain_outbox(NodeId(0), SeqId(1), outbox);
+        assert_eq!(c.sometimes.counts.get("saw_recovery"), Some(&1));
+        assert_eq!(c.violations.len(), 2);
+        assert_eq!(c.violations[0].kind, "ALWAYS_VIOLATION:inv_a");
+        assert_eq!(c.violations[1].kind, "UNREACHABLE_HIT:impossible_branch");
     }
 }
