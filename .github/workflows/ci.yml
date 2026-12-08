@@ -45,3 +45,5 @@ jobs:
         run: |
           cargo run --locked -p detwasm-runtime --example clock_drift_lease_split_brain
           cargo run --locked -p detwasm-runtime --example wal_sstable_link_crash
+          cargo run --locked -p detwasm-runtime --example wal_double_crash_pathfinder
+          cargo run --locked -p detwasm-runtime --example guided_swarm_benchmark
