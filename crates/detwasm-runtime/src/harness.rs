@@ -9,7 +9,7 @@ use detwasm_types::{DetError, NodeId, Seed64, SimTimeNs};
 use wasmtime::component::Component;
 
 use crate::sockets::{DetSocketHub, TcpPathologyConfig, UdpPathologyConfig};
-use crate::vfs::DetVfs;
+use crate::vfs::{DetVfs, DiskLatencyModel};
 use crate::wasi_core::{
     DetWasiConfig, WasiClusterFault, WasiClusterReport, WasiVersion, build_wasi_component_engine,
     sort_cluster_faults, synthesize_fuzz_faults,
@@ -41,6 +41,7 @@ pub struct ClusterTestHarness {
     fuzz_window_ms: u64,
     tcp_pathology: TcpPathologyConfig,
     udp_pathology: UdpPathologyConfig,
+    disk_latency: DiskLatencyModel,
 }
 
 impl ClusterTestHarness {
@@ -58,7 +59,14 @@ impl ClusterTestHarness {
             fuzz_window_ms: 120,
             tcp_pathology: TcpPathologyConfig::default(),
             udp_pathology: UdpPathologyConfig::default(),
+            disk_latency: DiskLatencyModel::default(),
         }
+    }
+
+    /// Configures a deterministic fail-slow [`DiskLatencyModel`] applied to all nodes' `DetVfs`.
+    pub fn disk_latency(mut self, model: DiskLatencyModel) -> Self {
+        self.disk_latency = model;
+        self
     }
 
     /// Configures protocol-honest TCP stream pathologies (monotonic jitter, clogging, short reads, RST).

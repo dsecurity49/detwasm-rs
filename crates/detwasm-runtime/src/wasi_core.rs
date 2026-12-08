@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use wasmtime::{Config, Engine};
 
 use crate::sockets::{DetSocketHub, TcpPathologyConfig, UdpPathologyConfig};
-use crate::vfs::DiskFaultConfig;
+use crate::vfs::{DiskFaultConfig, DiskLatencyModel};
 
 /// Fixed deterministic wall-clock epoch (`2023-11-14T22:13:20Z`).
 pub const DET_WALL_EPOCH_SECS: u64 = 1_700_000_000;
@@ -404,6 +404,9 @@ pub struct WasiClusterManifest {
     /// Protocol-honest UDP datagram pathologies (loss / duplication).
     #[serde(default)]
     pub udp_pathology: UdpPathologyConfig,
+    /// Deterministic fail-slow disk latency model applied to WASI `sync`/`sync_data` calls.
+    #[serde(default)]
+    pub disk_latency: DiskLatencyModel,
     /// Maximum cooperative scheduler rounds before aborting.
     #[serde(default = "default_max_rounds")]
     pub max_rounds: usize,

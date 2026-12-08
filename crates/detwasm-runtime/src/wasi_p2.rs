@@ -1305,21 +1305,21 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
-        if d.is_dir {
-            Ok(self
-                .vfs
-                .lock()
-                .unwrap()
-                .sync_dir(&d.path)
-                .map_err(map_vfs_err))
-        } else {
-            Ok(self
-                .vfs
-                .lock()
-                .unwrap()
-                .sync_file(&d.path)
-                .map_err(map_vfs_err))
+        let (res, lat_ns) = {
+            let mut vfs = self.vfs.lock().unwrap();
+            let r = if d.is_dir {
+                vfs.sync_dir(&d.path).map_err(map_vfs_err)
+            } else {
+                vfs.sync_file(&d.path).map_err(map_vfs_err)
+            };
+            let lat = vfs.sample_io_latency_ns(crate::vfs::DiskOpKind::Sync);
+            (r, lat)
+        };
+        if lat_ns > 0 {
+            let mut sh = self.shared.lock().unwrap();
+            sh.now = sh.now.saturating_add(lat_ns);
         }
+        Ok(res)
     }
 
     fn create_directory_at(
@@ -3228,7 +3228,12 @@ pub fn run_wasip2_manifest(
                 clock_drift_ppm: node.clock_drift_ppm,
             },
             component,
-            DetVfs::new(),
+            {
+                let mut v = DetVfs::new();
+                v.set_disk_latency(manifest.disk_latency);
+                v.set_disk_latency_seed(Seed64(manifest.seed), NodeId(node.id));
+                v
+            },
         );
     }
 

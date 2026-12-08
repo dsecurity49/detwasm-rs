@@ -1007,12 +1007,21 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             let Some(d) = host.descriptors.get(&self_.rep()).cloned() else {
                 return Err(filesystem::types::ErrorCode::BadDescriptor);
             };
-            let mut vfs = host.vfs.lock().unwrap();
-            if d.is_dir {
-                vfs.sync_dir(&d.path).map_err(map_vfs_err)
-            } else {
-                vfs.sync_file(&d.path).map_err(map_vfs_err)
+            let (res, lat_ns) = {
+                let mut vfs = host.vfs.lock().unwrap();
+                let r = if d.is_dir {
+                    vfs.sync_dir(&d.path).map_err(map_vfs_err)
+                } else {
+                    vfs.sync_file(&d.path).map_err(map_vfs_err)
+                };
+                let lat = vfs.sample_io_latency_ns(crate::vfs::DiskOpKind::Sync);
+                (r, lat)
+            };
+            if lat_ns > 0 {
+                let mut sh = host.shared.lock().unwrap();
+                sh.now = sh.now.saturating_add(lat_ns);
             }
+            res
         }))
     }
 
@@ -3226,7 +3235,12 @@ pub fn run_wasip3_manifest(
                 clock_drift_ppm: node.clock_drift_ppm,
             },
             component,
-            DetVfs::new(),
+            {
+                let mut v = DetVfs::new();
+                v.set_disk_latency(manifest.disk_latency);
+                v.set_disk_latency_seed(Seed64(manifest.seed), NodeId(node.id));
+                v
+            },
         );
     }
 

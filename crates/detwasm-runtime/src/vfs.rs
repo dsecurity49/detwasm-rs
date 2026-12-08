@@ -177,11 +177,24 @@ pub struct DiskLatencyModel {
 impl Default for DiskLatencyModel {
     fn default() -> Self {
         Self {
-            base_read_ns: 50_000,    // 50 us
-            base_write_ns: 100_000,  // 100 us
-            base_sync_ns: 1_000_000, // 1 ms
+            base_read_ns: 0,
+            base_write_ns: 0,
+            base_sync_ns: 0,
             slow_prob_ppm: 0,
             slow_multiplier: 1,
+        }
+    }
+}
+
+impl DiskLatencyModel {
+    /// Realistic NVMe preset with 5% fail-slow 40x tail-latency spikes (40ms fsync stalls).
+    pub fn nvme_fail_slow() -> Self {
+        Self {
+            base_read_ns: 50_000,
+            base_write_ns: 100_000,
+            base_sync_ns: 1_000_000,
+            slow_prob_ppm: 50_000,
+            slow_multiplier: 40,
         }
     }
 }
@@ -317,6 +330,7 @@ pub struct DetVfs {
     persistence_log_enabled: bool,
     persistence_log: Vec<PersistenceOp>,
     disk_latency: DiskLatencyModel,
+    latency_rng: DetRng,
 }
 
 impl Default for DetVfs {
@@ -352,7 +366,18 @@ impl DetVfs {
             persistence_log_enabled: false,
             persistence_log: Vec::new(),
             disk_latency: DiskLatencyModel::default(),
+            latency_rng: Seed64(1).derive_disk_rng(NodeId(0)),
         }
+    }
+
+    /// Re-seeds the isolated PRNG used by [`Self::sample_io_latency_ns`].
+    pub fn set_disk_latency_seed(&mut self, seed: Seed64, node: NodeId) {
+        self.latency_rng = seed.derive_disk_rng(node);
+    }
+
+    /// Samples deterministic virtual I/O latency (ns) for `op` using the configured [`DiskLatencyModel`].
+    pub fn sample_io_latency_ns(&mut self, op: DiskOpKind) -> u64 {
+        self.disk_latency.sample_latency_ns(op, &mut self.latency_rng)
     }
 
     /// Configures a deterministic fail-slow [`DiskLatencyModel`] for this virtual filesystem.
@@ -773,6 +798,7 @@ impl DetVfs {
         self.alloc_ino(&p);
         self.stamp_created(&p);
         self.stamp_modified(&parent);
+        self.record_op(PersistenceOp::Mkdir { path: p });
         Ok(())
     }
 
@@ -1087,6 +1113,11 @@ impl DetVfs {
         }
         self.stamp_modified(&p);
         self.propagate_hardlink_peers(&p);
+        self.record_op(PersistenceOp::Write {
+            path: p,
+            offset,
+            len: bytes.len(),
+        });
         Ok(bytes.len())
     }
 
@@ -1139,6 +1170,7 @@ impl DetVfs {
         }
         self.stamp_modified(&p);
         self.propagate_hardlink_peers(&p);
+        self.record_op(PersistenceOp::SetSize { path: p, new_size });
         Ok(())
     }
 
@@ -1280,6 +1312,7 @@ impl DetVfs {
             f.unlinked_unfsynced = true;
         }
         self.stamp_modified(&parent);
+        self.record_op(PersistenceOp::Unlink { path: p });
         Ok(())
     }
 
@@ -1491,9 +1524,13 @@ impl DetVfs {
                 ctime_ns: self.clock_ns,
             },
         );
-        self.cache_files.insert(new_p, moved);
+        self.cache_files.insert(new_p.clone(), moved);
         self.stamp_modified(&old_parent);
         self.stamp_modified(&new_parent);
+        self.record_op(PersistenceOp::Rename {
+            from: old_p,
+            to: new_p,
+        });
         Ok(())
     }
 
