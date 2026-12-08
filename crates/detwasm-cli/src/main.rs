@@ -27,7 +27,7 @@ use detwasm_types::trace_kind;
 use detwasm_types::{DetError, IncarnationId, NodeId, PageHash, Seed64, SimTimeNs};
 use detwasm_verify::oracle::{
     HistoryOp, KvInput, KvOutput, KvRegisterModel, LinearizabilityOracle, LinearizabilityResult,
-    export_elle_history_json, kv_history_to_elle_txns,
+    check_elle_isolation, export_elle_history_json, kv_history_to_elle_txns,
 };
 use detwasm_verify::perfetto::export_perfetto_pftrace;
 use detwasm_verify::report::{HtmlReportInput, ReportStatus, export_html_report};
@@ -223,6 +223,9 @@ enum Command {
         /// Export parsed cluster client history in `elle-cli` / `adya`-compatible JSON format
         #[arg(long)]
         export_elle: Option<PathBuf>,
+        /// Run native pure-Rust Adya/Elle DSG transactional isolation checker (G0/G1a/G1b/G1c/G-single/G2-item)
+        #[arg(long)]
+        check_isolation: bool,
         /// Export a native zstd-compressed Perfetto `.pftrace` cluster timeline
         #[arg(long)]
         perfetto: Option<PathBuf>,
@@ -1378,6 +1381,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             fuzz_window_ms,
             wasi,
             export_elle,
+            check_isolation,
             perfetto,
             html_report,
         } => {
@@ -1449,6 +1453,24 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                         elle_path.display(),
                         txns.len()
                     );
+                }
+
+                if check_isolation {
+                    let history = parse_kv_history_from_outcomes(&rep1.outcomes);
+                    let txns = kv_history_to_elle_txns(&history);
+                    let iso = check_elle_isolation(&txns);
+                    println!(
+                        "  elle_isolation txns={} dsg_edges={} anomalies={}",
+                        iso.txns_analyzed,
+                        iso.dsg_edges,
+                        iso.anomalies.len()
+                    );
+                    if !iso.anomalies.is_empty() {
+                        for a in &iso.anomalies {
+                            println!("    ANOMALY: {a:?}");
+                        }
+                        return Ok(ExitCode::from(1));
+                    }
                 }
 
                 if let Some(ref pf_path) = perfetto {
@@ -1908,6 +1930,35 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     d.right_seq,
                     d.right_time_ns
                 );
+                if let (Ok((snap_g, _)), Ok((snap_b, _))) =
+                    (c_good.snapshot(None), c_bad.snapshot(None))
+                    && let (Some(cg), Some(cb)) =
+                        (c_good.snapshots.get(snap_g), c_bad.snapshots.get(snap_b))
+                {
+                    for (ng, nb) in cg.nodes.iter().zip(cb.nodes.iter()) {
+                        let diff = detwasm_snap::diff_node_snapshots(ng, nb, 4);
+                        if !diff.is_identical() {
+                            println!(
+                                "  state_diff node={}: {} global(s), {} differing 4KiB page(s)",
+                                diff.node_id.0,
+                                diff.global_diffs.len(),
+                                diff.total_differing_pages
+                            );
+                            for gd in diff.global_diffs.iter().take(4) {
+                                println!(
+                                    "    global `{}`: good={:?} vs bad={:?}",
+                                    gd.name, gd.left, gd.right
+                                );
+                            }
+                            for md in &diff.memory_diffs {
+                                println!(
+                                    "    mem[0x{:06x}]: good={:02x?} vs bad={:02x?}",
+                                    md.byte_offset, md.left, md.right
+                                );
+                            }
+                        }
+                    }
+                }
                 Ok(ExitCode::from(1))
             } else {
                 println!(
