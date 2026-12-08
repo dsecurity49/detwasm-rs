@@ -29,7 +29,10 @@ use detwasm_verify::oracle::{
 };
 use detwasm_verify::perfetto::export_perfetto_pftrace;
 use detwasm_verify::trace::{diff_traces, export_trace_json, read_dettrace, write_dettrace};
-use detwasm_verify::{ReproArtifact, ShrinkConfig, SwarmConfig, run_swarm, shrink_fault_tape};
+use detwasm_verify::{
+    GuidedSwarmConfig, ReproArtifact, ShrinkAlgorithm, ShrinkConfig, SwarmConfig,
+    run_guided_swarm, run_swarm, shrink_fault_tape_with_algorithm,
+};
 
 #[derive(Parser)]
 #[command(
@@ -94,6 +97,12 @@ enum Command {
         /// Additional required `sometimes!` property IDs (repeatable; fails CI if 0 hits)
         #[arg(long = "require-sometimes")]
         require_sometimes: Vec<String>,
+        /// Enable VOPR swarm profiles, numeric/boolean guidance, and champion trace-prefix branching
+        #[arg(long)]
+        guided: bool,
+        /// Maximum champion traces retained per guidance assertion when `--guided` is enabled
+        #[arg(long, default_value_t = 3)]
+        champions_per_assertion: usize,
     },
     /// Replay a saved .detrepro artifact with optional Perfetto/JSON export and host-side probing
     Replay {
@@ -138,6 +147,9 @@ enum Command {
         snap_interval: u64,
         #[arg(long, default_value_t = 200)]
         budget: usize,
+        /// Shrinking algorithm (`probdd` or `ddmin`)
+        #[arg(long, default_value = "probdd")]
+        shrinker: String,
     },
     /// Diff two .dettrace files and pinpoint the exact first divergent seq_id
     Diff { left: PathBuf, right: PathBuf },
@@ -202,6 +214,9 @@ enum Command {
         /// Export parsed cluster client history in `elle-cli` / `adya`-compatible JSON format
         #[arg(long)]
         export_elle: Option<PathBuf>,
+        /// Export a native zstd-compressed Perfetto `.pftrace` cluster timeline
+        #[arg(long)]
+        perfetto: Option<PathBuf>,
     },
     /// Run an unmodified wasm32-wasip3 component under deterministic virtual clocks, RNG, and VFS
     Wasip3 {
@@ -219,6 +234,8 @@ enum Command {
         #[arg(long = "env")]
         env: Vec<String>,
     },
+    /// Inspect local platform snapshot backend, page size, and installed Wasm/WASI targets
+    Doctor,
 }
 
 fn build_cluster(
@@ -684,6 +701,8 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             scheduler,
             pctcp_depth,
             require_sometimes,
+            guided,
+            champions_per_assertion,
         } => {
             let wasm_bytes = std::fs::read(&wasm)?;
             let wasm_hash = hash_file_bytes(&wasm_bytes);
@@ -710,30 +729,67 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
 
             #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
-            let report = run_swarm(&cfg, |seed| {
-                build_cluster(
-                    &wasm_bytes,
-                    seed,
-                    nodes,
-                    bug_mode,
-                    chaos.clone(),
-                    FaultTapeMode::Record,
-                )
-            })?;
-            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            let (failures, missing_sometimes) = if guided {
+                let gcfg = GuidedSwarmConfig {
+                    base_seed,
+                    total_runs: seeds,
+                    batch_size: (jobs * 4).max(8),
+                    workers: jobs,
+                    max_steps_per_run: steps,
+                    champions_per_assertion,
+                    stop_on_first,
+                    required_sometimes: cfg.required_sometimes.clone(),
+                };
+                let grep = run_guided_swarm(&gcfg, &chaos, |seed, chaos_override| {
+                    build_cluster(
+                        &wasm_bytes,
+                        seed,
+                        nodes,
+                        bug_mode,
+                        chaos_override,
+                        FaultTapeMode::Record,
+                    )
+                })?;
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "guided_swarm workers={} executed={}/{} branches={} champions={} elapsed={:.1}ms failures={} hb_novelty={} sometimes={:?}",
+                    jobs,
+                    grep.runs_executed,
+                    seeds,
+                    grep.prefix_branches_executed,
+                    grep.champions.len(),
+                    dt,
+                    grep.failures.len(),
+                    grep.total_hb_novelty,
+                    grep.sometimes.counts
+                );
+                (grep.failures, grep.missing_sometimes)
+            } else {
+                let rep = run_swarm(&cfg, |seed| {
+                    build_cluster(
+                        &wasm_bytes,
+                        seed,
+                        nodes,
+                        bug_mode,
+                        chaos.clone(),
+                        FaultTapeMode::Record,
+                    )
+                })?;
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "swarm workers={} executed={}/{} elapsed={:.1}ms failures={} hb_novelty={} sometimes={:?}",
+                    jobs,
+                    rep.seeds_executed,
+                    seeds,
+                    dt,
+                    rep.failures.len(),
+                    rep.hb_novelty_edges,
+                    rep.sometimes.counts
+                );
+                (rep.failures, rep.missing_sometimes)
+            };
 
-            println!(
-                "swarm workers={} executed={}/{} elapsed={:.1}ms failures={} hb_novelty={} sometimes={:?}",
-                jobs,
-                report.seeds_executed,
-                seeds,
-                dt,
-                report.failures.len(),
-                report.hb_novelty_edges,
-                report.sometimes.counts
-            );
-
-            if let Some(first) = report.failures.first() {
+            if let Some(first) = failures.first() {
                 println!(
                     "  FAIL seed={} steps={} violation=[{}] {}",
                     first.seed.0, first.steps, first.violation.kind, first.violation.message
@@ -746,7 +802,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                         num_nodes: nodes,
                         bug_mode,
                         max_steps: steps,
-                        chaos,
+                        chaos: first.chaos_used.clone().unwrap_or(chaos),
                         original_fault_count: first.recorded_faults.len(),
                         fault_tape: first.recorded_faults.clone(),
                         violation: first.violation.clone(),
@@ -758,10 +814,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 return Ok(ExitCode::from(1));
             }
 
-            if !report.missing_sometimes.is_empty() {
+            if !missing_sometimes.is_empty() {
                 eprintln!(
                     "VACUOUS PROPERTY: unreached sometimes assertions: {:?}",
-                    report.missing_sometimes
+                    missing_sometimes
                 );
                 return Ok(ExitCode::from(2));
             }
@@ -961,7 +1017,17 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             out,
             snap_interval,
             budget,
+            shrinker,
         } => {
+            let algo = match shrinker.as_str() {
+                "probdd" => ShrinkAlgorithm::ProbDd,
+                "ddmin" => ShrinkAlgorithm::Ddmin,
+                other => {
+                    return Err(DetError::Simulation(format!(
+                        "invalid --shrinker `{other}` (expected `probdd` or `ddmin`)"
+                    )));
+                }
+            };
             let art = ReproArtifact::load(&repro)?;
             let wasm_path = wasm.unwrap_or_else(|| PathBuf::from(&art.wasm_path));
             let wasm_bytes = std::fs::read(&wasm_path)?;
@@ -969,7 +1035,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
 
             #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
-            let res = shrink_fault_tape(
+            let res = shrink_fault_tape_with_algorithm(
                 |mode| {
                     build_cluster(
                         &wasm_bytes,
@@ -988,6 +1054,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     max_evals: budget,
                     step_slack: 64,
                 },
+                algo,
             )?;
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -1198,6 +1265,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             fuzz_window_ms,
             wasi,
             export_elle,
+            perfetto,
         } => {
             if seeds == 0 {
                 return Err(DetError::Simulation("--seeds must be >= 1".to_string()));
@@ -1266,6 +1334,17 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                         "  elle history exported={} ({} ops)",
                         elle_path.display(),
                         txns.len()
+                    );
+                }
+
+                if let Some(ref pf_path) = perfetto {
+                    let (raw_b, zst_b) = export_perfetto_pftrace(pf_path, &rep1.trace_entries)?;
+                    println!(
+                        "  perfetto exported={} ({} entries, {}B proto -> {}B zstd)",
+                        pf_path.display(),
+                        rep1.trace_entries.len(),
+                        raw_b,
+                        zst_b
                     );
                 }
 
@@ -1498,6 +1577,39 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             );
             if r1.exit_code != 0 {
                 return Ok(ExitCode::from(1));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Doctor => {
+            println!("detwasm {}", env!("CARGO_PKG_VERSION"));
+            println!("  platform: {}-{}", std::env::consts::OS, std::env::consts::ARCH);
+            println!("  snapshot_backend: {}", detwasm_snap::snapshot_backend_name());
+            println!("  os_page_size: {} bytes", detwasm_snap::host_os_page_size());
+            let expected_targets = [
+                "wasm32-unknown-unknown",
+                "wasm32-wasip1",
+                "wasm32-wasip2",
+                "wasm32-wasip3",
+            ];
+            match std::process::Command::new("rustup")
+                .args(["target", "list", "--installed"])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    let installed = String::from_utf8_lossy(&out.stdout);
+                    for target in expected_targets {
+                        let status = if installed.lines().any(|l| l.trim() == target) {
+                            "installed"
+                        } else {
+                            "missing"
+                        };
+                        println!("  target {target}: {status}");
+                    }
+                }
+                _ => {
+                    println!("  rustup: unavailable (skipping Wasm/WASI target check)");
+                }
             }
             Ok(ExitCode::SUCCESS)
         }

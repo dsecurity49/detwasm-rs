@@ -118,6 +118,8 @@ pub struct SwarmFailure {
     pub recorded_faults: Vec<ScheduledFault>,
     /// Cluster Merkle root at failure.
     pub merkle_root: PageHash,
+    /// Optional per-seed [`ChaosConfig`] override used (e.g., from a VOPR [`SwarmProfile`]).
+    pub chaos_used: Option<ChaosConfig>,
 }
 
 /// Aggregated outcome of [`run_swarm`].
@@ -205,6 +207,7 @@ where
                             violation: v,
                             recorded_faults: report.recorded_faults,
                             merkle_root: report.cluster_merkle_root,
+                            chaos_used: None,
                         });
                         if cfg.stop_on_first {
                             earliest_fail_offset.fetch_min(offset, Ordering::AcqRel);
@@ -963,6 +966,7 @@ where
                     violation: v.clone(),
                     recorded_faults: o.report.recorded_faults,
                     merkle_root: o.report.cluster_merkle_root,
+                    chaos_used: Some(o.profile.apply(base_chaos)),
                 });
                 hit_failure = true;
             }

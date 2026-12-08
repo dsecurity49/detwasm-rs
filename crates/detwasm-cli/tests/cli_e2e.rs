@@ -633,3 +633,77 @@ fn cli_run_pctcp_scheduler_and_trace_export_json() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_doctor_reports_platform_and_snapshot_backend() {
+    let out = Command::new(detwasm_bin())
+        .arg("doctor")
+        .output()
+        .expect("run detwasm doctor");
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("detwasm "));
+    assert!(stdout.contains("snapshot_backend:"));
+    assert!(stdout.contains("os_page_size:"));
+}
+
+#[test]
+fn cli_guided_swarm_and_probdd_shrink_pipeline() {
+    let wasm = workspace_root().join("guests/kv_raft.wasm");
+    assert!(wasm.exists(), "missing guests/kv_raft.wasm");
+    let tmp = temp_test_dir("guided_probdd");
+    let repro_path = tmp.join("guided.detrepro");
+    let shrunk_path = tmp.join("shrunk_probdd.detrepro");
+
+    let sw = Command::new(detwasm_bin())
+        .args([
+            "swarm",
+            wasm.to_str().unwrap(),
+            "--guided",
+            "--base-seed",
+            "1",
+            "--seeds",
+            "16",
+            "-j",
+            "2",
+            "--steps",
+            "400",
+            "--stop-on-first",
+            "--out",
+            repro_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run guided swarm");
+    assert_eq!(
+        sw.status.code(),
+        Some(1),
+        "expected guided swarm to find seeded bug: stdout={} stderr={}",
+        String::from_utf8_lossy(&sw.stdout),
+        String::from_utf8_lossy(&sw.stderr)
+    );
+    let sw_stdout = String::from_utf8_lossy(&sw.stdout);
+    assert!(sw_stdout.contains("guided_swarm "));
+    assert!(repro_path.exists());
+
+    let sh = Command::new(detwasm_bin())
+        .args([
+            "shrink",
+            repro_path.to_str().unwrap(),
+            "--shrinker",
+            "probdd",
+            "-o",
+            shrunk_path.to_str().unwrap(),
+            "--budget",
+            "80",
+        ])
+        .output()
+        .expect("run probdd shrink");
+    assert_eq!(
+        sh.status.code(),
+        Some(0),
+        "probdd shrink failed: {}",
+        String::from_utf8_lossy(&sh.stderr)
+    );
+    assert!(shrunk_path.exists());
+    let _ = std::fs::remove_dir_all(&tmp);
+}

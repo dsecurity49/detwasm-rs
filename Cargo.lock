@@ -442,6 +442,7 @@ dependencies = [
  "clap",
  "detwasm-runtime",
  "detwasm-sim",
+ "detwasm-snap",
  "detwasm-types",
  "detwasm-verify",
  "serde_json",
