@@ -716,6 +716,387 @@ pub fn export_elle_history_json(
     Ok(())
 }
 
+/// Typed directed dependency edge in an Adya Direct Serialization Graph (DSG).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum AdyaEdgeKind {
+    /// Write-Write (`ww`) version-order dependency.
+    Ww,
+    /// Write-Read (`wr`) read-from dependency.
+    Wr,
+    /// Read-Write (`rw`) anti-dependency (read observed older state before later write).
+    Rw,
+    /// Real-Time (`rt`) external-consistency ordering (`T1.return_ns < T2.invoke_ns`).
+    Rt,
+}
+
+/// Concrete transactional isolation anomaly detected by [`check_elle_isolation`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IsolationAnomaly {
+    /// **G0 (Dirty Write)**: cycle composed exclusively of `ww` write-write edges.
+    G0DirtyWrite {
+        /// Transaction indices forming the minimal witness cycle.
+        cycle: Vec<usize>,
+    },
+    /// **G1a (Aborted Read)**: committed transaction observed a write from a failed/aborted transaction.
+    G1aAbortedRead {
+        /// Aborted writer transaction index.
+        aborted_txn: usize,
+        /// Committed reader transaction index.
+        reader_txn: usize,
+        /// Affected key.
+        key: i64,
+    },
+    /// **G1b (Intermediate Read)**: committed transaction observed a non-final write of another transaction.
+    G1bIntermediateRead {
+        /// Writer transaction index that later overwrote the same key.
+        writer_txn: usize,
+        /// Reader transaction index that observed the intermediate value.
+        reader_txn: usize,
+        /// Affected key.
+        key: i64,
+    },
+    /// **G1c (Circular Information Flow)**: cycle in `ww` + `wr` edges.
+    G1cCircularInfoFlow {
+        /// Transaction indices forming the witness cycle.
+        cycle: Vec<usize>,
+    },
+    /// **G-single (Read Skew / Single Anti-Dependency Cycle)**: cycle containing exactly one `rw` edge.
+    GSingleReadSkew {
+        /// Transaction indices forming the witness cycle.
+        cycle: Vec<usize>,
+    },
+    /// **G2-item (Write Skew / Lost Update)**: cycle containing two or more `rw` anti-dependency edges.
+    G2ItemWriteSkew {
+        /// Transaction indices forming the witness cycle.
+        cycle: Vec<usize>,
+    },
+    /// **Strict Serializability Violation**: serializable under `ww/wr/rw` alone, but cyclic with real-time `rt` edges.
+    StrictSerializability {
+        /// Transaction indices forming the witness cycle.
+        cycle: Vec<usize>,
+    },
+}
+
+/// Summary report returned by [`check_elle_isolation`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElleIsolationReport {
+    /// Total transactions analyzed.
+    pub txns_analyzed: usize,
+    /// Number of directed dependency edges constructed (`ww`, `wr`, `rw`, `rt`).
+    pub dsg_edges: usize,
+    /// Detected isolation anomalies (empty iff strictly serializable).
+    pub anomalies: Vec<IsolationAnomaly>,
+}
+
+impl ElleIsolationReport {
+    /// Returns `true` when zero isolation anomalies were detected.
+    pub fn is_strictly_serializable(&self) -> bool {
+        self.anomalies.is_empty()
+    }
+}
+
+/// Finds a shortest directed cycle in `adj` restricted to `allowed` edge kinds, returning
+/// `(cycle_nodes, rw_edge_count)`.
+fn find_shortest_cycle(
+    n: usize,
+    adj: &[Vec<(usize, AdyaEdgeKind)>],
+    allowed: &[AdyaEdgeKind],
+) -> Option<(Vec<usize>, usize)> {
+    let mut best: Option<(Vec<usize>, usize)> = None;
+    for start in 0..n {
+        let mut parent: Vec<Option<(usize, AdyaEdgeKind)>> = vec![None; n];
+        let mut visited = vec![false; n];
+        let mut queue = std::collections::VecDeque::new();
+        for &(next, kind) in &adj[start] {
+            if !allowed.contains(&kind) {
+                continue;
+            }
+            if next == start {
+                let rw = usize::from(kind == AdyaEdgeKind::Rw);
+                return Some((vec![start, start], rw));
+            }
+            if !visited[next] {
+                visited[next] = true;
+                parent[next] = Some((start, kind));
+                queue.push_back(next);
+            }
+        }
+        while let Some(u) = queue.pop_front() {
+            for &(v, kind) in &adj[u] {
+                if !allowed.contains(&kind) {
+                    continue;
+                }
+                if v == start {
+                    // Reconstruct cycle start -> ... -> u -> start
+                    let mut path = vec![start];
+                    let mut rw_count = usize::from(kind == AdyaEdgeKind::Rw);
+                    let mut cur = u;
+                    let mut rev = Vec::new();
+                    while cur != start {
+                        rev.push(cur);
+                        let (p, pk) = parent[cur].unwrap();
+                        if pk == AdyaEdgeKind::Rw {
+                            rw_count += 1;
+                        }
+                        cur = p;
+                    }
+                    rev.reverse();
+                    path.extend(rev);
+                    path.push(start);
+                    let better = match &best {
+                        None => true,
+                        Some((b_path, _)) => path.len() < b_path.len(),
+                    };
+                    if better {
+                        best = Some((path, rw_count));
+                    }
+                    break;
+                }
+                if !visited[v] {
+                    visited[v] = true;
+                    parent[v] = Some((u, kind));
+                    queue.push_back(v);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Native pure-Rust Adya / Elle transactional isolation anomaly checker (`G0`, `G1a`, `G1b`,
+/// `G1c`, `G-single`, `G2-item` Write Skew, and `StrictSerializability`) with zero external JVM.
+///
+/// Supports both `list-append` (`ElleMicroOp::Append` + array `Read`) and unique-value
+/// `rw-register` (`ElleMicroOp::Write` + scalar `Read`) transactional histories.
+pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
+    let n = txns.len();
+    let mut anomalies = Vec::new();
+
+    // Map (key, value_json_str) -> (writer_txn_idx, is_aborted, is_intermediate)
+    let mut val_writers: BTreeMap<(i64, String), (usize, bool, bool)> = BTreeMap::new();
+    for (ti, txn) in txns.iter().enumerate() {
+        let aborted = txn.status == ElleTxnStatus::Fail;
+        // Track last write index per key inside this transaction for G1b detection.
+        let mut last_write_pos: BTreeMap<i64, usize> = BTreeMap::new();
+        for (oi, op) in txn.ops.iter().enumerate() {
+            if let ElleMicroOp::Write { key, .. } = op {
+                last_write_pos.insert(*key, oi);
+            }
+        }
+        for (oi, op) in txn.ops.iter().enumerate() {
+            match op {
+                ElleMicroOp::Write { key, value } => {
+                    let is_inter = last_write_pos.get(key).is_some_and(|&last| oi < last);
+                    val_writers.insert((*key, value.to_string()), (ti, aborted, is_inter));
+                }
+                ElleMicroOp::Append { key, value } => {
+                    val_writers.insert((*key, value.to_string()), (ti, aborted, false));
+                }
+                ElleMicroOp::Read { .. } => {}
+            }
+        }
+    }
+
+    // Build DSG adjacency list with deduplicated typed edges.
+    let mut edge_set: std::collections::BTreeSet<(usize, usize, AdyaEdgeKind)> =
+        std::collections::BTreeSet::new();
+
+    // Per-key observed append version orders (for list-append ww / rw inference).
+    // key -> ordered list of writer txn indices inferred from longest/all observed lists.
+    let mut key_append_lists: BTreeMap<i64, Vec<Vec<usize>>> = BTreeMap::new();
+
+    for (ti, txn) in txns.iter().enumerate() {
+        if txn.status != ElleTxnStatus::Ok {
+            continue;
+        }
+        for op in &txn.ops {
+            if let ElleMicroOp::Read {
+                key,
+                value: Some(val),
+            } = op
+            {
+                if let Some(arr) = val.as_array() {
+                    let mut writers_seq = Vec::new();
+                    for elem in arr {
+                        if let Some(&(w_ti, aborted, is_inter)) =
+                            val_writers.get(&(*key, elem.to_string()))
+                        {
+                            if aborted {
+                                anomalies.push(IsolationAnomaly::G1aAbortedRead {
+                                    aborted_txn: w_ti,
+                                    reader_txn: ti,
+                                    key: *key,
+                                });
+                            }
+                            if is_inter && w_ti != ti {
+                                anomalies.push(IsolationAnomaly::G1bIntermediateRead {
+                                    writer_txn: w_ti,
+                                    reader_txn: ti,
+                                    key: *key,
+                                });
+                            }
+                            if w_ti != ti {
+                                edge_set.insert((w_ti, ti, AdyaEdgeKind::Wr));
+                            }
+                            writers_seq.push(w_ti);
+                        }
+                    }
+                    // Consecutive elements in an observed list induce ww edges.
+                    for pair in writers_seq.windows(2) {
+                        if pair[0] != pair[1] {
+                            edge_set.insert((pair[0], pair[1], AdyaEdgeKind::Ww));
+                        }
+                    }
+                    if !writers_seq.is_empty() {
+                        key_append_lists.entry(*key).or_default().push(writers_seq);
+                    }
+                } else if let Some(&(w_ti, aborted, is_inter)) =
+                    val_writers.get(&(*key, val.to_string()))
+                {
+                    if aborted {
+                        anomalies.push(IsolationAnomaly::G1aAbortedRead {
+                            aborted_txn: w_ti,
+                            reader_txn: ti,
+                            key: *key,
+                        });
+                    }
+                    if is_inter && w_ti != ti {
+                        anomalies.push(IsolationAnomaly::G1bIntermediateRead {
+                            writer_txn: w_ti,
+                            reader_txn: ti,
+                            key: *key,
+                        });
+                    }
+                    if w_ti != ti {
+                        edge_set.insert((w_ti, ti, AdyaEdgeKind::Wr));
+                    }
+                }
+            }
+        }
+    }
+
+    // Infer rw anti-dependencies:
+    // 1. For list-append: if reader observed prefix ending at `last_w` (or empty), any writer
+    //    appearing strictly after `last_w` in any observed list for `key` has `reader --rw--> next_w`.
+    for (ti, txn) in txns.iter().enumerate() {
+        if txn.status != ElleTxnStatus::Ok {
+            continue;
+        }
+        for op in &txn.ops {
+            if let ElleMicroOp::Read { key, value } = op {
+                match value {
+                    Some(v) if v.is_array() => {
+                        let arr = v.as_array().unwrap();
+                        let obs_writers: Vec<usize> = arr
+                            .iter()
+                            .filter_map(|e| val_writers.get(&(*key, e.to_string())).map(|x| x.0))
+                            .collect();
+                        if let Some(all_seqs) = key_append_lists.get(key) {
+                            for seq in all_seqs {
+                                if obs_writers.is_empty() {
+                                    if let Some(&first_w) = seq.first()
+                                        && first_w != ti
+                                    {
+                                        edge_set.insert((ti, first_w, AdyaEdgeKind::Rw));
+                                    }
+                                } else if let Some(&last_obs) = obs_writers.last()
+                                    && let Some(pos) = seq.iter().position(|&w| w == last_obs)
+                                    && let Some(&next_w) = seq.get(pos + 1)
+                                    && next_w != ti
+                                {
+                                    edge_set.insert((ti, next_w, AdyaEdgeKind::Rw));
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        // Read observed initial `None`: anti-depends on every committed writer to `key`.
+                        for ((k, _), &(w_ti, aborted, _)) in &val_writers {
+                            if *k == *key && !aborted && w_ti != ti {
+                                edge_set.insert((ti, w_ti, AdyaEdgeKind::Rw));
+                            }
+                        }
+                    }
+                    Some(scalar) => {
+                        // Scalar rw-register: if `ti` read `w_ti`'s value, and another committed
+                        // transaction `w2` overwrote `key` (after `w_ti` via ww/wr/rt), `ti --rw--> w2`.
+                        if let Some(&(w_ti, _, _)) = val_writers.get(&(*key, scalar.to_string())) {
+                            for ((k, _), &(w2, aborted, _)) in &val_writers {
+                                if *k == *key
+                                    && !aborted
+                                    && w2 != w_ti
+                                    && w2 != ti
+                                    && let (Some(r1), r2) = (txns[w_ti].return_ns, txns[w2].invoke_ns)
+                                    && r1.0 < r2.0
+                                {
+                                    edge_set.insert((w_ti, w2, AdyaEdgeKind::Ww));
+                                    edge_set.insert((ti, w2, AdyaEdgeKind::Rw));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Real-time (rt) edges for strict serializability.
+    for (i, a) in txns.iter().enumerate() {
+        if a.status != ElleTxnStatus::Ok {
+            continue;
+        }
+        let Some(a_ret) = a.return_ns else {
+            continue;
+        };
+        for (j, b) in txns.iter().enumerate() {
+            if i != j && b.status == ElleTxnStatus::Ok && a_ret.0 < b.invoke_ns.0 {
+                edge_set.insert((i, j, AdyaEdgeKind::Rt));
+            }
+        }
+    }
+
+    let mut adj: Vec<Vec<(usize, AdyaEdgeKind)>> = vec![Vec::new(); n];
+    for &(u, v, k) in &edge_set {
+        adj[u].push((v, k));
+    }
+
+    // Hierarchical Adya cycle classification (most severe first).
+    if let Some((cycle, _)) = find_shortest_cycle(n, &adj, &[AdyaEdgeKind::Ww]) {
+        anomalies.push(IsolationAnomaly::G0DirtyWrite { cycle });
+    } else if let Some((cycle, _)) =
+        find_shortest_cycle(n, &adj, &[AdyaEdgeKind::Ww, AdyaEdgeKind::Wr])
+    {
+        anomalies.push(IsolationAnomaly::G1cCircularInfoFlow { cycle });
+    } else if let Some((cycle, rw_cnt)) = find_shortest_cycle(
+        n,
+        &adj,
+        &[AdyaEdgeKind::Ww, AdyaEdgeKind::Wr, AdyaEdgeKind::Rw],
+    ) {
+        if rw_cnt <= 1 {
+            anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
+        } else {
+            anomalies.push(IsolationAnomaly::G2ItemWriteSkew { cycle });
+        }
+    } else if let Some((cycle, _)) = find_shortest_cycle(
+        n,
+        &adj,
+        &[
+            AdyaEdgeKind::Ww,
+            AdyaEdgeKind::Wr,
+            AdyaEdgeKind::Rw,
+            AdyaEdgeKind::Rt,
+        ],
+    ) {
+        anomalies.push(IsolationAnomaly::StrictSerializability { cycle });
+    }
+
+    ElleIsolationReport {
+        txns_analyzed: n,
+        dsg_edges: edge_set.len(),
+        anomalies,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1038,5 +1419,219 @@ mod tests {
             append_parsed[1]["value"],
             serde_json::json!([["append", 1, 10], ["r", 1, [10]]])
         );
+    }
+
+    #[test]
+    fn elle_checker_detects_g0_g1a_g1b_g1c_g2_write_skew_and_strict_serializability() {
+        // 1. G1a: Aborted read
+        let g1a = vec![
+            ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(5)),
+                status: ElleTxnStatus::Fail,
+                ops: vec![ElleMicroOp::Write {
+                    key: 1,
+                    value: serde_json::json!(99),
+                }],
+            },
+            ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(2),
+                return_ns: Some(SimTimeNs(6)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Read {
+                    key: 1,
+                    value: Some(serde_json::json!(99)),
+                }],
+            },
+        ];
+        let rep = check_elle_isolation(&g1a);
+        assert!(
+            rep.anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::G1aAbortedRead { .. }))
+        );
+
+        // 2. G1b: Intermediate read
+        let g1b = vec![
+            ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Write {
+                        key: 1,
+                        value: serde_json::json!(10),
+                    },
+                    ElleMicroOp::Write {
+                        key: 1,
+                        value: serde_json::json!(20),
+                    },
+                ],
+            },
+            ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(3),
+                return_ns: Some(SimTimeNs(6)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Read {
+                    key: 1,
+                    value: Some(serde_json::json!(10)),
+                }],
+            },
+        ];
+        let rep_b = check_elle_isolation(&g1b);
+        assert!(
+            rep_b
+                .anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::G1bIntermediateRead { .. }))
+        );
+
+        // 3. G2-item (Write Skew under Snapshot Isolation):
+        // T0 reads x=None, writes y=1; T1 reads y=None, writes x=2 -> T0 -rw-> T1 -rw-> T0!
+        let g2 = vec![
+            ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Read { key: 1, value: None },
+                    ElleMicroOp::Write {
+                        key: 2,
+                        value: serde_json::json!(1),
+                    },
+                ],
+            },
+            ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(2),
+                return_ns: Some(SimTimeNs(11)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Read { key: 2, value: None },
+                    ElleMicroOp::Write {
+                        key: 1,
+                        value: serde_json::json!(2),
+                    },
+                ],
+            },
+        ];
+        let rep_g2 = check_elle_isolation(&g2);
+        assert!(
+            rep_g2
+                .anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::G2ItemWriteSkew { .. })),
+            "expected G2-item write skew, got {:?}",
+            rep_g2.anomalies
+        );
+
+        // 4. G0 Dirty Write (list-append cycle of ww edges):
+        // T0 appends 1 to x, 2 to y; T1 appends 3 to x, 4 to y;
+        // Reader sees x=[1,3] (T0->T1) and y=[4,2] (T1->T0)!
+        let g0 = vec![
+            ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(5)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Append {
+                        key: 1,
+                        value: serde_json::json!(1),
+                    },
+                    ElleMicroOp::Append {
+                        key: 2,
+                        value: serde_json::json!(2),
+                    },
+                ],
+            },
+            ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(5)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Append {
+                        key: 1,
+                        value: serde_json::json!(3),
+                    },
+                    ElleMicroOp::Append {
+                        key: 2,
+                        value: serde_json::json!(4),
+                    },
+                ],
+            },
+            ElleTxnOp {
+                client: 2,
+                invoke_ns: SimTimeNs(6),
+                return_ns: Some(SimTimeNs(9)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Read {
+                        key: 1,
+                        value: Some(serde_json::json!([1, 3])),
+                    },
+                    ElleMicroOp::Read {
+                        key: 2,
+                        value: Some(serde_json::json!([4, 2])),
+                    },
+                ],
+            },
+        ];
+        let rep_g0 = check_elle_isolation(&g0);
+        assert!(
+            rep_g0
+                .anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::G0DirtyWrite { .. })),
+            "expected G0 dirty write, got {:?}",
+            rep_g0.anomalies
+        );
+
+        // 5. Clean strictly-serializable list-append history passes with 0 anomalies.
+        let clean = vec![
+            ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(5)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Append {
+                    key: 1,
+                    value: serde_json::json!(1),
+                }],
+            },
+            ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(6),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Read {
+                        key: 1,
+                        value: Some(serde_json::json!([1])),
+                    },
+                    ElleMicroOp::Append {
+                        key: 1,
+                        value: serde_json::json!(2),
+                    },
+                ],
+            },
+            ElleTxnOp {
+                client: 2,
+                invoke_ns: SimTimeNs(11),
+                return_ns: Some(SimTimeNs(15)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Read {
+                    key: 1,
+                    value: Some(serde_json::json!([1, 2])),
+                }],
+            },
+        ];
+        assert!(check_elle_isolation(&clean).is_strictly_serializable());
     }
 }
