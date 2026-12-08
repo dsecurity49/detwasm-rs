@@ -2886,10 +2886,11 @@ impl DetWasiP3Cluster {
                         ..
                     } => {
                         if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
-                            let _ = live_vfs[pos]
-                                .lock()
-                                .unwrap()
-                                .corrupt_durable_byte(&path, byte_offset, xor_mask);
+                            let _ = live_vfs[pos].lock().unwrap().corrupt_durable_byte(
+                                &path,
+                                byte_offset,
+                                xor_mask,
+                            );
                         }
                         self.shared.lock().unwrap().record_trace(
                             node,

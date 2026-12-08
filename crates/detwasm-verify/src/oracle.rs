@@ -1026,7 +1026,8 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
                                     && !aborted
                                     && w2 != w_ti
                                     && w2 != ti
-                                    && let (Some(r1), r2) = (txns[w_ti].return_ns, txns[w2].invoke_ns)
+                                    && let (Some(r1), r2) =
+                                        (txns[w_ti].return_ns, txns[w2].invoke_ns)
                                     && r1.0 < r2.0
                                 {
                                     edge_set.insert((w_ti, w2, AdyaEdgeKind::Ww));
@@ -1499,7 +1500,10 @@ mod tests {
                 return_ns: Some(SimTimeNs(10)),
                 status: ElleTxnStatus::Ok,
                 ops: vec![
-                    ElleMicroOp::Read { key: 1, value: None },
+                    ElleMicroOp::Read {
+                        key: 1,
+                        value: None,
+                    },
                     ElleMicroOp::Write {
                         key: 2,
                         value: serde_json::json!(1),
@@ -1512,7 +1516,10 @@ mod tests {
                 return_ns: Some(SimTimeNs(11)),
                 status: ElleTxnStatus::Ok,
                 ops: vec![
-                    ElleMicroOp::Read { key: 2, value: None },
+                    ElleMicroOp::Read {
+                        key: 2,
+                        value: None,
+                    },
                     ElleMicroOp::Write {
                         key: 1,
                         value: serde_json::json!(2),

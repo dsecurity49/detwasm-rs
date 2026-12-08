@@ -390,11 +390,7 @@ impl DetVfs {
             cf.data[idx] ^= xor_mask;
             hit = true;
         }
-        if hit {
-            Ok(())
-        } else {
-            Err(VfsError::NotFound)
-        }
+        if hit { Ok(()) } else { Err(VfsError::NotFound) }
     }
 
     /// Enables or disables recording of [`PersistenceOp`] entries for offline Pathfinder analysis.

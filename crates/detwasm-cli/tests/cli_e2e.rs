@@ -753,7 +753,10 @@ fn cli_bisect_and_html_report_pinpoint_divergence() {
 #[test]
 fn cli_pathfinder_double_crash_catches_buggy_wal_and_verifies_fix() {
     let src = workspace_root().join("guests/wasip2_pathfinder_wal/src/main.rs");
-    assert!(src.exists(), "missing guests/wasip2_pathfinder_wal/src/main.rs");
+    assert!(
+        src.exists(),
+        "missing guests/wasip2_pathfinder_wal/src/main.rs"
+    );
     let tmp = temp_test_dir("pathfinder_wal_e2e");
     let wasm = tmp.join("pathfinder_wal.wasm");
 

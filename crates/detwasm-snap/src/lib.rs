@@ -499,7 +499,7 @@ mod tests {
             memory: t_left,
             globals: Arc::new(g_left),
             tables: Arc::clone(&tables),
-            rng: rng.clone(),
+            rng,
             state_hash: PageHash::ZERO,
         };
         let snap_r = NodeSnapshot {
