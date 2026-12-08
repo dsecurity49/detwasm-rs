@@ -15,7 +15,7 @@ use detwasm_runtime::wasi_core::{
     synthesize_fuzz_faults,
 };
 use detwasm_runtime::wasi_p1::run_wasip1_bytes;
-use detwasm_runtime::wasi_p2::{DetWasiP2Config, WasiClusterManifest, run_wasip2_bytes};
+use detwasm_runtime::wasi_p2::{DetWasiP2Config, WasiClusterManifest, run_wasip2_bytes, run_wasip2_pathfinder};
 use detwasm_runtime::wasi_p3::run_wasip3_bytes;
 use detwasm_runtime::{
     DetEngineOptions, WasmActorNode, build_deterministic_engine, run_wasi_manifest,
@@ -28,6 +28,7 @@ use detwasm_verify::oracle::{
     export_elle_history_json, kv_history_to_elle_txns,
 };
 use detwasm_verify::perfetto::export_perfetto_pftrace;
+use detwasm_verify::report::{HtmlReportInput, ReportStatus, export_html_report};
 use detwasm_verify::trace::{diff_traces, export_trace_json, read_dettrace, write_dettrace};
 use detwasm_verify::{
     GuidedSwarmConfig, ReproArtifact, ShrinkAlgorithm, ShrinkConfig, SwarmConfig, run_guided_swarm,
@@ -116,6 +117,9 @@ enum Command {
         /// Export a native zstd-compressed Perfetto `.pftrace` timeline
         #[arg(long)]
         perfetto: Option<PathBuf>,
+        /// Export a self-contained interactive HTML/SVG audit report
+        #[arg(long)]
+        html_report: Option<PathBuf>,
         /// Host-side retroactive probe at seq_id or inclusive range `start..=end` (repeatable, zero fuel/RNG perturbation)
         #[arg(long = "probe")]
         probes: Vec<String>,
@@ -135,6 +139,9 @@ enum Command {
         /// Export a pretty-printed JSON trace summary
         #[arg(long)]
         export_json: Option<PathBuf>,
+        /// Export a self-contained interactive HTML/SVG audit report
+        #[arg(long)]
+        html_report: Option<PathBuf>,
     },
     /// Shrink a failing .detrepro fault tape using CoW snapshot-accelerated ddmin
     Shrink {
@@ -217,6 +224,9 @@ enum Command {
         /// Export a native zstd-compressed Perfetto `.pftrace` cluster timeline
         #[arg(long)]
         perfetto: Option<PathBuf>,
+        /// Export a self-contained interactive HTML/SVG audit report
+        #[arg(long)]
+        html_report: Option<PathBuf>,
     },
     /// Run an unmodified wasm32-wasip3 component under deterministic virtual clocks, RNG, and VFS
     Wasip3 {
@@ -236,6 +246,47 @@ enum Command {
     },
     /// Inspect local platform snapshot backend, page size, and installed Wasm/WASI targets
     Doctor,
+    /// Run offline Pathfinder crash-image enumeration & Double-Crash recovery on a WASI 0.2 component
+    Pathfinder {
+        /// Path to the wasm32-wasip2 component
+        component: PathBuf,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Guest CLI arguments for the initial workload run (repeatable)
+        #[arg(long = "workload-arg")]
+        workload_args: Vec<String>,
+        /// Guest CLI arguments for the post-crash recovery run (repeatable)
+        #[arg(long = "recover-arg")]
+        recover_args: Vec<String>,
+        /// Maximum unique post-crash filesystem images to enumerate
+        #[arg(long, default_value_t = 8)]
+        max_cuts: usize,
+        /// Enable second-pass Double-Crash (`crash-during-recovery`) enumeration
+        #[arg(long)]
+        double_crash: bool,
+        #[arg(long, default_value_t = 50_000_000)]
+        fuel: u64,
+    },
+    /// Deterministically bisect two core Wasm binaries to pinpoint the exact first divergent seq_id
+    Bisect {
+        /// Reference (passing) core Wasm binary
+        good_wasm: PathBuf,
+        /// Candidate (regressed) core Wasm binary
+        bad_wasm: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 3)]
+        nodes: u32,
+        #[arg(long, default_value_t = 0)]
+        bug_mode_good: i32,
+        #[arg(long, default_value_t = 1)]
+        bug_mode_bad: i32,
+        #[arg(long, default_value_t = 400)]
+        steps: u64,
+        /// Export an interactive HTML/SVG audit report for the bad run
+        #[arg(long)]
+        html_report: Option<PathBuf>,
+    },
 }
 
 fn build_cluster(
@@ -830,6 +881,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             trace,
             export_json,
             perfetto,
+            html_report,
             probes,
             probe_mem,
             probe_out,
@@ -859,6 +911,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             let need_trace = trace.is_some()
                 || export_json.is_some()
                 || perfetto.is_some()
+                || html_report.is_some()
                 || !probe_ranges.is_empty();
 
             #[allow(clippy::disallowed_types)]
@@ -938,6 +991,28 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     zst_b
                 );
             }
+            if let Some(ref hp) = html_report {
+                let status = if let Some(v) = rep.violations.first() {
+                    ReportStatus::Failed(format!("[{}] {}", v.kind, v.message))
+                } else {
+                    ReportStatus::Passed
+                };
+                let bytes = export_html_report(
+                    hp,
+                    &HtmlReportInput {
+                        title: format!("Replay: {}", repro.display()),
+                        seed: art.seed.0,
+                        status,
+                        merkle_root: rep.cluster_merkle_root.to_hex(),
+                        replay_cmd: Some(format!("detwasm replay {}", repro.display())),
+                        entries: rep.trace_entries.clone(),
+                        sometimes_counts: rep.sometimes.counts.clone(),
+                        missing_sometimes: Vec::new(),
+                        guidance: Some(rep.guidance.clone()),
+                    },
+                )?;
+                println!("  html_report exported={} ({bytes}B)", hp.display());
+            }
             if !probe_records.is_empty() {
                 println!(
                     "  probed {} matching seq_id(s) (host-side, 0 fuel/RNG perturbation)",
@@ -977,6 +1052,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             trace,
             perfetto,
             export_json,
+            html_report,
         } => {
             let tf = read_dettrace(&trace)?;
             if let Some(ref pf) = perfetto {
@@ -999,7 +1075,42 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     jp.display()
                 );
             }
-            if perfetto.is_none() && export_json.is_none() {
+            if let Some(ref hp) = html_report {
+                let has_viol = tf
+                    .entries
+                    .iter()
+                    .any(|e| e.event_kind == trace_kind::VIOLATION);
+                let merkle = tf
+                    .entries
+                    .last()
+                    .map(|e| PageHash(e.state_merkle_root).to_hex())
+                    .unwrap_or_else(|| PageHash::ZERO.to_hex());
+                let bytes = export_html_report(
+                    hp,
+                    &HtmlReportInput {
+                        title: format!("Trace: {}", trace.display()),
+                        seed: tf.header.seed.0,
+                        status: if has_viol {
+                            ReportStatus::Failed("Violation recorded in trace".to_string())
+                        } else {
+                            ReportStatus::Passed
+                        },
+                        merkle_root: merkle,
+                        replay_cmd: None,
+                        entries: tf.entries.clone(),
+                        sometimes_counts: std::collections::BTreeMap::new(),
+                        missing_sometimes: Vec::new(),
+                        guidance: None,
+                    },
+                )?;
+                println!(
+                    "trace seed={} entries={} html_report={} ({bytes}B)",
+                    tf.header.seed.0,
+                    tf.entries.len(),
+                    hp.display()
+                );
+            }
+            if perfetto.is_none() && export_json.is_none() && html_report.is_none() {
                 println!(
                     "trace seed={} version={} entries={} wasm_blake3={}",
                     tf.header.seed.0,
@@ -1266,6 +1377,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             wasi,
             export_elle,
             perfetto,
+            html_report,
         } => {
             if seeds == 0 {
                 return Err(DetError::Simulation("--seeds must be >= 1".to_string()));
@@ -1346,6 +1458,32 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                         raw_b,
                         zst_b
                     );
+                }
+
+                if let Some(ref hp) = html_report {
+                    let status = match &viol1 {
+                        Some(r) => ReportStatus::Failed(r.clone()),
+                        None => ReportStatus::Passed,
+                    };
+                    let bytes = export_html_report(
+                        hp,
+                        &HtmlReportInput {
+                            title: format!("WASI Cluster: {}", manifest.display()),
+                            seed: spec.seed,
+                            status,
+                            merkle_root: rep1.final_sockets_merkle.to_hex(),
+                            replay_cmd: Some(format!(
+                                "detwasm cluster {} --seed {}",
+                                manifest.display(),
+                                spec.seed
+                            )),
+                            entries: rep1.trace_entries.clone(),
+                            sometimes_counts: std::collections::BTreeMap::new(),
+                            missing_sometimes: Vec::new(),
+                            guidance: None,
+                        },
+                    )?;
+                    println!("  html_report exported={} ({bytes}B)", hp.display());
                 }
 
                 if let Some(reason) = viol1 {
@@ -1622,6 +1760,153 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 }
             }
             Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Pathfinder {
+            component,
+            seed,
+            workload_args,
+            recover_args,
+            max_cuts,
+            double_crash,
+            fuel,
+        } => {
+            let wasm_bytes = std::fs::read(&component)?;
+            let prog = component
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "guest.wasm".to_string());
+            let mut w_args = vec![prog.clone()];
+            w_args.extend(workload_args);
+            let mut r_args = vec![prog];
+            r_args.extend(recover_args);
+
+            #[allow(clippy::disallowed_types)]
+            let t0 = Instant::now();
+            let rep = run_wasip2_pathfinder(
+                &wasm_bytes,
+                Seed64(seed),
+                w_args,
+                r_args,
+                max_cuts,
+                double_crash,
+                fuel,
+            )?;
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+
+            println!(
+                "pathfinder seed={} persistence_ops={} single_cuts={} double_cuts={} failures={} elapsed={:.1}ms",
+                seed,
+                rep.persistence_ops,
+                rep.single_crash_cuts.len(),
+                rep.double_crash_cuts.len(),
+                rep.total_failures,
+                dt
+            );
+            for cut in rep.single_crash_cuts.iter().chain(rep.double_crash_cuts.iter()) {
+                let status = cut.violation.as_deref().unwrap_or("OK");
+                println!(
+                    "  [pass={}] cut={:<34} crash_vfs={} exit={} status={}",
+                    cut.pass,
+                    cut.label,
+                    &cut.crash_vfs_merkle.to_hex()[..16],
+                    cut.outcome.exit_code,
+                    status
+                );
+            }
+            if rep.total_failures > 0 {
+                Ok(ExitCode::from(1))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+
+        Command::Bisect {
+            good_wasm,
+            bad_wasm,
+            seed,
+            nodes,
+            bug_mode_good,
+            bug_mode_bad,
+            steps,
+            html_report,
+        } => {
+            let good_bytes = std::fs::read(&good_wasm)?;
+            let bad_bytes = std::fs::read(&bad_wasm)?;
+            let chaos = ChaosConfig::default();
+
+            let mut c_good = build_cluster(
+                &good_bytes,
+                Seed64(seed),
+                nodes,
+                bug_mode_good,
+                chaos.clone(),
+                FaultTapeMode::Record,
+            )?;
+            c_good.enable_trace_recording(true);
+            let rep_good = c_good.run(steps, false)?;
+
+            let mut c_bad = build_cluster(
+                &bad_bytes,
+                Seed64(seed),
+                nodes,
+                bug_mode_bad,
+                chaos,
+                FaultTapeMode::Record,
+            )?;
+            c_bad.enable_trace_recording(true);
+            let rep_bad = c_bad.run(steps, false)?;
+
+            if let Some(ref hp) = html_report {
+                let status = if let Some(v) = rep_bad.violations.first() {
+                    ReportStatus::Failed(format!("[{}] {}", v.kind, v.message))
+                } else {
+                    ReportStatus::Passed
+                };
+                let bytes = export_html_report(
+                    hp,
+                    &HtmlReportInput {
+                        title: format!("Bisect Bad: {}", bad_wasm.display()),
+                        seed,
+                        status,
+                        merkle_root: rep_bad.cluster_merkle_root.to_hex(),
+                        replay_cmd: Some(format!(
+                            "detwasm run {} --seed {} --bug-mode {} --steps {}",
+                            bad_wasm.display(),
+                            seed,
+                            bug_mode_bad,
+                            steps
+                        )),
+                        entries: rep_bad.trace_entries.clone(),
+                        sometimes_counts: rep_bad.sometimes.counts.clone(),
+                        missing_sometimes: Vec::new(),
+                        guidance: Some(rep_bad.guidance.clone()),
+                    },
+                )?;
+                println!("  html_report exported={} ({bytes}B)", hp.display());
+            }
+
+            if let Some(d) = diff_traces(&rep_good.trace_entries, &rep_bad.trace_entries) {
+                println!(
+                    "bisect DIVERGED seed={} first_seq={} reason={}",
+                    seed,
+                    d.left_seq.or(d.right_seq).unwrap_or(d.index as u64),
+                    d.reason
+                );
+                println!(
+                    "  good: kind={:?} seq={:?} t={:?}ns | bad: kind={:?} seq={:?} t={:?}ns",
+                    d.left_kind, d.left_seq, d.left_time_ns, d.right_kind, d.right_seq, d.right_time_ns
+                );
+                Ok(ExitCode::from(1))
+            } else {
+                println!(
+                    "bisect IDENTICAL seed={} entries={} merkle={}",
+                    seed,
+                    rep_good.trace_entries.len(),
+                    &rep_good.cluster_merkle_root.to_hex()[..16]
+                );
+                Ok(ExitCode::SUCCESS)
+            }
         }
     }
 }

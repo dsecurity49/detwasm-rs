@@ -707,3 +707,45 @@ fn cli_guided_swarm_and_probdd_shrink_pipeline() {
     assert!(shrunk_path.exists());
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_bisect_and_html_report_pinpoint_divergence() {
+    let wasm = workspace_root().join("guests/kv_raft.wasm");
+    assert!(wasm.exists(), "missing guests/kv_raft.wasm");
+    let tmp = temp_test_dir("bisect_html");
+    let report_path = tmp.join("bisect.html");
+
+    let out = Command::new(detwasm_bin())
+        .args([
+            "bisect",
+            wasm.to_str().unwrap(),
+            wasm.to_str().unwrap(),
+            "--seed",
+            "1",
+            "--bug-mode-good",
+            "0",
+            "--bug-mode-bad",
+            "1",
+            "--steps",
+            "200",
+            "--html-report",
+            report_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run detwasm bisect");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected bisect divergence between bug_mode 0 and 1: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("bisect DIVERGED"));
+    assert!(stdout.contains("first_seq="));
+    let html = std::fs::read_to_string(&report_path).expect("read html report");
+    assert!(html.contains("<svg "));
+    assert!(html.contains("DetWasm Audit Report"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
