@@ -104,8 +104,247 @@ pub enum FaultTapeMode {
     /// Sample faults from `fault_rng` and append them to `recorded_faults`.
     #[default]
     Record,
-    /// Suppress stochastic fault sampling and inject only the provided tape.
+    /// Suppress stochastic fault sampling and inject only the provided tape at recorded step indices.
     Replay(Vec<ScheduledFault>),
+    /// Position-independent time-anchored replay: injects each fault when `sim_now >= deliver_at`
+    /// so dropping earlier faults during shrinking never shifts downstream fault timestamps.
+    ReplayAnchored(Vec<ScheduledFault>),
+}
+
+/// VOPR-style per-seed swarm fault regime (Groce et al., ISSTA '12).
+///
+/// Samples a sparse subset of active fault axes and non-uniform multipliers from a seed
+/// so different seeds explore qualitatively different failure environments instead of a
+/// single medium-chaos average.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmProfile {
+    /// Human-readable regime tag (e.g., `"partition_heavy"`, `"crash_storm"`, `"pctcp_deep"`).
+    pub regime: String,
+    /// Whether network packet drops are enabled in this regime.
+    pub enable_drops: bool,
+    /// Whether node partitions are enabled in this regime.
+    pub enable_partitions: bool,
+    /// Whether node crash/restarts are enabled in this regime.
+    pub enable_crashes: bool,
+    /// Multiplicative drop-rate scale in percent (`0..=300`).
+    pub drop_scale_pct: u32,
+    /// Multiplicative partition-rate scale in percent (`0..=300`).
+    pub partition_scale_pct: u32,
+    /// Multiplicative crash-rate scale in percent (`0..=300`).
+    pub crash_scale_pct: u32,
+    /// Optional PCTCP priority-change depth override (`0` keeps base scheduler).
+    pub pctcp_depth: usize,
+}
+
+impl SwarmProfile {
+    /// Deterministically samples a sparse VOPR-style swarm regime from `seed`.
+    pub fn sample(seed: Seed64, _base: &ChaosConfig) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(b"detwasm-swarm-profile-v1:");
+        h.update(&seed.0.to_le_bytes());
+        let mut rng = DetRng::from_seed(*h.finalize().as_bytes(), 0);
+        let mode = rng.gen_range_u64(0, 5);
+        match mode {
+            0 => Self {
+                regime: "partition_heavy".to_string(),
+                enable_drops: rng.chance_ppm(500_000),
+                enable_partitions: true,
+                enable_crashes: rng.chance_ppm(250_000),
+                drop_scale_pct: rng.gen_range_u64(50, 150) as u32,
+                partition_scale_pct: rng.gen_range_u64(150, 300) as u32,
+                crash_scale_pct: rng.gen_range_u64(0, 80) as u32,
+                pctcp_depth: 0,
+            },
+            1 => Self {
+                regime: "crash_storm".to_string(),
+                enable_drops: rng.chance_ppm(400_000),
+                enable_partitions: rng.chance_ppm(500_000),
+                enable_crashes: true,
+                drop_scale_pct: rng.gen_range_u64(25, 120) as u32,
+                partition_scale_pct: rng.gen_range_u64(50, 150) as u32,
+                crash_scale_pct: rng.gen_range_u64(150, 300) as u32,
+                pctcp_depth: 0,
+            },
+            2 => Self {
+                regime: "drop_reorder_heavy".to_string(),
+                enable_drops: true,
+                enable_partitions: rng.chance_ppm(600_000),
+                enable_crashes: rng.chance_ppm(300_000),
+                drop_scale_pct: rng.gen_range_u64(150, 300) as u32,
+                partition_scale_pct: rng.gen_range_u64(50, 150) as u32,
+                crash_scale_pct: rng.gen_range_u64(25, 100) as u32,
+                pctcp_depth: 0,
+            },
+            3 => Self {
+                regime: "pctcp_deep".to_string(),
+                enable_drops: rng.chance_ppm(700_000),
+                enable_partitions: true,
+                enable_crashes: rng.chance_ppm(700_000),
+                drop_scale_pct: rng.gen_range_u64(80, 180) as u32,
+                partition_scale_pct: rng.gen_range_u64(80, 200) as u32,
+                crash_scale_pct: rng.gen_range_u64(80, 200) as u32,
+                pctcp_depth: rng.gen_range_u64(2, 5) as usize,
+            },
+            _ => Self {
+                regime: "balanced_sparse".to_string(),
+                enable_drops: true,
+                enable_partitions: true,
+                enable_crashes: true,
+                drop_scale_pct: rng.gen_range_u64(50, 150) as u32,
+                partition_scale_pct: rng.gen_range_u64(50, 150) as u32,
+                crash_scale_pct: rng.gen_range_u64(50, 150) as u32,
+                pctcp_depth: 0,
+            },
+        }
+    }
+
+    /// Applies this swarm regime onto a base [`ChaosConfig`].
+    pub fn apply(&self, base: &ChaosConfig) -> ChaosConfig {
+        let mut c = base.clone();
+        c.drop_prob_ppm = if self.enable_drops {
+            base.drop_prob_ppm
+                .saturating_mul(self.drop_scale_pct)
+                .saturating_div(100)
+                .min(900_000)
+        } else {
+            0
+        };
+        c.partition_prob_ppm = if self.enable_partitions {
+            base.partition_prob_ppm
+                .saturating_mul(self.partition_scale_pct)
+                .saturating_div(100)
+                .min(500_000)
+        } else {
+            0
+        };
+        c.crash_prob_ppm = if self.enable_crashes {
+            base.crash_prob_ppm
+                .saturating_mul(self.crash_scale_pct)
+                .saturating_div(100)
+                .min(500_000)
+        } else {
+            0
+        };
+        if self.pctcp_depth >= 1 {
+            c.scheduler = SchedulerMode::Pctcp {
+                depth: self.pctcp_depth,
+                window_ms: 40,
+            };
+        }
+        c
+    }
+}
+
+/// A single Antithesis-style numeric or boolean guidance observation emitted by a guest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GuidanceHit {
+    /// Numeric comparison guidance (`left` vs `right`); `maximize == true` rewards larger `left - right`.
+    Numeric {
+        /// Assertion identifier.
+        id: String,
+        /// Direction: `true` maximizes `left - right`; `false` minimizes `left - right`.
+        maximize: bool,
+        /// Left operand.
+        left: i64,
+        /// Right operand.
+        right: i64,
+    },
+    /// Boolean conjunction guidance (`true_count` out of `total_count`).
+    Bool {
+        /// Assertion identifier.
+        id: String,
+        /// Number of sub-conditions satisfied (higher is closer to triggering).
+        true_count: u32,
+        /// Total sub-conditions in the conjunction.
+        total_count: u32,
+    },
+}
+
+impl GuidanceHit {
+    /// Returns the assertion identifier.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Numeric { id, .. } | Self::Bool { id, .. } => id,
+        }
+    }
+
+    /// Computes a canonical scalar score where **higher = closer to triggering/violating**.
+    pub fn score(&self) -> i128 {
+        match *self {
+            Self::Numeric {
+                maximize,
+                left,
+                right,
+                ..
+            } => {
+                let diff = i128::from(left) - i128::from(right);
+                if maximize { diff } else { -diff }
+            }
+            Self::Bool {
+                true_count,
+                total_count,
+                ..
+            } => {
+                if total_count == 0 {
+                    0
+                } else {
+                    (i128::from(true_count) * 1_000_000) / i128::from(total_count)
+                }
+            }
+        }
+    }
+}
+
+/// Best guidance score observed for a single assertion ID during a simulation run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuidanceBest {
+    /// Highest canonical guidance score observed (higher = closer to violation/target).
+    pub score: i128,
+    /// Discrete simulation step at which this extremum was first reached.
+    pub step: u64,
+    /// Virtual timestamp at which this extremum was reached.
+    pub sim_time_ns: SimTimeNs,
+}
+
+/// Per-assertion monotonic guidance extrema captured across a simulation run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuidanceSummary {
+    /// Map from assertion ID to its highest observed [`GuidanceBest`].
+    pub best_by_id: BTreeMap<String, GuidanceBest>,
+}
+
+impl GuidanceSummary {
+    /// Records a [`GuidanceHit`] if it strictly improves the monotonic best score for its ID.
+    pub fn record(&mut self, hit: &GuidanceHit, step: u64, sim_time_ns: SimTimeNs) -> bool {
+        let score = hit.score();
+        let entry = self.best_by_id.get(hit.id());
+        if entry.is_none_or(|b| score > b.score) {
+            self.best_by_id.insert(
+                hit.id().to_string(),
+                GuidanceBest {
+                    score,
+                    step,
+                    sim_time_ns,
+                },
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Merges another [`GuidanceSummary`] into `self`, keeping the highest score per assertion.
+    pub fn merge(&mut self, other: &GuidanceSummary) {
+        for (id, b) in &other.best_by_id {
+            if self
+                .best_by_id
+                .get(id)
+                .is_none_or(|cur| b.score > cur.score)
+            {
+                self.best_by_id.insert(id.clone(), b.clone());
+            }
+        }
+    }
 }
 
 /// Antithesis-style reachability counters that catch vacuous test runs.
@@ -390,6 +629,8 @@ pub struct HostOutbox {
     pub sometimes_hits: Vec<String>,
     /// Guest `unreachable!(id)` hits reported during the step.
     pub unreachable_hits: Vec<String>,
+    /// Guest numeric/boolean guidance observations emitted during the step.
+    pub guidance_hits: Vec<GuidanceHit>,
 }
 
 /// Deterministic guest actor interface decoupled from any specific Wasm runtime.
@@ -471,6 +712,9 @@ pub struct SimStateSnapshot {
     pub replay_cursor: usize,
     /// Reachability counters accumulated so far.
     pub sometimes: SometimesSummary,
+    /// Monotonic guidance extrema accumulated so far.
+    #[serde(default)]
+    pub guidance: GuidanceSummary,
     violations: Vec<InvariantViolation>,
     trace_entries_len: usize,
     last_merkle_root: [u8; 32],
@@ -499,6 +743,8 @@ pub struct RunReport {
     pub recorded_faults: Vec<ScheduledFault>,
     /// Reachability hit counters.
     pub sometimes: SometimesSummary,
+    /// Monotonic numeric/boolean guidance extrema observed during the run.
+    pub guidance: GuidanceSummary,
     /// Binary trace entries (populated when `enable_trace_recording(true)` was set).
     pub trace_entries: Vec<TraceEntry>,
     /// Final cluster state BLAKE3 Merkle root.
@@ -561,6 +807,8 @@ pub struct SimCluster<N: SimNode> {
     pub replay_cursor: usize,
     /// Reachability counters for Antithesis-style "sometimes" checks.
     pub sometimes: SometimesSummary,
+    /// Monotonic numeric/boolean guidance extrema observed during this run.
+    pub guidance: GuidanceSummary,
     /// Reference-counted CoW snapshot store for time-travel restore and shrinking.
     pub snapshots: SnapshotStore<SimStateSnapshot>,
     pctcp: PctcpState,
@@ -623,6 +871,7 @@ impl<N: SimNode> SimCluster<N> {
             recorded_faults: Vec::new(),
             replay_cursor: 0,
             sometimes: SometimesSummary::default(),
+            guidance: GuidanceSummary::default(),
             snapshots: SnapshotStore::new(),
             pctcp,
             hb_novelty: BTreeSet::new(),
@@ -650,6 +899,26 @@ impl<N: SimNode> SimCluster<N> {
     /// Toggles buffering of 80-byte [`TraceEntry`] records for `.dettrace` export.
     pub fn enable_trace_recording(&mut self, enabled: bool) {
         self.record_trace_entries = enabled;
+    }
+
+    /// Forks the simulator's network/fault RNG streams and swaps the active [`ChaosConfig`]
+    /// at the current quiescent step, enabling deterministic trace-prefix branching.
+    pub fn fork_branch(&mut self, branch_seed: Seed64, new_chaos: ChaosConfig) {
+        let mut hn = blake3::Hasher::new();
+        hn.update(b"detwasm-branch-net-v1:");
+        hn.update(&branch_seed.0.to_le_bytes());
+        self.net_rng = DetRng::from_seed(*hn.finalize().as_bytes(), 0);
+
+        let mut hf = blake3::Hasher::new();
+        hf.update(b"detwasm-branch-fault-v1:");
+        hf.update(&branch_seed.0.to_le_bytes());
+        self.fault_rng = DetRng::from_seed(*hf.finalize().as_bytes(), 1);
+
+        self.chaos = new_chaos;
+        self.fault_mode = FaultTapeMode::Record;
+        if let SchedulerMode::Pctcp { depth, .. } = self.chaos.scheduler {
+            self.pctcp = PctcpState::new(branch_seed, self.nodes.len(), depth, 600);
+        }
     }
 
     /// Switches fault mode and resets `replay_cursor` to `0`.
@@ -788,6 +1057,10 @@ impl<N: SimNode> SimCluster<N> {
                 message: format!("guest always!(`{id}`) evaluated to false on node {}", src.0),
             });
         }
+        for hit in outbox.guidance_hits {
+            self.guidance.record(&hit, self.steps_executed, self.now);
+        }
+
         for id in outbox.unreachable_hits {
             self.record_trace(seq, src, trace_kind::VIOLATION, id.as_bytes());
             self.violations.push(InvariantViolation {
@@ -801,12 +1074,23 @@ impl<N: SimNode> SimCluster<N> {
 
     fn inject_replay_faults_for_step(&mut self, current_step: u64) -> Result<(), DetError> {
         let mut to_enqueue = Vec::new();
-        if let FaultTapeMode::Replay(ref tape) = self.fault_mode {
-            while self.replay_cursor < tape.len()
-                && tape[self.replay_cursor].trigger_step <= current_step
-            {
-                to_enqueue.push(tape[self.replay_cursor].clone());
-                self.replay_cursor += 1;
+        match self.fault_mode {
+            FaultTapeMode::Record => {}
+            FaultTapeMode::Replay(ref tape) => {
+                while self.replay_cursor < tape.len()
+                    && tape[self.replay_cursor].trigger_step <= current_step
+                {
+                    to_enqueue.push(tape[self.replay_cursor].clone());
+                    self.replay_cursor += 1;
+                }
+            }
+            FaultTapeMode::ReplayAnchored(ref tape) => {
+                while self.replay_cursor < tape.len()
+                    && tape[self.replay_cursor].deliver_at <= self.now
+                {
+                    to_enqueue.push(tape[self.replay_cursor].clone());
+                    self.replay_cursor += 1;
+                }
             }
         }
         for sf in to_enqueue {
@@ -1139,6 +1423,7 @@ impl<N: SimNode> SimCluster<N> {
             violations: self.violations.clone(),
             recorded_faults: self.recorded_faults.clone(),
             sometimes: self.sometimes.clone(),
+            guidance: self.guidance.clone(),
             trace_entries: self.trace_entries.clone(),
             cluster_merkle_root: root,
             trace_hash: PageHash(*self.trace_hasher.finalize().as_bytes()),
@@ -1184,6 +1469,7 @@ impl<N: SimNode> SimCluster<N> {
             recorded_faults: self.recorded_faults.clone(),
             replay_cursor: self.replay_cursor,
             sometimes: self.sometimes.clone(),
+            guidance: self.guidance.clone(),
             violations: self.violations.clone(),
             trace_entries_len: self.trace_entries.len(),
             last_merkle_root: self.last_merkle_root,
@@ -1233,6 +1519,7 @@ impl<N: SimNode> SimCluster<N> {
         self.recorded_faults = st.recorded_faults.clone();
         self.replay_cursor = st.replay_cursor;
         self.sometimes = st.sometimes.clone();
+        self.guidance = st.guidance.clone();
         self.violations = st.violations.clone();
         self.trace_entries.truncate(st.trace_entries_len);
         self.last_merkle_root = st.last_merkle_root;
@@ -1715,11 +2002,84 @@ mod tests {
             always_violations: vec!["inv_a".to_string()],
             sometimes_hits: vec!["saw_recovery".to_string()],
             unreachable_hits: vec!["impossible_branch".to_string()],
+            guidance_hits: vec![GuidanceHit::Numeric {
+                id: "margin".into(),
+                maximize: true,
+                left: 8,
+                right: 10,
+            }],
         };
         c.drain_outbox(NodeId(0), SeqId(1), outbox);
         assert_eq!(c.sometimes.counts.get("saw_recovery"), Some(&1));
         assert_eq!(c.violations.len(), 2);
         assert_eq!(c.violations[0].kind, "ALWAYS_VIOLATION:inv_a");
         assert_eq!(c.violations[1].kind, "UNREACHABLE_HIT:impossible_branch");
+    }
+    #[test]
+    fn swarm_profile_samples_diverse_deterministic_regimes() {
+        let base = ChaosConfig::default();
+        let mut regimes = BTreeSet::new();
+        for seed in 1..=30 {
+            let p1 = SwarmProfile::sample(Seed64(seed), &base);
+            let p2 = SwarmProfile::sample(Seed64(seed), &base);
+            assert_eq!(p1, p2);
+            let applied = p1.apply(&base);
+            assert!(applied.drop_prob_ppm <= 900_000);
+            regimes.insert(p1.regime);
+        }
+        assert!(
+            regimes.len() >= 4,
+            "expected diverse swarm regimes, got {regimes:?}"
+        );
+    }
+
+    #[test]
+    fn guidance_summary_tracks_monotonic_extrema_and_merges() {
+        let mut g1 = GuidanceSummary::default();
+        assert!(g1.record(
+            &GuidanceHit::Numeric {
+                id: "queue".into(),
+                maximize: true,
+                left: 5,
+                right: 10,
+            },
+            10,
+            SimTimeNs::from_ms(10),
+        ));
+        assert!(!g1.record(
+            &GuidanceHit::Numeric {
+                id: "queue".into(),
+                maximize: true,
+                left: 3,
+                right: 10,
+            },
+            11,
+            SimTimeNs::from_ms(11),
+        ));
+        assert!(g1.record(
+            &GuidanceHit::Numeric {
+                id: "queue".into(),
+                maximize: true,
+                left: 9,
+                right: 10,
+            },
+            15,
+            SimTimeNs::from_ms(15),
+        ));
+        assert_eq!(g1.best_by_id["queue"].score, -1);
+        assert_eq!(g1.best_by_id["queue"].step, 15);
+
+        let mut g2 = GuidanceSummary::default();
+        g2.record(
+            &GuidanceHit::Bool {
+                id: "all_ok".into(),
+                true_count: 2,
+                total_count: 4,
+            },
+            20,
+            SimTimeNs::from_ms(20),
+        );
+        g1.merge(&g2);
+        assert_eq!(g1.best_by_id["all_ok"].score, 500_000);
     }
 }

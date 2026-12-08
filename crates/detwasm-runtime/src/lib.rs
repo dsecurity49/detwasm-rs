@@ -370,6 +370,52 @@ impl WasmActorNode {
             )
             .map_err(|e| DetError::Runtime(e.to_string()))?;
 
+        linker
+            .func_wrap(
+                "env",
+                "det_guide_numeric",
+                move |mut caller: Caller<'_, ActorHostState>,
+                      ptr: i32,
+                      len: i32,
+                      maximize: i32,
+                      left: i64,
+                      right: i64| {
+                    let id = read_guest_str(&mut caller, ptr, len);
+                    caller.data_mut().outbox.guidance_hits.push(
+                        detwasm_sim::GuidanceHit::Numeric {
+                            id,
+                            maximize: maximize != 0,
+                            left,
+                            right,
+                        },
+                    );
+                },
+            )
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "det_guide_bool",
+                move |mut caller: Caller<'_, ActorHostState>,
+                      ptr: i32,
+                      len: i32,
+                      true_count: i32,
+                      total_count: i32| {
+                    let id = read_guest_str(&mut caller, ptr, len);
+                    caller
+                        .data_mut()
+                        .outbox
+                        .guidance_hits
+                        .push(detwasm_sim::GuidanceHit::Bool {
+                            id,
+                            true_count: true_count.max(0) as u32,
+                            total_count: total_count.max(0) as u32,
+                        });
+                },
+            )
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+
         memory::clear_created_regions();
         let inst_res = linker.instantiate(&mut store, module);
         let regions = memory::take_created_regions();

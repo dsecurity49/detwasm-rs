@@ -54,6 +54,15 @@ pub trait DetHost {
     fn buggify(&mut self, _id: &str, _ppm: u32) -> bool {
         false
     }
+
+    /// Emits a scalar numeric guidance signal (`left` vs `right`) for guided exploration.
+    ///
+    /// When `maximize` is `true`, the explorer favors states with larger `left - right`;
+    /// when `false`, it favors states with smaller `left - right`.
+    fn guide_numeric(&mut self, _id: &str, _maximize: bool, _left: i64, _right: i64) {}
+
+    /// Emits a boolean conjunction guidance signal (`true_count` satisfied out of `total_count`).
+    fn guide_bool(&mut self, _id: &str, _true_count: u32, _total_count: u32) {}
 }
 
 /// Pure, single-threaded Sans-I/O protocol state machine.
@@ -87,6 +96,8 @@ mod ffi {
         pub fn det_sometimes(ptr: i32, len: i32, cond: i32);
         pub fn det_unreachable(ptr: i32, len: i32);
         pub fn det_buggify(ptr: i32, len: i32, ppm: i32) -> i32;
+        pub fn det_guide_numeric(ptr: i32, len: i32, maximize: i32, left: i64, right: i64);
+        pub fn det_guide_bool(ptr: i32, len: i32, true_count: i32, total_count: i32);
     }
 }
 
@@ -189,6 +200,41 @@ impl DetHost for WasmHost {
         {
             let _ = (id, ppm);
             false
+        }
+    }
+
+    #[inline]
+    fn guide_numeric(&mut self, id: &str, maximize: bool, left: i64, right: i64) {
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            ffi::det_guide_numeric(
+                id.as_ptr() as i32,
+                id.len() as i32,
+                i32::from(maximize),
+                left,
+                right,
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (id, maximize, left, right);
+        }
+    }
+
+    #[inline]
+    fn guide_bool(&mut self, id: &str, true_count: u32, total_count: u32) {
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            ffi::det_guide_bool(
+                id.as_ptr() as i32,
+                id.len() as i32,
+                true_count as i32,
+                total_count as i32,
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (id, true_count, total_count);
         }
     }
 }
@@ -323,6 +369,106 @@ macro_rules! buggify {
     };
 }
 
+/// Asserts `left < right` and guides the explorer to maximize `left - right` (pushing toward violation).
+#[macro_export]
+macro_rules! always_lt {
+    ($host:expr, $id:expr, $left:expr, $right:expr) => {{
+        let __l: i64 = ($left) as i64;
+        let __r: i64 = ($right) as i64;
+        $crate::DetHost::always($host, $id, __l < __r);
+        $crate::DetHost::guide_numeric($host, $id, true, __l, __r);
+    }};
+}
+
+/// Asserts `left <= right` and guides the explorer to maximize `left - right`.
+#[macro_export]
+macro_rules! always_le {
+    ($host:expr, $id:expr, $left:expr, $right:expr) => {{
+        let __l: i64 = ($left) as i64;
+        let __r: i64 = ($right) as i64;
+        $crate::DetHost::always($host, $id, __l <= __r);
+        $crate::DetHost::guide_numeric($host, $id, true, __l, __r);
+    }};
+}
+
+/// Asserts `left > right` and guides the explorer to minimize `left - right` (pushing toward violation).
+#[macro_export]
+macro_rules! always_gt {
+    ($host:expr, $id:expr, $left:expr, $right:expr) => {{
+        let __l: i64 = ($left) as i64;
+        let __r: i64 = ($right) as i64;
+        $crate::DetHost::always($host, $id, __l > __r);
+        $crate::DetHost::guide_numeric($host, $id, false, __l, __r);
+    }};
+}
+
+/// Asserts `left >= right` and guides the explorer to minimize `left - right`.
+#[macro_export]
+macro_rules! always_ge {
+    ($host:expr, $id:expr, $left:expr, $right:expr) => {{
+        let __l: i64 = ($left) as i64;
+        let __r: i64 = ($right) as i64;
+        $crate::DetHost::always($host, $id, __l >= __r);
+        $crate::DetHost::guide_numeric($host, $id, false, __l, __r);
+    }};
+}
+
+/// Reachability assertion `left > right` that guides the explorer to maximize `left - right`.
+#[macro_export]
+macro_rules! sometimes_gt {
+    ($host:expr, $id:expr, $left:expr, $right:expr) => {{
+        let __l: i64 = ($left) as i64;
+        let __r: i64 = ($right) as i64;
+        $crate::DetHost::sometimes($host, $id, __l > __r);
+        $crate::DetHost::guide_numeric($host, $id, true, __l, __r);
+    }};
+}
+
+/// Reachability assertion `left < right` that guides the explorer to minimize `left - right`.
+#[macro_export]
+macro_rules! sometimes_lt {
+    ($host:expr, $id:expr, $left:expr, $right:expr) => {{
+        let __l: i64 = ($left) as i64;
+        let __r: i64 = ($right) as i64;
+        $crate::DetHost::sometimes($host, $id, __l < __r);
+        $crate::DetHost::guide_numeric($host, $id, false, __l, __r);
+    }};
+}
+
+/// Reachability assertion requiring all conditions to hold simultaneously, guiding on satisfied count.
+#[macro_export]
+macro_rules! sometimes_all {
+    ($host:expr, $id:expr, $($cond:expr),+ $(,)?) => {{
+        let mut __true_cnt: u32 = 0;
+        let mut __total_cnt: u32 = 0;
+        $(
+            __total_cnt += 1;
+            if $cond {
+                __true_cnt += 1;
+            }
+        )+
+        $crate::DetHost::sometimes($host, $id, __true_cnt == __total_cnt);
+        $crate::DetHost::guide_bool($host, $id, __true_cnt, __total_cnt);
+    }};
+}
+
+/// Safety assertion requiring at least one condition to hold, guiding toward all-false states.
+#[macro_export]
+macro_rules! always_some {
+    ($host:expr, $id:expr, $($cond:expr),+ $(,)?) => {{
+        let mut __true_cnt: u32 = 0;
+        let mut __total_cnt: u32 = 0;
+        $(
+            __total_cnt += 1;
+            if $cond {
+                __true_cnt += 1;
+            }
+        )+
+        $crate::DetHost::always($host, $id, __true_cnt > 0);
+        $crate::DetHost::guide_bool($host, $id, __total_cnt.saturating_sub(__true_cnt), __total_cnt);
+    }};
+}
+
 /// In-memory deterministic [`DetHost`] for native `cargo test` unit testing of a
 /// [`DetStateMachine`] without compiling to WebAssembly.
 #[cfg(any(test, feature = "std"))]
@@ -344,6 +490,10 @@ pub struct MockHost {
     pub unreachable_hits: std::vec::Vec<std::string::String>,
     /// Whether [`DetHost::buggify`] is active on this `MockHost` (defaults to `true` via [`MockHost::new`]).
     pub buggify_enabled: bool,
+    /// Recorded numeric guidance signals `(id, maximize, left, right)`.
+    pub guidance_numeric: std::vec::Vec<(std::string::String, bool, i64, i64)>,
+    /// Recorded boolean guidance signals `(id, true_count, total_count)`.
+    pub guidance_bool: std::vec::Vec<(std::string::String, u32, u32)>,
 }
 
 #[cfg(any(test, feature = "std"))]
@@ -361,6 +511,8 @@ impl MockHost {
             sometimes_hits: std::collections::BTreeMap::new(),
             unreachable_hits: std::vec::Vec::new(),
             buggify_enabled: true,
+            guidance_numeric: std::vec::Vec::new(),
+            guidance_bool: std::vec::Vec::new(),
         }
     }
 }
@@ -423,6 +575,16 @@ impl DetHost for MockHost {
             return true;
         }
         (self.rand_u64() % 1_000_000) < u64::from(ppm)
+    }
+
+    fn guide_numeric(&mut self, id: &str, maximize: bool, left: i64, right: i64) {
+        self.guidance_numeric
+            .push((std::string::String::from(id), maximize, left, right));
+    }
+
+    fn guide_bool(&mut self, id: &str, true_count: u32, total_count: u32) {
+        self.guidance_bool
+            .push((std::string::String::from(id), true_count, total_count));
     }
 }
 
@@ -504,6 +666,28 @@ mod tests {
         cell.with(|a| a.init(2, 5, 1));
         let (id, num, bug) = cell.with(|a| (a.id, a.num_nodes, a.bug_mode));
         assert_eq!((id, num, bug), (2, 5, 1));
+    }
+
+    #[test]
+    fn numeric_and_boolean_guidance_macros_emit_assertions_and_margins() {
+        let mut h = MockHost::new(9);
+        always_lt!(&mut h, "queue_bound", 7, 10);
+        always_lt!(&mut h, "queue_bound", 12, 10);
+        always_gt!(&mut h, "quorum_min", 3, 1);
+        sometimes_gt!(&mut h, "term_high", 5, 4);
+        sometimes_all!(&mut h, "all_ready", true, false, true);
+        sometimes_all!(&mut h, "all_ready", true, true, true);
+        always_some!(&mut h, "some_alive", false, false);
+
+        assert_eq!(h.always_failures, vec!["queue_bound", "some_alive"]);
+        assert_eq!(h.sometimes_hits.get("term_high"), Some(&1));
+        assert_eq!(h.sometimes_hits.get("all_ready"), Some(&1));
+        assert_eq!(h.guidance_numeric.len(), 4);
+        assert_eq!(h.guidance_numeric[0], ("queue_bound".into(), true, 7, 10));
+        assert_eq!(h.guidance_numeric[2], ("quorum_min".into(), false, 3, 1));
+        assert_eq!(h.guidance_bool.len(), 3);
+        assert_eq!(h.guidance_bool[0], ("all_ready".into(), 2, 3));
+        assert_eq!(h.guidance_bool[2], ("some_alive".into(), 2, 2));
     }
 
     #[test]
