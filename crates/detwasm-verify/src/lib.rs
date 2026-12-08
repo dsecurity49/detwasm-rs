@@ -137,6 +137,8 @@ pub struct SwarmReport {
     pub missing_sometimes: Vec<String>,
     /// Total unique happens-before causality pairs discovered across all seeds in the swarm.
     pub hb_novelty_edges: usize,
+    /// Total unique Wasm bytecode branch edges reached across all seeds (when coverage-instrumented).
+    pub total_cov_edges: usize,
 }
 
 /// Multi-core parallel swarm runner: each OS worker thread runs an independent single-threaded
@@ -157,6 +159,7 @@ where
     let failures: Mutex<Vec<SwarmFailure>> = Mutex::new(Vec::new());
     let merged_sometimes: Mutex<SometimesSummary> = Mutex::new(SometimesSummary::default());
     let merged_hb_novelty: Mutex<BTreeSet<(u16, u16, u16, u16)>> = Mutex::new(BTreeSet::new());
+    let global_cov: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
     let first_err: Mutex<Option<DetError>> = Mutex::new(None);
 
     std::thread::scope(|scope| {
@@ -164,6 +167,7 @@ where
             scope.spawn(|| {
                 let mut local_sometimes = SometimesSummary::default();
                 let mut local_hb: BTreeSet<(u16, u16, u16, u16)> = BTreeSet::new();
+                let mut local_cov: BTreeSet<u32> = BTreeSet::new();
                 let mut local_failures = Vec::new();
                 loop {
                     if fatal_err_flag.load(Ordering::Acquire) {
@@ -202,6 +206,7 @@ where
                     executed.fetch_add(1, Ordering::Relaxed);
                     local_sometimes.merge(&report.sometimes);
                     local_hb.extend(report.hb_novelty.iter().copied());
+                    local_cov.extend(report.cov_edges.iter().copied());
                     if let Some(v) = report.violations.into_iter().next() {
                         local_failures.push(SwarmFailure {
                             seed,
@@ -221,6 +226,7 @@ where
                 }
                 merged_sometimes.lock().unwrap().merge(&local_sometimes);
                 merged_hb_novelty.lock().unwrap().extend(local_hb);
+                global_cov.lock().unwrap().extend(local_cov);
             });
         }
     });
@@ -245,6 +251,7 @@ where
         sometimes,
         missing_sometimes,
         hb_novelty_edges: merged_hb_novelty.into_inner().unwrap().len(),
+        total_cov_edges: global_cov.into_inner().unwrap().len(),
     })
 }
 
@@ -745,6 +752,8 @@ pub struct GuidedSwarmReport {
     pub guidance: GuidanceSummary,
     /// Distinct happens-before novelty pairs across all runs.
     pub total_hb_novelty: usize,
+    /// Distinct Wasm bytecode branch edges reached across all runs (when coverage-instrumented).
+    pub total_cov_edges: usize,
     /// Final bounded champion pool snapshots (sorted canonically).
     pub champions: Vec<ChampionRecipe>,
 }
@@ -792,6 +801,7 @@ where
     let mut merged_sometimes = SometimesSummary::default();
     let mut merged_guidance = GuidanceSummary::default();
     let mut merged_hb: BTreeSet<(u16, u16, u16, u16)> = BTreeSet::new();
+    let mut merged_cov: BTreeSet<u32> = BTreeSet::new();
     let mut runs_executed = 0u64;
     let mut prefix_branches_executed = 0u64;
 
@@ -938,6 +948,27 @@ where
             merged_sometimes.merge(&o.report.sometimes);
             merged_guidance.merge(&o.report.guidance);
             merged_hb.extend(o.report.hb_novelty.iter().copied());
+            let prev_cov = merged_cov.len();
+            merged_cov.extend(o.report.cov_edges.iter().copied());
+            if merged_cov.len() > prev_cov {
+                let pool = champions_by_id
+                    .entry("__wasm_cov_novelty".to_string())
+                    .or_default();
+                pool.push(ChampionRecipe {
+                    assertion_id: "__wasm_cov_novelty".to_string(),
+                    score: merged_cov.len() as i128,
+                    base_seed: o.seed,
+                    prefix_profile: o.profile.clone(),
+                    prefix_step: (o.report.steps / 2).max(1),
+                });
+                pool.sort_by(|a, b| {
+                    b.score
+                        .cmp(&a.score)
+                        .then_with(|| a.base_seed.0.cmp(&b.base_seed.0))
+                });
+                pool.dedup_by(|a, b| a.base_seed == b.base_seed && a.prefix_step == b.prefix_step);
+                pool.truncate(k_cap);
+            }
 
             for (aid, best) in &o.report.guidance.best_by_id {
                 if best.step == 0 {
@@ -992,6 +1023,7 @@ where
         missing_sometimes,
         guidance: merged_guidance,
         total_hb_novelty: merged_hb.len(),
+        total_cov_edges: merged_cov.len(),
         champions,
     })
 }

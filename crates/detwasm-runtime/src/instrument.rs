@@ -204,6 +204,212 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
     Ok(out.finish())
 }
 
+/// Name of the synthesized host import used by [`instrument_edge_coverage`].
+pub const DETWASM_COV_HIT_IMPORT: &str = "__detwasm_cov_hit";
+
+/// Output of [`instrument_edge_coverage`]: instrumented Wasm module + total branch edges injected.
+#[derive(Debug, Clone)]
+pub struct CoverageInstrumentResult {
+    /// Validated WebAssembly core module bytes with branch-edge coverage probes injected.
+    pub wasm: Vec<u8>,
+    /// Total number of distinct deterministic basic-block / branch edge IDs injected.
+    pub total_edges: u32,
+}
+
+struct CoverageReencoder {
+    orig_imported_funcs: u32,
+    cov_func_idx: u32,
+    cov_type_idx: u32,
+    next_edge_id: u32,
+    has_type_section: bool,
+    has_import_section: bool,
+}
+
+impl wasm_encoder::reencode::Reencode for CoverageReencoder {
+    type Error = std::convert::Infallible;
+
+    fn function_index(
+        &mut self,
+        func: u32,
+    ) -> Result<u32, wasm_encoder::reencode::Error<Self::Error>> {
+        Ok(if func >= self.orig_imported_funcs {
+            func + 1
+        } else {
+            func
+        })
+    }
+
+    fn parse_type_section(
+        &mut self,
+        types: &mut wasm_encoder::TypeSection,
+        section: wasmparser::TypeSectionReader<'_>,
+    ) -> Result<(), wasm_encoder::reencode::Error<Self::Error>> {
+        self.has_type_section = true;
+        wasm_encoder::reencode::utils::parse_type_section(self, types, section)?;
+        // Append `(func (param i32))` for `env::__detwasm_cov_hit`.
+        types.ty().function([wasm_encoder::ValType::I32], []);
+        Ok(())
+    }
+
+    fn parse_import_section(
+        &mut self,
+        imports: &mut wasm_encoder::ImportSection,
+        section: wasmparser::ImportSectionReader<'_>,
+    ) -> Result<(), wasm_encoder::reencode::Error<Self::Error>> {
+        self.has_import_section = true;
+        wasm_encoder::reencode::utils::parse_import_section(self, imports, section)?;
+        imports.import(
+            "env",
+            DETWASM_COV_HIT_IMPORT,
+            wasm_encoder::EntityType::Function(self.cov_type_idx),
+        );
+        Ok(())
+    }
+
+    fn parse_function_body(
+        &mut self,
+        code: &mut wasm_encoder::CodeSection,
+        func: wasmparser::FunctionBody<'_>,
+    ) -> Result<(), wasm_encoder::reencode::Error<Self::Error>> {
+        let mut locals = Vec::new();
+        let locals_reader = func.get_locals_reader()?;
+        for local in locals_reader {
+            let (count, ty) = local?;
+            locals.push((count, self.val_type(ty)?));
+        }
+        let mut f = wasm_encoder::Function::new(locals);
+
+        // Function-entry basic block probe.
+        let entry_id = self.next_edge_id;
+        self.next_edge_id = self.next_edge_id.saturating_add(1);
+        f.instruction(&wasm_encoder::Instruction::I32Const(entry_id as i32));
+        f.instruction(&wasm_encoder::Instruction::Call(self.cov_func_idx));
+
+        let ops = func.get_operators_reader()?;
+        for op in ops {
+            let op = op?;
+            let inject_after = matches!(
+                op,
+                wasmparser::Operator::If { .. }
+                    | wasmparser::Operator::Else
+                    | wasmparser::Operator::Loop { .. }
+            );
+            let insn = self.instruction(op)?;
+            f.instruction(&insn);
+            if inject_after {
+                let edge_id = self.next_edge_id;
+                self.next_edge_id = self.next_edge_id.saturating_add(1);
+                f.instruction(&wasm_encoder::Instruction::I32Const(edge_id as i32));
+                f.instruction(&wasm_encoder::Instruction::Call(self.cov_func_idx));
+            }
+        }
+        code.function(&f);
+        Ok(())
+    }
+}
+
+/// Zero-source-change load-time Wasm bytecode branch-edge coverage instrumentation pass.
+///
+/// Injects deterministic `env::__detwasm_cov_hit(edge_id)` calls at every function entry,
+/// `if` branch, `else` branch, and `loop` header of a core Wasm module (after running
+/// [`export_mutable_globals`]), shifts all defined function indices cleanly across every Wasm
+/// section, and validates the resulting module with `wasmparser::Validator`.
+pub fn instrument_edge_coverage(wasm_bytes: &[u8]) -> Result<CoverageInstrumentResult, DetError> {
+    let base = export_mutable_globals(wasm_bytes)?;
+
+    let mut orig_imported_funcs: u32 = 0;
+    let mut orig_types: u32 = 0;
+    for payload in Parser::new(0).parse_all(&base) {
+        let payload = payload.map_err(|e| DetError::Instrument(format!("wasmparser: {e}")))?;
+        match payload {
+            Payload::TypeSection(reader) => {
+                orig_types = reader.count();
+            }
+            Payload::ImportSection(reader) => {
+                for imp in reader {
+                    let imp = imp.map_err(|e| DetError::Instrument(e.to_string()))?;
+                    if matches!(imp.ty, wasmparser::TypeRef::Func(_)) {
+                        orig_imported_funcs += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut reencoder = CoverageReencoder {
+        orig_imported_funcs,
+        cov_func_idx: orig_imported_funcs,
+        cov_type_idx: orig_types,
+        next_edge_id: 0,
+        has_type_section: false,
+        has_import_section: false,
+    };
+
+    let mut out = Module::new();
+    wasm_encoder::reencode::Reencode::parse_core_module(
+        &mut reencoder,
+        &mut out,
+        Parser::new(0),
+        &base,
+    )
+    .map_err(|e| DetError::Instrument(format!("coverage reencode failed: {e}")))?;
+
+    // If the input module had no TypeSection or ImportSection, synthesize a minimal wrapper pass.
+    if !reencoder.has_type_section || !reencoder.has_import_section {
+        let mut rebuilt = Module::new();
+        let mut raw_sections: Vec<(u8, Vec<u8>)> = Vec::new();
+        let intermediate = out.finish();
+        for payload in Parser::new(0).parse_all(&intermediate) {
+            if let Ok(p) = payload
+                && let Some((id, range)) = p.as_section()
+            {
+                raw_sections.push((id, intermediate[range].to_vec()));
+            }
+        }
+        if !reencoder.has_type_section {
+            let mut ts = wasm_encoder::TypeSection::new();
+            ts.ty().function([wasm_encoder::ValType::I32], []);
+            rebuilt.section(&ts);
+        } else if let Some((_, data)) = raw_sections.iter().find(|(id, _)| *id == 1) {
+            rebuilt.section(&RawSection { id: 1, data });
+        }
+        if !reencoder.has_import_section {
+            let mut is = wasm_encoder::ImportSection::new();
+            is.import(
+                "env",
+                DETWASM_COV_HIT_IMPORT,
+                wasm_encoder::EntityType::Function(reencoder.cov_type_idx),
+            );
+            rebuilt.section(&is);
+        } else if let Some((_, data)) = raw_sections.iter().find(|(id, _)| *id == 2) {
+            rebuilt.section(&RawSection { id: 2, data });
+        }
+        for (id, data) in &raw_sections {
+            if *id != 1 && *id != 2 {
+                rebuilt.section(&RawSection { id: *id, data });
+            }
+        }
+        let final_wasm = rebuilt.finish();
+        wasmparser::Validator::new()
+            .validate_all(&final_wasm)
+            .map_err(|e| DetError::Instrument(format!("instrumented wasm invalid: {e}")))?;
+        return Ok(CoverageInstrumentResult {
+            wasm: final_wasm,
+            total_edges: reencoder.next_edge_id,
+        });
+    }
+
+    let final_wasm = out.finish();
+    wasmparser::Validator::new()
+        .validate_all(&final_wasm)
+        .map_err(|e| DetError::Instrument(format!("instrumented wasm invalid: {e}")))?;
+    Ok(CoverageInstrumentResult {
+        wasm: final_wasm,
+        total_edges: reencoder.next_edge_id,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +486,37 @@ mod tests {
 
         // Corrupt bytes must return DetError::Instrument, never panic.
         assert!(export_mutable_globals(b"not-a-wasm-binary").is_err());
+    }
+
+    #[test]
+    fn instrument_edge_coverage_injects_validated_branch_probes_on_wat_and_real_raft_wasm() {
+        let wat_src = r#"
+            (module
+                (func (export "branch") (param i32) (result i32)
+                    local.get 0
+                    if (result i32)
+                        i32.const 10
+                    else
+                        i32.const 20
+                    end
+                )
+            )
+        "#;
+        let raw = wat::parse_str(wat_src).expect("parse wat");
+        let res = instrument_edge_coverage(&raw).expect("instrument_edge_coverage");
+        assert_eq!(res.total_edges, 3, "entry + if + else = 3 edges");
+
+        // Also validate instrumentation on the real bundled 3-node Raft guest binary!
+        let raft_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guests/kv_raft.wasm");
+        if raft_path.exists() {
+            let raft_bytes = std::fs::read(&raft_path).expect("read kv_raft.wasm");
+            let raft_res = instrument_edge_coverage(&raft_bytes)
+                .expect("instrument_edge_coverage on kv_raft.wasm");
+            assert!(
+                raft_res.total_edges >= 20,
+                "kv_raft.wasm should have >= 20 branch edges"
+            );
+        }
     }
 }

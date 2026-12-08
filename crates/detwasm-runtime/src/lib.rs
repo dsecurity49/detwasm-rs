@@ -47,7 +47,10 @@ use wasmtime::{
     Module, Mutability, Ref, Store, StoreLimits, StoreLimitsBuilder, Table, Trap, Val,
 };
 
-use crate::instrument::{DETWASM_FUNC_EXPORT_PREFIX, export_mutable_globals};
+use crate::instrument::{
+    DETWASM_COV_HIT_IMPORT, DETWASM_FUNC_EXPORT_PREFIX, export_mutable_globals,
+    instrument_edge_coverage,
+};
 use crate::memory::DetMemoryCreator;
 
 /// Validated deterministic Wasmtime engine configuration.
@@ -155,6 +158,19 @@ impl WasmActorNode {
         let instrumented = export_mutable_globals(raw_wasm)?;
         Module::new(engine, &instrumented)
             .map_err(|e| DetError::Runtime(format!("Module::new failed: {e}")))
+    }
+
+    /// Runs load-time Wasm bytecode branch-edge coverage instrumentation and compiles `raw_wasm`.
+    ///
+    /// Returns `(compiled_module, total_instrumented_edges)`.
+    pub fn compile_with_coverage(
+        engine: &Engine,
+        raw_wasm: &[u8],
+    ) -> Result<(Module, u32), DetError> {
+        let res = instrument_edge_coverage(raw_wasm)?;
+        let module = Module::new(engine, &res.wasm)
+            .map_err(|e| DetError::Runtime(format!("Module::new failed: {e}")))?;
+        Ok((module, res.total_edges))
     }
 
     /// Instantiates a fresh deterministic Wasm actor backed by an `mprotect`-tracked memory region.
@@ -393,6 +409,20 @@ impl WasmActorNode {
                             right,
                         },
                     );
+                },
+            )
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                DETWASM_COV_HIT_IMPORT,
+                |mut caller: Caller<'_, ActorHostState>, edge_id: i32| {
+                    caller.data_mut().outbox.cov_edges.push(edge_id as u32);
+                    // Refund the 2 injected Wasm instructions so coverage probing never perturbs fuel.
+                    if let Ok(rem) = caller.get_fuel() {
+                        let _ = caller.set_fuel(rem.saturating_add(2));
+                    }
                 },
             )
             .map_err(|e| DetError::Runtime(e.to_string()))?;

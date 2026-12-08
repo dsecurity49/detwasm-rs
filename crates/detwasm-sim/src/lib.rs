@@ -631,6 +631,8 @@ pub struct HostOutbox {
     pub unreachable_hits: Vec<String>,
     /// Guest numeric/boolean guidance observations emitted during the step.
     pub guidance_hits: Vec<GuidanceHit>,
+    /// Load-time instrumented Wasm bytecode branch-edge IDs hit during the step.
+    pub cov_edges: Vec<u32>,
 }
 
 /// Deterministic guest actor interface decoupled from any specific Wasm runtime.
@@ -715,6 +717,9 @@ pub struct SimStateSnapshot {
     /// Monotonic guidance extrema accumulated so far.
     #[serde(default)]
     pub guidance: GuidanceSummary,
+    /// Distinct Wasm bytecode branch-edge IDs reached so far.
+    #[serde(default)]
+    pub cov_edges: BTreeSet<u32>,
     violations: Vec<InvariantViolation>,
     trace_entries_len: usize,
     last_merkle_root: [u8; 32],
@@ -753,6 +758,8 @@ pub struct RunReport {
     pub trace_hash: PageHash,
     /// Unique happens-before event causality pairs `(prev_kind, prev_node, curr_kind, curr_node)`.
     pub hb_novelty: BTreeSet<(u16, u16, u16, u16)>,
+    /// Distinct Wasm bytecode branch-edge IDs reached during this run.
+    pub cov_edges: BTreeSet<u32>,
 }
 
 /// Single-threaded discrete-event cluster simulator.
@@ -809,6 +816,8 @@ pub struct SimCluster<N: SimNode> {
     pub sometimes: SometimesSummary,
     /// Monotonic numeric/boolean guidance extrema observed during this run.
     pub guidance: GuidanceSummary,
+    /// Distinct Wasm bytecode branch-edge IDs reached during this run.
+    pub cov_edges: BTreeSet<u32>,
     /// Reference-counted CoW snapshot store for time-travel restore and shrinking.
     pub snapshots: SnapshotStore<SimStateSnapshot>,
     pctcp: PctcpState,
@@ -872,6 +881,7 @@ impl<N: SimNode> SimCluster<N> {
             replay_cursor: 0,
             sometimes: SometimesSummary::default(),
             guidance: GuidanceSummary::default(),
+            cov_edges: BTreeSet::new(),
             snapshots: SnapshotStore::new(),
             pctcp,
             hb_novelty: BTreeSet::new(),
@@ -1059,6 +1069,9 @@ impl<N: SimNode> SimCluster<N> {
         }
         for hit in outbox.guidance_hits {
             self.guidance.record(&hit, self.steps_executed, self.now);
+        }
+        for edge in outbox.cov_edges {
+            self.cov_edges.insert(edge);
         }
 
         for id in outbox.unreachable_hits {
@@ -1428,6 +1441,7 @@ impl<N: SimNode> SimCluster<N> {
             cluster_merkle_root: root,
             trace_hash: PageHash(*self.trace_hasher.finalize().as_bytes()),
             hb_novelty: self.hb_novelty.clone(),
+            cov_edges: self.cov_edges.clone(),
         })
     }
 
@@ -1470,6 +1484,7 @@ impl<N: SimNode> SimCluster<N> {
             replay_cursor: self.replay_cursor,
             sometimes: self.sometimes.clone(),
             guidance: self.guidance.clone(),
+            cov_edges: self.cov_edges.clone(),
             violations: self.violations.clone(),
             trace_entries_len: self.trace_entries.len(),
             last_merkle_root: self.last_merkle_root,
@@ -1520,6 +1535,7 @@ impl<N: SimNode> SimCluster<N> {
         self.replay_cursor = st.replay_cursor;
         self.sometimes = st.sometimes.clone();
         self.guidance = st.guidance.clone();
+        self.cov_edges = st.cov_edges.clone();
         self.violations = st.violations.clone();
         self.trace_entries.truncate(st.trace_entries_len);
         self.last_merkle_root = st.last_merkle_root;
@@ -2008,6 +2024,7 @@ mod tests {
                 left: 8,
                 right: 10,
             }],
+            cov_edges: Vec::new(),
         };
         c.drain_outbox(NodeId(0), SeqId(1), outbox);
         assert_eq!(c.sometimes.counts.get("saw_recovery"), Some(&1));

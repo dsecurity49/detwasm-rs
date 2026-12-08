@@ -106,6 +106,9 @@ enum Command {
         /// Maximum champion traces retained per guidance assertion when `--guided` is enabled
         #[arg(long, default_value_t = 3)]
         champions_per_assertion: usize,
+        /// Inject load-time Wasm bytecode branch-edge coverage probes (zero source changes)
+        #[arg(long)]
+        coverage: bool,
     },
     /// Replay a saved .detrepro artifact with optional Perfetto/JSON export and host-side probing
     Replay {
@@ -302,8 +305,27 @@ fn build_cluster(
     chaos: ChaosConfig,
     fault_mode: FaultTapeMode,
 ) -> Result<SimCluster<WasmActorNode>, DetError> {
+    build_cluster_opt_cov(
+        wasm_bytes, seed, num_nodes, bug_mode, chaos, fault_mode, false,
+    )
+    .map(|(c, _)| c)
+}
+
+fn build_cluster_opt_cov(
+    wasm_bytes: &[u8],
+    seed: Seed64,
+    num_nodes: u32,
+    bug_mode: i32,
+    chaos: ChaosConfig,
+    fault_mode: FaultTapeMode,
+    coverage: bool,
+) -> Result<(SimCluster<WasmActorNode>, u32), DetError> {
     let engine = build_deterministic_engine(&DetEngineOptions::default())?;
-    let module = WasmActorNode::compile_instrumented(&engine, wasm_bytes)?;
+    let (module, total_edges) = if coverage {
+        WasmActorNode::compile_with_coverage(&engine, wasm_bytes)?
+    } else {
+        (WasmActorNode::compile_instrumented(&engine, wasm_bytes)?, 0)
+    };
     let mut nodes = Vec::with_capacity(num_nodes as usize);
     for i in 0..num_nodes {
         let nid = NodeId(i);
@@ -317,7 +339,8 @@ fn build_cluster(
             16 * 1024 * 1024,
         )?);
     }
-    SimCluster::with_fault_mode(seed, nodes, chaos, bug_mode, fault_mode)
+    let cluster = SimCluster::with_fault_mode(seed, nodes, chaos, bug_mode, fault_mode)?;
+    Ok((cluster, total_edges))
 }
 
 fn parse_kv_history_from_outcomes(
@@ -759,6 +782,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             require_sometimes,
             guided,
             champions_per_assertion,
+            coverage,
         } => {
             let wasm_bytes = std::fs::read(&wasm)?;
             let wasm_hash = hash_file_bytes(&wasm_bytes);
@@ -796,19 +820,34 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     stop_on_first,
                     required_sometimes: cfg.required_sometimes.clone(),
                 };
+                let total_cov_edges = AtomicU64::new(0);
                 let grep = run_guided_swarm(&gcfg, &chaos, |seed, chaos_override| {
-                    build_cluster(
+                    let (c, edges) = build_cluster_opt_cov(
                         &wasm_bytes,
                         seed,
                         nodes,
                         bug_mode,
                         chaos_override,
                         FaultTapeMode::Record,
-                    )
+                        coverage,
+                    )?;
+                    total_cov_edges.store(u64::from(edges), Ordering::Relaxed);
+                    Ok(c)
                 })?;
                 let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                let tot_e = total_cov_edges.load(Ordering::Relaxed);
+                let cov_str = if coverage && tot_e > 0 {
+                    format!(
+                        " cov_edges={}/{} ({:.1}%)",
+                        grep.total_cov_edges,
+                        tot_e,
+                        (grep.total_cov_edges as f64 / tot_e as f64) * 100.0
+                    )
+                } else {
+                    String::new()
+                };
                 println!(
-                    "guided_swarm workers={} executed={}/{} branches={} champions={} elapsed={:.1}ms failures={} hb_novelty={} sometimes={:?}",
+                    "guided_swarm workers={} executed={}/{} branches={} champions={} elapsed={:.1}ms failures={} hb_novelty={}{cov_str} sometimes={:?}",
                     jobs,
                     grep.runs_executed,
                     seeds,
@@ -1930,10 +1969,32 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     d.right_seq,
                     d.right_time_ns
                 );
+                // Re-run both builds to the EXACT first divergent step (`d.index + 1`) for a surgical RAM diff.
+                let div_steps = (d.index as u64).saturating_add(1).min(steps);
+                let mut cg_exact = build_cluster(
+                    &good_bytes,
+                    Seed64(seed),
+                    nodes,
+                    bug_mode_good,
+                    ChaosConfig::default(),
+                    FaultTapeMode::Record,
+                )?;
+                let _ = cg_exact.run(div_steps, false)?;
+                let mut cb_exact = build_cluster(
+                    &bad_bytes,
+                    Seed64(seed),
+                    nodes,
+                    bug_mode_bad,
+                    ChaosConfig::default(),
+                    FaultTapeMode::Record,
+                )?;
+                let _ = cb_exact.run(div_steps, false)?;
                 if let (Ok((snap_g, _)), Ok((snap_b, _))) =
-                    (c_good.snapshot(None), c_bad.snapshot(None))
-                    && let (Some(cg), Some(cb)) =
-                        (c_good.snapshots.get(snap_g), c_bad.snapshots.get(snap_b))
+                    (cg_exact.snapshot(None), cb_exact.snapshot(None))
+                    && let (Some(cg), Some(cb)) = (
+                        cg_exact.snapshots.get(snap_g),
+                        cb_exact.snapshots.get(snap_b),
+                    )
                 {
                     for (ng, nb) in cg.nodes.iter().zip(cb.nodes.iter()) {
                         let diff = detwasm_snap::diff_node_snapshots(ng, nb, 4);

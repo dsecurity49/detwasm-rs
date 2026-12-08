@@ -377,7 +377,8 @@ impl DetVfs {
 
     /// Samples deterministic virtual I/O latency (ns) for `op` using the configured [`DiskLatencyModel`].
     pub fn sample_io_latency_ns(&mut self, op: DiskOpKind) -> u64 {
-        self.disk_latency.sample_latency_ns(op, &mut self.latency_rng)
+        self.disk_latency
+            .sample_latency_ns(op, &mut self.latency_rng)
     }
 
     /// Configures a deterministic fail-slow [`DiskLatencyModel`] for this virtual filesystem.
