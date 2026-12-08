@@ -2867,11 +2867,15 @@ impl DetWasiP3Cluster {
                         ..
                     } => {
                         let mut sh = self.shared.lock().unwrap();
-                        let until = SimTimeNs(
-                            now_ns.saturating_add(duration_ms.saturating_mul(1_000_000)),
-                        );
+                        let until =
+                            SimTimeNs(now_ns.saturating_add(duration_ms.saturating_mul(1_000_000)));
                         sh.sockets.clog_link(src, dst, until);
-                        sh.record_trace(src, detwasm_types::trace_kind::PARTITION_ON, dst.0, [0u8; 32]);
+                        sh.record_trace(
+                            src,
+                            detwasm_types::trace_kind::PARTITION_ON,
+                            dst.0,
+                            [0u8; 32],
+                        );
                         sh.io_progress = true;
                     }
                     WasiClusterFault::PowerLossCrash {

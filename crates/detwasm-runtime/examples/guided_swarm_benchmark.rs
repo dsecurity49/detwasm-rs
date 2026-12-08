@@ -226,9 +226,7 @@ fn main() {
             21 => FaultOp::CrashNode {
                 restart_delay_ms: 5,
             },
-            _ => FaultOp::PartitionNode {
-                isolated: false,
-            },
+            _ => FaultOp::PartitionNode { isolated: false },
         };
         let target = if i == 7 {
             NodeId(0)

@@ -4,7 +4,7 @@
 //!
 //! Renders an interactive dark-mode swimlane timeline (nodes, partitions, crashes, commits,
 //! violations), Antithesis-style `sometimes!` & numeric/boolean guidance scorecards, and a
-//! copyable `detwasm replay` command from any [`TraceEntry`] sequence.
+//! copyable `detwasm replay` command from any [`detwasm_types::TraceEntry`] sequence.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -94,7 +94,10 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
         ReportStatus::Vacuous(missing) => (
             "warn",
             "VACUOUS",
-            Some(format!("Unreached sometimes! properties: {}", missing.join(", "))),
+            Some(format!(
+                "Unreached sometimes! properties: {}",
+                missing.join(", ")
+            )),
         ),
     };
 
@@ -208,7 +211,11 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
         } else {
             "banner"
         };
-        let _ = writeln!(html, r#"  <div class="{cls}">{}</div>"#, escape_html(&detail));
+        let _ = writeln!(
+            html,
+            r#"  <div class="{cls}">{}</div>"#,
+            escape_html(&detail)
+        );
     }
 
     if let Some(ref cmd) = input.replay_cmd {
@@ -277,7 +284,10 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
             continue;
         }
         let x = left_pad + ((e.sim_time_ns as u128 * plot_w as u128) / (max_t as u128)) as usize;
-        let y = lane_y.get(&e.node_id).copied().unwrap_or(top_pad + lane_h / 2);
+        let y = lane_y
+            .get(&e.node_id)
+            .copied()
+            .unwrap_or(top_pad + lane_h / 2);
         let color = event_color(e.event_kind);
         let kname = trace_kind::name(e.event_kind);
         let tip = format!(
@@ -305,7 +315,10 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
     html.push_str("    </svg>\n  </div>\n");
 
     // Property & Guidance Scorecard
-    if !input.sometimes_counts.is_empty() || !input.missing_sometimes.is_empty() || input.guidance.is_some() {
+    if !input.sometimes_counts.is_empty()
+        || !input.missing_sometimes.is_empty()
+        || input.guidance.is_some()
+    {
         html.push_str("  <h2>Property &amp; Guidance Scorecard</h2>\n  <div class=\"card\">\n");
         if !input.sometimes_counts.is_empty() || !input.missing_sometimes.is_empty() {
             html.push_str("    <table><thead><tr><th>Property (sometimes!)</th><th>Hits</th><th>Status</th></tr></thead><tbody>\n");

@@ -15,7 +15,9 @@ use detwasm_runtime::wasi_core::{
     synthesize_fuzz_faults,
 };
 use detwasm_runtime::wasi_p1::run_wasip1_bytes;
-use detwasm_runtime::wasi_p2::{DetWasiP2Config, WasiClusterManifest, run_wasip2_bytes, run_wasip2_pathfinder};
+use detwasm_runtime::wasi_p2::{
+    DetWasiP2Config, WasiClusterManifest, run_wasip2_bytes, run_wasip2_pathfinder,
+};
 use detwasm_runtime::wasi_p3::run_wasip3_bytes;
 use detwasm_runtime::{
     DetEngineOptions, WasmActorNode, build_deterministic_engine, run_wasi_manifest,
@@ -1803,7 +1805,11 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 rep.total_failures,
                 dt
             );
-            for cut in rep.single_crash_cuts.iter().chain(rep.double_crash_cuts.iter()) {
+            for cut in rep
+                .single_crash_cuts
+                .iter()
+                .chain(rep.double_crash_cuts.iter())
+            {
                 let status = cut.violation.as_deref().unwrap_or("OK");
                 println!(
                     "  [pass={}] cut={:<34} crash_vfs={} exit={} status={}",
@@ -1895,7 +1901,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 );
                 println!(
                     "  good: kind={:?} seq={:?} t={:?}ns | bad: kind={:?} seq={:?} t={:?}ns",
-                    d.left_kind, d.left_seq, d.left_time_ns, d.right_kind, d.right_seq, d.right_time_ns
+                    d.left_kind,
+                    d.left_seq,
+                    d.left_time_ns,
+                    d.right_kind,
+                    d.right_seq,
+                    d.right_time_ns
                 );
                 Ok(ExitCode::from(1))
             } else {

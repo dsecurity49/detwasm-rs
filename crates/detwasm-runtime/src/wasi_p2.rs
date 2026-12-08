@@ -2888,7 +2888,12 @@ impl DetWasiP2Cluster {
                 let now = sh.now;
                 if sh.sockets.deliver_ready(now) {
                     sh.io_progress = true;
-                    sh.record_trace(NodeId(0), detwasm_types::trace_kind::DELIVER_MSG, 0, [0u8; 32]);
+                    sh.record_trace(
+                        NodeId(0),
+                        detwasm_types::trace_kind::DELIVER_MSG,
+                        0,
+                        [0u8; 32],
+                    );
                 }
                 now.0
             };
@@ -2946,11 +2951,15 @@ impl DetWasiP2Cluster {
                         ..
                     } => {
                         let mut sh = self.shared.lock().unwrap();
-                        let until = SimTimeNs(
-                            now_ns.saturating_add(duration_ms.saturating_mul(1_000_000)),
-                        );
+                        let until =
+                            SimTimeNs(now_ns.saturating_add(duration_ms.saturating_mul(1_000_000)));
                         sh.sockets.clog_link(src, dst, until);
-                        sh.record_trace(src, detwasm_types::trace_kind::PARTITION_ON, dst.0, [0u8; 32]);
+                        sh.record_trace(
+                            src,
+                            detwasm_types::trace_kind::PARTITION_ON,
+                            dst.0,
+                            [0u8; 32],
+                        );
                         sh.io_progress = true;
                     }
                     WasiClusterFault::PowerLossCrash {

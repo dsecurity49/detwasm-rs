@@ -63,7 +63,8 @@ You can also swarm and shrink the bundled 3-node Raft actor guest (`guests/kv_ra
 ```sh
 detwasm swarm guests/kv_raft.wasm --guided --seeds 100 -j 4 --stop-on-first --out fail.detrepro
 detwasm shrink fail.detrepro --shrinker probdd -o min.detrepro
-detwasm replay min.detrepro --export-json trace.json
+detwasm replay min.detrepro --html-report audit.html --perfetto trace.pftrace
+detwasm bisect good.wasm bad.wasm --seed 1 --html-report bisect.html
 ```
 
 ## What It Simulates
@@ -78,9 +79,9 @@ detwasm replay min.detrepro --export-json trace.json
 | Target | CLI Command | Works With |
 | :--- | :--- | :--- |
 | **WASI Preview 1** (`wasm32-wasip1`) | `detwasm wasip1` | Go (`GOOS=wasip1`), Zig, C/C++ (`wasi-sdk`), TinyGo, Rust |
-| **WASI Preview 2** (`wasm32-wasip2`) | `detwasm wasip2`, `detwasm cluster` | Rust (`std::net`, `std::fs`, `tokio` `current_thread`), TinyGo |
+| **WASI Preview 2** (`wasm32-wasip2`) | `detwasm wasip2`, `detwasm cluster`, `detwasm pathfinder` | Rust (`std::net`, `std::fs`, `tokio` `current_thread`), TinyGo |
 | **WASI 0.3** (`wasm32-wasip3`) | `detwasm wasip3`, `detwasm cluster --wasi p3` | Component Model native async guests (zero Tokio in host) |
-| **Core Wasm Actor** (`wasm32-unknown-unknown`) | `detwasm run`, `swarm`, `shrink`, `replay`, `diff` | Protocol cores using `detwasm-sansio` or raw actor ABI |
+| **Core Wasm Actor** (`wasm32-unknown-unknown`) | `detwasm run`, `swarm --guided`, `shrink`, `replay`, `bisect`, `diff` | Protocol cores using `detwasm-sansio` or raw actor ABI |
 
 **When to use something else:** If your service is tightly coupled to native C libraries (`RocksDB`, `openssl-sys`), `io_uring`, or OS threads that cannot be compiled to WASI or isolated behind `detwasm-sansio`, consider [turmoil](https://github.com/tokio-rs/turmoil), [madsim](https://github.com/madsim-rs/madsim), or a deterministic hypervisor.
 
