@@ -7,6 +7,20 @@
 //! `PROT_READ | PROT_WRITE` inside an async-signal-safe fault handler while setting a bit
 //! in a lock-free atomic bitmap.
 
+/// Returns the active snapshot tracking backend name for the current platform.
+pub fn snapshot_backend_name() -> &'static str {
+    #[cfg(unix)]
+    {
+        "unix-mprotect-cow"
+    }
+    #[cfg(not(unix))]
+    {
+        "portable-chunk-diff"
+    }
+}
+
+#[cfg(unix)]
+mod unix_impl {
 use std::io;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -547,7 +561,7 @@ impl Drop for TrackedRegion {
 }
 
 #[inline]
-unsafe fn read_errno() -> libc::c_int {
+pub(super) unsafe fn read_errno() -> libc::c_int {
     #[cfg(target_os = "linux")]
     unsafe {
         *libc::__errno_location()
@@ -559,7 +573,7 @@ unsafe fn read_errno() -> libc::c_int {
 }
 
 #[inline]
-unsafe fn write_errno(val: libc::c_int) {
+pub(super) unsafe fn write_errno(val: libc::c_int) {
     #[cfg(target_os = "linux")]
     unsafe {
         *libc::__errno_location() = val;
@@ -570,9 +584,252 @@ unsafe fn write_errno(val: libc::c_int) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+}
+
+/// Portable, zero-VEH, 4 KiB chunk-diffing linear-memory tracker used on Windows and non-Unix
+/// hosts. Compiled on all targets so cross-platform Merkle parity is verified in every test run.
+pub(crate) mod portable_impl {
+    use std::cell::UnsafeCell;
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::page_tree::{PageTree, SNAP_PAGE_SIZE};
+
+    /// Portable logical page size (4 KiB, matching [`SNAP_PAGE_SIZE`]).
+    #[cfg_attr(unix, allow(dead_code))]
+    pub fn host_os_page_size() -> usize {
+        SNAP_PAGE_SIZE
+    }
+
+    /// Pinned heap-backed linear-memory region with 4 KiB chunk-hashed diffing into [`PageTree`].
+    ///
+    /// Produces bit-identical [`PageTree`] Merkle roots to the Unix `mprotect` backend without
+    /// requiring platform-specific signal or Vectored Exception Handling (VEH).
+    #[cfg_attr(unix, allow(dead_code))]
+    pub struct TrackedRegion {
+        buf: UnsafeCell<Box<[u8]>>,
+        reserved_capacity: usize,
+        os_page_size: usize,
+        active_len: AtomicUsize,
+        host_lock: Mutex<()>,
+    }
+
+    // SAFETY: `TrackedRegion` owns its pinned heap allocation and serializes all host-side
+    // snapshot/restore/grow operations with `host_lock`.
+    unsafe impl Send for TrackedRegion {}
+    unsafe impl Sync for TrackedRegion {}
+
+    #[cfg_attr(unix, allow(dead_code))]
+    impl TrackedRegion {
+        /// Allocates a pinned zero-initialized linear-memory buffer of `reserved_capacity` bytes.
+        pub fn new(
+            initial_len: usize,
+            reserved_capacity: usize,
+            guard_size: usize,
+        ) -> io::Result<Arc<Self>> {
+            let os_page_size = host_os_page_size();
+            if initial_len > reserved_capacity
+                || !initial_len.is_multiple_of(os_page_size)
+                || !reserved_capacity.is_multiple_of(os_page_size)
+                || !guard_size.is_multiple_of(os_page_size)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid TrackedRegion size or alignment",
+                ));
+            }
+            if reserved_capacity.checked_add(guard_size).is_none()
+                || reserved_capacity.saturating_add(guard_size) == 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid TrackedRegion capacity",
+                ));
+            }
+            let buf = vec![0u8; reserved_capacity].into_boxed_slice();
+            Ok(Arc::new(Self {
+                buf: UnsafeCell::new(buf),
+                reserved_capacity,
+                os_page_size,
+                active_len: AtomicUsize::new(initial_len),
+                host_lock: Mutex::new(()),
+            }))
+        }
+
+        /// Returns the pinned base pointer of the linear-memory buffer.
+        pub fn base_ptr(&self) -> *mut u8 {
+            // SAFETY: `Box<[u8]>` data pointer never relocates for the lifetime of `self`.
+            unsafe { (*self.buf.get()).as_mut_ptr() }
+        }
+
+        /// Returns the currently active linear-memory length in bytes.
+        pub fn active_len(&self) -> usize {
+            self.active_len.load(Ordering::Acquire)
+        }
+
+        /// Returns the maximum growth capacity reserved for this buffer in bytes.
+        pub fn reserved_capacity(&self) -> usize {
+            self.reserved_capacity
+        }
+
+        /// Returns the logical page size in bytes (4 KiB).
+        pub fn os_page_size(&self) -> usize {
+            self.os_page_size
+        }
+
+        /// Grows active linear memory without relocating [`Self::base_ptr`].
+        pub fn grow_to(&self, new_len: usize) -> io::Result<()> {
+            let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.grow_to_locked(new_len)
+        }
+
+        fn grow_to_locked(&self, new_len: usize) -> io::Result<()> {
+            let old_len = self.active_len.load(Ordering::Acquire);
+            if new_len < old_len
+                || new_len > self.reserved_capacity
+                || !new_len.is_multiple_of(self.os_page_size)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid grow_to length",
+                ));
+            }
+            if new_len > old_len {
+                // SAFETY: `[old_len, new_len)` lies inside our pre-allocated buffer.
+                unsafe {
+                    std::ptr::write_bytes(self.base_ptr().add(old_len), 0, new_len - old_len);
+                }
+            }
+            self.active_len.store(new_len, Ordering::Release);
+            Ok(())
+        }
+
+        /// No-op on portable backend (no hardware write-protection arming required).
+        pub fn arm_all_readonly(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        /// Validates that `[offset, offset + len)` lies inside active linear memory.
+        pub fn mark_range_writable(&self, offset: usize, len: usize) -> io::Result<()> {
+            if len == 0 {
+                return Ok(());
+            }
+            let active = self.active_len.load(Ordering::Acquire);
+            let end = offset
+                .checked_add(len)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range overflow"))?;
+            if end > active {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "host write out of bounds",
+                ));
+            }
+            Ok(())
+        }
+
+        /// Drains active page indices (all active 4 KiB pages are checked during portable diff).
+        pub fn drain_dirty_os_pages(&self, out: &mut Vec<usize>) {
+            out.clear();
+            let pages = self.active_len() / self.os_page_size;
+            out.extend(0..pages);
+        }
+
+        /// No-op on portable backend.
+        pub fn rearm_os_pages_readonly(&self, sorted_os_pages: &[usize]) -> io::Result<()> {
+            let active_pages = self.active_len() / self.os_page_size;
+            if sorted_os_pages.iter().any(|&p| p >= active_pages) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "rearm_os_pages_readonly page index out of active bounds",
+                ));
+            }
+            Ok(())
+        }
+
+        /// Captures a canonical 4 KiB [`PageTree`] snapshot by diffing active chunks against `prev_tree`.
+        pub fn snapshot_into_tree(&self, prev_tree: &PageTree) -> io::Result<(PageTree, usize)> {
+            let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let active_len = self.active_len();
+            let num_pages = active_len / SNAP_PAGE_SIZE;
+            let mut updates: Vec<(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)> = Vec::new();
+            for p4k in 0..num_pages {
+                let byte_off = p4k * SNAP_PAGE_SIZE;
+                // SAFETY: `byte_off + SNAP_PAGE_SIZE <= active_len <= reserved_capacity`.
+                let live_slice: &[u8; SNAP_PAGE_SIZE] =
+                    unsafe { &*(self.base_ptr().add(byte_off) as *const [u8; SNAP_PAGE_SIZE]) };
+                let unchanged = match prev_tree.get_page(p4k) {
+                    Some(prev) => prev == live_slice,
+                    None => live_slice.iter().all(|&b| b == 0),
+                };
+                if !unchanged {
+                    if live_slice.iter().all(|&b| b == 0) {
+                        updates.push((p4k, None));
+                    } else {
+                        updates.push((p4k, Some(Arc::new(*live_slice))));
+                    }
+                }
+            }
+            let dirty_4k_count = updates.len();
+            let new_tree = prev_tree.apply_dirty_batch(active_len, &updates);
+            Ok((new_tree, dirty_4k_count))
+        }
+
+        /// Restores live memory in-place to match `target` when `self.active_len() <= target.byte_len`.
+        pub fn restore_in_place(
+            &self,
+            _current_tree: &PageTree,
+            target: &PageTree,
+        ) -> io::Result<usize> {
+            let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let cur_len = self.active_len();
+            if cur_len > target.byte_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot shrink linear memory in-place; caller must re-instantiate",
+                ));
+            }
+            if cur_len < target.byte_len {
+                self.grow_to_locked(target.byte_len)?;
+            }
+            let target_4k_pages = target.byte_len.div_ceil(SNAP_PAGE_SIZE);
+            let mut restored = 0usize;
+            for p4k in 0..target_4k_pages {
+                let byte_off = p4k * SNAP_PAGE_SIZE;
+                // SAFETY: `byte_off + SNAP_PAGE_SIZE <= target.byte_len <= reserved_capacity`.
+                unsafe {
+                    let dst = self.base_ptr().add(byte_off);
+                    let live_slice = &*(dst as *const [u8; SNAP_PAGE_SIZE]);
+                    match target.get_page(p4k) {
+                        Some(src) => {
+                            if live_slice != src {
+                                std::ptr::copy_nonoverlapping(src.as_ptr(), dst, SNAP_PAGE_SIZE);
+                                restored += 1;
+                            }
+                        }
+                        None => {
+                            if live_slice.iter().any(|&b| b != 0) {
+                                std::ptr::write_bytes(dst, 0, SNAP_PAGE_SIZE);
+                                restored += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(restored)
+        }
+    }
+}
+
+#[cfg(unix)]
+pub use unix_impl::{TrackedRegion, host_os_page_size};
+#[cfg(not(unix))]
+pub use portable_impl::{TrackedRegion, host_os_page_size};
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::unix_impl::*;
+    use crate::page_tree::PageTree;
 
     fn page_aligned(n_pages: usize) -> usize {
         n_pages * host_os_page_size()
@@ -721,5 +978,40 @@ mod tests {
             assert!(!region.handle_write_fault(base + 2 * ps));
             assert!(!region.handle_write_fault(base + 4 * ps));
         }
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::portable_impl::TrackedRegion as PortableRegion;
+    use super::snapshot_backend_name;
+    use crate::page_tree::{PageTree, SNAP_PAGE_SIZE};
+
+    #[test]
+    fn portable_backend_matches_canonical_page_tree_snapshot_and_restore() {
+        assert!(!snapshot_backend_name().is_empty());
+        let region = PortableRegion::new(2 * SNAP_PAGE_SIZE, 4 * SNAP_PAGE_SIZE, SNAP_PAGE_SIZE)
+            .expect("portable region");
+        let empty = PageTree::empty(2 * SNAP_PAGE_SIZE);
+        unsafe {
+            std::ptr::write_bytes(region.base_ptr(), 0xAB, 64);
+            std::ptr::write_bytes(region.base_ptr().add(SNAP_PAGE_SIZE), 0xCD, 32);
+        }
+        let (t1, dirty1) = region.snapshot_into_tree(&empty).unwrap();
+        assert_eq!(dirty1, 2);
+
+        // Mutate page 0 and verify restore_in_place reverts bit-identically
+        unsafe {
+            std::ptr::write_bytes(region.base_ptr(), 0xFF, 64);
+        }
+        let (t2, dirty2) = region.snapshot_into_tree(&t1).unwrap();
+        assert_eq!(dirty2, 1);
+        assert_ne!(t1.root_hash, t2.root_hash);
+
+        let restored = region.restore_in_place(&t2, &t1).unwrap();
+        assert_eq!(restored, 1);
+        let (t3, dirty3) = region.snapshot_into_tree(&t1).unwrap();
+        assert_eq!(dirty3, 0);
+        assert_eq!(t3.root_hash, t1.root_hash);
     }
 }

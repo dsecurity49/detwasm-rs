@@ -40,6 +40,7 @@ use detwasm_snap::{NodeSnapshot, PageTree, TableSnapshot, TrackedRegion};
 use detwasm_types::{
     DetError, DetRng, DetVal, IncarnationId, NodeId, SimTimeNs, StepOutcome, TrapReason,
 };
+#[cfg(unix)]
 use wasmtime::unix::StoreExt;
 use wasmtime::{
     Caller, Config, Engine, Func, Global, Instance, InstanceAllocationStrategy, Linker, Memory,
@@ -96,7 +97,10 @@ pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, Det
     cfg.memory_reservation(opts.memory_reservation_bytes);
     cfg.memory_reservation_for_growth(0);
     cfg.memory_may_move(false);
+    #[cfg(unix)]
     cfg.memory_guard_size(opts.memory_guard_bytes);
+    #[cfg(not(unix))]
+    cfg.memory_guard_size(0);
     cfg.with_host_memory(mem_creator);
     cfg.max_wasm_stack(opts.max_wasm_stack_bytes);
     #[cfg(target_os = "macos")]
@@ -436,22 +440,26 @@ impl WasmActorNode {
                 )
             })?;
 
-        // Wire Wasmtime's per-store signal handler directly to `TrackedRegion::handle_write_fault`.
-        // SAFETY: `TrackedRegion::handle_write_fault` is strictly async-signal-safe (zero allocs, zero locks).
-        let region_for_sig = Arc::clone(&tracked);
-        unsafe {
-            store.set_signal_handler(move |signum, siginfo, _ucontext| {
-                #[cfg(target_os = "linux")]
-                let is_write_sig = signum == libc::SIGSEGV;
-                #[cfg(target_os = "macos")]
-                let is_write_sig = signum == libc::SIGBUS || signum == libc::SIGSEGV;
+        // Wire Wasmtime's per-store signal handler directly to `TrackedRegion::handle_write_fault` on Unix.
+        // On Windows/non-Unix, `TrackedRegion` uses portable 4 KiB chunk-diffing with zero VEH.
+        #[cfg(unix)]
+        {
+            // SAFETY: `TrackedRegion::handle_write_fault` is strictly async-signal-safe (zero allocs, zero locks).
+            let region_for_sig = Arc::clone(&tracked);
+            unsafe {
+                store.set_signal_handler(move |signum, siginfo, _ucontext| {
+                    #[cfg(target_os = "linux")]
+                    let is_write_sig = signum == libc::SIGSEGV;
+                    #[cfg(target_os = "macos")]
+                    let is_write_sig = signum == libc::SIGBUS || signum == libc::SIGSEGV;
 
-                if !is_write_sig || siginfo.is_null() {
-                    return false;
-                }
-                let fault_addr = (*siginfo).si_addr() as usize;
-                region_for_sig.handle_write_fault(fault_addr)
-            });
+                    if !is_write_sig || siginfo.is_null() {
+                        return false;
+                    }
+                    let fault_addr = (*siginfo).si_addr() as usize;
+                    region_for_sig.handle_write_fault(fault_addr)
+                });
+            }
         }
 
         // Collect all exported mutable globals in deterministic sorted name order.

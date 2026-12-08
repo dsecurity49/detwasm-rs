@@ -76,6 +76,10 @@ jobs:
             target: x86_64-apple-darwin
             musl: false
             native: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            musl: false
+            native: true
 
     steps:
       - uses: actions/checkout@v4
@@ -90,6 +94,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Configure build environment
+        shell: bash
         run: |
           if [ "${{ matrix.musl }}" = "true" ]; then
             echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
@@ -103,8 +108,11 @@ jobs:
         run: cargo build --release --locked -p detwasm-cli --target ${{ matrix.target }}
 
       - name: Smoke test binary
+        shell: bash
         run: |
-          BIN="target/${{ matrix.target }}/release/detwasm"
+          EXT=""
+          if [ "${{ runner.os }}" = "Windows" ]; then EXT=".exe"; fi
+          BIN="target/${{ matrix.target }}/release/detwasm${EXT}"
           if [ "${{ matrix.native }}" = "true" ]; then
             "$BIN" --version
             "$BIN" --help > /dev/null
@@ -114,18 +122,27 @@ jobs:
           fi
 
       - name: Package release archive
+        shell: bash
         run: |
+          EXT=""
+          if [ "${{ runner.os }}" = "Windows" ]; then EXT=".exe"; fi
           STAGE="detwasm-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/detwasm" "$STAGE/"
+          cp "target/${{ matrix.target }}/release/detwasm${EXT}" "$STAGE/"
           cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
-          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a -tzip "${STAGE}.zip" "$STAGE"
+          else
+            tar -czf "${STAGE}.tar.gz" "$STAGE"
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: detwasm-${{ matrix.target }}
-          path: detwasm-*.tar.gz
+          path: |
+            detwasm-*.tar.gz
+            detwasm-*.zip
 
   release:
     name: Publish GitHub Release
@@ -141,7 +158,7 @@ jobs:
 
       - name: Generate SHA256SUMS
         working-directory: dist
-        run: sha256sum detwasm-*.tar.gz > SHA256SUMS.txt
+        run: sha256sum detwasm-*.tar.gz detwasm-*.zip > SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -149,6 +166,7 @@ jobs:
           generate_release_notes: true
           files: |
             dist/detwasm-*.tar.gz
+            dist/detwasm-*.zip
             dist/SHA256SUMS.txt
 
   publish-crates:
