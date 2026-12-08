@@ -2208,7 +2208,10 @@ mod tests {
         hub.finish_connect(cli).unwrap();
         let accepted = hub.accept(srv).unwrap();
 
-        assert_eq!(hub.send_at(cli, b"hi", SimTimeNs(10)), Err(SocketErr::ConnectionReset));
+        assert_eq!(
+            hub.send_at(cli, b"hi", SimTimeNs(10)),
+            Err(SocketErr::ConnectionReset)
+        );
         assert_eq!(hub.recv(accepted, 16), Err(SocketErr::ConnectionReset));
     }
 
@@ -2226,7 +2229,8 @@ mod tests {
         hub.udp_finish_bind(rx).unwrap();
 
         let tx = hub.create_udp(NodeId(1));
-        hub.udp_start_bind(tx, VirtAddr::v4([10, 0, 0, 6], 0)).unwrap();
+        hub.udp_start_bind(tx, VirtAddr::v4([10, 0, 0, 6], 0))
+            .unwrap();
         hub.udp_finish_bind(tx).unwrap();
 
         let snap = hub.snapshot();

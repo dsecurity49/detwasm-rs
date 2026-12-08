@@ -459,16 +459,18 @@ pub fn build_wasi_cluster_trace(
     raw.sort_by_key(|(t, node, kind, _, _)| (*t, *node, *kind));
     raw.into_iter()
         .enumerate()
-        .map(|(seq, (sim_time_ns, node_id, event_kind, flags, state_merkle_root))| TraceEntry {
-            sim_time_ns,
-            seq_id: seq as u64,
-            node_id,
-            event_kind,
-            flags,
-            payload_ref: 0,
-            payload_hash: [0u8; 16],
-            state_merkle_root,
-        })
+        .map(
+            |(seq, (sim_time_ns, node_id, event_kind, flags, state_merkle_root))| TraceEntry {
+                sim_time_ns,
+                seq_id: seq as u64,
+                node_id,
+                event_kind,
+                flags,
+                payload_ref: 0,
+                payload_hash: [0u8; 16],
+                state_merkle_root,
+            },
+        )
         .collect()
 }
 

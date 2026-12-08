@@ -3169,8 +3169,11 @@ pub fn run_wasip2_manifest(
 
     let (outcomes, _, final_socks) = cluster.run(manifest.max_rounds)?;
     let final_sockets_merkle = final_socks.merkle_root();
-    let trace_entries =
-        crate::wasi_core::build_wasi_cluster_trace(&manifest.faults, &outcomes, final_sockets_merkle);
+    let trace_entries = crate::wasi_core::build_wasi_cluster_trace(
+        &manifest.faults,
+        &outcomes,
+        final_sockets_merkle,
+    );
     Ok(WasiClusterReport {
         outcomes,
         final_sockets_merkle,

@@ -11,16 +11,16 @@ description = "Wasmtime 50 deterministic engine, crash-consistent DetVfs, DetSoc
 
 [dependencies]
 blake3.workspace = true
-detwasm-sim = { path = "../detwasm-sim", version = "0.2.0" }
-detwasm-snap = { path = "../detwasm-snap", version = "0.2.0" }
-detwasm-types = { path = "../detwasm-types", version = "0.2.0" }
+detwasm-sim = { path = "../detwasm-sim", version = "0.3.0" }
+detwasm-snap = { path = "../detwasm-snap", version = "0.3.0" }
+detwasm-types = { path = "../detwasm-types", version = "0.3.0" }
 serde.workspace = true
 wasm-encoder.workspace = true
 wasmparser.workspace = true
 wasmtime.workspace = true
 
 [dev-dependencies]
-detwasm-verify = { path = "../detwasm-verify", version = "0.2.0" }
+detwasm-verify = { path = "../detwasm-verify", version = "0.3.0" }
 wat.workspace = true
 
 [target.'cfg(unix)'.dependencies]

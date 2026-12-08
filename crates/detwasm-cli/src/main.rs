@@ -30,8 +30,8 @@ use detwasm_verify::oracle::{
 use detwasm_verify::perfetto::export_perfetto_pftrace;
 use detwasm_verify::trace::{diff_traces, export_trace_json, read_dettrace, write_dettrace};
 use detwasm_verify::{
-    GuidedSwarmConfig, ReproArtifact, ShrinkAlgorithm, ShrinkConfig, SwarmConfig,
-    run_guided_swarm, run_swarm, shrink_fault_tape_with_algorithm,
+    GuidedSwarmConfig, ReproArtifact, ShrinkAlgorithm, ShrinkConfig, SwarmConfig, run_guided_swarm,
+    run_swarm, shrink_fault_tape_with_algorithm,
 };
 
 #[derive(Parser)]
@@ -1583,9 +1583,19 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
 
         Command::Doctor => {
             println!("detwasm {}", env!("CARGO_PKG_VERSION"));
-            println!("  platform: {}-{}", std::env::consts::OS, std::env::consts::ARCH);
-            println!("  snapshot_backend: {}", detwasm_snap::snapshot_backend_name());
-            println!("  os_page_size: {} bytes", detwasm_snap::host_os_page_size());
+            println!(
+                "  platform: {}-{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+            println!(
+                "  snapshot_backend: {}",
+                detwasm_snap::snapshot_backend_name()
+            );
+            println!(
+                "  os_page_size: {} bytes",
+                detwasm_snap::host_os_page_size()
+            );
             let expected_targets = [
                 "wasm32-unknown-unknown",
                 "wasm32-wasip1",

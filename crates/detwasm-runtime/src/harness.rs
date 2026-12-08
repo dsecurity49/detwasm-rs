@@ -223,8 +223,11 @@ impl ClusterTestHarness {
             }
         };
         let final_sockets_merkle = final_sockets.merkle_root();
-        let trace_entries =
-            crate::wasi_core::build_wasi_cluster_trace(&all_faults, &outcomes, final_sockets_merkle);
+        let trace_entries = crate::wasi_core::build_wasi_cluster_trace(
+            &all_faults,
+            &outcomes,
+            final_sockets_merkle,
+        );
         Ok(WasiClusterReport {
             outcomes,
             final_sockets_merkle,

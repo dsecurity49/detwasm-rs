@@ -2,6 +2,13 @@
 
 All notable changes to `detwasm-rs` are documented in this file.
 
+## [0.3.0] - 2026-12-08
+- Added VOPR-style per-seed `SwarmProfile` fault regimes, Antithesis-grade numeric/boolean guidance (`always_lt!`, `always_le!`, `always_gt!`, `always_ge!`, `sometimes_gt!`, `sometimes_lt!`, `sometimes_all!`, `always_some!`), bounded per-assertion champion trace-prefix branching (`run_guided_swarm`, `detwasm swarm --guided`), and `ProbDD` (ESEC/FSE '21) probabilistic delta debugging (`--shrinker probdd|ddmin`).
+- Added protocol-honest TCP/UDP network pathologies in `DetSocketHub` (`UdpPathologyConfig` drop/duplicate; `TcpPathologyConfig` strictly monotonic jitter, link clogging, half-open `RST`, and adversarial short-`read()` chunking).
+- Added offline Pathfinder crash-image enumeration (`DetVfs::enumerate_crash_images`) with `PersistenceOp` logging and Double-Crash (`crash-during-recovery`) support, plus fail-slow `DiskLatencyModel` tail spikes.
+- Unified WASI 0.2/0.3 cluster Perfetto `.pftrace` export (`detwasm cluster --perfetto`) and WASI stdout/stderr guidance markers (`DETWASM_GUIDE_NUM`, `DETWASM_GUIDE_BOOL`).
+- Added a zero-VEH portable 4 KiB chunk-diffing `TrackedRegion` backend for Windows (`windows-latest` CI + `x86_64-pc-windows-msvc` release `.zip`), `detwasm doctor`, and two new runnable examples (`wal_double_crash_pathfinder`, `guided_swarm_benchmark`).
+
 ## [0.2.0] - 2026-12-01
 - Added per-node virtual clock skew (`clock_offset_ns`) and linear drift (`clock_drift_ppm`) across WASI 0.1, 0.2.12, and 0.3.0 with monotonic inverse deadline conversion.
 - Implemented POSIX hard links (`DetVfs::link_at`) with shared inode identity, `nlink` tracking, quota accounting, and ALICE parent-dir `fsync` crash consistency across WASI 0.1/0.2/0.3.

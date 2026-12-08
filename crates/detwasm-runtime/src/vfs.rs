@@ -1788,7 +1788,13 @@ impl DetVfs {
                     require_parent_dir_sync: true,
                 },
             );
-            push_if_unique(&mut out, &mut seen, "alice_strict_dir_sync".to_string(), v, rep);
+            push_if_unique(
+                &mut out,
+                &mut seen,
+                "alice_strict_dir_sync".to_string(),
+                v,
+                rep,
+            );
         }
         if out.len() >= max_images {
             return out;
@@ -1806,7 +1812,13 @@ impl DetVfs {
                     require_parent_dir_sync: true,
                 },
             );
-            push_if_unique(&mut out, &mut seen, "torn_512b_prefix_50pct".to_string(), v, rep);
+            push_if_unique(
+                &mut out,
+                &mut seen,
+                "torn_512b_prefix_50pct".to_string(),
+                v,
+                rep,
+            );
         }
         if out.len() >= max_images {
             return out;
@@ -1847,7 +1859,13 @@ impl DetVfs {
                 },
             );
             rep.files_dropped = clean_rep.files_dropped;
-            push_if_unique(&mut out, &mut seen, "reordered_partial_flush".to_string(), v, rep);
+            push_if_unique(
+                &mut out,
+                &mut seen,
+                "reordered_partial_flush".to_string(),
+                v,
+                rep,
+            );
         }
 
         // 5. Additional deterministic stochastic cuts up to max_images
@@ -1871,7 +1889,13 @@ impl DetVfs {
                     require_parent_dir_sync: attempt.is_multiple_of(2),
                 },
             );
-            push_if_unique(&mut out, &mut seen, format!("stochastic_cut_{attempt}"), v, rep);
+            push_if_unique(
+                &mut out,
+                &mut seen,
+                format!("stochastic_cut_{attempt}"),
+                v,
+                rep,
+            );
         }
 
         out
@@ -2235,12 +2259,23 @@ mod tests {
         vfs.write_at("/manifest.tmp", 0, b"epoch=2").unwrap();
         vfs.sync_file("/manifest.tmp").unwrap();
 
-        assert!(vfs.persistence_log().iter().any(|op| matches!(op, PersistenceOp::SyncFile { .. })));
-        assert!(vfs.persistence_log().iter().any(|op| matches!(op, PersistenceOp::SyncDir { .. })));
+        assert!(
+            vfs.persistence_log()
+                .iter()
+                .any(|op| matches!(op, PersistenceOp::SyncFile { .. }))
+        );
+        assert!(
+            vfs.persistence_log()
+                .iter()
+                .any(|op| matches!(op, PersistenceOp::SyncDir { .. }))
+        );
 
         let cuts1 = vfs.enumerate_crash_images(8, Seed64(42));
         let cuts2 = vfs.enumerate_crash_images(8, Seed64(42));
-        assert!(cuts1.len() >= 3, "should enumerate multiple distinct crash cuts");
+        assert!(
+            cuts1.len() >= 3,
+            "should enumerate multiple distinct crash cuts"
+        );
         assert_eq!(
             cuts1.iter().map(|c| c.merkle_root).collect::<Vec<_>>(),
             cuts2.iter().map(|c| c.merkle_root).collect::<Vec<_>>(),
@@ -2250,8 +2285,12 @@ mod tests {
         // Double-crash (crash-during-recovery): simulate recovery writing a checkpoint on cut 0
         // and crashing again mid-recovery.
         let mut recovery_vfs = cuts1[0].vfs.clone();
-        recovery_vfs.open_file("/checkpoint.dat", true, false, true).unwrap();
-        recovery_vfs.write_at("/checkpoint.dat", 0, &[b'C'; 1024]).unwrap();
+        recovery_vfs
+            .open_file("/checkpoint.dat", true, false, true)
+            .unwrap();
+        recovery_vfs
+            .write_at("/checkpoint.dat", 0, &[b'C'; 1024])
+            .unwrap();
         let double_cuts = recovery_vfs.enumerate_crash_images(4, Seed64(99));
         assert!(!double_cuts.is_empty());
     }

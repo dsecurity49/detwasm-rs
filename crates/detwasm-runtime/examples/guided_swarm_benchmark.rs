@@ -91,14 +91,8 @@ impl SimNode for StagedActor {
         let globals = std::sync::Arc::new(std::collections::BTreeMap::new());
         let tables = std::sync::Arc::new(std::collections::BTreeMap::new());
         let rng = self.rng.snapshot();
-        let state_hash = NodeSnapshot::compute_hash(
-            self.id,
-            self.incarnation,
-            &tree,
-            &globals,
-            &tables,
-            &rng,
-        );
+        let state_hash =
+            NodeSnapshot::compute_hash(self.id, self.incarnation, &tree, &globals, &tables, &rng);
         Ok((
             NodeSnapshot {
                 node_id: self.id,

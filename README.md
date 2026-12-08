@@ -14,7 +14,7 @@ Install from [crates.io](https://crates.io/crates/detwasm-cli):
 cargo install detwasm-cli
 ```
 
-Or download a prebuilt binary for Linux (`x86_64` GNU/musl, `aarch64`) or macOS (Apple Silicon, Intel) from [GitHub Releases](https://github.com/dsecurity49/detwasm-rs/releases), or build from source:
+Or download a prebuilt binary for Linux (`x86_64` GNU/musl, `aarch64`), macOS (Apple Silicon, Intel), or Windows (`x86_64`) from [GitHub Releases](https://github.com/dsecurity49/detwasm-rs/releases), or build from source:
 
 ```sh
 git clone https://github.com/dsecurity49/detwasm-rs.git
@@ -61,8 +61,8 @@ detwasm cluster min.json --check-determinism
 You can also swarm and shrink the bundled 3-node Raft actor guest (`guests/kv_raft.wasm`):
 
 ```sh
-detwasm swarm guests/kv_raft.wasm --seeds 100 -j 4 --stop-on-first --out fail.detrepro
-detwasm shrink fail.detrepro -o min.detrepro
+detwasm swarm guests/kv_raft.wasm --guided --seeds 100 -j 4 --stop-on-first --out fail.detrepro
+detwasm shrink fail.detrepro --shrinker probdd -o min.detrepro
 detwasm replay min.detrepro --export-json trace.json
 ```
 
@@ -71,7 +71,7 @@ detwasm replay min.detrepro --export-json trace.json
 - **Time & Randomness:** Virtual monotonic/wall clocks (zero real-time sleep) and seeded, domain-separated `ChaCha8` streams.
 - **Networking:** Virtual IPv4 and IPv6 TCP, UDP, and DNS with configurable latency, backpressure, node isolation, and directional link partitions.
 - **Crash-Consistent Disk:** Two-tier page-cache + durable-disk VFS with 512-byte torn writes, parent-directory `fsync` rules, `ENOSPC` quotas, `EIO` injection, timestamps, and symlinks.
-- **Time-Travel Snapshots & Shrinking:** `mprotect` copy-on-write memory snapshots for core Wasm actors, `.detrepro` replay artifacts, trace diffing, Porcupine linearizability checks, and `ddmin` fault shrinking.
+- **Time-Travel Snapshots & Shrinking:** `mprotect` CoW (Linux/macOS) and portable 4 KiB chunk-diff (Windows) memory snapshots, VOPR guided swarm prefix branching, `.detrepro` replay, Perfetto `.pftrace` export, Porcupine linearizability, and `ProbDD`/`ddmin` shrinking.
 
 ## Supported Targets & Languages
 

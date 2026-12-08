@@ -139,7 +139,10 @@ fn main() {
     let samples: Vec<u64> = (0..16)
         .map(|_| latency.sample_latency_ns(DiskOpKind::Sync, &mut disk_rng))
         .collect();
-    let slow_spikes = samples.iter().filter(|&&ns| ns > latency.base_sync_ns).count();
+    let slow_spikes = samples
+        .iter()
+        .filter(|&&ns| ns > latency.base_sync_ns)
+        .count();
     println!(
         "4. Fail-Slow DiskLatencyModel: {slow_spikes}/16 fsyncs hit 40x tail spike (40ms vs 1ms)"
     );
