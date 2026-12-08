@@ -254,6 +254,122 @@ impl<S> SnapshotStore<S> {
     }
 }
 
+/// Single contiguous byte-level linear-memory difference between two [`NodeSnapshot`]s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryByteDiff {
+    /// Starting byte offset inside Wasm linear memory.
+    pub byte_offset: usize,
+    /// Bytes observed in the left (reference) snapshot (capped at 16 bytes per span).
+    pub left: Vec<u8>,
+    /// Bytes observed in the right (candidate) snapshot (capped at 16 bytes per span).
+    pub right: Vec<u8>,
+}
+
+/// Single exported Wasm mutable global difference between two [`NodeSnapshot`]s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalValDiff {
+    /// Exported Wasm global name.
+    pub name: String,
+    /// Value in the left snapshot (`None` if absent).
+    pub left: Option<DetVal>,
+    /// Value in the right snapshot (`None` if absent).
+    pub right: Option<DetVal>,
+}
+
+/// Byte-exact structural diff between two quiescent [`NodeSnapshot`]s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeStateDiff {
+    /// Target node identifier.
+    pub node_id: NodeId,
+    /// Linear memory byte length in the left snapshot.
+    pub memory_len_left: usize,
+    /// Linear memory byte length in the right snapshot.
+    pub memory_len_right: usize,
+    /// Differing exported Wasm mutable globals (sorted by name).
+    pub global_diffs: Vec<GlobalValDiff>,
+    /// First `max_byte_spans` contiguous differing byte spans across diverged 4 KiB pages.
+    pub memory_diffs: Vec<MemoryByteDiff>,
+    /// Total number of 4 KiB pages whose contents differed.
+    pub total_differing_pages: usize,
+}
+
+impl NodeStateDiff {
+    /// Returns `true` when both snapshots have identical memory length, pages, and globals.
+    pub fn is_identical(&self) -> bool {
+        self.memory_len_left == self.memory_len_right
+            && self.global_diffs.is_empty()
+            && self.total_differing_pages == 0
+    }
+}
+
+/// Computes an O(differing 4 KiB pages) structural diff of Wasm globals and linear-memory
+/// byte spans between `left` and `right` using [`PageTree::diff_to`].
+pub fn diff_node_snapshots(
+    left: &NodeSnapshot,
+    right: &NodeSnapshot,
+    max_byte_spans: usize,
+) -> NodeStateDiff {
+    let mut global_diffs = Vec::new();
+    let mut keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for k in left.globals.keys() {
+        keys.insert(k.as_str());
+    }
+    for k in right.globals.keys() {
+        keys.insert(k.as_str());
+    }
+    for k in keys {
+        let lv = left.globals.get(k).copied();
+        let rv = right.globals.get(k).copied();
+        if lv != rv {
+            global_diffs.push(GlobalValDiff {
+                name: k.to_string(),
+                left: lv,
+                right: rv,
+            });
+        }
+    }
+
+    let mut diff_pages = Vec::new();
+    left.memory.diff_to(&right.memory, &mut diff_pages);
+    diff_pages.sort_unstable_by_key(|(idx, _)| *idx);
+    let total_differing_pages = diff_pages.len();
+
+    let zero_page = [0u8; SNAP_PAGE_SIZE];
+    let mut memory_diffs = Vec::new();
+    for (page_idx, right_opt) in diff_pages {
+        if memory_diffs.len() >= max_byte_spans {
+            break;
+        }
+        let l_bytes = left.memory.get_page(page_idx).unwrap_or(&zero_page);
+        let r_bytes = right_opt.as_deref().unwrap_or(&zero_page);
+        let mut i = 0usize;
+        while i < SNAP_PAGE_SIZE && memory_diffs.len() < max_byte_spans {
+            if l_bytes[i] != r_bytes[i] {
+                let start = i;
+                while i < SNAP_PAGE_SIZE && (i - start) < 16 && l_bytes[i] != r_bytes[i] {
+                    i += 1;
+                }
+                memory_diffs.push(MemoryByteDiff {
+                    byte_offset: page_idx * SNAP_PAGE_SIZE + start,
+                    left: l_bytes[start..i].to_vec(),
+                    right: r_bytes[start..i].to_vec(),
+                });
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    NodeStateDiff {
+        node_id: left.node_id,
+        memory_len_left: left.memory.byte_len,
+        memory_len_right: right.memory.byte_len,
+        global_diffs,
+        memory_diffs,
+        total_differing_pages,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +469,57 @@ mod tests {
         // Operations on missing IDs return false cleanly.
         assert!(!store.retain(SnapshotId(999)));
         assert!(!store.release(SnapshotId(999)));
+    }
+
+    #[test]
+    fn diff_node_snapshots_pinpoints_mutated_globals_and_memory_byte_offsets() {
+        let mut p0 = [0u8; SNAP_PAGE_SIZE];
+        p0[128] = 0xAA;
+        p0[129] = 0xBB;
+        let t_left = PageTree::empty(SNAP_PAGE_SIZE)
+            .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(p0)))]);
+        let mut p1 = p0;
+        p1[128] = 0xCC;
+        p1[129] = 0xDD;
+        let t_right = PageTree::empty(SNAP_PAGE_SIZE)
+            .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(p1)))]);
+
+        let mut g_left = BTreeMap::new();
+        g_left.insert("term".to_string(), DetVal::I32(1));
+        let mut g_right = BTreeMap::new();
+        g_right.insert("term".to_string(), DetVal::I32(2));
+
+        let rng = detwasm_types::Seed64(1)
+            .derive_node_rng(NodeId(0), IncarnationId(0))
+            .snapshot();
+        let tables = Arc::new(BTreeMap::new());
+        let snap_l = NodeSnapshot {
+            node_id: NodeId(0),
+            incarnation: IncarnationId(0),
+            memory: t_left,
+            globals: Arc::new(g_left),
+            tables: Arc::clone(&tables),
+            rng: rng.clone(),
+            state_hash: PageHash::ZERO,
+        };
+        let snap_r = NodeSnapshot {
+            node_id: NodeId(0),
+            incarnation: IncarnationId(0),
+            memory: t_right,
+            globals: Arc::new(g_right),
+            tables,
+            rng,
+            state_hash: PageHash::ZERO,
+        };
+
+        let diff = diff_node_snapshots(&snap_l, &snap_r, 8);
+        assert!(!diff.is_identical());
+        assert_eq!(diff.global_diffs.len(), 1);
+        assert_eq!(diff.global_diffs[0].name, "term");
+        assert_eq!(diff.total_differing_pages, 1);
+        assert_eq!(diff.memory_diffs.len(), 1);
+        assert_eq!(diff.memory_diffs[0].byte_offset, 128);
+        assert_eq!(diff.memory_diffs[0].left, vec![0xAA, 0xBB]);
+        assert_eq!(diff.memory_diffs[0].right, vec![0xCC, 0xDD]);
     }
 }
