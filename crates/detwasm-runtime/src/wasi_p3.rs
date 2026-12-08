@@ -2693,6 +2693,11 @@ impl DetWasiP3Cluster {
         self.nodes.push((cfg, component, vfs));
     }
 
+    /// Returns a cloned handle to the shared cluster state so callers can inspect live trace entries after [`Self::run`].
+    pub fn shared_handle(&self) -> Arc<Mutex<ClusterShared>> {
+        Arc::clone(&self.shared)
+    }
+
     /// Schedules a deterministic cluster fault (partition, crash/reboot, ENOSPC, or EIO).
     pub fn schedule_fault(&mut self, fault: WasiClusterFault) {
         self.faults.push(fault);
@@ -2813,6 +2818,16 @@ impl DetWasiP3Cluster {
                     WasiClusterFault::PartitionNode { node, isolated, .. } => {
                         let mut sh = self.shared.lock().unwrap();
                         sh.sockets.set_node_isolated(node, isolated);
+                        sh.record_trace(
+                            node,
+                            if isolated {
+                                detwasm_types::trace_kind::PARTITION_ON
+                            } else {
+                                detwasm_types::trace_kind::PARTITION_OFF
+                            },
+                            u32::from(isolated),
+                            [0u8; 32],
+                        );
                         sh.io_progress = true;
                         sh.wake_all_p3();
                     }
@@ -2838,6 +2853,26 @@ impl DetWasiP3Cluster {
                         if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
                             live_vfs[pos].lock().unwrap().inject_next_sync_eio();
                         }
+                        self.shared.lock().unwrap().record_trace(
+                            node,
+                            detwasm_types::trace_kind::NODE_CRASH,
+                            0xE10,
+                            [0u8; 32],
+                        );
+                    }
+                    WasiClusterFault::ClogLink {
+                        src,
+                        dst,
+                        duration_ms,
+                        ..
+                    } => {
+                        let mut sh = self.shared.lock().unwrap();
+                        let until = SimTimeNs(
+                            now_ns.saturating_add(duration_ms.saturating_mul(1_000_000)),
+                        );
+                        sh.sockets.clog_link(src, dst, until);
+                        sh.record_trace(src, detwasm_types::trace_kind::PARTITION_ON, dst.0, [0u8; 32]);
+                        sh.io_progress = true;
                     }
                     WasiClusterFault::PowerLossCrash {
                         node,
@@ -3116,6 +3151,9 @@ pub fn run_wasip3_manifest(
     let mut sockets = DetSocketHub::new();
     sockets.set_max_recv_buf_bytes(manifest.tcp_recv_buf_bytes);
     sockets.set_default_delay_ns(manifest.tcp_delay_ms.saturating_mul(1_000_000));
+    sockets.set_pathology_seed(Seed64(manifest.seed));
+    sockets.set_tcp_pathology(manifest.tcp_pathology.clone());
+    sockets.set_udp_pathology(manifest.udp_pathology.clone());
 
     let mut cluster = DetWasiP3Cluster::new(engine.clone(), SimTimeNs::ZERO, sockets);
     let mut compiled_cache: BTreeMap<String, Component> = BTreeMap::new();
@@ -3171,13 +3209,23 @@ pub fn run_wasip3_manifest(
         cluster.schedule_fault(f.clone());
     }
 
+    let shared_handle = cluster.shared_handle();
     let (outcomes, _, final_socks) = cluster.run(manifest.max_rounds)?;
     let final_sockets_merkle = final_socks.merkle_root();
-    let trace_entries = crate::wasi_core::build_wasi_cluster_trace(
-        &manifest.faults,
-        &outcomes,
-        final_sockets_merkle,
-    );
+    let mut trace_entries = std::mem::take(&mut shared_handle.lock().unwrap().trace_events);
+    if trace_entries.is_empty() {
+        trace_entries = crate::wasi_core::build_wasi_cluster_trace(
+            &manifest.faults,
+            &outcomes,
+            final_sockets_merkle,
+        );
+    } else {
+        let tail = crate::wasi_core::build_wasi_cluster_trace(&[], &outcomes, final_sockets_merkle);
+        for mut e in tail {
+            e.seq_id = trace_entries.len() as u64;
+            trace_entries.push(e);
+        }
+    }
     Ok(WasiClusterReport {
         outcomes,
         final_sockets_merkle,

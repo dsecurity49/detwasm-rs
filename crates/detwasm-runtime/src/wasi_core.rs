@@ -13,7 +13,7 @@ use detwasm_types::{DetError, NodeId, PageHash, Seed64, SimTimeNs, TraceEntry, t
 use serde::{Deserialize, Serialize};
 use wasmtime::{Config, Engine};
 
-use crate::sockets::DetSocketHub;
+use crate::sockets::{DetSocketHub, TcpPathologyConfig, UdpPathologyConfig};
 use crate::vfs::DiskFaultConfig;
 
 /// Fixed deterministic wall-clock epoch (`2023-11-14T22:13:20Z`).
@@ -60,6 +60,8 @@ pub struct ClusterShared {
     pub sockets: DetSocketHub,
     /// Flag raised whenever any node completes socket I/O so peers get re-polled immediately.
     pub io_progress: bool,
+    /// Live Perfetto-compatible cluster timeline captured as events occur.
+    pub trace_events: Vec<TraceEntry>,
     pub(crate) p3_wakers: Vec<Waker>,
 }
 
@@ -70,8 +72,30 @@ impl ClusterShared {
             now: start_time,
             sockets,
             io_progress: false,
+            trace_events: Vec::new(),
             p3_wakers: Vec::new(),
         }
+    }
+
+    /// Appends a live deterministic [`TraceEntry`] at the current virtual cluster time.
+    pub fn record_trace(
+        &mut self,
+        node_id: NodeId,
+        event_kind: u16,
+        flags: u32,
+        state_merkle_root: [u8; 32],
+    ) {
+        let seq_id = self.trace_events.len() as u64;
+        self.trace_events.push(TraceEntry {
+            sim_time_ns: self.now.0,
+            seq_id,
+            node_id: node_id.0 as u16,
+            event_kind,
+            flags,
+            payload_ref: 0,
+            payload_hash: [0u8; 16],
+            state_merkle_root,
+        });
     }
 
     /// Wakes all pending WASI 0.3 stream/future tasks after socket I/O or virtual time advances.
@@ -272,6 +296,17 @@ pub enum WasiClusterFault {
         /// Target node ID.
         node: NodeId,
     },
+    /// Clogs directed TCP link `(src -> dst)` for `duration_ms` without reordering bytes.
+    ClogLink {
+        /// Virtual timestamp (ms) when the clog begins.
+        at_ms: u64,
+        /// Source node ID.
+        src: NodeId,
+        /// Destination node ID.
+        dst: NodeId,
+        /// Clog duration in virtual milliseconds.
+        duration_ms: u64,
+    },
 }
 
 impl WasiClusterFault {
@@ -281,7 +316,8 @@ impl WasiClusterFault {
             | WasiClusterFault::LinkPartition { at_ms, .. }
             | WasiClusterFault::PowerLossCrash { at_ms, .. }
             | WasiClusterFault::SetDiskQuota { at_ms, .. }
-            | WasiClusterFault::InjectNextSyncEio { at_ms, .. } => *at_ms,
+            | WasiClusterFault::InjectNextSyncEio { at_ms, .. }
+            | WasiClusterFault::ClogLink { at_ms, .. } => *at_ms,
         };
         ms.saturating_mul(1_000_000)
     }
@@ -348,6 +384,12 @@ pub struct WasiClusterManifest {
     /// Per-socket TCP receive buffer cap in bytes for backpressure modeling.
     #[serde(default = "default_tcp_recv_buf")]
     pub tcp_recv_buf_bytes: usize,
+    /// Protocol-honest TCP stream pathologies (monotonic jitter, clogging, short reads, RST).
+    #[serde(default)]
+    pub tcp_pathology: TcpPathologyConfig,
+    /// Protocol-honest UDP datagram pathologies (loss / duplication).
+    #[serde(default)]
+    pub udp_pathology: UdpPathologyConfig,
     /// Maximum cooperative scheduler rounds before aborting.
     #[serde(default = "default_max_rounds")]
     pub max_rounds: usize,
@@ -431,6 +473,21 @@ pub fn build_wasi_cluster_trace(
             }
             WasiClusterFault::InjectNextSyncEio { node, .. } => {
                 raw.push((t, node.0 as u16, trace_kind::NODE_CRASH, 0xE10, [0u8; 32]));
+            }
+            WasiClusterFault::ClogLink {
+                src,
+                dst,
+                duration_ms,
+                ..
+            } => {
+                raw.push((t, src.0 as u16, trace_kind::PARTITION_ON, dst.0, [0u8; 32]));
+                raw.push((
+                    t.saturating_add(duration_ms.saturating_mul(1_000_000)),
+                    src.0 as u16,
+                    trace_kind::PARTITION_OFF,
+                    dst.0,
+                    [0u8; 32],
+                ));
             }
         }
     }

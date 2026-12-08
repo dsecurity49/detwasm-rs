@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use detwasm_types::{DetError, NodeId, Seed64, SimTimeNs};
 use wasmtime::component::Component;
 
-use crate::sockets::DetSocketHub;
+use crate::sockets::{DetSocketHub, TcpPathologyConfig, UdpPathologyConfig};
 use crate::vfs::DetVfs;
 use crate::wasi_core::{
     DetWasiConfig, WasiClusterFault, WasiClusterReport, WasiVersion, build_wasi_component_engine,
@@ -39,6 +39,8 @@ pub struct ClusterTestHarness {
     faults: Vec<WasiClusterFault>,
     fuzz_faults: usize,
     fuzz_window_ms: u64,
+    tcp_pathology: TcpPathologyConfig,
+    udp_pathology: UdpPathologyConfig,
 }
 
 impl ClusterTestHarness {
@@ -54,7 +56,32 @@ impl ClusterTestHarness {
             faults: Vec::new(),
             fuzz_faults: 0,
             fuzz_window_ms: 120,
+            tcp_pathology: TcpPathologyConfig::default(),
+            udp_pathology: UdpPathologyConfig::default(),
         }
+    }
+
+    /// Configures protocol-honest TCP stream pathologies (monotonic jitter, clogging, short reads, RST).
+    pub fn tcp_pathology(mut self, cfg: TcpPathologyConfig) -> Self {
+        self.tcp_pathology = cfg;
+        self
+    }
+
+    /// Configures protocol-honest UDP datagram pathologies (loss / duplication).
+    pub fn udp_pathology(mut self, cfg: UdpPathologyConfig) -> Self {
+        self.udp_pathology = cfg;
+        self
+    }
+
+    /// Schedules a directed link clog `(src -> dst)` at `at_ms` for `duration_ms`.
+    pub fn clog_link(mut self, at_ms: u64, src: NodeId, dst: NodeId, duration_ms: u64) -> Self {
+        self.faults.push(WasiClusterFault::ClogLink {
+            at_ms,
+            src,
+            dst,
+            duration_ms,
+        });
+        self
     }
 
     /// Selects the WASI adapter generation ([`WasiVersion::P2`] or [`WasiVersion::P3`]).
@@ -147,6 +174,9 @@ impl ClusterTestHarness {
         let mut sockets = DetSocketHub::new();
         sockets.set_max_recv_buf_bytes(self.tcp_recv_buf_bytes);
         sockets.set_default_delay_ns(self.tcp_delay_ms.saturating_mul(1_000_000));
+        sockets.set_pathology_seed(seed);
+        sockets.set_tcp_pathology(self.tcp_pathology.clone());
+        sockets.set_udp_pathology(self.udp_pathology.clone());
 
         // Deduplicate component compilation by BLAKE3 hash when nodes share a binary.
         let mut compiled: BTreeMap<[u8; 32], Component> = BTreeMap::new();

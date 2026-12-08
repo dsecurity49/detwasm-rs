@@ -2742,6 +2742,11 @@ impl DetWasiP2Cluster {
         self.nodes.push((cfg, component, vfs));
     }
 
+    /// Returns a cloned handle to the shared cluster state so callers can inspect live trace entries after [`Self::run`].
+    pub fn shared_handle(&self) -> Arc<Mutex<ClusterShared>> {
+        Arc::clone(&self.shared)
+    }
+
     /// Schedules a deterministic cluster fault (partition, crash/reboot, ENOSPC, or EIO).
     pub fn schedule_fault(&mut self, fault: WasiClusterFault) {
         self.faults.push(fault);
@@ -2883,6 +2888,7 @@ impl DetWasiP2Cluster {
                 let now = sh.now;
                 if sh.sockets.deliver_ready(now) {
                     sh.io_progress = true;
+                    sh.record_trace(NodeId(0), detwasm_types::trace_kind::DELIVER_MSG, 0, [0u8; 32]);
                 }
                 now.0
             };
@@ -2893,6 +2899,16 @@ impl DetWasiP2Cluster {
                     WasiClusterFault::PartitionNode { node, isolated, .. } => {
                         let mut sh = self.shared.lock().unwrap();
                         sh.sockets.set_node_isolated(node, isolated);
+                        sh.record_trace(
+                            node,
+                            if isolated {
+                                detwasm_types::trace_kind::PARTITION_ON
+                            } else {
+                                detwasm_types::trace_kind::PARTITION_OFF
+                            },
+                            u32::from(isolated),
+                            [0u8; 32],
+                        );
                         sh.io_progress = true;
                     }
                     WasiClusterFault::LinkPartition {
@@ -2916,6 +2932,26 @@ impl DetWasiP2Cluster {
                         if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
                             node_vfs[pos].lock().unwrap().inject_next_sync_eio();
                         }
+                        self.shared.lock().unwrap().record_trace(
+                            node,
+                            detwasm_types::trace_kind::NODE_CRASH,
+                            0xE10,
+                            [0u8; 32],
+                        );
+                    }
+                    WasiClusterFault::ClogLink {
+                        src,
+                        dst,
+                        duration_ms,
+                        ..
+                    } => {
+                        let mut sh = self.shared.lock().unwrap();
+                        let until = SimTimeNs(
+                            now_ns.saturating_add(duration_ms.saturating_mul(1_000_000)),
+                        );
+                        sh.sockets.clog_link(src, dst, until);
+                        sh.record_trace(src, detwasm_types::trace_kind::PARTITION_ON, dst.0, [0u8; 32]);
+                        sh.io_progress = true;
                     }
                     WasiClusterFault::PowerLossCrash {
                         node,
@@ -3112,6 +3148,9 @@ pub fn run_wasip2_manifest(
     let mut sockets = DetSocketHub::new();
     sockets.set_max_recv_buf_bytes(manifest.tcp_recv_buf_bytes);
     sockets.set_default_delay_ns(manifest.tcp_delay_ms.saturating_mul(1_000_000));
+    sockets.set_pathology_seed(Seed64(manifest.seed));
+    sockets.set_tcp_pathology(manifest.tcp_pathology.clone());
+    sockets.set_udp_pathology(manifest.udp_pathology.clone());
 
     let mut cluster = DetWasiP2Cluster::new(engine.clone(), SimTimeNs::ZERO, sockets);
     let mut compiled_cache: BTreeMap<String, Component> = BTreeMap::new();
@@ -3167,17 +3206,182 @@ pub fn run_wasip2_manifest(
         cluster.schedule_fault(f.clone());
     }
 
+    let shared_handle = cluster.shared_handle();
     let (outcomes, _, final_socks) = cluster.run(manifest.max_rounds)?;
     let final_sockets_merkle = final_socks.merkle_root();
-    let trace_entries = crate::wasi_core::build_wasi_cluster_trace(
-        &manifest.faults,
-        &outcomes,
-        final_sockets_merkle,
-    );
+    let mut trace_entries = std::mem::take(&mut shared_handle.lock().unwrap().trace_events);
+    if trace_entries.is_empty() {
+        trace_entries = crate::wasi_core::build_wasi_cluster_trace(
+            &manifest.faults,
+            &outcomes,
+            final_sockets_merkle,
+        );
+    } else {
+        let tail = crate::wasi_core::build_wasi_cluster_trace(&[], &outcomes, final_sockets_merkle);
+        for mut e in tail {
+            e.seq_id = trace_entries.len() as u64;
+            trace_entries.push(e);
+        }
+    }
     Ok(WasiClusterReport {
         outcomes,
         final_sockets_merkle,
         trace_entries,
+    })
+}
+
+/// Per-cut result from [`run_wasip2_pathfinder`] (single-crash or double-crash recovery).
+#[derive(Debug, Clone)]
+pub struct PathfinderCutOutcome {
+    /// Crash pass (`1` for initial power loss, `2` for double-crash during recovery).
+    pub pass: u8,
+    /// Human-readable crash-cut label (e.g. `clean_power_loss`, `alice_strict_dir_sync`).
+    pub label: String,
+    /// Post-crash VFS Merkle root before recovery booted.
+    pub crash_vfs_merkle: detwasm_types::PageHash,
+    /// Guest recovery execution outcome.
+    pub outcome: WasiP2RunOutcome,
+    /// Violation reason if recovery exited non-zero or emitted `DETWASM_ALWAYS <id> 0` / `DETWASM_UNREACHABLE`.
+    pub violation: Option<String>,
+}
+
+/// Complete report from [`run_wasip2_pathfinder`].
+#[derive(Debug, Clone)]
+pub struct PathfinderReport {
+    /// Initial workload run outcome prior to crash enumeration.
+    pub workload_outcome: WasiP2RunOutcome,
+    /// Number of persistence ops recorded during the initial workload.
+    pub persistence_ops: usize,
+    /// Recovery outcomes for all enumerated single-crash images.
+    pub single_crash_cuts: Vec<PathfinderCutOutcome>,
+    /// Recovery outcomes for all enumerated double-crash (`crash-during-recovery`) images.
+    pub double_crash_cuts: Vec<PathfinderCutOutcome>,
+    /// Number of failing cuts across all passes.
+    pub total_failures: usize,
+}
+
+/// Runs Offline Pathfinder crash-consistency & Double-Crash (`crash-during-recovery`) verification
+/// on a compiled WASI Preview 2 component.
+pub fn run_wasip2_pathfinder(
+    wasm_bytes: &[u8],
+    seed: Seed64,
+    workload_args: Vec<String>,
+    recover_args: Vec<String>,
+    max_cuts: usize,
+    double_crash: bool,
+    fuel_budget: u64,
+) -> Result<PathfinderReport, DetError> {
+    let mut base_vfs = DetVfs::new();
+    base_vfs.enable_persistence_log(true);
+    let workload_cfg = DetWasiP2Config {
+        seed,
+        node_id: NodeId(0),
+        incarnation: 0,
+        start_time: SimTimeNs::ZERO,
+        args: workload_args,
+        env: Vec::new(),
+        stdin: Vec::new(),
+        fuel_budget,
+        max_memory_bytes: 64 * 1024 * 1024,
+        clock_offset_ns: 0,
+        clock_drift_ppm: 0,
+    };
+    let mut socks = DetSocketHub::new();
+    let workload_outcome = run_wasip2_bytes(wasm_bytes, workload_cfg, &mut base_vfs, &mut socks)?;
+    let persistence_ops = base_vfs.persistence_log().len();
+
+    let cuts1 = base_vfs.enumerate_crash_images(max_cuts.max(1), seed);
+    let mut single_crash_cuts = Vec::with_capacity(cuts1.len());
+    let mut double_crash_cuts = Vec::new();
+    let mut total_failures = 0usize;
+
+    let check_violation = |out: &WasiP2RunOutcome| -> Option<String> {
+        let props = crate::wasi_core::parse_wasi_property_markers(&out.stdout, &out.stderr);
+        if let Some(id) = props.always_violations.first() {
+            return Some(format!("ALWAYS_VIOLATION:{id}"));
+        }
+        if let Some(id) = props.unreachable_hits.first() {
+            return Some(format!("UNREACHABLE_HIT:{id}"));
+        }
+        if out.exit_code != 0 {
+            return Some(format!("NON_ZERO_EXIT:{}", out.exit_code));
+        }
+        None
+    };
+
+    for (idx, cut) in cuts1.into_iter().enumerate() {
+        let rec_cfg = DetWasiP2Config {
+            seed,
+            node_id: NodeId(0),
+            incarnation: 1 + idx as u64,
+            start_time: SimTimeNs::ZERO,
+            args: recover_args.clone(),
+            env: Vec::new(),
+            stdin: Vec::new(),
+            fuel_budget,
+            max_memory_bytes: 64 * 1024 * 1024,
+            clock_offset_ns: 0,
+            clock_drift_ppm: 0,
+        };
+        let mut post_rec_vfs = cut.vfs;
+        let mut rec_socks = DetSocketHub::new();
+        let rec_out = run_wasip2_bytes(wasm_bytes, rec_cfg, &mut post_rec_vfs, &mut rec_socks)?;
+        let viol = check_violation(&rec_out);
+        if viol.is_some() {
+            total_failures += 1;
+        }
+        single_crash_cuts.push(PathfinderCutOutcome {
+            pass: 1,
+            label: cut.label.clone(),
+            crash_vfs_merkle: cut.merkle_root,
+            outcome: rec_out,
+            violation: viol,
+        });
+
+        if double_crash {
+            let cuts2 = post_rec_vfs.enumerate_crash_images(
+                max_cuts.clamp(1, 4),
+                Seed64(seed.0 ^ 0xD00B_1E00 ^ (idx as u64)),
+            );
+            for (j, cut2) in cuts2.into_iter().enumerate() {
+                let rec2_cfg = DetWasiP2Config {
+                    seed,
+                    node_id: NodeId(0),
+                    incarnation: 1000 + (idx as u64) * 16 + j as u64,
+                    start_time: SimTimeNs::ZERO,
+                    args: recover_args.clone(),
+                    env: Vec::new(),
+                    stdin: Vec::new(),
+                    fuel_budget,
+                    max_memory_bytes: 64 * 1024 * 1024,
+                    clock_offset_ns: 0,
+                    clock_drift_ppm: 0,
+                };
+                let mut cut2_vfs = cut2.vfs;
+                let mut rec2_socks = DetSocketHub::new();
+                let rec2_out =
+                    run_wasip2_bytes(wasm_bytes, rec2_cfg, &mut cut2_vfs, &mut rec2_socks)?;
+                let viol2 = check_violation(&rec2_out);
+                if viol2.is_some() {
+                    total_failures += 1;
+                }
+                double_crash_cuts.push(PathfinderCutOutcome {
+                    pass: 2,
+                    label: format!("{} -> {}", cut.label, cut2.label),
+                    crash_vfs_merkle: cut2.merkle_root,
+                    outcome: rec2_out,
+                    violation: viol2,
+                });
+            }
+        }
+    }
+
+    Ok(PathfinderReport {
+        workload_outcome,
+        persistence_ops,
+        single_crash_cuts,
+        double_crash_cuts,
+        total_failures,
     })
 }
 
