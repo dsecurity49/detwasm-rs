@@ -206,8 +206,8 @@ impl ClusterTestHarness {
                 for (cfg, comp, vfs) in prepared {
                     cluster.add_node(cfg, comp, vfs);
                 }
-                for f in all_faults {
-                    cluster.schedule_fault(f);
+                for f in &all_faults {
+                    cluster.schedule_fault(f.clone());
                 }
                 cluster.run(self.max_rounds)?
             }
@@ -216,15 +216,19 @@ impl ClusterTestHarness {
                 for (cfg, comp, vfs) in prepared {
                     cluster.add_node(cfg, comp, vfs);
                 }
-                for f in all_faults {
-                    cluster.schedule_fault(f);
+                for f in &all_faults {
+                    cluster.schedule_fault(f.clone());
                 }
                 cluster.run(self.max_rounds)?
             }
         };
+        let final_sockets_merkle = final_sockets.merkle_root();
+        let trace_entries =
+            crate::wasi_core::build_wasi_cluster_trace(&all_faults, &outcomes, final_sockets_merkle);
         Ok(WasiClusterReport {
             outcomes,
-            final_sockets_merkle: final_sockets.merkle_root(),
+            final_sockets_merkle,
+            trace_entries,
         })
     }
 

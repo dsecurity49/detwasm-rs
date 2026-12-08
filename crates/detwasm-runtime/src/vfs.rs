@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use detwasm_types::{DetRng, PageHash};
+use detwasm_types::{DetRng, NodeId, PageHash, Seed64};
 use serde::{Deserialize, Serialize};
 
 /// Canonical disk sector size (512 bytes) for deterministic torn-write modeling.
@@ -145,6 +145,125 @@ pub struct CrashDiskReport {
     pub torn_sectors_persisted: usize,
 }
 
+/// Kind of virtual storage operation for deterministic latency modeling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiskOpKind {
+    /// File or directory read operation.
+    Read,
+    /// Page-cache write or truncate operation.
+    Write,
+    /// Durable flush (`sync_file` / `sync_dir`).
+    Sync,
+    /// Directory metadata mutation (`mkdir`, `rename`, `unlink`).
+    Metadata,
+}
+
+/// Deterministic fail-slow / gray-failure disk latency model (inspired by TigerBeetle VOPR &
+/// Turmoil-FS). Models baseline I/O latency plus sporadic tail-latency spikes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskLatencyModel {
+    /// Baseline read latency in virtual nanoseconds.
+    pub base_read_ns: u64,
+    /// Baseline write latency in virtual nanoseconds.
+    pub base_write_ns: u64,
+    /// Baseline `fsync`/`sync_dir` latency in virtual nanoseconds.
+    pub base_sync_ns: u64,
+    /// Probability (`0..=1_000_000`) that an operation experiences a fail-slow tail spike.
+    pub slow_prob_ppm: u32,
+    /// Multiplier applied to the baseline latency during a fail-slow spike (e.g. `50` = 50x).
+    pub slow_multiplier: u64,
+}
+
+impl Default for DiskLatencyModel {
+    fn default() -> Self {
+        Self {
+            base_read_ns: 50_000,    // 50 us
+            base_write_ns: 100_000,  // 100 us
+            base_sync_ns: 1_000_000, // 1 ms
+            slow_prob_ppm: 0,
+            slow_multiplier: 1,
+        }
+    }
+}
+
+impl DiskLatencyModel {
+    /// Samples a deterministic virtual latency in nanoseconds for `op` using `rng`.
+    pub fn sample_latency_ns(&self, op: DiskOpKind, rng: &mut DetRng) -> u64 {
+        let base = match op {
+            DiskOpKind::Read => self.base_read_ns,
+            DiskOpKind::Write => self.base_write_ns,
+            DiskOpKind::Sync => self.base_sync_ns,
+            DiskOpKind::Metadata => self.base_write_ns,
+        };
+        if self.slow_prob_ppm > 0 && rng.chance_ppm(self.slow_prob_ppm) {
+            base.saturating_mul(self.slow_multiplier.max(1))
+        } else {
+            base
+        }
+    }
+}
+
+/// Recorded persistence-graph operation for offline Pathfinder crash-image analysis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PersistenceOp {
+    /// Byte write to `path` at `offset` of length `len`.
+    Write {
+        /// Canonical VFS path.
+        path: String,
+        /// Byte offset.
+        offset: u64,
+        /// Number of bytes written.
+        len: usize,
+    },
+    /// File size change on `path`.
+    SetSize {
+        /// Canonical VFS path.
+        path: String,
+        /// New logical file size.
+        new_size: u64,
+    },
+    /// Explicit `fsync` on `path`.
+    SyncFile {
+        /// Canonical VFS path.
+        path: String,
+    },
+    /// Explicit directory `fsync` on `path`.
+    SyncDir {
+        /// Canonical VFS directory path.
+        path: String,
+    },
+    /// Atomic rename from `from` to `to`.
+    Rename {
+        /// Source canonical path.
+        from: String,
+        /// Destination canonical path.
+        to: String,
+    },
+    /// File or symlink unlink.
+    Unlink {
+        /// Canonical path removed.
+        path: String,
+    },
+    /// Directory creation.
+    Mkdir {
+        /// Canonical directory path.
+        path: String,
+    },
+}
+
+/// Single deduplicated post-crash filesystem image produced by [`DetVfs::enumerate_crash_images`].
+#[derive(Debug, Clone)]
+pub struct CrashCutImage {
+    /// Human-readable crash cut strategy label (e.g. `clean_power_loss`, `alice_strict_dir_sync`).
+    pub label: String,
+    /// Materialized post-crash [`DetVfs`] ready for cold-boot recovery or a second-pass double-crash.
+    pub vfs: DetVfs,
+    /// Canonical BLAKE3 Merkle root of `vfs` (used for deduplication across cuts).
+    pub merkle_root: PageHash,
+    /// Diagnostic report of dropped files and lost/torn sectors for this cut.
+    pub report: CrashDiskReport,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CachedFile {
     data: Vec<u8>,
@@ -195,6 +314,8 @@ pub struct DetVfs {
     next_ino: u64,
     max_disk_bytes: Option<u64>,
     fail_next_sync_eio: bool,
+    persistence_log_enabled: bool,
+    persistence_log: Vec<PersistenceOp>,
 }
 
 impl Default for DetVfs {
@@ -227,6 +348,29 @@ impl DetVfs {
             next_ino: 2,
             max_disk_bytes: None,
             fail_next_sync_eio: false,
+            persistence_log_enabled: false,
+            persistence_log: Vec::new(),
+        }
+    }
+
+    /// Enables or disables recording of [`PersistenceOp`] entries for offline Pathfinder analysis.
+    pub fn enable_persistence_log(&mut self, enabled: bool) {
+        self.persistence_log_enabled = enabled;
+    }
+
+    /// Returns the recorded persistence-graph operations since logging was enabled or cleared.
+    pub fn persistence_log(&self) -> &[PersistenceOp] {
+        &self.persistence_log
+    }
+
+    /// Clears all recorded persistence-graph operations.
+    pub fn clear_persistence_log(&mut self) {
+        self.persistence_log.clear();
+    }
+
+    fn record_op(&mut self, op: PersistenceOp) {
+        if self.persistence_log_enabled {
+            self.persistence_log.push(op);
         }
     }
 
@@ -1375,6 +1519,7 @@ impl DetVfs {
                 }
             }
         }
+        self.record_op(PersistenceOp::SyncFile { path: p });
         Ok(())
     }
 
@@ -1474,6 +1619,7 @@ impl DetVfs {
             self.inodes.remove(&p);
             self.times.remove(&p);
         }
+        self.record_op(PersistenceOp::SyncDir { path: dir });
         Ok(())
     }
 
@@ -1573,6 +1719,162 @@ impl DetVfs {
                 || self.durable_symlinks.contains_key(p)
         });
         report
+    }
+
+    /// Offline Pathfinder crash-image enumerator.
+    ///
+    /// Deterministically materializes up to `max_images` distinct post-crash [`DetVfs`] images
+    /// from the current dirty page cache and durable disk state, deduplicated by [`Self::merkle_root`]:
+    /// 1. `clean_power_loss`: drops all unfsynced sectors cleanly.
+    /// 2. `alice_strict_dir_sync`: enforces ext4/ALICE parent-directory `fsync` rules.
+    /// 3. `torn_512b_prefix_50pct`: 50% per-sector torn writes with strict parent-dir sync.
+    /// 4. `reordered_partial_flush`: flushes alternating dirty sectors (out-of-order controller writeback).
+    /// 5. `stochastic_cut_<n>`: additional deterministic PRNG-driven torn-write & prefix cuts.
+    ///
+    /// Callers can boot recovery on each returned [`CrashCutImage::vfs`] and invoke
+    /// `enumerate_crash_images` a second time to test **Double-Crash (`crash-during-recovery`)**.
+    pub fn enumerate_crash_images(&self, max_images: usize, seed: Seed64) -> Vec<CrashCutImage> {
+        if max_images == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut seen: BTreeSet<PageHash> = BTreeSet::new();
+
+        fn push_if_unique(
+            out: &mut Vec<CrashCutImage>,
+            seen: &mut BTreeSet<PageHash>,
+            label: String,
+            vfs: DetVfs,
+            report: CrashDiskReport,
+        ) {
+            let root = vfs.merkle_root();
+            if seen.insert(root) {
+                out.push(CrashCutImage {
+                    label,
+                    vfs,
+                    merkle_root: root,
+                    report,
+                });
+            }
+        }
+
+        // 1. Clean power loss (all unfsynced dirty sectors rolled back)
+        {
+            let mut v = self.clone();
+            let mut rng = seed.derive_disk_rng(NodeId(0));
+            let rep = v.crash_power_loss(
+                &mut rng,
+                &DiskFaultConfig {
+                    torn_write_prob_ppm: 0,
+                    drop_unfsynced_creates: true,
+                    require_parent_dir_sync: false,
+                },
+            );
+            push_if_unique(&mut out, &mut seen, "clean_power_loss".to_string(), v, rep);
+        }
+        if out.len() >= max_images {
+            return out;
+        }
+
+        // 2. ALICE / ext4 strict parent-directory sync power loss
+        {
+            let mut v = self.clone();
+            let mut rng = seed.derive_disk_rng(NodeId(1));
+            let rep = v.crash_power_loss(
+                &mut rng,
+                &DiskFaultConfig {
+                    torn_write_prob_ppm: 0,
+                    drop_unfsynced_creates: true,
+                    require_parent_dir_sync: true,
+                },
+            );
+            push_if_unique(&mut out, &mut seen, "alice_strict_dir_sync".to_string(), v, rep);
+        }
+        if out.len() >= max_images {
+            return out;
+        }
+
+        // 3. 50% torn 512-byte sector persistence under strict parent-dir sync
+        {
+            let mut v = self.clone();
+            let mut rng = seed.derive_disk_rng(NodeId(2));
+            let rep = v.crash_power_loss(
+                &mut rng,
+                &DiskFaultConfig {
+                    torn_write_prob_ppm: 500_000,
+                    drop_unfsynced_creates: true,
+                    require_parent_dir_sync: true,
+                },
+            );
+            push_if_unique(&mut out, &mut seen, "torn_512b_prefix_50pct".to_string(), v, rep);
+        }
+        if out.len() >= max_images {
+            return out;
+        }
+
+        // 4. Out-of-order storage controller partial flush (persists odd dirty sectors only)
+        {
+            let mut v = self.clone();
+            let mut rep = CrashDiskReport::default();
+            for (path, cf) in &self.cache_files {
+                if cf.unlinked_unfsynced || cf.dirty_sectors.is_empty() {
+                    continue;
+                }
+                let durable = v.durable_files.entry(path.clone()).or_default();
+                for &sec in &cf.dirty_sectors {
+                    if sec % 2 == 1 {
+                        let start = sec * SECTOR_SIZE;
+                        let end = (start + SECTOR_SIZE).min(cf.data.len());
+                        if end > durable.len() {
+                            durable.resize(end, 0);
+                        }
+                        if start < end {
+                            durable[start..end].copy_from_slice(&cf.data[start..end]);
+                        }
+                        rep.torn_sectors_persisted += 1;
+                    } else {
+                        rep.dirty_sectors_lost += 1;
+                    }
+                }
+            }
+            let mut rng = seed.derive_disk_rng(NodeId(3));
+            let clean_rep = v.crash_power_loss(
+                &mut rng,
+                &DiskFaultConfig {
+                    torn_write_prob_ppm: 0,
+                    drop_unfsynced_creates: true,
+                    require_parent_dir_sync: false,
+                },
+            );
+            rep.files_dropped = clean_rep.files_dropped;
+            push_if_unique(&mut out, &mut seen, "reordered_partial_flush".to_string(), v, rep);
+        }
+
+        // 5. Additional deterministic stochastic cuts up to max_images
+        let mut attempt = 0u32;
+        let max_attempts = (max_images as u32).saturating_mul(6).max(16);
+        while out.len() < max_images && attempt < max_attempts {
+            attempt += 1;
+            let mut v = self.clone();
+            let mut rng = seed.derive_disk_rng(NodeId(100 + attempt));
+            let prob = match attempt % 4 {
+                0 => 250_000,
+                1 => 500_000,
+                2 => 750_000,
+                _ => 900_000,
+            };
+            let rep = v.crash_power_loss(
+                &mut rng,
+                &DiskFaultConfig {
+                    torn_write_prob_ppm: prob,
+                    drop_unfsynced_creates: true,
+                    require_parent_dir_sync: attempt.is_multiple_of(2),
+                },
+            );
+            push_if_unique(&mut out, &mut seen, format!("stochastic_cut_{attempt}"), v, rep);
+        }
+
+        out
     }
 }
 
@@ -1916,5 +2218,67 @@ mod tests {
             vfs.stat("/sst_01_live").unwrap().ino
         );
         assert_eq!(vfs.stat("/sst_01_live").unwrap().nlink, 2);
+    }
+
+    #[test]
+    fn pathfinder_enumerate_crash_images_and_double_crash() {
+        let mut vfs = DetVfs::new();
+        vfs.enable_persistence_log(true);
+        vfs.open_file("/wal.log", true, false, true).unwrap();
+        vfs.write_at("/wal.log", 0, &[b'1'; 512]).unwrap();
+        vfs.sync_file("/wal.log").unwrap();
+        vfs.sync_dir("/").unwrap();
+
+        // Append 3 unfsynced sectors (1536 bytes) + a new un-dir-synced manifest
+        vfs.write_at("/wal.log", 512, &[b'2'; 1536]).unwrap();
+        vfs.open_file("/manifest.tmp", true, false, true).unwrap();
+        vfs.write_at("/manifest.tmp", 0, b"epoch=2").unwrap();
+        vfs.sync_file("/manifest.tmp").unwrap();
+
+        assert!(vfs.persistence_log().iter().any(|op| matches!(op, PersistenceOp::SyncFile { .. })));
+        assert!(vfs.persistence_log().iter().any(|op| matches!(op, PersistenceOp::SyncDir { .. })));
+
+        let cuts1 = vfs.enumerate_crash_images(8, Seed64(42));
+        let cuts2 = vfs.enumerate_crash_images(8, Seed64(42));
+        assert!(cuts1.len() >= 3, "should enumerate multiple distinct crash cuts");
+        assert_eq!(
+            cuts1.iter().map(|c| c.merkle_root).collect::<Vec<_>>(),
+            cuts2.iter().map(|c| c.merkle_root).collect::<Vec<_>>(),
+            "Pathfinder enumeration must be bit-exact deterministic"
+        );
+
+        // Double-crash (crash-during-recovery): simulate recovery writing a checkpoint on cut 0
+        // and crashing again mid-recovery.
+        let mut recovery_vfs = cuts1[0].vfs.clone();
+        recovery_vfs.open_file("/checkpoint.dat", true, false, true).unwrap();
+        recovery_vfs.write_at("/checkpoint.dat", 0, &[b'C'; 1024]).unwrap();
+        let double_cuts = recovery_vfs.enumerate_crash_images(4, Seed64(99));
+        assert!(!double_cuts.is_empty());
+    }
+
+    #[test]
+    fn disk_latency_model_fail_slow_is_deterministic() {
+        let model = DiskLatencyModel {
+            base_read_ns: 100,
+            base_write_ns: 200,
+            base_sync_ns: 1_000,
+            slow_prob_ppm: 500_000,
+            slow_multiplier: 25,
+        };
+        let mut rng1 = Seed64(13).derive_disk_rng(NodeId(0));
+        let mut rng2 = Seed64(13).derive_disk_rng(NodeId(0));
+        let mut saw_slow = false;
+        let mut saw_fast = false;
+        for _ in 0..32 {
+            let l1 = model.sample_latency_ns(DiskOpKind::Sync, &mut rng1);
+            let l2 = model.sample_latency_ns(DiskOpKind::Sync, &mut rng2);
+            assert_eq!(l1, l2);
+            if l1 == 25_000 {
+                saw_slow = true;
+            } else if l1 == 1_000 {
+                saw_fast = true;
+            }
+        }
+        assert!(saw_slow && saw_fast);
     }
 }

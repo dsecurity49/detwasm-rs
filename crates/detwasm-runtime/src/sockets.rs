@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use detwasm_types::{NodeId, PageHash, SimTimeNs};
+use detwasm_types::{DetRng, DetRngState, NodeId, PageHash, Seed64, SimTimeNs};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -267,6 +267,35 @@ struct UdpSocketState {
     options: UdpSocketOptions,
 }
 
+/// VOPR-style network pathology knobs applied strictly to **UDP** datagrams
+/// (never violating TCP's reliable in-order byte-stream contract).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdpPathologyConfig {
+    /// Probability (`0..=1_000_000`) of silently dropping an outbound UDP datagram.
+    pub loss_ppm: u32,
+    /// Probability (`0..=1_000_000`) of duplicating (replaying) a delivered UDP datagram.
+    pub duplicate_ppm: u32,
+}
+
+/// Protocol-honest network pathology knobs applied to **TCP** streams.
+///
+/// Translates link pathologies into strictly RFC-valid TCP effects (monotonic delivery jitter,
+/// asymmetric link-clog stalls, half-open `RST`, and adversarial short-`read()` chunking)
+/// without ever corrupting, dropping, or reordering bytes inside an established stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpPathologyConfig {
+    /// Maximum additional monotonic delivery jitter in nanoseconds (`0` disables jitter).
+    pub max_jitter_ns: u64,
+    /// Probability (`0..=1_000_000`) of triggering a link-clog burst on send.
+    pub clog_prob_ppm: u32,
+    /// Duration of a triggered link clog in virtual nanoseconds.
+    pub clog_duration_ns: u64,
+    /// Optional cap on bytes returned per `recv()` call (tests guest partial-read framing).
+    pub max_read_chunk_bytes: Option<usize>,
+    /// Probability (`0..=1_000_000`) of injecting a half-open TCP `ConnectionReset` on send.
+    pub rst_prob_ppm: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// Deep deterministic snapshot of all sockets, in-flight queues, partitions, and DNS records.
 pub struct DetSocketHubSnapshot {
@@ -282,6 +311,10 @@ pub struct DetSocketHubSnapshot {
     isolated_nodes: BTreeSet<NodeId>,
     partitioned_links: BTreeSet<(NodeId, NodeId)>,
     dns_hosts: BTreeMap<String, Vec<VirtIp>>,
+    udp_pathology: UdpPathologyConfig,
+    tcp_pathology: TcpPathologyConfig,
+    clogged_links: BTreeMap<(NodeId, NodeId), SimTimeNs>,
+    pathology_rng: DetRngState,
 }
 
 /// Deterministic virtual TCP & UDP socket hub implementing the WASI 0.2 multi-step FSM
@@ -303,6 +336,10 @@ pub struct DetSocketHub {
     isolated_nodes: BTreeSet<NodeId>,
     partitioned_links: BTreeSet<(NodeId, NodeId)>,
     dns_hosts: BTreeMap<String, Vec<VirtIp>>,
+    udp_pathology: UdpPathologyConfig,
+    tcp_pathology: TcpPathologyConfig,
+    clogged_links: BTreeMap<(NodeId, NodeId), SimTimeNs>,
+    pathology_rng: DetRng,
 }
 
 impl Default for DetSocketHub {
@@ -327,6 +364,10 @@ impl DetSocketHub {
             isolated_nodes: BTreeSet::new(),
             partitioned_links: BTreeSet::new(),
             dns_hosts: BTreeMap::new(),
+            udp_pathology: UdpPathologyConfig::default(),
+            tcp_pathology: TcpPathologyConfig::default(),
+            clogged_links: BTreeMap::new(),
+            pathology_rng: Seed64(1).derive_net_rng(),
         }
     }
 
@@ -345,6 +386,10 @@ impl DetSocketHub {
             isolated_nodes: self.isolated_nodes.clone(),
             partitioned_links: self.partitioned_links.clone(),
             dns_hosts: self.dns_hosts.clone(),
+            udp_pathology: self.udp_pathology.clone(),
+            tcp_pathology: self.tcp_pathology.clone(),
+            clogged_links: self.clogged_links.clone(),
+            pathology_rng: self.pathology_rng.snapshot(),
         }
     }
 
@@ -362,6 +407,10 @@ impl DetSocketHub {
         self.isolated_nodes = snap.isolated_nodes.clone();
         self.partitioned_links = snap.partitioned_links.clone();
         self.dns_hosts = snap.dns_hosts.clone();
+        self.udp_pathology = snap.udp_pathology.clone();
+        self.tcp_pathology = snap.tcp_pathology.clone();
+        self.clogged_links = snap.clogged_links.clone();
+        self.pathology_rng = DetRng::restore(&snap.pathology_rng);
     }
 
     /// Computes the canonical BLAKE3 Merkle digest of all sockets, queues, partitions, and DNS state.
@@ -382,7 +431,7 @@ impl DetSocketHub {
             h.update(&a.port.to_le_bytes());
         }
         let mut h = blake3::Hasher::new();
-        h.update(b"detwasm-sockets-v6");
+        h.update(b"detwasm-sockets-v7");
         h.update(&(self.max_recv_buf_bytes as u64).to_le_bytes());
         h.update(&self.default_delay_ns.to_le_bytes());
         h.update(&self.next_id.to_le_bytes());
@@ -539,6 +588,23 @@ impl DetSocketHub {
                 hash_addr(&mut h, &VirtAddr { ip: *ip, port: 0 });
             }
         }
+        h.update(&self.udp_pathology.loss_ppm.to_le_bytes());
+        h.update(&self.udp_pathology.duplicate_ppm.to_le_bytes());
+        h.update(&self.tcp_pathology.max_jitter_ns.to_le_bytes());
+        h.update(&self.tcp_pathology.clog_prob_ppm.to_le_bytes());
+        h.update(&self.tcp_pathology.clog_duration_ns.to_le_bytes());
+        h.update(&(self.tcp_pathology.max_read_chunk_bytes.unwrap_or(0) as u64).to_le_bytes());
+        h.update(&self.tcp_pathology.rst_prob_ppm.to_le_bytes());
+        h.update(&(self.clogged_links.len() as u64).to_le_bytes());
+        for ((a, b), until) in &self.clogged_links {
+            h.update(&a.0.to_le_bytes());
+            h.update(&b.0.to_le_bytes());
+            h.update(&until.0.to_le_bytes());
+        }
+        let rng_snap = self.pathology_rng.snapshot();
+        h.update(&rng_snap.seed);
+        h.update(&rng_snap.word_pos.to_le_bytes());
+        h.update(&rng_snap.stream.to_le_bytes());
         PageHash(*h.finalize().as_bytes())
     }
 
@@ -550,6 +616,46 @@ impl DetSocketHub {
     /// Configure virtual TCP propagation delay (nanoseconds) while preserving strict contiguous FIFO order.
     pub fn set_default_delay_ns(&mut self, delay_ns: u64) {
         self.default_delay_ns = delay_ns;
+    }
+
+    /// Re-seeds the isolated deterministic PRNG governing TCP/UDP network pathologies.
+    pub fn set_pathology_seed(&mut self, seed: Seed64) {
+        self.pathology_rng = seed.derive_net_rng();
+    }
+
+    /// Configures protocol-honest UDP datagram pathologies (drop / duplicate).
+    pub fn set_udp_pathology(&mut self, cfg: UdpPathologyConfig) {
+        self.udp_pathology = cfg;
+    }
+
+    /// Returns the active UDP pathology configuration.
+    pub fn udp_pathology(&self) -> &UdpPathologyConfig {
+        &self.udp_pathology
+    }
+
+    /// Configures protocol-honest TCP stream pathologies (monotonic jitter, clogging, short reads, RST).
+    pub fn set_tcp_pathology(&mut self, cfg: TcpPathologyConfig) {
+        self.tcp_pathology = cfg;
+    }
+
+    /// Returns the active TCP pathology configuration.
+    pub fn tcp_pathology(&self) -> &TcpPathologyConfig {
+        &self.tcp_pathology
+    }
+
+    /// Clogs directed link `(src -> dst)` until virtual timestamp `until`, stalling TCP delivery monotonically.
+    pub fn clog_link(&mut self, src: NodeId, dst: NodeId, until: SimTimeNs) {
+        let entry = self.clogged_links.entry((src, dst)).or_insert(until);
+        if until > *entry {
+            *entry = until;
+        }
+    }
+
+    /// Returns `true` if directed link `(src -> dst)` is currently clogged at virtual time `now`.
+    pub fn is_link_clogged(&self, src: NodeId, dst: NodeId, now: SimTimeNs) -> bool {
+        self.clogged_links
+            .get(&(src, dst))
+            .is_some_and(|&until| until > now)
     }
 
     /// Promote all in-flight TCP segments with `deliver_at <= now` into peer `recv_buf` in strict FIFO order.
@@ -876,6 +982,41 @@ impl DetSocketHub {
         if self.is_link_blocked(src_owner, dst_owner) {
             return Err(SocketErr::WouldBlock);
         }
+        if src_owner != dst_owner
+            && self.tcp_pathology.rst_prob_ppm > 0
+            && self.pathology_rng.next_u32() % 1_000_000 < self.tcp_pathology.rst_prob_ppm
+        {
+            if let Some(st) = self.sockets.get_mut(&id) {
+                st.peer_reset = true;
+            }
+            if let Some(pst) = self.sockets.get_mut(&peer) {
+                pst.peer_reset = true;
+            }
+            return Err(SocketErr::ConnectionReset);
+        }
+        let mut delay_ns = self.default_delay_ns;
+        if src_owner != dst_owner {
+            if self.tcp_pathology.max_jitter_ns > 0 {
+                let jitter = self
+                    .pathology_rng
+                    .gen_range_u64(0, self.tcp_pathology.max_jitter_ns.saturating_add(1));
+                delay_ns = delay_ns.saturating_add(jitter);
+            }
+            if self.tcp_pathology.clog_prob_ppm > 0
+                && self.tcp_pathology.clog_duration_ns > 0
+                && self.pathology_rng.next_u32() % 1_000_000 < self.tcp_pathology.clog_prob_ppm
+            {
+                let clog_until = now.saturating_add(self.tcp_pathology.clog_duration_ns);
+                self.clog_link(src_owner, dst_owner, clog_until);
+            }
+        }
+        let mut deliver_at = now.saturating_add(delay_ns);
+        if let Some(&clog_until) = self.clogged_links.get(&(src_owner, dst_owner))
+            && clog_until > deliver_at
+        {
+            deliver_at = clog_until;
+        }
+
         let peer_st = self
             .sockets
             .get_mut(&peer)
@@ -895,10 +1036,16 @@ impl DetSocketHub {
             return Err(SocketErr::WouldBlock);
         }
         let to_write = data.len().min(avail);
-        if self.default_delay_ns == 0 {
+        // Strictly preserve TCP in-order byte-stream monotonicity: a later segment can
+        // never overtake an earlier in-flight segment on the same TCP connection.
+        if let Some((last_at, _)) = peer_st.in_flight.back()
+            && deliver_at < *last_at
+        {
+            deliver_at = *last_at;
+        }
+        if deliver_at <= now && peer_st.in_flight.is_empty() {
             peer_st.recv_buf.extend(&data[..to_write]);
         } else {
-            let deliver_at = now.saturating_add(self.default_delay_ns);
             peer_st
                 .in_flight
                 .push_back((deliver_at, data[..to_write].to_vec()));
@@ -912,8 +1059,12 @@ impl DetSocketHub {
         if !matches!(st.phase, TcpPhase::Connected { .. }) {
             return Err(SocketErr::InvalidState);
         }
+        let capped_max = match self.tcp_pathology.max_read_chunk_bytes {
+            Some(cap) if cap > 0 => max_len.min(cap),
+            _ => max_len,
+        };
         if !st.recv_buf.is_empty() {
-            let take = max_len.min(st.recv_buf.len());
+            let take = capped_max.min(st.recv_buf.len());
             let mut out = Vec::with_capacity(take);
             for _ in 0..take {
                 if let Some(b) = st.recv_buf.pop_front() {
@@ -1226,6 +1377,19 @@ impl DetSocketHub {
             // Partitioned UDP datagrams are deterministically dropped.
             return Ok(());
         }
+        let mut duplicate = false;
+        if src_owner != dst_owner {
+            if self.udp_pathology.loss_ppm > 0
+                && self.pathology_rng.next_u32() % 1_000_000 < self.udp_pathology.loss_ppm
+            {
+                return Ok(());
+            }
+            if self.udp_pathology.duplicate_ppm > 0
+                && self.pathology_rng.next_u32() % 1_000_000 < self.udp_pathology.duplicate_ppm
+            {
+                duplicate = true;
+            }
+        }
         let sender_addr = VirtAddr {
             ip: if local.ip.is_unspecified() {
                 VirtIp::loopback(is_v6)
@@ -1238,12 +1402,15 @@ impl DetSocketHub {
             && let UdpPhase::Bound { remote, .. } = dst_st.phase
             && (remote.is_none() || remote == Some(sender_addr))
         {
-            let queued: usize = dst_st.recv_queue.iter().map(|d| d.data.len()).sum();
-            if queued.saturating_add(data.len()) <= dst_st.options.recv_buf_size as usize {
-                dst_st.recv_queue.push_back(UdpDatagram {
-                    data,
-                    remote: sender_addr,
-                });
+            let copies = if duplicate { 2 } else { 1 };
+            for _ in 0..copies {
+                let queued: usize = dst_st.recv_queue.iter().map(|d| d.data.len()).sum();
+                if queued.saturating_add(data.len()) <= dst_st.options.recv_buf_size as usize {
+                    dst_st.recv_queue.push_back(UdpDatagram {
+                        data: data.clone(),
+                        remote: sender_addr,
+                    });
+                }
             }
         }
         Ok(())
@@ -1965,5 +2132,129 @@ mod tests {
         assert_eq!(hub.udp_remote_addr(a), Err(SocketErr::InvalidState));
         hub.udp_close(a);
         hub.udp_close(b);
+    }
+
+    #[test]
+    fn tcp_jitter_clog_and_short_reads_preserve_strict_byte_order() {
+        let mut hub = DetSocketHub::new();
+        hub.set_pathology_seed(Seed64(42));
+        hub.set_default_delay_ns(1_000_000);
+        hub.set_tcp_pathology(TcpPathologyConfig {
+            max_jitter_ns: 5_000_000,
+            clog_prob_ppm: 250_000,
+            clog_duration_ns: 10_000_000,
+            max_read_chunk_bytes: Some(3),
+            rst_prob_ppm: 0,
+        });
+
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([10, 0, 0, 1], 8080);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 16).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect(cli, addr).unwrap();
+        hub.finish_connect(cli).unwrap();
+        let accepted = hub.accept(srv).unwrap();
+
+        let mut expected = Vec::new();
+        for i in 0u8..40 {
+            let chunk = [i, i.wrapping_add(1), i.wrapping_add(2), i.wrapping_add(3)];
+            expected.extend_from_slice(&chunk);
+            let n = hub
+                .send_at(cli, &chunk, SimTimeNs(u64::from(i) * 100_000))
+                .unwrap();
+            assert_eq!(n, 4);
+        }
+
+        // Advance time until all in-flight segments arrive.
+        while let Some(next_ns) = hub.next_delivery_ns() {
+            hub.deliver_ready(SimTimeNs(next_ns));
+        }
+
+        let mut received = Vec::new();
+        loop {
+            match hub.recv(accepted, 1024) {
+                Ok(bytes) => {
+                    assert!(bytes.len() <= 3, "short-read cap must be enforced");
+                    received.extend_from_slice(&bytes);
+                }
+                Err(SocketErr::WouldBlock) => break,
+                Err(e) => panic!("unexpected recv error: {e:?}"),
+            }
+        }
+        assert_eq!(received, expected, "TCP byte order must never be violated");
+    }
+
+    #[test]
+    fn tcp_rst_pathology_resets_both_peers() {
+        let mut hub = DetSocketHub::new();
+        hub.set_pathology_seed(Seed64(7));
+        hub.set_tcp_pathology(TcpPathologyConfig {
+            rst_prob_ppm: 1_000_000,
+            ..Default::default()
+        });
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([10, 0, 0, 2], 9000);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect(cli, addr).unwrap();
+        hub.finish_connect(cli).unwrap();
+        let accepted = hub.accept(srv).unwrap();
+
+        assert_eq!(hub.send_at(cli, b"hi", SimTimeNs(10)), Err(SocketErr::ConnectionReset));
+        assert_eq!(hub.recv(accepted, 16), Err(SocketErr::ConnectionReset));
+    }
+
+    #[test]
+    fn udp_loss_and_duplicate_are_deterministic_and_snapshot_exact() {
+        let mut hub = DetSocketHub::new();
+        hub.set_pathology_seed(Seed64(99));
+        hub.set_udp_pathology(UdpPathologyConfig {
+            loss_ppm: 300_000,
+            duplicate_ppm: 500_000,
+        });
+        let rx = hub.create_udp(NodeId(0));
+        let rx_addr = VirtAddr::v4([10, 0, 0, 5], 5000);
+        hub.udp_start_bind(rx, rx_addr).unwrap();
+        hub.udp_finish_bind(rx).unwrap();
+
+        let tx = hub.create_udp(NodeId(1));
+        hub.udp_start_bind(tx, VirtAddr::v4([10, 0, 0, 6], 0)).unwrap();
+        hub.udp_finish_bind(tx).unwrap();
+
+        let snap = hub.snapshot();
+        let root_before = hub.merkle_root();
+
+        let mut run1 = Vec::new();
+        for i in 0u8..30 {
+            hub.udp_send(tx, vec![i], Some(rx_addr)).unwrap();
+        }
+        if let Ok(dgrams) = hub.udp_recv(rx, 128) {
+            for d in dgrams {
+                run1.push(d.data[0]);
+            }
+        }
+        assert!(run1.len() != 30 || run1.windows(2).any(|w| w[0] == w[1]));
+
+        hub.restore(&snap);
+        assert_eq!(hub.merkle_root(), root_before);
+
+        let mut run2 = Vec::new();
+        for i in 0u8..30 {
+            hub.udp_send(tx, vec![i], Some(rx_addr)).unwrap();
+        }
+        if let Ok(dgrams) = hub.udp_recv(rx, 128) {
+            for d in dgrams {
+                run2.push(d.data[0]);
+            }
+        }
+        assert_eq!(run1, run2);
     }
 }

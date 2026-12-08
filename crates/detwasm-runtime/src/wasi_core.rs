@@ -9,7 +9,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
-use detwasm_types::{DetError, NodeId, PageHash, Seed64, SimTimeNs};
+use detwasm_types::{DetError, NodeId, PageHash, Seed64, SimTimeNs, TraceEntry, trace_kind};
 use serde::{Deserialize, Serialize};
 use wasmtime::{Config, Engine};
 
@@ -368,6 +368,108 @@ pub struct WasiClusterReport {
     pub outcomes: Vec<WasiRunOutcome>,
     /// Final BLAKE3 Merkle root of the shared socket hub.
     pub final_sockets_merkle: PageHash,
+    /// Unified Perfetto-compatible deterministic cluster timeline entries.
+    pub trace_entries: Vec<TraceEntry>,
+}
+
+/// Builds a canonical Perfetto-compatible [`TraceEntry`] timeline from scheduled WASI cluster
+/// faults, per-node outcomes, and guest property-marker violations.
+pub fn build_wasi_cluster_trace(
+    faults: &[WasiClusterFault],
+    outcomes: &[WasiRunOutcome],
+    final_sockets_merkle: PageHash,
+) -> Vec<TraceEntry> {
+    let mut raw: Vec<(u64, u16, u16, u32, [u8; 32])> = Vec::new();
+    for f in faults {
+        let t = f.at_ns();
+        match f {
+            WasiClusterFault::PartitionNode { node, isolated, .. } => {
+                let kind = if *isolated {
+                    trace_kind::PARTITION_ON
+                } else {
+                    trace_kind::PARTITION_OFF
+                };
+                raw.push((t, node.0 as u16, kind, u32::from(*isolated), [0u8; 32]));
+            }
+            WasiClusterFault::LinkPartition {
+                src,
+                dst,
+                partitioned,
+                ..
+            } => {
+                let kind = if *partitioned {
+                    trace_kind::PARTITION_ON
+                } else {
+                    trace_kind::PARTITION_OFF
+                };
+                raw.push((t, src.0 as u16, kind, dst.0, [0u8; 32]));
+            }
+            WasiClusterFault::PowerLossCrash {
+                node, restart_args, ..
+            } => {
+                raw.push((t, node.0 as u16, trace_kind::NODE_CRASH, 0, [0u8; 32]));
+                if restart_args.is_some() {
+                    raw.push((
+                        t.saturating_add(1),
+                        node.0 as u16,
+                        trace_kind::NODE_RESTART,
+                        1,
+                        [0u8; 32],
+                    ));
+                }
+            }
+            WasiClusterFault::SetDiskQuota {
+                node, max_bytes, ..
+            } => {
+                raw.push((
+                    t,
+                    node.0 as u16,
+                    trace_kind::TICK,
+                    max_bytes.unwrap_or(0) as u32,
+                    [0u8; 32],
+                ));
+            }
+            WasiClusterFault::InjectNextSyncEio { node, .. } => {
+                raw.push((t, node.0 as u16, trace_kind::NODE_CRASH, 0xE10, [0u8; 32]));
+            }
+        }
+    }
+    for out in outcomes {
+        let props = parse_wasi_property_markers(&out.stdout, &out.stderr);
+        raw.push((
+            out.final_time.0,
+            out.node_id.0 as u16,
+            trace_kind::COMMIT,
+            out.exit_code as u32,
+            out.vfs_merkle_root.0,
+        ));
+        if out.exit_code != 0
+            || !props.always_violations.is_empty()
+            || !props.unreachable_hits.is_empty()
+        {
+            raw.push((
+                out.final_time.0,
+                out.node_id.0 as u16,
+                trace_kind::VIOLATION,
+                out.exit_code as u32,
+                final_sockets_merkle.0,
+            ));
+        }
+    }
+    raw.sort_by_key(|(t, node, kind, _, _)| (*t, *node, *kind));
+    raw.into_iter()
+        .enumerate()
+        .map(|(seq, (sim_time_ns, node_id, event_kind, flags, state_merkle_root))| TraceEntry {
+            sim_time_ns,
+            seq_id: seq as u64,
+            node_id,
+            event_kind,
+            flags,
+            payload_ref: 0,
+            payload_hash: [0u8; 16],
+            state_merkle_root,
+        })
+        .collect()
 }
 
 /// Deterministically derives `count` cluster faults from `seed` using the isolated
@@ -460,10 +562,14 @@ pub struct WasiPropertyReport {
     pub sometimes_hits: Vec<String>,
     /// Property IDs where `DETWASM_UNREACHABLE <id>` was emitted.
     pub unreachable_hits: Vec<String>,
+    /// Numeric guidance observations (`DETWASM_GUIDE_NUM <id> <signed_gap>`).
+    pub guidance_numeric: Vec<(String, i64)>,
+    /// Boolean guidance observations (`DETWASM_GUIDE_BOOL <id> <bitmask>`).
+    pub guidance_bool: Vec<(String, u64)>,
 }
 
-/// Parses `DETWASM_ALWAYS`, `DETWASM_SOMETIMES`, and `DETWASM_UNREACHABLE` lines from
-/// WASI guest `stdout` and `stderr` buffers.
+/// Parses `DETWASM_ALWAYS`, `DETWASM_SOMETIMES`, `DETWASM_UNREACHABLE`, `DETWASM_GUIDE_NUM`,
+/// and `DETWASM_GUIDE_BOOL` lines from WASI guest `stdout` and `stderr` buffers.
 pub fn parse_wasi_property_markers(stdout: &[u8], stderr: &[u8]) -> WasiPropertyReport {
     let mut rep = WasiPropertyReport::default();
     for buf in [stdout, stderr] {
@@ -479,6 +585,16 @@ pub fn parse_wasi_property_markers(stdout: &[u8], stderr: &[u8]) -> WasiProperty
                 }
                 ["DETWASM_UNREACHABLE", id] => {
                     rep.unreachable_hits.push((*id).to_string());
+                }
+                ["DETWASM_GUIDE_NUM", id, val] => {
+                    if let Ok(v) = val.parse::<i64>() {
+                        rep.guidance_numeric.push(((*id).to_string(), v));
+                    }
+                }
+                ["DETWASM_GUIDE_BOOL", id, val] => {
+                    if let Ok(v) = val.parse::<u64>() {
+                        rep.guidance_bool.push(((*id).to_string(), v));
+                    }
                 }
                 _ => {}
             }
@@ -620,5 +736,32 @@ mod tests {
         assert_eq!(rep.always_violations, vec!["lease_exclusive"]);
         assert_eq!(rep.sometimes_hits, vec!["recovery"]);
         assert_eq!(rep.unreachable_hits, vec!["corrupt_wal"]);
+    }
+
+    #[test]
+    fn parse_wasi_property_markers_and_cluster_trace_include_guidance_and_faults() {
+        let stdout = b"DETWASM_GUIDE_NUM gap 42\nDETWASM_GUIDE_BOOL quorum 3\n";
+        let rep = parse_wasi_property_markers(stdout, b"");
+        assert_eq!(rep.guidance_numeric, vec![("gap".to_string(), 42)]);
+        assert_eq!(rep.guidance_bool, vec![("quorum".to_string(), 3)]);
+
+        let faults = vec![
+            WasiClusterFault::PartitionNode {
+                at_ms: 10,
+                node: NodeId(0),
+                isolated: true,
+            },
+            WasiClusterFault::PowerLossCrash {
+                at_ms: 20,
+                node: NodeId(1),
+                disk_cfg: DiskFaultConfig::default(),
+                restart_args: Some(vec!["recover".into()]),
+            },
+        ];
+        let trace = build_wasi_cluster_trace(&faults, &[], PageHash([7u8; 32]));
+        assert_eq!(trace.len(), 3);
+        assert_eq!(trace[0].event_kind, trace_kind::PARTITION_ON);
+        assert_eq!(trace[1].event_kind, trace_kind::NODE_CRASH);
+        assert_eq!(trace[2].event_kind, trace_kind::NODE_RESTART);
     }
 }

@@ -332,6 +332,7 @@ fn check_manifest_violation(
             let empty = detwasm_runtime::wasi_p2::WasiClusterReport {
                 outcomes: Vec::new(),
                 final_sockets_merkle: PageHash::ZERO,
+                trace_entries: Vec::new(),
             };
             return Ok((empty, Some(format!("GUEST TRAP: {summary}"))));
         }
