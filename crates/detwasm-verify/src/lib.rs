@@ -18,6 +18,8 @@
 pub mod oracle;
 /// Native Perfetto `.pftrace` (protobuf + zstd) trace exporter.
 pub mod perfetto;
+/// Self-contained interactive HTML + SVG deterministic audit report generator.
+pub mod report;
 /// Binary `.dettrace` ledger I/O, trace diffing, JSON export, and zstd sidecars.
 pub mod trace;
 
