@@ -2962,6 +2962,26 @@ impl DetWasiP2Cluster {
                         );
                         sh.io_progress = true;
                     }
+                    WasiClusterFault::CorruptDiskSector {
+                        node,
+                        path,
+                        byte_offset,
+                        xor_mask,
+                        ..
+                    } => {
+                        if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
+                            let _ = node_vfs[pos]
+                                .lock()
+                                .unwrap()
+                                .corrupt_durable_byte(&path, byte_offset, xor_mask);
+                        }
+                        self.shared.lock().unwrap().record_trace(
+                            node,
+                            detwasm_types::trace_kind::NODE_CRASH,
+                            0xB170_0000 | u32::from(xor_mask),
+                            [0u8; 32],
+                        );
+                    }
                     WasiClusterFault::PowerLossCrash {
                         node,
                         disk_cfg,

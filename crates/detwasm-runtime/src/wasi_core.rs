@@ -307,6 +307,19 @@ pub enum WasiClusterFault {
         /// Clog duration in virtual milliseconds.
         duration_ms: u64,
     },
+    /// Injects silent bitrot (XOR bitflip) into a durable file on `node`'s `DetVfs`.
+    CorruptDiskSector {
+        /// Virtual timestamp (ms) when silent corruption occurs.
+        at_ms: u64,
+        /// Target node ID.
+        node: NodeId,
+        /// Canonical VFS path (e.g. `"/wal.log"`).
+        path: String,
+        /// Byte offset to corrupt.
+        byte_offset: u64,
+        /// Bitmask XORed into the target byte (e.g. `0xFF`).
+        xor_mask: u8,
+    },
 }
 
 impl WasiClusterFault {
@@ -317,7 +330,8 @@ impl WasiClusterFault {
             | WasiClusterFault::PowerLossCrash { at_ms, .. }
             | WasiClusterFault::SetDiskQuota { at_ms, .. }
             | WasiClusterFault::InjectNextSyncEio { at_ms, .. }
-            | WasiClusterFault::ClogLink { at_ms, .. } => *at_ms,
+            | WasiClusterFault::ClogLink { at_ms, .. }
+            | WasiClusterFault::CorruptDiskSector { at_ms, .. } => *at_ms,
         };
         ms.saturating_mul(1_000_000)
     }
@@ -468,6 +482,15 @@ pub fn build_wasi_cluster_trace(
                     node.0 as u16,
                     trace_kind::TICK,
                     max_bytes.unwrap_or(0) as u32,
+                    [0u8; 32],
+                ));
+            }
+            WasiClusterFault::CorruptDiskSector { node, xor_mask, .. } => {
+                raw.push((
+                    t,
+                    node.0 as u16,
+                    trace_kind::NODE_CRASH,
+                    0xB170_0000 | u32::from(*xor_mask),
                     [0u8; 32],
                 ));
             }

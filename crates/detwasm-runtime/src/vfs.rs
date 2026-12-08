@@ -316,6 +316,7 @@ pub struct DetVfs {
     fail_next_sync_eio: bool,
     persistence_log_enabled: bool,
     persistence_log: Vec<PersistenceOp>,
+    disk_latency: DiskLatencyModel,
 }
 
 impl Default for DetVfs {
@@ -350,6 +351,49 @@ impl DetVfs {
             fail_next_sync_eio: false,
             persistence_log_enabled: false,
             persistence_log: Vec::new(),
+            disk_latency: DiskLatencyModel::default(),
+        }
+    }
+
+    /// Configures a deterministic fail-slow [`DiskLatencyModel`] for this virtual filesystem.
+    pub fn set_disk_latency(&mut self, model: DiskLatencyModel) {
+        self.disk_latency = model;
+    }
+
+    /// Returns the active [`DiskLatencyModel`] configured for this virtual filesystem.
+    pub fn disk_latency(&self) -> DiskLatencyModel {
+        self.disk_latency
+    }
+
+    /// Injects deterministic silent data corruption (bitrot) by XOR-flipping `xor_mask` at
+    /// `offset` in both durable storage and the volatile page cache (TigerBeetle VOPR-style
+    /// latent sector corruption to catch missing storage checksums).
+    pub fn corrupt_durable_byte(
+        &mut self,
+        path: &str,
+        offset: u64,
+        xor_mask: u8,
+    ) -> Result<(), VfsError> {
+        let p = self.resolve_path_following(path, true)?;
+        let idx = usize::try_from(offset).map_err(|_| VfsError::InvalidArgument)?;
+        let mut hit = false;
+        if let Some(durable) = self.durable_files.get_mut(&p)
+            && idx < durable.len()
+        {
+            durable[idx] ^= xor_mask;
+            hit = true;
+        }
+        if let Some(cf) = self.cache_files.get_mut(&p)
+            && !cf.unlinked_unfsynced
+            && idx < cf.data.len()
+        {
+            cf.data[idx] ^= xor_mask;
+            hit = true;
+        }
+        if hit {
+            Ok(())
+        } else {
+            Err(VfsError::NotFound)
         }
     }
 
@@ -2319,5 +2363,24 @@ mod tests {
             }
         }
         assert!(saw_slow && saw_fast);
+    }
+
+    #[test]
+    fn silent_bitrot_flips_durable_and_cached_bytes_deterministically() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/wal.log", true, false, true).unwrap();
+        vfs.write_at("/wal.log", 0, b"HELLO_CHECKSUM").unwrap();
+        vfs.sync_file("/wal.log").unwrap();
+        vfs.sync_dir("/").unwrap();
+
+        let root_clean = vfs.merkle_root();
+        vfs.corrupt_durable_byte("/wal.log", 0, 0xFF).unwrap();
+        assert_ne!(vfs.merkle_root(), root_clean);
+        assert_eq!(vfs.read_at("/wal.log", 0, 1).unwrap()[0], b'H' ^ 0xFF);
+
+        // Survives power-loss crash because bitrot corrupted the durable media directly.
+        let mut rng = Seed64(1).derive_disk_rng(NodeId(0));
+        vfs.crash_power_loss(&mut rng, &DiskFaultConfig::default());
+        assert_eq!(vfs.read_at("/wal.log", 0, 1).unwrap()[0], b'H' ^ 0xFF);
     }
 }

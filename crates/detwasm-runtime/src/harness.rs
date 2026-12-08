@@ -84,6 +84,25 @@ impl ClusterTestHarness {
         self
     }
 
+    /// Schedules silent disk bitrot (XOR bitflip) on `node`'s `path` at `byte_offset`.
+    pub fn corrupt_disk_sector(
+        mut self,
+        at_ms: u64,
+        node: NodeId,
+        path: impl Into<String>,
+        byte_offset: u64,
+        xor_mask: u8,
+    ) -> Self {
+        self.faults.push(WasiClusterFault::CorruptDiskSector {
+            at_ms,
+            node,
+            path: path.into(),
+            byte_offset,
+            xor_mask,
+        });
+        self
+    }
+
     /// Selects the WASI adapter generation ([`WasiVersion::P2`] or [`WasiVersion::P3`]).
     pub fn wasi_version(mut self, version: WasiVersion) -> Self {
         self.wasi_version = version;
