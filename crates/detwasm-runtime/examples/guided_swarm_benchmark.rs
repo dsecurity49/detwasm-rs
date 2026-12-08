@@ -24,6 +24,7 @@ struct StagedActor {
     incarnation: IncarnationId,
     rng: DetRng,
     stage: u32,
+    bug_mode: i32,
 }
 
 impl SimNode for StagedActor {
@@ -36,7 +37,8 @@ impl SimNode for StagedActor {
     fn is_quiescent(&self) -> bool {
         true
     }
-    fn call_init(&mut self, _num_nodes: u32, _bug_mode: i32) -> Result<StepOutcome, DetError> {
+    fn call_init(&mut self, _num_nodes: u32, bug_mode: i32) -> Result<StepOutcome, DetError> {
+        self.bug_mode = bug_mode;
         Ok(StepOutcome::Completed { consumed_fuel: 1 })
     }
     fn call_tick(
@@ -45,6 +47,26 @@ impl SimNode for StagedActor {
         _fuel_budget: u64,
     ) -> Result<(StepOutcome, HostOutbox), DetError> {
         let mut out = HostOutbox::default();
+        if self.bug_mode == 2 {
+            // Fault-dependent mode: only fails when THIS node crashed (incarnation >= 1) AND
+            // received a peer heartbeat from a crashed peer (stage == 99).
+            if self.incarnation.0 >= 1 {
+                let peer = NodeId(1 - self.id.0);
+                out.sent_msgs.push(NetMessage {
+                    src: self.id,
+                    dst: peer,
+                    msg_type: 77,
+                    term: 1,
+                    key: 0,
+                    val: self.incarnation.0 as i32,
+                });
+            }
+            if self.incarnation.0 >= 1 && self.stage == 99 {
+                out.always_violations
+                    .push("DUAL_CRASH_RECOVERY_BUG".to_string());
+            }
+            return Ok((StepOutcome::Completed { consumed_fuel: 1 }, out));
+        }
         // Progress to the next stage only on a rare roll; numeric guidance tracks distance to breach.
         if self.rng.next_u32().is_multiple_of(8) {
             self.stage = self.stage.saturating_add(1);
@@ -63,9 +85,12 @@ impl SimNode for StagedActor {
     fn call_msg(
         &mut self,
         _now: SimTimeNs,
-        _msg: &NetMessage,
+        msg: &NetMessage,
         _fuel_budget: u64,
     ) -> Result<(StepOutcome, HostOutbox), DetError> {
+        if self.bug_mode == 2 && msg.msg_type == 77 && msg.val >= 1 {
+            self.stage = 99;
+        }
         Ok((
             StepOutcome::Completed { consumed_fuel: 1 },
             HostOutbox::default(),
@@ -129,6 +154,7 @@ impl SimNode for StagedActor {
 fn make_staged_cluster(
     seed: Seed64,
     chaos: ChaosConfig,
+    bug_mode: i32,
     mode: FaultTapeMode,
 ) -> Result<SimCluster<StagedActor>, DetError> {
     let nodes = (0..2)
@@ -137,9 +163,10 @@ fn make_staged_cluster(
             incarnation: IncarnationId(0),
             rng: seed.derive_node_rng(NodeId(i), IncarnationId(0)),
             stage: 0,
+            bug_mode,
         })
         .collect();
-    SimCluster::with_fault_mode(seed, nodes, chaos, 1, mode)
+    SimCluster::with_fault_mode(seed, nodes, chaos, bug_mode, mode)
 }
 
 fn main() {
@@ -156,7 +183,7 @@ fn main() {
             stop_on_first: false,
             required_sometimes: Vec::new(),
         },
-        |seed| make_staged_cluster(seed, chaos.clone(), FaultTapeMode::Record),
+        |seed| make_staged_cluster(seed, chaos.clone(), 1, FaultTapeMode::Record),
     )
     .unwrap();
     let unguided_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -174,7 +201,7 @@ fn main() {
             required_sometimes: Vec::new(),
         },
         &chaos,
-        |seed, c| make_staged_cluster(seed, c, FaultTapeMode::Record),
+        |seed, c| make_staged_cluster(seed, c, 1, FaultTapeMode::Record),
     )
     .unwrap();
     let guided_ms = t1.elapsed().as_secs_f64() * 1000.0;
@@ -189,58 +216,74 @@ fn main() {
         guided_ms
     );
 
-    // 2. ProbDD (ESEC/FSE '21) vs classic ddmin on a 24-fault noisy tape
-    let mut noisy_tape: Vec<ScheduledFault> = (0..24)
-        .map(|i| ScheduledFault {
-            trigger_step: i + 1,
-            deliver_at: SimTimeNs((i + 1) * 5_000_000),
-            target: NodeId((i % 2) as u32),
-            op: FaultOp::PartitionNode {
-                isolated: i % 2 == 0,
+    // 2. ProbDD (ESEC/FSE '21) vs classic ddmin on a real 2-of-32 fault-dependent bug
+    let mut noisy_tape: Vec<ScheduledFault> = Vec::with_capacity(32);
+    for i in 0..32u64 {
+        let op = match i {
+            7 => FaultOp::CrashNode {
+                restart_delay_ms: 5,
             },
-        })
-        .collect();
-    let failing = unguided
-        .failures
-        .first()
-        .expect("staged actor should fail on at least one seed");
-    if !failing.recorded_faults.is_empty() {
-        noisy_tape.extend(failing.recorded_faults.clone());
+            21 => FaultOp::CrashNode {
+                restart_delay_ms: 5,
+            },
+            _ => FaultOp::PartitionNode {
+                isolated: false,
+            },
+        };
+        let target = if i == 7 {
+            NodeId(0)
+        } else if i == 21 {
+            NodeId(1)
+        } else {
+            NodeId((i % 2) as u32)
+        };
+        noisy_tape.push(ScheduledFault {
+            trigger_step: i + 2,
+            deliver_at: SimTimeNs((i + 2) * 5_000_000),
+            target,
+            op,
+        });
     }
-
+    let clean_chaos = ChaosConfig {
+        drop_prob_ppm: 0,
+        partition_prob_ppm: 0,
+        crash_prob_ppm: 0,
+        ..ChaosConfig::default()
+    };
     let shrink_cfg = ShrinkConfig {
         snap_interval: 16,
         max_evals: 200,
-        step_slack: 32,
+        step_slack: 64,
     };
     let probdd_res = shrink_fault_tape_with_algorithm(
-        |mode| make_staged_cluster(failing.seed, chaos.clone(), mode),
+        |mode| make_staged_cluster(Seed64(7), clean_chaos.clone(), 2, mode),
         &noisy_tape,
-        &failing.violation.kind,
-        120,
+        "ALWAYS_VIOLATION:DUAL_CRASH_RECOVERY_BUG",
+        200,
         &shrink_cfg,
         ShrinkAlgorithm::ProbDd,
     )
     .unwrap();
     let ddmin_res = shrink_fault_tape_with_algorithm(
-        |mode| make_staged_cluster(failing.seed, chaos.clone(), mode),
+        |mode| make_staged_cluster(Seed64(7), clean_chaos.clone(), 2, mode),
         &noisy_tape,
-        &failing.violation.kind,
-        120,
+        "ALWAYS_VIOLATION:DUAL_CRASH_RECOVERY_BUG",
+        200,
         &shrink_cfg,
         ShrinkAlgorithm::Ddmin,
     )
     .unwrap();
 
     println!(
-        "2. Shrinker Benchmark ({} faults): ProbDD -> {} faults in {} evals | ddmin -> {} faults in {} evals",
+        "2. Shrinker Benchmark ({} faults -> 2 critical): ProbDD -> {} faults in {} evals | ddmin -> {} faults in {} evals",
         noisy_tape.len(),
         probdd_res.minimal_faults.len(),
         probdd_res.evals,
         ddmin_res.minimal_faults.len(),
         ddmin_res.evals
     );
-    assert!(probdd_res.minimal_faults.len() <= ddmin_res.minimal_faults.len());
+    assert_eq!(probdd_res.minimal_faults.len(), 2);
+    assert_eq!(ddmin_res.minimal_faults.len(), 2);
 
     // 3. 4 KiB CoW TrackedRegion Snapshot/Restore Benchmark (4 MiB linear memory, 2 dirty pages)
     let mem_bytes = 4 * 1024 * 1024;
