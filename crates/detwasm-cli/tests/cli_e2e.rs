@@ -834,3 +834,41 @@ fn cli_pathfinder_double_crash_catches_buggy_wal_and_verifies_fix() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_guided_swarm_with_wasm_bytecode_edge_coverage() {
+    let wasm = workspace_root().join("guests/kv_raft.wasm");
+    assert!(wasm.exists(), "missing guests/kv_raft.wasm");
+    let out = Command::new(detwasm_bin())
+        .args([
+            "swarm",
+            wasm.to_str().unwrap(),
+            "--guided",
+            "--coverage",
+            "--base-seed",
+            "1",
+            "--seeds",
+            "8",
+            "-j",
+            "2",
+            "--steps",
+            "200",
+        ])
+        .output()
+        .expect("run guided coverage swarm");
+    assert!(
+        matches!(out.status.code(), Some(0) | Some(1)),
+        "unexpected exit: {:?} stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("cov_edges="),
+        "expected cov_edges= in {stdout}"
+    );
+    assert!(
+        stdout.contains("champions="),
+        "expected champions= in {stdout}"
+    );
+}

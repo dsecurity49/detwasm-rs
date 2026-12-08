@@ -3,6 +3,7 @@
 All notable changes to `detwasm-rs` are documented in this file.
 
 ## [0.3.0] - 2026-12-08
+- Added zero-source-change load-time Wasm bytecode branch-edge coverage instrumentation (`instrument_edge_coverage`, `detwasm swarm --guided --coverage`) with zero-perturbation fuel refunding, fused directly into the `run_guided_swarm` champion pool.
 - Added VOPR-style per-seed `SwarmProfile` fault regimes, Antithesis-grade numeric/boolean guidance (`always_lt!`, `always_le!`, `always_gt!`, `always_ge!`, `sometimes_gt!`, `sometimes_lt!`, `sometimes_all!`, `always_some!`), bounded per-assertion champion trace-prefix branching (`run_guided_swarm`, `detwasm swarm --guided`), and `ProbDD` (ESEC/FSE '21) probabilistic delta debugging (`--shrinker probdd|ddmin`).
 - Added protocol-honest TCP/UDP pathologies across `DetSocketHub`, `WasiClusterManifest`, and `ClusterTestHarness` (`UdpPathologyConfig` drop/duplicate; `TcpPathologyConfig` monotonic jitter, `WasiClusterFault::ClogLink`, half-open `RST`, and adversarial short-`read()` chunking).
 - Added offline Pathfinder crash-image enumeration & Double-Crash (`crash-during-recovery`) verification (`DetVfs::enumerate_crash_images`, `run_wasip2_pathfinder`, `detwasm pathfinder --double-crash`), `PersistenceOp` logging, and fail-slow `DiskLatencyModel` tail spikes.
