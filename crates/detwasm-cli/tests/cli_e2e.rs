@@ -749,3 +749,85 @@ fn cli_bisect_and_html_report_pinpoint_divergence() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_pathfinder_double_crash_catches_buggy_wal_and_verifies_fix() {
+    let src = workspace_root().join("guests/wasip2_pathfinder_wal/src/main.rs");
+    assert!(src.exists(), "missing guests/wasip2_pathfinder_wal/src/main.rs");
+    let tmp = temp_test_dir("pathfinder_wal_e2e");
+    let wasm = tmp.join("pathfinder_wal.wasm");
+
+    let rustc = Command::new("rustc")
+        .args([
+            "--edition=2024",
+            "--target=wasm32-wasip2",
+            "-O",
+            src.to_str().unwrap(),
+            "-o",
+            wasm.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile wasip2_pathfinder_wal");
+    assert!(
+        rustc.status.success(),
+        "rustc failed: {}",
+        String::from_utf8_lossy(&rustc.stderr)
+    );
+
+    // 1. Buggy recovery: passes single crash, caught failing on Double-Crash (pass=2)!
+    let buggy = Command::new(detwasm_bin())
+        .args([
+            "pathfinder",
+            wasm.to_str().unwrap(),
+            "--seed",
+            "42",
+            "--workload-arg",
+            "workload",
+            "--recover-arg",
+            "recover-buggy",
+            "--max-cuts",
+            "4",
+            "--double-crash",
+        ])
+        .output()
+        .expect("run detwasm pathfinder buggy");
+    assert_eq!(
+        buggy.status.code(),
+        Some(1),
+        "expected pathfinder double-crash to catch buggy recovery: stdout={} stderr={}",
+        String::from_utf8_lossy(&buggy.stdout),
+        String::from_utf8_lossy(&buggy.stderr)
+    );
+    let buggy_out = String::from_utf8_lossy(&buggy.stdout);
+    assert!(buggy_out.contains("ALWAYS_VIOLATION:durability"));
+    assert!(buggy_out.contains("[pass=2]"));
+
+    // 2. Fixed atomic recovery: 0 failures across every single-crash and double-crash cut!
+    let fixed = Command::new(detwasm_bin())
+        .args([
+            "pathfinder",
+            wasm.to_str().unwrap(),
+            "--seed",
+            "42",
+            "--workload-arg",
+            "workload",
+            "--recover-arg",
+            "recover-fixed",
+            "--max-cuts",
+            "4",
+            "--double-crash",
+        ])
+        .output()
+        .expect("run detwasm pathfinder fixed");
+    assert_eq!(
+        fixed.status.code(),
+        Some(0),
+        "expected pathfinder double-crash to pass fixed recovery: stdout={} stderr={}",
+        String::from_utf8_lossy(&fixed.stdout),
+        String::from_utf8_lossy(&fixed.stderr)
+    );
+    let fixed_out = String::from_utf8_lossy(&fixed.stdout);
+    assert!(fixed_out.contains("failures=0"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
