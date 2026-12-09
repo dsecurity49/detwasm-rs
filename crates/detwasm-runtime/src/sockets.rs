@@ -2376,11 +2376,13 @@ mod tests {
     fn wildcard_and_specific_bind_conflict_and_close_any_releases_udp() {
         let mut hub = DetSocketHub::new();
         let s1 = hub.create_tcp(NodeId(0));
-        hub.start_bind(s1, VirtAddr::v4([0, 0, 0, 0], 9200)).unwrap();
+        hub.start_bind(s1, VirtAddr::v4([0, 0, 0, 0], 9200))
+            .unwrap();
         hub.finish_bind(s1).unwrap();
 
         let s2 = hub.create_tcp(NodeId(0));
-        hub.start_bind(s2, VirtAddr::v4([127, 0, 0, 1], 9200)).unwrap();
+        hub.start_bind(s2, VirtAddr::v4([127, 0, 0, 1], 9200))
+            .unwrap();
         assert_eq!(hub.finish_bind(s2), Err(SocketErr::AddressInUse));
 
         let u1 = hub.create_udp(NodeId(0));

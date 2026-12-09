@@ -1885,7 +1885,8 @@ impl DetVfs {
         // and returns Ok(()) without re-flushing lost pages.
         if f.dirty_sectors.is_empty()
             && !f.size_dirty
-            && (f.fsyncgate_discarded || (self.durable_files.contains_key(&p) && !f.created_unfsynced))
+            && (f.fsyncgate_discarded
+                || (self.durable_files.contains_key(&p) && !f.created_unfsynced))
         {
             self.record_op(PersistenceOp::SyncFile { path: p });
             return Ok(());
@@ -2104,17 +2105,19 @@ impl DetVfs {
                         durable[start..end].copy_from_slice(&cf.data[start..end]);
                         if cfg.crash_corrupt_prob_ppm > 0 {
                             let sec_len = end - start;
-                            let flip = *inode_corrupt_decisions
-                                .entry((ino, sec))
-                                .or_insert_with(|| {
-                                    if disk_rng.chance_ppm(cfg.crash_corrupt_prob_ppm) {
-                                        let byte_in_sec = (disk_rng.next_u64() as usize) % sec_len;
-                                        let bit_mask = 1u8 << ((disk_rng.next_u64() as u8) & 7);
-                                        Some((byte_in_sec, bit_mask))
-                                    } else {
-                                        None
-                                    }
-                                });
+                            let flip =
+                                *inode_corrupt_decisions
+                                    .entry((ino, sec))
+                                    .or_insert_with(|| {
+                                        if disk_rng.chance_ppm(cfg.crash_corrupt_prob_ppm) {
+                                            let byte_in_sec =
+                                                (disk_rng.next_u64() as usize) % sec_len;
+                                            let bit_mask = 1u8 << ((disk_rng.next_u64() as u8) & 7);
+                                            Some((byte_in_sec, bit_mask))
+                                        } else {
+                                            None
+                                        }
+                                    });
                             if let Some((byte_in_sec, bit_mask)) = flip {
                                 durable[start + (byte_in_sec % sec_len)] ^= bit_mask;
                                 if first_for_inode {
@@ -2134,17 +2137,19 @@ impl DetVfs {
                         let end = (start + SECTOR_SIZE).min(durable.len());
                         if start < end {
                             let sec_len = end - start;
-                            let flip = *inode_corrupt_decisions
-                                .entry((ino, sec))
-                                .or_insert_with(|| {
-                                    if disk_rng.chance_ppm(cfg.crash_corrupt_prob_ppm) {
-                                        let byte_in_sec = (disk_rng.next_u64() as usize) % sec_len;
-                                        let bit_mask = 1u8 << ((disk_rng.next_u64() as u8) & 7);
-                                        Some((byte_in_sec, bit_mask))
-                                    } else {
-                                        None
-                                    }
-                                });
+                            let flip =
+                                *inode_corrupt_decisions
+                                    .entry((ino, sec))
+                                    .or_insert_with(|| {
+                                        if disk_rng.chance_ppm(cfg.crash_corrupt_prob_ppm) {
+                                            let byte_in_sec =
+                                                (disk_rng.next_u64() as usize) % sec_len;
+                                            let bit_mask = 1u8 << ((disk_rng.next_u64() as u8) & 7);
+                                            Some((byte_in_sec, bit_mask))
+                                        } else {
+                                            None
+                                        }
+                                    });
                             if let Some((byte_in_sec, bit_mask)) = flip {
                                 durable[start + (byte_in_sec % sec_len)] ^= bit_mask;
                                 if first_for_inode {

@@ -1345,7 +1345,7 @@ mod tests {
                 message: "boom".into(),
             },
             merkle_root: PageHash::ZERO.to_hex(),
-        branch_chain: Vec::new(),
+            branch_chain: Vec::new(),
         };
         let path = std::env::temp_dir().join(format!("detwasm_repro_{}.json", std::process::id()));
         art.save(&path).unwrap();

@@ -806,7 +806,9 @@ pub trait SimNode {
     fn set_cov_prev_loc(&mut self, _val: u32) {}
 }
 
-fn default_seed64() -> Seed64 { Seed64(0) }
+fn default_seed64() -> Seed64 {
+    Seed64(0)
+}
 
 /// Serializable snapshot of [`SimCluster`]'s host-side scheduling state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1114,7 +1116,12 @@ impl<N: SimNode> SimCluster<N> {
         self.next_seq += 1;
         self.matrix = PartitionMatrix::all_open(self.nodes.len() as u32);
         self.sometimes.hit("partition_healed");
-        self.record_trace(seq, NodeId(u16::MAX as u32), trace_kind::PARTITION_OFF, &[0]);
+        self.record_trace(
+            seq,
+            NodeId(u16::MAX as u32),
+            trace_kind::PARTITION_OFF,
+            &[0],
+        );
     }
 
     /// Schedules an immediate deterministic crash + restart for `target` at the current virtual clock.
@@ -1230,7 +1237,8 @@ impl<N: SimNode> SimCluster<N> {
             p[8..12].copy_from_slice(&val.to_le_bytes());
             self.record_trace(seq, src, trace_kind::COMMIT, &p);
 
-            if let Some(&(hi_term, hi_node, hi_val)) = self.highest_committed_term_by_key.get(&key) {
+            if let Some(&(hi_term, hi_node, hi_val)) = self.highest_committed_term_by_key.get(&key)
+            {
                 if term < hi_term {
                     self.record_trace(seq, src, trace_kind::VIOLATION, &p);
                     self.violations.push(InvariantViolation {
@@ -1951,9 +1959,15 @@ impl<N: SimNode> SimCluster<N> {
                 }
             })
             .filter_map(|ev| match &ev.kind {
-                EventKind::DeliverMsg(m) => {
-                    Some((1, ev.target.0, u64::from(m.src.0), m.msg_type, m.term, m.key, m.val))
-                }
+                EventKind::DeliverMsg(m) => Some((
+                    1,
+                    ev.target.0,
+                    u64::from(m.src.0),
+                    m.msg_type,
+                    m.term,
+                    m.key,
+                    m.val,
+                )),
                 EventKind::ClientWrite { key, val } => Some((2, ev.target.0, 0, 0, 0, *key, *val)),
                 EventKind::CrashNode { restart_delay_ms } => {
                     Some((3, ev.target.0, *restart_delay_ms, 0, 0, 0, 0))
@@ -2642,7 +2656,10 @@ mod tests {
         // Restore back to snap_a and run Branch 2 (different actions)
         cluster.restore(snap_a).unwrap();
         assert_eq!(cluster.seed, seed);
-        assert_eq!(cluster.chaos.drop_prob_ppm, ChaosConfig::default().drop_prob_ppm);
+        assert_eq!(
+            cluster.chaos.drop_prob_ppm,
+            ChaosConfig::default().drop_prob_ppm
+        );
         assert_eq!(cluster.trace_entries.len(), trace_a.len());
         cluster.isolate_node_now(NodeId(0));
         cluster.run(5, false).unwrap();
@@ -2652,7 +2669,10 @@ mod tests {
         assert_eq!(cluster.seed, Seed64(202));
         assert_eq!(cluster.chaos.drop_prob_ppm, 900_000);
         assert_eq!(cluster.trace_entries.len(), trace_b.len());
-        assert_eq!(cluster.trace_entries[trace_a.len()].event_kind, trace_b[trace_a.len()].event_kind);
+        assert_eq!(
+            cluster.trace_entries[trace_a.len()].event_kind,
+            trace_b[trace_a.len()].event_kind
+        );
     }
 
     #[test]
@@ -2663,11 +2683,24 @@ mod tests {
         let mut n1 = MockNode::new(NodeId(1), seed, 2);
         n1.commit_term = Some(3);
         let mut cluster = SimCluster::new(seed, vec![n0, n1], ChaosConfig::default(), 0).unwrap();
-        cluster.push_event(SimTimeNs::from_ms(1), NodeId(0), None, EventKind::ClientWrite { key: 7, val: 111 });
-        cluster.push_event(SimTimeNs::from_ms(2), NodeId(1), None, EventKind::ClientWrite { key: 7, val: 222 });
+        cluster.push_event(
+            SimTimeNs::from_ms(1),
+            NodeId(0),
+            None,
+            EventKind::ClientWrite { key: 7, val: 111 },
+        );
+        cluster.push_event(
+            SimTimeNs::from_ms(2),
+            NodeId(1),
+            None,
+            EventKind::ClientWrite { key: 7, val: 222 },
+        );
         cluster.run(10, false).unwrap();
         assert!(
-            cluster.violations.iter().any(|v| v.kind == "SAME_TERM_SPLIT_BRAIN"),
+            cluster
+                .violations
+                .iter()
+                .any(|v| v.kind == "SAME_TERM_SPLIT_BRAIN"),
             "expected SAME_TERM_SPLIT_BRAIN violation, got {:?}",
             cluster.violations
         );
@@ -2718,7 +2751,10 @@ mod tests {
         let mut cluster = SimCluster::new(seed, nodes, ChaosConfig::default(), 0).unwrap();
         cluster.run(25, false).unwrap();
         let chaos = ChaosConfig {
-            scheduler: SchedulerMode::Pctcp { depth: 3, window_ms: 40 },
+            scheduler: SchedulerMode::Pctcp {
+                depth: 3,
+                window_ms: 40,
+            },
             ..Default::default()
         };
         cluster.fork_branch(Seed64(606), chaos);

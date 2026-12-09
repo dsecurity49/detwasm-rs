@@ -889,7 +889,11 @@ mod tests {
         let mut saw_quota = false;
         let mut saw_clog = false;
         for s in 0..32u64 {
-            let nodes = vec![(NodeId(0), vec![]), (NodeId(1), vec![]), (NodeId(2), vec![])];
+            let nodes = vec![
+                (NodeId(0), vec![]),
+                (NodeId(1), vec![]),
+                (NodeId(2), vec![]),
+            ];
             let faults = synthesize_fuzz_faults(Seed64(s + 100), &nodes, 12, 2_000);
             for f in faults {
                 match f {

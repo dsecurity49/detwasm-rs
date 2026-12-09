@@ -594,8 +594,8 @@ mod tests {
         let shrunk = tree.apply_dirty_batch(100, &[]);
         let mut expected_page = [0u8; SNAP_PAGE_SIZE];
         expected_page[..100].fill(0xAB);
-        let expected = PageTree::empty(100)
-            .apply_dirty_batch(100, &[(0, Some(Arc::new(expected_page)))]);
+        let expected =
+            PageTree::empty(100).apply_dirty_batch(100, &[(0, Some(Arc::new(expected_page)))]);
         assert_eq!(shrunk.root_hash, expected.root_hash);
         assert_eq!(shrunk.get_page(0), expected.get_page(0));
     }
@@ -611,7 +611,13 @@ mod tests {
             .derive_node_rng(NodeId(0), IncarnationId(1))
             .snapshot();
         let mut t1 = BTreeMap::new();
-        t1.insert("tbl".to_string(), TableSnapshot { size: 1, slots: vec![Some(1)] });
+        t1.insert(
+            "tbl".to_string(),
+            TableSnapshot {
+                size: 1,
+                slots: vec![Some(1)],
+            },
+        );
         let snap_l = NodeSnapshot {
             node_id: NodeId(0),
             incarnation: IncarnationId(0),
@@ -634,7 +640,10 @@ mod tests {
         };
         let diff = diff_node_snapshots(&snap_l, &snap_r, 8);
         assert!(!diff.is_identical());
-        assert_eq!(diff.incarnation_diff, Some((IncarnationId(0), IncarnationId(1))));
+        assert_eq!(
+            diff.incarnation_diff,
+            Some((IncarnationId(0), IncarnationId(1)))
+        );
         assert!(diff.rng_diff);
         assert_eq!(diff.table_diffs.len(), 1);
     }

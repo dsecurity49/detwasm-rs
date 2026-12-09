@@ -492,7 +492,14 @@ fn test_7_sansio_rust_state_machine_cow_swarm_and_ddmin_shrink() {
         "expected sansio buggy guest (bug_mode=1) to trigger STALE_LEADER_SPLIT_BRAIN"
     );
     let fail = &swarm_rep.failures[0];
-    assert!(matches!(fail.violation.kind.as_str(), "STALE_LEADER_SPLIT_BRAIN" | "SAME_TERM_SPLIT_BRAIN"), "unexpected violation: {}", fail.violation.kind);
+    assert!(
+        matches!(
+            fail.violation.kind.as_str(),
+            "STALE_LEADER_SPLIT_BRAIN" | "SAME_TERM_SPLIT_BRAIN"
+        ),
+        "unexpected violation: {}",
+        fail.violation.kind
+    );
 
     let shrink_res = shrink_fault_tape(
         |mode| make_cluster_with_mode(&wasm_bytes, fail.seed, 3, 1, chaos.clone(), mode),

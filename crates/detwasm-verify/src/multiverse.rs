@@ -287,7 +287,8 @@ where
     let mut hi_trace_len = captured[best_to_idx].3;
     let mut hi_prob = checkpoints[best_to_idx].failure_prob_pct;
 
-    let max_refine_iters = (hi_step.saturating_sub(lo_step).max(1).ilog2() as u64).saturating_add(2);
+    let max_refine_iters =
+        (hi_step.saturating_sub(lo_step).max(1).ilog2() as u64).saturating_add(2);
     let mut refine_iter = 0u64;
     while hi_step.saturating_sub(lo_step) > 2 && refine_iter < max_refine_iters {
         refine_iter += 1;
@@ -316,7 +317,8 @@ where
             .get(mid_snap)
             .map(|s| s.cluster_hash)
             .unwrap_or(PageHash([0u8; 32]));
-        let mid_trace_len = lo_trace_len + cluster.trace_entries.len().saturating_sub(base_trace_len);
+        let mid_trace_len =
+            lo_trace_len + cluster.trace_entries.len().saturating_sub(base_trace_len);
 
         let (mid_failures, mid_prob) = eval_checkpoint_prob(
             &mut cluster,

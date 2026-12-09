@@ -1630,8 +1630,14 @@ mod tests {
         let (outcome, outbox) = node.call_tick(SimTimeNs::from_ms(1), 10_000).unwrap();
         assert!(matches!(outcome, StepOutcome::Completed { .. }));
         let dists: Vec<u64> = outbox.cmp_distances.values().copied().collect();
-        assert!(dists.contains(&(u32::MAX as u64)), "expected unsigned u32::MAX dist, got {dists:?}");
-        assert!(dists.contains(&42), "expected i32.eqz dist 42, got {dists:?}");
+        assert!(
+            dists.contains(&(u32::MAX as u64)),
+            "expected unsigned u32::MAX dist, got {dists:?}"
+        );
+        assert!(
+            dists.contains(&42),
+            "expected i32.eqz dist 42, got {dists:?}"
+        );
     }
 
     #[test]
@@ -1676,6 +1682,9 @@ mod tests {
             node.call_tick(SimTimeNs::from_ms(1), 10_000).unwrap();
             seq2.push(node.call_exported_i32("get_g", 10_000).unwrap());
         }
-        assert_eq!(seq1, seq2, "fault_rng must restore identically across snapshots");
+        assert_eq!(
+            seq1, seq2,
+            "fault_rng must restore identically across snapshots"
+        );
     }
 }

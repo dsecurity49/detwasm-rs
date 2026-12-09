@@ -689,7 +689,8 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
                         Ok(Err(io::streams::StreamError::Closed))
                     }
                     Err(e) => {
-                        let err = self.push_net_error(e, format!("socket check_write error: {e:?}"));
+                        let err =
+                            self.push_net_error(e, format!("socket check_write error: {e:?}"));
                         Ok(Err(io::streams::StreamError::LastOperationFailed(err)))
                     }
                 }
@@ -2771,14 +2772,10 @@ impl sockets::ip_name_lookup::Host for DetWasiP2Host {
         let addrs = resolved
             .into_iter()
             .map(|ip| match ip {
-                VirtIp::V4(o) => {
-                    sockets::network::IpAddress::Ipv4((o[0], o[1], o[2], o[3]))
-                }
-                VirtIp::V6(s) => {
-                    sockets::network::IpAddress::Ipv6((
-                        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-                    ))
-                }
+                VirtIp::V4(o) => sockets::network::IpAddress::Ipv4((o[0], o[1], o[2], o[3])),
+                VirtIp::V6(s) => sockets::network::IpAddress::Ipv6((
+                    s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                )),
             })
             .collect();
         let r = self.alloc_rep();

@@ -683,13 +683,17 @@ pub(crate) mod portable_impl {
                     "invalid TrackedRegion size or alignment",
                 ));
             }
-            let layout = Layout::from_size_align(reserved_capacity, os_page_size).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "invalid TrackedRegion layout")
-            })?;
+            let layout =
+                Layout::from_size_align(reserved_capacity, os_page_size).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid TrackedRegion layout")
+                })?;
             // SAFETY: `reserved_capacity > 0` and `os_page_size` is a non-zero power of two.
             let raw = unsafe { alloc_zeroed(layout) };
             let base = NonNull::new(raw).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::OutOfMemory, "TrackedRegion allocation failed")
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "TrackedRegion allocation failed",
+                )
             })?;
             Ok(Arc::new(Self {
                 base,
@@ -1034,7 +1038,8 @@ mod portable_tests {
     fn portable_backend_matches_canonical_page_tree_snapshot_and_restore() {
         assert!(!snapshot_backend_name().is_empty());
         let err = PortableRegion::new(2 * SNAP_PAGE_SIZE, 4 * SNAP_PAGE_SIZE, SNAP_PAGE_SIZE)
-            .err().expect("guard_size != 0 must fail");
+            .err()
+            .expect("guard_size != 0 must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         let region = PortableRegion::new(2 * SNAP_PAGE_SIZE, 4 * SNAP_PAGE_SIZE, 0)
             .expect("portable region");

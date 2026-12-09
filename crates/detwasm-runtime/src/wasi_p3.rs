@@ -2737,20 +2737,22 @@ impl sockets::ip_name_lookup::HostWithStore<DetWasiP3Host> for P3HostData {
     ) -> wasmtime::Result<Result<Vec<sockets::types::IpAddress>, sockets::ip_name_lookup::ErrorCode>>
     {
         let resolved = accessor.with(|mut store| {
-            store.get().shared.lock().unwrap().sockets.resolve_dns(&name)
+            store
+                .get()
+                .shared
+                .lock()
+                .unwrap()
+                .sockets
+                .resolve_dns(&name)
         });
         match resolved {
             Ok(ips) => Ok(Ok(ips
                 .into_iter()
                 .map(|ip| match ip {
-                    VirtIp::V4(o) => {
-                        sockets::types::IpAddress::Ipv4((o[0], o[1], o[2], o[3]))
-                    }
-                    VirtIp::V6(s) => {
-                        sockets::types::IpAddress::Ipv6((
-                            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-                        ))
-                    }
+                    VirtIp::V4(o) => sockets::types::IpAddress::Ipv4((o[0], o[1], o[2], o[3])),
+                    VirtIp::V6(s) => sockets::types::IpAddress::Ipv6((
+                        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                    )),
                 })
                 .collect())),
             Err(_) => Ok(Err(sockets::ip_name_lookup::ErrorCode::NameUnresolvable)),
