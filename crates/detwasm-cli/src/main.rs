@@ -26,6 +26,10 @@ use detwasm_runtime::{
 use detwasm_sim::{ChaosConfig, FaultTapeMode, SchedulerMode, SimCluster};
 use detwasm_types::trace_kind;
 use detwasm_types::{DetError, IncarnationId, NodeId, PageHash, Seed64, SimTimeNs};
+use detwasm_verify::multiverse::{
+    BlameConfig, ExploreConfig, ExploreStrategy, run_counterfactual_blame,
+    run_snapshot_tree_explorer,
+};
 use detwasm_verify::oracle::{
     ElleMicroOp, ElleTxnOp, ElleTxnStatus, HistoryOp, KvInput, KvOutput, KvRegisterModel,
     LinearizabilityOracle, LinearizabilityResult, check_elle_isolation, export_elle_history_json,
@@ -253,6 +257,55 @@ enum Command {
         /// Environment variables in KEY=VALUE form (repeatable)
         #[arg(long = "env")]
         env: Vec<String>,
+    },
+    /// Antithesis-style counterfactual causality analysis over 4 KiB CoW checkpoints
+    Blame {
+        #[arg(long)]
+        wasm: PathBuf,
+        #[arg(long)]
+        seed: u64,
+        #[arg(long, default_value_t = 3)]
+        nodes: u32,
+        #[arg(long, default_value_t = 400)]
+        steps: u64,
+        #[arg(long, default_value_t = 1)]
+        bug_mode: i32,
+        #[arg(long, default_value_t = 6)]
+        checkpoints: usize,
+        #[arg(long, default_value_t = 16)]
+        branches: usize,
+        /// Event scheduling strategy (`fifo`, `pctcp`, or `urw`)
+        #[arg(long, default_value = "fifo")]
+        scheduler: String,
+        #[arg(long, default_value_t = 3)]
+        pctcp_depth: usize,
+    },
+    /// Stateright-style explicit-state BFS/DFS model checking over compiled Wasm binaries via 4 KiB CoW Merkle deduplication
+    Explore {
+        #[arg(long)]
+        wasm: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 3)]
+        nodes: u32,
+        #[arg(long, default_value_t = 1)]
+        bug_mode: i32,
+        /// Traversal strategy (`bfs` or `dfs`)
+        #[arg(long, default_value = "bfs")]
+        strategy: String,
+        #[arg(long, default_value_t = 4)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 3)]
+        branch_factor: usize,
+        #[arg(long, default_value_t = 60)]
+        stride_steps: u64,
+        #[arg(long, default_value_t = 64)]
+        max_states: usize,
+        /// Event scheduling strategy (`fifo`, `pctcp`, or `urw`)
+        #[arg(long, default_value = "fifo")]
+        scheduler: String,
+        #[arg(long, default_value_t = 3)]
+        pctcp_depth: usize,
     },
     /// Inspect local platform snapshot backend, page size, and installed Wasm/WASI targets
     Doctor,
@@ -1874,6 +1927,165 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             Ok(ExitCode::SUCCESS)
         }
 
+        Command::Blame {
+            wasm,
+            seed,
+            nodes,
+            steps,
+            bug_mode,
+            checkpoints,
+            branches,
+            scheduler,
+            pctcp_depth,
+        } => {
+            let wasm_bytes = std::fs::read(&wasm)?;
+            let chaos = ChaosConfig {
+                scheduler: parse_scheduler_mode(&scheduler, pctcp_depth)?,
+                ..ChaosConfig::default()
+            };
+            let engine = build_deterministic_engine(&DetEngineOptions::default())?;
+            let module = WasmActorNode::compile_instrumented(&engine, &wasm_bytes)?;
+            let cfg = BlameConfig {
+                failing_seed: Seed64(seed),
+                num_nodes: nodes,
+                max_steps: steps,
+                bug_mode,
+                checkpoints,
+                branches_per_checkpoint: branches,
+                chaos,
+            };
+            let report = run_counterfactual_blame(&cfg, |s, n| {
+                let mut v = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    let nid = NodeId(i);
+                    let rng = s.derive_node_rng(nid, IncarnationId(0));
+                    v.push(WasmActorNode::new(
+                        engine.clone(),
+                        module.clone(),
+                        nid,
+                        IncarnationId(0),
+                        rng,
+                        16 * 1024 * 1024,
+                    )?);
+                }
+                Ok(v)
+            })?;
+            if !report.baseline_failed {
+                println!(
+                    "BLAME seed={seed} baseline_failed=false (no invariant violation in {steps} steps)"
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            println!(
+                "BLAME seed={seed} failure_step={} cow_restores={} causal_window=[{}..{}] delta_prob={:+.1}%",
+                report.failure_step,
+                report.total_cow_restores,
+                report.causal_jump_from_step,
+                report.causal_jump_to_step,
+                report.causal_jump_delta_pct,
+            );
+            if let Some(msg) = &report.failure_message {
+                println!("  violation: {msg}");
+            }
+            for ckpt in &report.checkpoints {
+                println!(
+                    "  step={:>4} P(bug)={:>5.1}% ({}/{}) merkle={}",
+                    ckpt.step,
+                    ckpt.failure_prob_pct,
+                    ckpt.failures,
+                    ckpt.branches,
+                    ckpt.merkle_root.to_hex()
+                );
+            }
+            for diff in &report.causal_memory_diffs {
+                println!(
+                    "  causal_diff node={} dirty_4k_pages={} mem_diffs={} global_diffs={}",
+                    diff.node_id.0,
+                    diff.total_differing_pages,
+                    diff.memory_diffs.len(),
+                    diff.global_diffs.len()
+                );
+            }
+            Ok(ExitCode::from(1))
+        }
+        Command::Explore {
+            wasm,
+            seed,
+            nodes,
+            bug_mode,
+            strategy,
+            max_depth,
+            branch_factor,
+            stride_steps,
+            max_states,
+            scheduler,
+            pctcp_depth,
+        } => {
+            let wasm_bytes = std::fs::read(&wasm)?;
+            let strat = match strategy.to_ascii_lowercase().as_str() {
+                "bfs" => ExploreStrategy::Bfs,
+                "dfs" => ExploreStrategy::Dfs,
+                other => {
+                    return Err(DetError::Simulation(format!(
+                        "invalid --strategy `{other}` (expected `bfs` or `dfs`)"
+                    )));
+                }
+            };
+            let chaos = ChaosConfig {
+                scheduler: parse_scheduler_mode(&scheduler, pctcp_depth)?,
+                ..ChaosConfig::default()
+            };
+            let engine = build_deterministic_engine(&DetEngineOptions::default())?;
+            let module = WasmActorNode::compile_instrumented(&engine, &wasm_bytes)?;
+            let cfg = ExploreConfig {
+                base_seed: Seed64(seed),
+                num_nodes: nodes,
+                bug_mode,
+                strategy: strat,
+                max_depth,
+                branch_factor,
+                stride_steps,
+                max_states,
+                chaos,
+            };
+            let report = run_snapshot_tree_explorer(&cfg, |s, n| {
+                let mut v = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    let nid = NodeId(i);
+                    let rng = s.derive_node_rng(nid, IncarnationId(0));
+                    v.push(WasmActorNode::new(
+                        engine.clone(),
+                        module.clone(),
+                        nid,
+                        IncarnationId(0),
+                        rng,
+                        16 * 1024 * 1024,
+                    )?);
+                }
+                Ok(v)
+            })?;
+            println!(
+                "EXPLORE strategy={:?} states_explored={} unique_states={} states_pruned={} max_depth={} cow_restores={} counterexample={}",
+                report.strategy,
+                report.states_explored,
+                report.unique_states,
+                report.states_pruned,
+                report.max_depth_reached,
+                report.total_cow_restores,
+                report.counterexample_found,
+            );
+            if report.counterexample_found {
+                println!(
+                    "  counterexample_depth={} branch_seeds={:?} violation={}",
+                    report.counterexample_depth.unwrap_or(0),
+                    report.counterexample_branch_seeds,
+                    report.violation_message.as_deref().unwrap_or("")
+                );
+                Ok(ExitCode::from(1))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
         Command::Doctor => {
             println!("detwasm {}", env!("CARGO_PKG_VERSION"));
             println!(

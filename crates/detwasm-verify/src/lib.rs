@@ -15,6 +15,7 @@
 //! - [`trace`]: 80-byte `.dettrace` binary ledger and zstd payload sidecar I/O.
 
 /// Linearizability and bounded virtual-time liveness oracles.
+pub mod multiverse;
 pub mod oracle;
 /// Native Perfetto `.pftrace` (protobuf + zstd) trace exporter.
 pub mod perfetto;

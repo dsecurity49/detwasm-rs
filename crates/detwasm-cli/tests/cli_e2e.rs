@@ -872,3 +872,73 @@ fn cli_guided_swarm_with_wasm_bytecode_edge_coverage() {
         "expected champions= in {stdout}"
     );
 }
+
+#[test]
+fn cli_blame_and_explore_on_real_raft_wasm() {
+    let wasm = workspace_root().join("guests/kv_raft.wasm");
+    // 1. Explore with BFS + Merkle state deduplication directly over kv_raft.wasm
+    let explore_out = Command::new(detwasm_bin())
+        .args([
+            "explore",
+            "--wasm",
+            wasm.to_str().unwrap(),
+            "--seed",
+            "1",
+            "--nodes",
+            "3",
+            "--bug-mode",
+            "1",
+            "--strategy",
+            "bfs",
+            "--max-depth",
+            "4",
+            "--branch-factor",
+            "3",
+            "--stride-steps",
+            "80",
+            "--max-states",
+            "40",
+        ])
+        .output()
+        .expect("run detwasm explore");
+    let explore_stdout = String::from_utf8_lossy(&explore_out.stdout);
+    let explore_stderr = String::from_utf8_lossy(&explore_out.stderr);
+    assert!(
+        explore_stdout.contains("EXPLORE strategy=Bfs"),
+        "expected EXPLORE header, stdout={explore_stdout} stderr={explore_stderr}"
+    );
+    assert!(
+        explore_stdout.contains("cow_restores="),
+        "expected CoW restore count, stdout={explore_stdout}"
+    );
+
+    // 2. Run `detwasm blame` counterfactual causality with ASPLOS '25 URW scheduler
+    let blame_out = Command::new(detwasm_bin())
+        .args([
+            "blame",
+            "--wasm",
+            wasm.to_str().unwrap(),
+            "--seed",
+            "1",
+            "--nodes",
+            "3",
+            "--steps",
+            "400",
+            "--bug-mode",
+            "1",
+            "--checkpoints",
+            "5",
+            "--branches",
+            "8",
+            "--scheduler",
+            "urw",
+        ])
+        .output()
+        .expect("run detwasm blame");
+    let blame_stdout = String::from_utf8_lossy(&blame_out.stdout);
+    let blame_stderr = String::from_utf8_lossy(&blame_out.stderr);
+    assert!(
+        blame_stdout.contains("BLAME seed=1"),
+        "expected BLAME output, stdout={blame_stdout} stderr={blame_stderr}"
+    );
+}

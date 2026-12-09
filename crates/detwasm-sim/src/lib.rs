@@ -1301,6 +1301,11 @@ impl<N: SimNode> SimCluster<N> {
         }
     }
 
+    /// Returns all invariant violations recorded so far in this simulation.
+    pub fn violations(&self) -> &[InvariantViolation] {
+        &self.violations
+    }
+
     /// Pops and executes the next earliest discrete event in the cluster queue.
     ///
     /// Returns `Ok(false)` when the event queue is empty.
