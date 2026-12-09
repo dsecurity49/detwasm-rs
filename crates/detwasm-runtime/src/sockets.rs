@@ -658,30 +658,65 @@ impl DetSocketHub {
             .is_some_and(|&until| until > now)
     }
 
-    /// Promote all in-flight TCP segments with `deliver_at <= now` into peer `recv_buf` in strict FIFO order.
+    /// Promote all in-flight TCP segments with `deliver_at <= now` into peer `recv_buf` in strict FIFO order,
+    /// respecting active link partitions and clogs.
     pub fn deliver_ready(&mut self, now: SimTimeNs) -> bool {
         let mut delivered_any = false;
-        for st in self.sockets.values_mut() {
-            while let Some((at, _)) = st.in_flight.front() {
-                if *at <= now {
-                    let (_, bytes) = st.in_flight.pop_front().unwrap();
-                    if st.phase != TcpPhase::Closed && !st.read_shutdown && !st.peer_reset {
-                        st.recv_buf.extend(bytes);
-                        delivered_any = true;
+        let ids: Vec<SocketId> = self.sockets.keys().copied().collect();
+        for id in ids {
+            let (dst_owner, peer_opt) = match self.sockets.get(&id) {
+                Some(st) => {
+                    let peer = match st.phase {
+                        TcpPhase::Connected { peer, .. } => Some(peer),
+                        _ => None,
+                    };
+                    (st.owner, peer)
+                }
+                None => continue,
+            };
+            if let Some(peer_id) = peer_opt
+                && let Some(src_owner) = self.sockets.get(&peer_id).map(|p| p.owner)
+                && (self.is_link_blocked(src_owner, dst_owner)
+                    || self.is_link_clogged(src_owner, dst_owner, now))
+            {
+                continue;
+            }
+            if let Some(st) = self.sockets.get_mut(&id) {
+                while let Some((at, _)) = st.in_flight.front() {
+                    if *at <= now {
+                        let (_, bytes) = st.in_flight.pop_front().unwrap();
+                        if st.phase != TcpPhase::Closed && !st.read_shutdown && !st.peer_reset {
+                            st.recv_buf.extend(bytes);
+                            delivered_any = true;
+                        }
+                    } else {
+                        break;
                     }
-                } else {
-                    break;
                 }
             }
         }
         delivered_any
     }
 
-    /// Earliest pending in-flight TCP segment delivery timestamp across all sockets.
+    /// Earliest deliverable pending in-flight TCP segment timestamp across all unblocked sockets,
+    /// accounting for any active link clogs.
     pub fn next_delivery_ns(&self) -> Option<u64> {
         self.sockets
             .values()
-            .filter_map(|st| st.in_flight.front().map(|(t, _)| t.0))
+            .filter_map(|st| {
+                let (t, _) = st.in_flight.front()?;
+                if let TcpPhase::Connected { peer, .. } = st.phase
+                    && let Some(src_owner) = self.sockets.get(&peer).map(|p| p.owner)
+                {
+                    if self.is_link_blocked(src_owner, st.owner) {
+                        return None;
+                    }
+                    if let Some(&clog_until) = self.clogged_links.get(&(src_owner, st.owner)) {
+                        return Some(t.0.max(clog_until.0));
+                    }
+                }
+                Some(t.0)
+            })
             .min()
     }
 
@@ -713,15 +748,25 @@ impl DetSocketHub {
             || self.partitioned_links.contains(&(src, dst))
     }
 
+    fn addr_conflicts(bound: &BTreeMap<VirtAddr, SocketId>, addr: VirtAddr) -> bool {
+        bound.keys().any(|existing| {
+            existing.port == addr.port
+                && existing.ip.is_v6() == addr.ip.is_v6()
+                && (existing.ip == addr.ip
+                    || existing.ip.is_unspecified()
+                    || addr.ip.is_unspecified())
+        })
+    }
+
     fn alloc_ephemeral_addr(&mut self, ip: VirtIp, is_udp: bool) -> Result<VirtAddr, SocketErr> {
         for _ in 0..16_384 {
             let port = self.next_ephemeral_port;
             self.next_ephemeral_port = if port == u16::MAX { 49152 } else { port + 1 };
             let addr = VirtAddr { ip, port };
             let used = if is_udp {
-                self.udp_bound.contains_key(&addr)
+                Self::addr_conflicts(&self.udp_bound, addr)
             } else {
-                self.bound_addrs.contains_key(&addr)
+                Self::addr_conflicts(&self.bound_addrs, addr)
             };
             if !used {
                 return Ok(addr);
@@ -796,7 +841,7 @@ impl DetSocketHub {
         let resolved = if req_addr.port == 0 {
             self.alloc_ephemeral_addr(req_addr.ip, false)?
         } else {
-            if self.bound_addrs.contains_key(&req_addr) {
+            if Self::addr_conflicts(&self.bound_addrs, req_addr) {
                 if let Some(st) = self.sockets.get_mut(&id) {
                     st.phase = TcpPhase::Unbound;
                 }
@@ -974,12 +1019,25 @@ impl DetSocketHub {
         if write_shutdown {
             return Err(SocketErr::Closed);
         }
-        let dst_owner = self
-            .sockets
-            .get(&peer)
-            .ok_or(SocketErr::ConnectionReset)?
-            .owner;
+        let (dst_owner, avail) = {
+            let peer_st = self.sockets.get(&peer).ok_or(SocketErr::ConnectionReset)?;
+            if peer_st.read_shutdown || peer_st.phase == TcpPhase::Closed {
+                return Err(SocketErr::ConnectionReset);
+            }
+            if data.is_empty() {
+                return Ok(0);
+            }
+            let inflight_bytes: usize = peer_st.in_flight.iter().map(|(_, b)| b.len()).sum();
+            let cap = (peer_st.options.recv_buf_size as usize)
+                .min(self.max_recv_buf_bytes)
+                .max(1);
+            let avail = cap.saturating_sub(peer_st.recv_buf.len() + inflight_bytes);
+            (peer_st.owner, avail)
+        };
         if self.is_link_blocked(src_owner, dst_owner) {
+            return Err(SocketErr::WouldBlock);
+        }
+        if avail == 0 {
             return Err(SocketErr::WouldBlock);
         }
         if src_owner != dst_owner
@@ -999,7 +1057,7 @@ impl DetSocketHub {
             if self.tcp_pathology.max_jitter_ns > 0 {
                 let jitter = self
                     .pathology_rng
-                    .gen_range_u64(0, self.tcp_pathology.max_jitter_ns.saturating_add(1));
+                    .gen_range_u64(0, self.tcp_pathology.max_jitter_ns);
                 delay_ns = delay_ns.saturating_add(jitter);
             }
             if self.tcp_pathology.clog_prob_ppm > 0
@@ -1021,20 +1079,6 @@ impl DetSocketHub {
             .sockets
             .get_mut(&peer)
             .ok_or(SocketErr::ConnectionReset)?;
-        if peer_st.read_shutdown || peer_st.phase == TcpPhase::Closed {
-            return Err(SocketErr::ConnectionReset);
-        }
-        if data.is_empty() {
-            return Ok(0);
-        }
-        let inflight_bytes: usize = peer_st.in_flight.iter().map(|(_, b)| b.len()).sum();
-        let cap = (peer_st.options.recv_buf_size as usize)
-            .min(self.max_recv_buf_bytes)
-            .max(1);
-        let avail = cap.saturating_sub(peer_st.recv_buf.len() + inflight_bytes);
-        if avail == 0 {
-            return Err(SocketErr::WouldBlock);
-        }
         let to_write = data.len().min(avail);
         // Strictly preserve TCP in-order byte-stream monotonicity: a later segment can
         // never overtake an earlier in-flight segment on the same TCP connection.
@@ -1255,7 +1299,7 @@ impl DetSocketHub {
         let resolved = if req_addr.port == 0 {
             self.alloc_ephemeral_addr(req_addr.ip, true)?
         } else {
-            if self.udp_bound.contains_key(&req_addr) {
+            if Self::addr_conflicts(&self.udp_bound, req_addr) {
                 if let Some(st) = self.udp_sockets.get_mut(&id) {
                     st.phase = UdpPhase::Unbound;
                 }
@@ -1443,6 +1487,15 @@ impl DetSocketHub {
             if let UdpPhase::Bound { local, .. } = old {
                 self.udp_bound.remove(&local);
             }
+        }
+    }
+
+    /// Closes either a TCP or UDP socket by [`SocketId`], releasing any bound port.
+    pub fn close_any(&mut self, id: SocketId) {
+        if self.sockets.contains_key(&id) {
+            self.close(id);
+        } else if self.udp_sockets.contains_key(&id) {
+            self.udp_close(id);
         }
     }
 
@@ -2260,5 +2313,55 @@ mod tests {
             }
         }
         assert_eq!(run1, run2);
+    }
+
+    #[test]
+    fn deliver_ready_respects_partitions_and_clogs() {
+        let mut hub = DetSocketHub::new();
+        hub.set_default_delay_ns(10);
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([127, 0, 0, 1], 9100);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 8).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect(cli, addr).unwrap();
+        hub.finish_connect(cli).unwrap();
+        let accepted = hub.accept(srv).unwrap();
+
+        hub.send_at(cli, b"hi", SimTimeNs(0)).unwrap();
+        hub.set_link_partition(NodeId(1), NodeId(0), true);
+        assert!(!hub.deliver_ready(SimTimeNs(20)));
+        assert_eq!(hub.recv(accepted, 16), Err(SocketErr::WouldBlock));
+
+        hub.set_link_partition(NodeId(1), NodeId(0), false);
+        hub.clog_link(NodeId(1), NodeId(0), SimTimeNs(50));
+        assert!(!hub.deliver_ready(SimTimeNs(40)));
+        assert!(hub.deliver_ready(SimTimeNs(50)));
+        assert_eq!(hub.recv(accepted, 16).unwrap(), b"hi");
+    }
+
+    #[test]
+    fn wildcard_and_specific_bind_conflict_and_close_any_releases_udp() {
+        let mut hub = DetSocketHub::new();
+        let s1 = hub.create_tcp(NodeId(0));
+        hub.start_bind(s1, VirtAddr::v4([0, 0, 0, 0], 9200)).unwrap();
+        hub.finish_bind(s1).unwrap();
+
+        let s2 = hub.create_tcp(NodeId(0));
+        hub.start_bind(s2, VirtAddr::v4([127, 0, 0, 1], 9200)).unwrap();
+        assert_eq!(hub.finish_bind(s2), Err(SocketErr::AddressInUse));
+
+        let u1 = hub.create_udp(NodeId(0));
+        let uaddr = VirtAddr::v4([127, 0, 0, 1], 9201);
+        hub.udp_start_bind(u1, uaddr).unwrap();
+        hub.udp_finish_bind(u1).unwrap();
+        hub.close_any(u1);
+
+        let u2 = hub.create_udp(NodeId(0));
+        hub.udp_start_bind(u2, uaddr).unwrap();
+        assert_eq!(hub.udp_finish_bind(u2), Ok(uaddr));
     }
 }
