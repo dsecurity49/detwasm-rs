@@ -563,7 +563,16 @@ impl io::streams::HostInputStream for DetWasiP2Host {
                 Ok(Ok(out))
             }
             InputStreamBacking::File { path, offset } => {
-                let res = self.vfs.lock().unwrap().read_at(&path, offset, max_len);
+                let (res, lat_ns) = {
+                    let mut vfs = self.vfs.lock().unwrap();
+                    let r = vfs.read_at_with_faults(&path, offset, max_len);
+                    let lat = vfs.sample_io_latency_ns(crate::vfs::DiskOpKind::Read);
+                    (r, lat)
+                };
+                if lat_ns > 0 {
+                    let mut sh = self.shared.lock().unwrap();
+                    sh.now = sh.now.saturating_add(lat_ns);
+                }
                 match res {
                     Ok(bytes) if bytes.is_empty() => Ok(Err(io::streams::StreamError::Closed)),
                     Ok(bytes) => {
@@ -695,11 +704,20 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
                 offset,
                 append,
             } => {
-                let res = if append {
-                    self.vfs.lock().unwrap().append(&path, &contents)
-                } else {
-                    self.vfs.lock().unwrap().write_at(&path, offset, &contents)
+                let (res, lat_ns) = {
+                    let mut vfs = self.vfs.lock().unwrap();
+                    let r = if append {
+                        vfs.append(&path, &contents)
+                    } else {
+                        vfs.write_at(&path, offset, &contents)
+                    };
+                    let lat = vfs.sample_io_latency_ns(crate::vfs::DiskOpKind::Write);
+                    (r, lat)
                 };
+                if lat_ns > 0 {
+                    let mut sh = self.shared.lock().unwrap();
+                    sh.now = sh.now.saturating_add(lat_ns);
+                }
                 match res {
                     Ok(n) => {
                         if !append {
@@ -1149,12 +1167,17 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
-        Ok(self
-            .vfs
-            .lock()
-            .unwrap()
-            .sync_file(&d.path)
-            .map_err(map_vfs_err))
+        let (res, lat_ns) = {
+            let mut vfs = self.vfs.lock().unwrap();
+            let r = vfs.sync_file(&d.path).map_err(map_vfs_err);
+            let lat = vfs.sample_io_latency_ns(crate::vfs::DiskOpKind::Sync);
+            (r, lat)
+        };
+        if lat_ns > 0 {
+            let mut sh = self.shared.lock().unwrap();
+            sh.now = sh.now.saturating_add(lat_ns);
+        }
+        Ok(res)
     }
 
     fn get_flags(
@@ -1249,7 +1272,17 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let max_len = usize::try_from(length)
             .unwrap_or(65536)
             .min(4 * 1024 * 1024);
-        match self.vfs.lock().unwrap().read_at(&d.path, offset, max_len) {
+        let (res, lat_ns) = {
+            let mut vfs = self.vfs.lock().unwrap();
+            let r = vfs.read_at_with_faults(&d.path, offset, max_len);
+            let lat = vfs.sample_io_latency_ns(crate::vfs::DiskOpKind::Read);
+            (r, lat)
+        };
+        if lat_ns > 0 {
+            let mut sh = self.shared.lock().unwrap();
+            sh.now = sh.now.saturating_add(lat_ns);
+        }
+        match res {
             Ok(bytes) => {
                 let eof = bytes.is_empty();
                 Ok(Ok((bytes, eof)))
@@ -1270,7 +1303,17 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d.writable {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
-        match self.vfs.lock().unwrap().write_at(&d.path, offset, &buffer) {
+        let (res, lat_ns) = {
+            let mut vfs = self.vfs.lock().unwrap();
+            let r = vfs.write_at(&d.path, offset, &buffer);
+            let lat = vfs.sample_io_latency_ns(crate::vfs::DiskOpKind::Write);
+            (r, lat)
+        };
+        if lat_ns > 0 {
+            let mut sh = self.shared.lock().unwrap();
+            sh.now = sh.now.saturating_add(lat_ns);
+        }
+        match res {
             Ok(n) => Ok(Ok(n as u64)),
             Err(e) => Ok(Err(map_vfs_err(e))),
         }
@@ -3231,6 +3274,7 @@ pub fn run_wasip2_manifest(
             {
                 let mut v = DetVfs::new();
                 v.set_disk_latency(manifest.disk_latency);
+                v.set_disk_faults(manifest.disk_faults);
                 v.set_disk_latency_seed(Seed64(manifest.seed), NodeId(node.id));
                 v
             },

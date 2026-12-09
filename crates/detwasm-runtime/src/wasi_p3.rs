@@ -350,6 +350,7 @@ impl<E> Drop for VecByteConsumer<E> {
 /// Stream consumer that writes incoming bytes into a `DetVfs` file at a running offset.
 struct VfsWriteConsumer {
     vfs: Arc<Mutex<DetVfs>>,
+    shared: Arc<Mutex<ClusterShared>>,
     path: String,
     offset: u64,
     append: bool,
@@ -385,14 +386,20 @@ impl<D> StreamConsumer<D> for VfsWriteConsumer {
         if chunk.is_empty() {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
-        let write_res = {
+        let (write_res, lat_ns) = {
             let mut vfs = self.vfs.lock().unwrap();
-            if self.append {
+            let r = if self.append {
                 vfs.append(&self.path, &chunk)
             } else {
                 vfs.write_at(&self.path, self.offset, &chunk)
-            }
+            };
+            let lat = vfs.sample_io_latency_ns(crate::vfs::DiskOpKind::Write);
+            (r, lat)
         };
+        if lat_ns > 0 {
+            let mut sh = self.shared.lock().unwrap();
+            sh.now = sh.now.saturating_add(lat_ns);
+        }
         match write_res {
             Ok(n) => {
                 if !self.append {
@@ -828,9 +835,19 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 Some(d) if d.is_dir => Err(filesystem::types::ErrorCode::IsDirectory),
                 Some(d) if !d.readable => Err(filesystem::types::ErrorCode::NotPermitted),
                 Some(d) => {
-                    let vfs = host.vfs.lock().unwrap();
-                    vfs.read_at(&d.path, offset, usize::MAX)
-                        .map_err(map_vfs_err)
+                    let (r, lat_ns) = {
+                        let mut vfs = host.vfs.lock().unwrap();
+                        let res = vfs
+                            .read_at_with_faults(&d.path, offset, usize::MAX)
+                            .map_err(map_vfs_err);
+                        let lat = vfs.sample_io_latency_ns(crate::vfs::DiskOpKind::Read);
+                        (res, lat)
+                    };
+                    if lat_ns > 0 {
+                        let mut sh = host.shared.lock().unwrap();
+                        sh.now = sh.now.saturating_add(lat_ns);
+                    }
+                    r
                 }
             }
         };
@@ -879,10 +896,11 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
         data: StreamReader<u8>,
         offset: filesystem::types::Filesize,
     ) -> wasmtime::Result<FutureReader<Result<(), filesystem::types::ErrorCode>>> {
-        let (vfs, desc) = {
+        let (vfs, shared, desc) = {
             let host = store.get();
             (
                 host.vfs.clone(),
+                host.shared.clone(),
                 host.descriptors.get(&self_.rep()).cloned(),
             )
         };
@@ -918,6 +936,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             &mut store,
             VfsWriteConsumer {
                 vfs,
+                shared,
                 path: d.path,
                 offset,
                 append: false,
@@ -938,10 +957,11 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
         self_: Resource<ResP3Descriptor>,
         data: StreamReader<u8>,
     ) -> wasmtime::Result<FutureReader<Result<(), filesystem::types::ErrorCode>>> {
-        let (vfs, desc) = {
+        let (vfs, shared, desc) = {
             let host = store.get();
             (
                 host.vfs.clone(),
+                host.shared.clone(),
                 host.descriptors.get(&self_.rep()).cloned(),
             )
         };
@@ -973,6 +993,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             &mut store,
             VfsWriteConsumer {
                 vfs,
+                shared,
                 path: d.path,
                 offset: 0,
                 append: true,
@@ -3238,6 +3259,7 @@ pub fn run_wasip3_manifest(
             {
                 let mut v = DetVfs::new();
                 v.set_disk_latency(manifest.disk_latency);
+                v.set_disk_faults(manifest.disk_faults);
                 v.set_disk_latency_seed(Seed64(manifest.seed), NodeId(node.id));
                 v
             },

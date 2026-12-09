@@ -951,11 +951,11 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         if !entry.readable {
                             return ERRNO_ACCES as u32;
                         }
-                        match caller
-                            .data()
-                            .vfs
-                            .read_at(&entry.path, entry.offset, buf_len as usize)
-                        {
+                        match caller.data_mut().vfs.read_at_with_faults(
+                            &entry.path,
+                            entry.offset,
+                            buf_len as usize,
+                        ) {
                             Ok(b) => {
                                 if let Some(e) = caller.data_mut().fds.get_mut(&fd) {
                                     e.offset = e.offset.saturating_add(b.len() as u64);
@@ -1018,15 +1018,14 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     if buf_len == 0 {
                         continue;
                     }
-                    let bytes =
-                        match caller
-                            .data()
-                            .vfs
-                            .read_at(&entry.path, offset, buf_len as usize)
-                        {
-                            Ok(b) => b,
-                            Err(e) => return map_vfs_err(e) as u32,
-                        };
+                    let bytes = match caller.data_mut().vfs.read_at_with_faults(
+                        &entry.path,
+                        offset,
+                        buf_len as usize,
+                    ) {
+                        Ok(b) => b,
+                        Err(e) => return map_vfs_err(e) as u32,
+                    };
                     if !bytes.is_empty()
                         && mem
                             .write(caller.as_context_mut(), buf_ptr as usize, &bytes)

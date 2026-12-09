@@ -404,9 +404,12 @@ pub struct WasiClusterManifest {
     /// Protocol-honest UDP datagram pathologies (loss / duplication).
     #[serde(default)]
     pub udp_pathology: UdpPathologyConfig,
-    /// Deterministic fail-slow disk latency model applied to WASI `sync`/`sync_data` calls.
+    /// Deterministic fail-slow disk latency model applied to all WASI filesystem ops (`read`, `write`, `sync`, `sync_data`).
     #[serde(default)]
     pub disk_latency: DiskLatencyModel,
+    /// TigerBeetle/Amnesia storage fault model applied to all nodes' `DetVfs`.
+    #[serde(default)]
+    pub disk_faults: DiskFaultConfig,
     /// Maximum cooperative scheduler rounds before aborting.
     #[serde(default = "default_max_rounds")]
     pub max_rounds: usize,

@@ -9,7 +9,7 @@ use detwasm_types::{DetError, NodeId, Seed64, SimTimeNs};
 use wasmtime::component::Component;
 
 use crate::sockets::{DetSocketHub, TcpPathologyConfig, UdpPathologyConfig};
-use crate::vfs::{DetVfs, DiskLatencyModel};
+use crate::vfs::{DetVfs, DiskFaultConfig, DiskLatencyModel};
 use crate::wasi_core::{
     DetWasiConfig, WasiClusterFault, WasiClusterReport, WasiVersion, build_wasi_component_engine,
     sort_cluster_faults, synthesize_fuzz_faults,
@@ -42,6 +42,7 @@ pub struct ClusterTestHarness {
     tcp_pathology: TcpPathologyConfig,
     udp_pathology: UdpPathologyConfig,
     disk_latency: DiskLatencyModel,
+    disk_faults: DiskFaultConfig,
 }
 
 impl ClusterTestHarness {
@@ -60,12 +61,19 @@ impl ClusterTestHarness {
             tcp_pathology: TcpPathologyConfig::default(),
             udp_pathology: UdpPathologyConfig::default(),
             disk_latency: DiskLatencyModel::default(),
+            disk_faults: DiskFaultConfig::default(),
         }
     }
 
     /// Configures a deterministic fail-slow [`DiskLatencyModel`] applied to all nodes' `DetVfs`.
     pub fn disk_latency(mut self, model: DiskLatencyModel) -> Self {
         self.disk_latency = model;
+        self
+    }
+
+    /// Configures TigerBeetle/Amnesia [`DiskFaultConfig`] applied to all nodes' `DetVfs`.
+    pub fn disk_faults(mut self, cfg: DiskFaultConfig) -> Self {
+        self.disk_faults = cfg;
         self
     }
 

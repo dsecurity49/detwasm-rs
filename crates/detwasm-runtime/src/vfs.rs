@@ -122,6 +122,28 @@ pub struct DiskFaultConfig {
     /// ALICE/ext4 strict durability mode: newly created or renamed directory entries vanish on
     /// power loss unless `sync_dir(parent)` was explicitly called — even if `sync_file()` ran.
     pub require_parent_dir_sync: bool,
+    /// TigerBeetle VOPR-style probabilistic silent read bitrot (`0..=1_000_000`).
+    /// When triggered on a 512-byte sector, flips 1 deterministic bit seeded from the sector's
+    /// identity and contents so read retries observe the exact same persistent corruption until
+    /// overwritten.
+    #[serde(default)]
+    pub read_bitrot_prob_ppm: u32,
+    /// TigerBeetle VOPR-style misdirected write probability (`0..=1_000_000`).
+    /// On a multi-sector file, redirects a write to a different 512-byte sector offset within the
+    /// same file, leaving the target sector stale while overwriting the victim sector with valid
+    /// payload bytes.
+    #[serde(default)]
+    pub write_misdirect_prob_ppm: u32,
+    /// TigerBeetle VOPR-style crash-target corruption probability (`0..=1_000_000`).
+    /// During `crash_power_loss`, probabilistically corrupts an in-flight dirty target sector
+    /// with a deterministic single-bit flip.
+    #[serde(default)]
+    pub crash_corrupt_prob_ppm: u32,
+    /// Antithesis Amnesia `fsyncgate` probability (`0..=1_000_000`).
+    /// Probabilistically fails `sync_file()` with `VfsError::Io` while clearing page-cache dirty
+    /// bits (modeling Linux `errseq_t` so naive retries succeed while power loss drops the data).
+    #[serde(default)]
+    pub fsync_eio_prob_ppm: u32,
 }
 
 impl Default for DiskFaultConfig {
@@ -130,6 +152,10 @@ impl Default for DiskFaultConfig {
             torn_write_prob_ppm: 500_000,
             drop_unfsynced_creates: true,
             require_parent_dir_sync: false,
+            read_bitrot_prob_ppm: 0,
+            write_misdirect_prob_ppm: 0,
+            crash_corrupt_prob_ppm: 0,
+            fsync_eio_prob_ppm: 0,
         }
     }
 }
@@ -143,6 +169,9 @@ pub struct CrashDiskReport {
     pub dirty_sectors_lost: usize,
     /// Number of un-fsynced 512-byte sectors probabilistically persisted as torn writes.
     pub torn_sectors_persisted: usize,
+    /// Number of durable 512-byte sectors corrupted by crash-target bit-flips.
+    #[serde(default)]
+    pub corrupted_sectors: usize,
 }
 
 /// Kind of virtual storage operation for deterministic latency modeling.
@@ -331,6 +360,12 @@ pub struct DetVfs {
     persistence_log: Vec<PersistenceOp>,
     disk_latency: DiskLatencyModel,
     latency_rng: DetRng,
+    disk_faults: DiskFaultConfig,
+    fault_rng: DetRng,
+    /// Persistent TigerBeetle-style sector bitrot: `(canonical_path, sector_idx) -> (byte_in_sec, bit_mask)`.
+    corrupted_sectors: BTreeMap<(String, usize), (usize, u8)>,
+    misdirected_writes: u64,
+    fsyncgate_eios: u64,
 }
 
 impl Default for DetVfs {
@@ -367,12 +402,44 @@ impl DetVfs {
             persistence_log: Vec::new(),
             disk_latency: DiskLatencyModel::default(),
             latency_rng: Seed64(1).derive_disk_rng(NodeId(0)),
+            disk_faults: DiskFaultConfig::default(),
+            fault_rng: Seed64(0xD15C_FA01).derive_disk_rng(NodeId(0)),
+            corrupted_sectors: BTreeMap::new(),
+            misdirected_writes: 0,
+            fsyncgate_eios: 0,
         }
     }
 
-    /// Re-seeds the isolated PRNG used by [`Self::sample_io_latency_ns`].
+    /// Re-seeds the isolated PRNGs used by [`Self::sample_io_latency_ns`] and storage faults.
     pub fn set_disk_latency_seed(&mut self, seed: Seed64, node: NodeId) {
         self.latency_rng = seed.derive_disk_rng(node);
+        self.fault_rng = Seed64(seed.0 ^ 0xD15C_FA01_9E37_79B9).derive_disk_rng(node);
+    }
+
+    /// Configures TigerBeetle/Amnesia storage faults (`read_bitrot_prob_ppm`,
+    /// `write_misdirect_prob_ppm`, `crash_corrupt_prob_ppm`, `fsync_eio_prob_ppm`).
+    pub fn set_disk_faults(&mut self, cfg: DiskFaultConfig) {
+        self.disk_faults = cfg;
+    }
+
+    /// Returns the active [`DiskFaultConfig`] for this virtual filesystem.
+    pub fn disk_faults(&self) -> DiskFaultConfig {
+        self.disk_faults
+    }
+
+    /// Total number of TigerBeetle-style misdirected writes injected on this VFS.
+    pub fn misdirected_writes(&self) -> u64 {
+        self.misdirected_writes
+    }
+
+    /// Total number of Antithesis Amnesia `fsyncgate` EIOs injected on this VFS.
+    pub fn fsyncgate_eios(&self) -> u64 {
+        self.fsyncgate_eios
+    }
+
+    /// Number of currently bitrotted 512-byte sectors tracked on this VFS.
+    pub fn corrupted_sector_count(&self) -> usize {
+        self.corrupted_sectors.len()
     }
 
     /// Samples deterministic virtual I/O latency (ns) for `op` using the configured [`DiskLatencyModel`].
@@ -1026,7 +1093,72 @@ impl DetVfs {
             return Ok(Vec::new());
         }
         let end = off.saturating_add(max_len).min(f.data.len());
-        Ok(f.data[off..end].to_vec())
+        let mut out = f.data[off..end].to_vec();
+        // Apply any persistent sector bitrot deterministically so retries observe identical corruption.
+        let first_sec = off / SECTOR_SIZE;
+        let last_sec = (end - 1) / SECTOR_SIZE;
+        for sec in first_sec..=last_sec {
+            if let Some(&(byte_in_sec, bit_mask)) = self.corrupted_sectors.get(&(p.clone(), sec)) {
+                let abs_idx = sec * SECTOR_SIZE + byte_in_sec;
+                if abs_idx >= off && abs_idx < end {
+                    out[abs_idx - off] ^= bit_mask;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads bytes like [`Self::read_at`] while also evaluating TigerBeetle-style probabilistic
+    /// persistent sector bitrot (`disk_faults.read_bitrot_prob_ppm`). Newly triggered bitrot is
+    /// seeded deterministically from the sector's identity and bytes and persisted until the
+    /// sector is overwritten.
+    pub fn read_at_with_faults(
+        &mut self,
+        path: &str,
+        offset: u64,
+        max_len: usize,
+    ) -> Result<Vec<u8>, VfsError> {
+        if self.disk_faults.read_bitrot_prob_ppm > 0 {
+            let p = self.resolve_path_following(path, true)?;
+            if !self.dir_exists(&p)
+                && let Some(f) = self.cache_files.get(&p).filter(|f| !f.unlinked_unfsynced)
+            {
+                let off = usize::try_from(offset).map_err(|_| VfsError::InvalidArgument)?;
+                if off < f.data.len() && max_len > 0 {
+                    let end = off.saturating_add(max_len).min(f.data.len());
+                    let first_sec = off / SECTOR_SIZE;
+                    let last_sec = (end - 1) / SECTOR_SIZE;
+                    let prob = self.disk_faults.read_bitrot_prob_ppm;
+                    let mut to_corrupt = Vec::new();
+                    for sec in first_sec..=last_sec {
+                        let key = (p.clone(), sec);
+                        if !self.corrupted_sectors.contains_key(&key)
+                            && self.fault_rng.chance_ppm(prob)
+                        {
+                            let sec_start = sec * SECTOR_SIZE;
+                            let sec_end = (sec_start + SECTOR_SIZE).min(f.data.len());
+                            let sec_len = sec_end - sec_start;
+                            if sec_len > 0 {
+                                let mut h = blake3::Hasher::new();
+                                h.update(p.as_bytes());
+                                h.update(&(sec as u64).to_le_bytes());
+                                h.update(&f.data[sec_start..sec_end]);
+                                let digest = h.finalize();
+                                let b = digest.as_bytes();
+                                let byte_in_sec =
+                                    (u16::from_le_bytes([b[0], b[1]]) as usize) % sec_len;
+                                let bit_mask = 1u8 << (b[2] & 7);
+                                to_corrupt.push((key, (byte_in_sec, bit_mask)));
+                            }
+                        }
+                    }
+                    for (k, v) in to_corrupt {
+                        self.corrupted_sectors.insert(k, v);
+                    }
+                }
+            }
+        }
+        self.read_at(path, offset, max_len)
     }
 
     /// Pre-check whether writing `len` bytes at `offset` (or appending) fits within `max_disk_bytes`
@@ -1091,26 +1223,62 @@ impl DetVfs {
                 return Err(VfsError::NoSpace);
             }
         }
+        // TigerBeetle VOPR-style misdirected write: when a file already spans >= 2 sectors,
+        // probabilistically redirect this write to a different 512-byte sector within the same
+        // file, leaving the target sector stale while overwriting the victim sector.
+        let num_existing_sectors = old_len.div_ceil(SECTOR_SIZE);
+        let target_sec = off / SECTOR_SIZE;
+        let misdirect_victim = if self.disk_faults.write_misdirect_prob_ppm > 0
+            && num_existing_sectors >= 2
+            && target_sec < num_existing_sectors
+            && self
+                .fault_rng
+                .chance_ppm(self.disk_faults.write_misdirect_prob_ppm)
+        {
+            let pick = (self.fault_rng.next_u64() as usize) % (num_existing_sectors - 1);
+            let victim = if pick >= target_sec { pick + 1 } else { pick };
+            Some(victim)
+        } else {
+            None
+        };
+
         let f = self
             .cache_files
             .get_mut(&p)
             .filter(|f| !f.unlinked_unfsynced)
             .ok_or(VfsError::NotFound)?;
-        if end > old_len {
-            f.data.resize(end, 0);
-            f.size_dirty = true;
-            // Mark any zero-extended gap sectors dirty as well.
-            let gap_start = old_len / SECTOR_SIZE;
-            let gap_end = (end - 1) / SECTOR_SIZE;
-            for s in gap_start..=gap_end {
-                f.dirty_sectors.insert(s);
+        if let Some(victim_sec) = misdirect_victim {
+            let v_off = victim_sec * SECTOR_SIZE + (off % SECTOR_SIZE);
+            let v_end = v_off.saturating_add(bytes.len()).min(f.data.len());
+            if v_off < v_end {
+                f.data[v_off..v_end].copy_from_slice(&bytes[..(v_end - v_off)]);
+                let first_v = v_off / SECTOR_SIZE;
+                let last_v = (v_end - 1) / SECTOR_SIZE;
+                for s in first_v..=last_v {
+                    f.dirty_sectors.insert(s);
+                    self.corrupted_sectors.remove(&(p.clone(), s));
+                }
             }
-        }
-        f.data[off..end].copy_from_slice(bytes);
-        let first_sec = off / SECTOR_SIZE;
-        let last_sec = (end - 1) / SECTOR_SIZE;
-        for s in first_sec..=last_sec {
-            f.dirty_sectors.insert(s);
+            self.misdirected_writes = self.misdirected_writes.saturating_add(1);
+        } else {
+            if end > old_len {
+                f.data.resize(end, 0);
+                f.size_dirty = true;
+                // Mark any zero-extended gap sectors dirty as well.
+                let gap_start = old_len / SECTOR_SIZE;
+                let gap_end = (end - 1) / SECTOR_SIZE;
+                for s in gap_start..=gap_end {
+                    f.dirty_sectors.insert(s);
+                }
+            }
+            f.data[off..end].copy_from_slice(bytes);
+            let first_sec = off / SECTOR_SIZE;
+            let last_sec = (end - 1) / SECTOR_SIZE;
+            for s in first_sec..=last_sec {
+                f.dirty_sectors.insert(s);
+                // Overwriting a sector heals any latent persistent bitrot on that sector.
+                self.corrupted_sectors.remove(&(p.clone(), s));
+            }
         }
         self.stamp_modified(&p);
         self.propagate_hardlink_peers(&p);
@@ -1546,10 +1714,17 @@ impl DetVfs {
             .get_mut(&p)
             .filter(|f| !f.unlinked_unfsynced)
             .ok_or(VfsError::NotFound)?;
-        if self.fail_next_sync_eio {
+        let prob_eio = self.disk_faults.fsync_eio_prob_ppm > 0
+            && !f.dirty_sectors.is_empty()
+            && self
+                .fault_rng
+                .chance_ppm(self.disk_faults.fsync_eio_prob_ppm);
+        if self.fail_next_sync_eio || prob_eio {
             self.fail_next_sync_eio = false;
-            // Model Linux errseq_t trap: pages marked clean in cache despite failed durable flush.
+            self.fsyncgate_eios = self.fsyncgate_eios.saturating_add(1);
+            // Model Linux errseq_t / Amnesia fsyncgate trap: pages marked clean in cache despite failed durable flush.
             f.dirty_sectors.clear();
+            f.size_dirty = false;
             if let Some(&ino) = self.inodes.get(&p) {
                 let peers: Vec<String> = self
                     .inodes
@@ -1560,10 +1735,22 @@ impl DetVfs {
                 for peer in peers {
                     if let Some(pf) = self.cache_files.get_mut(&peer) {
                         pf.dirty_sectors.clear();
+                        pf.size_dirty = false;
                     }
                 }
             }
             return Err(VfsError::Io);
+        }
+        // Real Linux page-cache semantics: if the file is already durable and no sectors or size
+        // are marked dirty (including after an fsyncgate EIO cleared dirty bits!), fsync is a
+        // no-op and returns Ok(()) without re-flushing lost pages.
+        if self.durable_files.contains_key(&p)
+            && f.dirty_sectors.is_empty()
+            && !f.size_dirty
+            && !f.created_unfsynced
+        {
+            self.record_op(PersistenceOp::SyncFile { path: p });
+            return Ok(());
         }
         let synced_data = f.data.clone();
         f.dirty_sectors.clear();
@@ -1758,6 +1945,17 @@ impl DetVfs {
                     }
                     if start < end {
                         durable[start..end].copy_from_slice(&cf.data[start..end]);
+                        if cfg.crash_corrupt_prob_ppm > 0
+                            && disk_rng.chance_ppm(cfg.crash_corrupt_prob_ppm)
+                        {
+                            let sec_len = end - start;
+                            let byte_in_sec = (disk_rng.next_u64() as usize) % sec_len;
+                            let bit_mask = 1u8 << ((disk_rng.next_u64() as u8) & 7);
+                            durable[start + byte_in_sec] ^= bit_mask;
+                            if first_for_inode {
+                                report.corrupted_sectors += 1;
+                            }
+                        }
                     }
                     if first_for_inode {
                         report.torn_sectors_persisted += 1;
@@ -1846,6 +2044,7 @@ impl DetVfs {
                     torn_write_prob_ppm: 0,
                     drop_unfsynced_creates: true,
                     require_parent_dir_sync: false,
+                    ..Default::default()
                 },
             );
             push_if_unique(&mut out, &mut seen, "clean_power_loss".to_string(), v, rep);
@@ -1864,6 +2063,7 @@ impl DetVfs {
                     torn_write_prob_ppm: 0,
                     drop_unfsynced_creates: true,
                     require_parent_dir_sync: true,
+                    ..Default::default()
                 },
             );
             push_if_unique(
@@ -1888,6 +2088,7 @@ impl DetVfs {
                     torn_write_prob_ppm: 500_000,
                     drop_unfsynced_creates: true,
                     require_parent_dir_sync: true,
+                    ..Default::default()
                 },
             );
             push_if_unique(
@@ -1934,6 +2135,7 @@ impl DetVfs {
                     torn_write_prob_ppm: 0,
                     drop_unfsynced_creates: true,
                     require_parent_dir_sync: false,
+                    ..Default::default()
                 },
             );
             rep.files_dropped = clean_rep.files_dropped;
@@ -1965,6 +2167,7 @@ impl DetVfs {
                     torn_write_prob_ppm: prob,
                     drop_unfsynced_creates: true,
                     require_parent_dir_sync: attempt.is_multiple_of(2),
+                    ..Default::default()
                 },
             );
             push_if_unique(
@@ -2006,6 +2209,7 @@ mod tests {
                 torn_write_prob_ppm: 0,
                 drop_unfsynced_creates: true,
                 require_parent_dir_sync: false,
+                ..Default::default()
             },
         );
         assert_eq!(rep_clean.dirty_sectors_lost, 4);
@@ -2037,6 +2241,7 @@ mod tests {
             torn_write_prob_ppm: 0,
             drop_unfsynced_creates: true,
             require_parent_dir_sync: true,
+            ..Default::default()
         };
         let mut vfs_unsynced_dir = vfs.clone();
         let mut rng = Seed64(7).derive_disk_rng(NodeId(0));
@@ -2298,6 +2503,7 @@ mod tests {
             torn_write_prob_ppm: 0,
             drop_unfsynced_creates: true,
             require_parent_dir_sync: true,
+            ..Default::default()
         };
         let mut vfs_unsynced = vfs.clone();
         let mut rng = Seed64(5).derive_disk_rng(NodeId(0));
@@ -2371,6 +2577,112 @@ mod tests {
             .unwrap();
         let double_cuts = recovery_vfs.enumerate_crash_images(4, Seed64(99));
         assert!(!double_cuts.is_empty());
+    }
+
+    #[test]
+    fn tigerbeetle_persistent_read_bitrot_survives_retries_and_heals_on_overwrite() {
+        let mut vfs = DetVfs::new();
+        vfs.set_disk_latency_seed(Seed64(77), NodeId(1));
+        vfs.open_file("/wal.bin", true, false, true).unwrap();
+        let orig = vec![0xAAu8; 1024];
+        vfs.write_at("/wal.bin", 0, &orig).unwrap();
+        vfs.sync_file("/wal.bin").unwrap();
+
+        vfs.set_disk_faults(DiskFaultConfig {
+            read_bitrot_prob_ppm: 1_000_000,
+            ..Default::default()
+        });
+        let r1 = vfs.read_at_with_faults("/wal.bin", 0, 512).unwrap();
+        let r2 = vfs.read_at_with_faults("/wal.bin", 0, 512).unwrap();
+        assert_ne!(r1, orig[..512], "read bitrot must flip a bit");
+        assert_eq!(
+            r1, r2,
+            "persistent bitrot must survive read retries identically"
+        );
+        assert_eq!(vfs.corrupted_sector_count(), 1);
+
+        // Overwriting sector 0 heals the bitrot on sector 0.
+        vfs.set_disk_faults(DiskFaultConfig::default());
+        vfs.write_at("/wal.bin", 0, &orig[..512]).unwrap();
+        assert_eq!(vfs.corrupted_sector_count(), 0);
+        assert_eq!(vfs.read_at("/wal.bin", 0, 512).unwrap(), orig[..512]);
+    }
+
+    #[test]
+    fn tigerbeetle_misdirected_write_lands_on_victim_sector_leaving_target_stale() {
+        let mut vfs = DetVfs::new();
+        vfs.set_disk_latency_seed(Seed64(99), NodeId(2));
+        vfs.open_file("/grid.bin", true, false, true).unwrap();
+        vfs.write_at("/grid.bin", 0, &vec![0x11u8; 512]).unwrap();
+        vfs.write_at("/grid.bin", 512, &vec![0x22u8; 512]).unwrap();
+        vfs.sync_file("/grid.bin").unwrap();
+
+        vfs.set_disk_faults(DiskFaultConfig {
+            write_misdirect_prob_ppm: 1_000_000,
+            ..Default::default()
+        });
+        let payload = vec![0x99u8; 64];
+        vfs.write_at("/grid.bin", 0, &payload).unwrap();
+        assert_eq!(vfs.misdirected_writes(), 1);
+        // Target sector 0 stayed stale (0x11), victim sector 1 received the valid payload (0x99).
+        assert_eq!(vfs.read_at("/grid.bin", 0, 64).unwrap(), vec![0x11u8; 64]);
+        assert_eq!(vfs.read_at("/grid.bin", 512, 64).unwrap(), payload);
+    }
+
+    #[test]
+    fn amnesia_probabilistic_fsyncgate_clears_dirty_bits_on_eio() {
+        let mut vfs = DetVfs::new();
+        vfs.set_disk_latency_seed(Seed64(55), NodeId(0));
+        vfs.open_file("/log.bin", true, false, true).unwrap();
+        vfs.write_at("/log.bin", 0, b"committed-v1").unwrap();
+        vfs.sync_file("/log.bin").unwrap();
+
+        vfs.set_disk_faults(DiskFaultConfig {
+            fsync_eio_prob_ppm: 1_000_000,
+            ..Default::default()
+        });
+        vfs.write_at("/log.bin", 0, b"unflushed-v2").unwrap();
+        assert!(matches!(vfs.sync_file("/log.bin"), Err(VfsError::Io)));
+        assert_eq!(vfs.fsyncgate_eios(), 1);
+
+        // Naive retry of sync_file() returns Ok(()) as a no-op because fsyncgate cleared dirty bits,
+        // yet power loss silently drops unflushed-v2 and rolls back to committed-v1!
+        vfs.set_disk_faults(DiskFaultConfig::default());
+        vfs.sync_file("/log.bin").unwrap();
+        let mut rng = Seed64(1).derive_disk_rng(NodeId(0));
+        vfs.crash_power_loss(
+            &mut rng,
+            &DiskFaultConfig {
+                torn_write_prob_ppm: 1_000_000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(vfs.read_at("/log.bin", 0, 12).unwrap(), b"committed-v1");
+    }
+
+    #[test]
+    fn tigerbeetle_crash_target_corruption_flips_durable_sector_bit() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/wal.bin", true, false, true).unwrap();
+        vfs.write_at("/wal.bin", 0, &vec![0x55u8; 512]).unwrap();
+        vfs.sync_file("/wal.bin").unwrap();
+        vfs.write_at("/wal.bin", 0, &vec![0x77u8; 512]).unwrap();
+        let mut rng = Seed64(42).derive_disk_rng(NodeId(0));
+        let rep = vfs.crash_power_loss(
+            &mut rng,
+            &DiskFaultConfig {
+                torn_write_prob_ppm: 1_000_000,
+                crash_corrupt_prob_ppm: 1_000_000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(rep.corrupted_sectors, 1);
+        let after = vfs.read_at("/wal.bin", 0, 512).unwrap();
+        assert_ne!(
+            after,
+            vec![0x77u8; 512],
+            "crash-target corruption must flip 1 bit"
+        );
     }
 
     #[test]
