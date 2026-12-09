@@ -580,9 +580,9 @@ pub fn synthesize_fuzz_faults(
         let idx = rng.gen_range_u64(0, n.saturating_sub(1)) as usize;
         let (node_id, args) = &nodes[idx];
         let kind = if n >= 2 {
-            rng.gen_range_u64(0, 2)
+            rng.gen_range_u64(0, 5)
         } else {
-            rng.gen_range_u64(0, 1)
+            rng.gen_range_u64(0, 3)
         };
         match kind {
             0 => out.push(WasiClusterFault::PowerLossCrash {
@@ -605,6 +605,36 @@ pub fn synthesize_fuzz_faults(
                         isolated: false,
                     });
                 }
+            }
+            2 => out.push(WasiClusterFault::InjectNextSyncEio {
+                at_ms,
+                node: *node_id,
+            }),
+            3 => {
+                let quota_kb = rng.gen_range_u64(4, 256);
+                out.push(WasiClusterFault::SetDiskQuota {
+                    at_ms,
+                    node: *node_id,
+                    max_bytes: Some(quota_kb * 1024),
+                });
+                let heal_ms = at_ms.saturating_add(rng.gen_range_u64(5, 25));
+                if heal_ms <= max_ms {
+                    out.push(WasiClusterFault::SetDiskQuota {
+                        at_ms: heal_ms,
+                        node: *node_id,
+                        max_bytes: None,
+                    });
+                }
+            }
+            4 => {
+                let peer_offset = rng.gen_range_u64(1, n.saturating_sub(1)) as usize;
+                let dst = nodes[(idx + peer_offset) % nodes.len()].0;
+                out.push(WasiClusterFault::ClogLink {
+                    at_ms,
+                    src: *node_id,
+                    dst,
+                    duration_ms: rng.gen_range_u64(5, 30),
+                });
             }
             _ => {
                 let peer_offset = rng.gen_range_u64(1, n.saturating_sub(1)) as usize;
@@ -851,5 +881,25 @@ mod tests {
         assert_eq!(trace[0].event_kind, trace_kind::PARTITION_ON);
         assert_eq!(trace[1].event_kind, trace_kind::NODE_CRASH);
         assert_eq!(trace[2].event_kind, trace_kind::NODE_RESTART);
+    }
+
+    #[test]
+    fn synthesize_fuzz_faults_samples_storage_and_clog_faults() {
+        let mut saw_eio = false;
+        let mut saw_quota = false;
+        let mut saw_clog = false;
+        for s in 0..32u64 {
+            let nodes = vec![(NodeId(0), vec![]), (NodeId(1), vec![]), (NodeId(2), vec![])];
+            let faults = synthesize_fuzz_faults(Seed64(s + 100), &nodes, 12, 2_000);
+            for f in faults {
+                match f {
+                    WasiClusterFault::InjectNextSyncEio { .. } => saw_eio = true,
+                    WasiClusterFault::SetDiskQuota { .. } => saw_quota = true,
+                    WasiClusterFault::ClogLink { .. } => saw_clog = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_eio && saw_quota && saw_clog);
     }
 }

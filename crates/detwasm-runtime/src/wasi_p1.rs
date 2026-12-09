@@ -27,6 +27,7 @@ const ERRNO_SUCCESS: u16 = 0;
 const ERRNO_ACCES: u16 = 2;
 const ERRNO_BADF: u16 = 8;
 const ERRNO_EXIST: u16 = 20;
+const ERRNO_FAULT: u16 = 21;
 const ERRNO_INVAL: u16 = 28;
 const ERRNO_IO: u16 = 29;
 const ERRNO_ISDIR: u16 = 31;
@@ -604,6 +605,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                             has_ready_fd = true;
                             ERRNO_SUCCESS
                         } else {
+                            has_ready_fd = true;
                             ERRNO_BADF
                         };
                         subs.push((userdata, tag[0], None, err));
@@ -947,10 +949,15 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     if buf_len == 0 {
                         continue;
                     }
+                    let budget = MAX_P1_IO_BYTES.saturating_sub(total);
+                    if budget == 0 {
+                        break;
+                    }
+                    let want = (buf_len as usize).min(budget);
                     let bytes = if fd == 0 {
                         let host = caller.data_mut();
                         let rem = host.cfg.stdin.len().saturating_sub(host.stdin_pos);
-                        let take = rem.min(buf_len as usize);
+                        let take = rem.min(want);
                         let slice = host.cfg.stdin[host.stdin_pos..host.stdin_pos + take].to_vec();
                         host.stdin_pos += take;
                         slice
@@ -967,7 +974,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         let r = caller.data_mut().vfs.read_at_with_faults(
                             &entry.path,
                             entry.offset,
-                            buf_len as usize,
+                            want,
                         );
                         caller
                             .data_mut()
@@ -987,14 +994,16 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                             .write(caller.as_context_mut(), buf_ptr as usize, &bytes)
                             .is_err()
                     {
-                        return ERRNO_INVAL as u32;
+                        return ERRNO_FAULT as u32;
                     }
                     total += bytes.len();
-                    if bytes.len() < buf_len as usize {
+                    if bytes.len() < want {
                         break;
                     }
                 }
-                let _ = write_u32(&mem, caller.as_context_mut(), nread_ptr, total as u32);
+                if write_u32(&mem, caller.as_context_mut(), nread_ptr, total as u32).is_err() {
+                    return ERRNO_FAULT as u32;
+                }
                 ERRNO_SUCCESS as u32
             },
         )
@@ -1035,11 +1044,15 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     if buf_len == 0 {
                         continue;
                     }
-                    let r = caller.data_mut().vfs.read_at_with_faults(
-                        &entry.path,
-                        offset,
-                        buf_len as usize,
-                    );
+                    let budget = MAX_P1_IO_BYTES.saturating_sub(total);
+                    if budget == 0 {
+                        break;
+                    }
+                    let want = (buf_len as usize).min(budget);
+                    let r = caller
+                        .data_mut()
+                        .vfs
+                        .read_at_with_faults(&entry.path, offset, want);
                     caller
                         .data_mut()
                         .charge_disk_latency(crate::vfs::DiskOpKind::Read);
@@ -1052,15 +1065,17 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                             .write(caller.as_context_mut(), buf_ptr as usize, &bytes)
                             .is_err()
                     {
-                        return ERRNO_INVAL as u32;
+                        return ERRNO_FAULT as u32;
                     }
                     offset = offset.saturating_add(bytes.len() as u64);
                     total += bytes.len();
-                    if bytes.len() < buf_len as usize {
+                    if bytes.len() < want {
                         break;
                     }
                 }
-                let _ = write_u32(&mem, caller.as_context_mut(), nread_ptr, total as u32);
+                if write_u32(&mem, caller.as_context_mut(), nread_ptr, total as u32).is_err() {
+                    return ERRNO_FAULT as u32;
+                }
                 ERRNO_SUCCESS as u32
             },
         )
@@ -1342,7 +1357,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
              path_ptr: u32,
              path_len: u32,
              oflags: u32,
-             _fs_rights_base: u64,
+             fs_rights_base: u64,
              _fs_rights_inheriting: u64,
              fdflags: u32,
              opened_fd_ptr: u32|
@@ -1391,15 +1406,28 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         },
                     }
                 };
+                let (readable, writable) = if fs_rights_base == 0 {
+                    (dir.readable, dir.writable)
+                } else {
+                    const RIGHTS_FD_READ: u64 = 1 << 1;
+                    const RIGHTS_FD_WRITE: u64 = 1 << 6;
+                    (
+                        dir.readable && (fs_rights_base & RIGHTS_FD_READ) != 0,
+                        dir.writable && (fs_rights_base & RIGHTS_FD_WRITE) != 0,
+                    )
+                };
                 let new_fd = caller.data_mut().alloc_fd(P1Fd {
                     path: resolved,
                     is_dir,
                     offset: 0,
                     append,
-                    readable: true,
-                    writable: true,
+                    readable,
+                    writable,
                 });
-                let _ = write_u32(&mem, caller.as_context_mut(), opened_fd_ptr, new_fd);
+                if write_u32(&mem, caller.as_context_mut(), opened_fd_ptr, new_fd).is_err() {
+                    caller.data_mut().fds.remove(&new_fd);
+                    return ERRNO_FAULT as u32;
+                }
                 ERRNO_SUCCESS as u32
             },
         )
@@ -1816,10 +1844,18 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
             MOD,
             "fd_renumber",
             |mut caller: Caller<'_, DetWasiP1Host>, from: u32, to: u32| -> u32 {
-                let Some(entry) = caller.data_mut().fds.remove(&from) else {
+                if from <= 2 || to <= 2 {
                     return ERRNO_BADF as u32;
-                };
-                caller.data_mut().fds.insert(to, entry);
+                }
+                if !caller.data().fds.contains_key(&from) || !caller.data().fds.contains_key(&to) {
+                    return ERRNO_BADF as u32;
+                }
+                if from == to {
+                    return ERRNO_SUCCESS as u32;
+                }
+                if let Some(entry) = caller.data_mut().fds.remove(&from) {
+                    caller.data_mut().fds.insert(to, entry);
+                }
                 ERRNO_SUCCESS as u32
             },
         )
@@ -2201,5 +2237,32 @@ mod tests {
         assert_eq!(base_mono, 1_000_000_000);
         assert_eq!(skewed_mono, 6_100_000_000);
         assert_eq!(skewed_wall - base_wall, 5_100_000_000);
+    }
+
+    #[test]
+    fn wasip1_fd_renumber_rejects_stdio_and_closed_target_and_enforces_open_rights() {
+        let wat = r#"(module
+            (import "wasi_snapshot_preview1" "fd_renumber" (func $renum (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 16) "ro.txt")
+            (data (i32.const 32) "hi")
+            (func (export "_start")
+                ;; 1) renumber stdio must fail (EBADF=8)
+                (if (i32.ne (call $renum (i32.const 0) (i32.const 3)) (i32.const 8)) (then (unreachable)))
+                ;; 2) renumber to closed fd 99 must fail (EBADF=8)
+                (if (i32.ne (call $renum (i32.const 3) (i32.const 99)) (i32.const 8)) (then (unreachable)))
+                ;; 3) open ro.txt with read-only right (RIGHTS_FD_READ = 2), then fd_write must fail (EACCES=2)
+                (if (i32.ne (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 6) (i32.const 1) (i64.const 2) (i64.const 2) (i32.const 0) (i32.const 64)) (i32.const 0)) (then (unreachable)))
+                (i32.store (i32.const 80) (i32.const 32))
+                (i32.store (i32.const 84) (i32.const 2))
+                (if (i32.ne (call $write (i32.load (i32.const 64)) (i32.const 80) (i32.const 1) (i32.const 96)) (i32.const 2)) (then (unreachable)))
+            )
+        )"#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let mut vfs = DetVfs::new();
+        let out = run_wasip1_bytes(&wasm, DetWasiConfig::default(), &mut vfs).unwrap();
+        assert_eq!(out.exit_code, 0);
     }
 }

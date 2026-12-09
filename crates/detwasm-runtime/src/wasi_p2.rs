@@ -108,6 +108,7 @@ enum PollableBacking {
     AlwaysReady,
     Timer { deadline_ns: u64 },
     Socket { sock: SocketId },
+    TcpWritable { sock: SocketId },
 }
 
 #[derive(Debug, Clone)]
@@ -324,6 +325,9 @@ impl DetWasiP2Host {
             Some(PollableBacking::AlwaysReady) | None => true,
             Some(PollableBacking::Timer { deadline_ns }) => sh.now.0 >= *deadline_ns,
             Some(PollableBacking::Socket { sock }) => sh.sockets.is_ready(*sock),
+            Some(PollableBacking::TcpWritable { sock }) => {
+                sh.sockets.tcp_send_avail(*sock).map_or(true, |a| a > 0)
+            }
         }
     }
 
@@ -436,10 +440,10 @@ impl Drop for DetWasiP2Host {
     fn drop(&mut self) {
         if let Ok(mut sh) = self.shared.lock() {
             for sid in self.tcp_sockets.values() {
-                sh.sockets.close(*sid);
+                sh.sockets.close_any(*sid);
             }
             for sid in self.udp_sockets.values() {
-                sh.sockets.close(*sid);
+                sh.sockets.close_any(*sid);
             }
         }
     }
@@ -675,10 +679,23 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
         &mut self,
         self_: Resource<ResOutputStream>,
     ) -> wasmtime::Result<Result<u64, io::streams::StreamError>> {
-        if self.out_streams.contains_key(&self_.rep()) {
-            Ok(Ok(65536))
-        } else {
-            Ok(Err(io::streams::StreamError::Closed))
+        match self.out_streams.get(&self_.rep()) {
+            Some(OutputStreamBacking::Socket { sock }) => {
+                let sock = *sock;
+                let res = self.shared.lock().unwrap().sockets.tcp_send_avail(sock);
+                match res {
+                    Ok(avail) => Ok(Ok(avail as u64)),
+                    Err(SocketErr::Closed | SocketErr::ConnectionReset) => {
+                        Ok(Err(io::streams::StreamError::Closed))
+                    }
+                    Err(e) => {
+                        let err = self.push_net_error(e, format!("socket check_write error: {e:?}"));
+                        Ok(Err(io::streams::StreamError::LastOperationFailed(err)))
+                    }
+                }
+            }
+            Some(_) => Ok(Ok(65536)),
+            None => Ok(Err(io::streams::StreamError::Closed)),
         }
     }
 
@@ -704,8 +721,10 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
                 offset,
                 append,
             } => {
+                let wall_ns = self.wall_clock_ns();
                 let (res, lat_ns) = {
                     let mut vfs = self.vfs.lock().unwrap();
+                    vfs.set_clock_ns(wall_ns);
                     let r = if append {
                         vfs.append(&path, &contents)
                     } else {
@@ -764,6 +783,44 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
         self_: Resource<ResOutputStream>,
         contents: Vec<u8>,
     ) -> wasmtime::Result<Result<(), io::streams::StreamError>> {
+        let Some(backing) = self.out_streams.get(&self_.rep()).cloned() else {
+            return Ok(Err(io::streams::StreamError::Closed));
+        };
+        if let OutputStreamBacking::Socket { sock } = backing {
+            let mut offset = 0usize;
+            while offset < contents.len() {
+                let res = {
+                    let mut sh = self.shared.lock().unwrap();
+                    let now = sh.now;
+                    let r = sh.sockets.send_at(sock, &contents[offset..], now);
+                    if let Ok(n) = r
+                        && n > 0
+                    {
+                        sh.io_progress = true;
+                    }
+                    r
+                };
+                match res {
+                    Ok(n) if n > 0 => offset += n,
+                    Ok(_) | Err(SocketErr::WouldBlock) => {
+                        self.wait_handle
+                            .deadline_ns
+                            .store(NO_DEADLINE, Ordering::Release);
+                        self.wait_handle.waiting_io.store(true, Ordering::Release);
+                        YieldOnce::new().await;
+                        self.wait_handle.waiting_io.store(false, Ordering::Release);
+                    }
+                    Err(SocketErr::Closed | SocketErr::ConnectionReset) => {
+                        return Ok(Err(io::streams::StreamError::Closed));
+                    }
+                    Err(e) => {
+                        let err = self.push_net_error(e, format!("socket send error: {e:?}"));
+                        return Ok(Err(io::streams::StreamError::LastOperationFailed(err)));
+                    }
+                }
+            }
+            return Ok(Ok(()));
+        }
         self.write(self_, contents)
     }
 
@@ -783,9 +840,15 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
 
     fn subscribe(
         &mut self,
-        _self_: Resource<ResOutputStream>,
+        self_: Resource<ResOutputStream>,
     ) -> wasmtime::Result<Resource<ResPollable>> {
-        Ok(self.push_pollable(PollableBacking::AlwaysReady))
+        let backing = match self.out_streams.get(&self_.rep()) {
+            Some(OutputStreamBacking::Socket { sock }) => {
+                PollableBacking::TcpWritable { sock: *sock }
+            }
+            _ => PollableBacking::AlwaysReady,
+        };
+        Ok(self.push_pollable(backing))
     }
 
     fn write_zeroes(
@@ -1303,8 +1366,10 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d.writable {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
+        let wall_ns = self.wall_clock_ns();
         let (res, lat_ns) = {
             let mut vfs = self.vfs.lock().unwrap();
+            vfs.set_clock_ns(wall_ns);
             let r = vfs.write_at(&d.path, offset, &buffer);
             let lat = vfs.sample_io_latency_ns(crate::vfs::DiskOpKind::Write);
             (r, lat)
@@ -1539,7 +1604,8 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let truncate = open_flags.contains(filesystem::types::OpenFlags::TRUNCATE);
 
         // Capability attenuation: child descriptor cannot exceed parent directory authority.
-        if (req_write && !d.writable)
+        if (req_read && !d.readable)
+            || (req_write && !d.writable)
             || (req_mutate_dir && !d.mutate_directory)
             || ((create || truncate) && !d.mutate_directory)
         {
@@ -1559,6 +1625,12 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             };
             match dir_check {
                 Ok((resolved, st)) if st.file_type == VfsFileType::Directory => {
+                    if create && exclusive {
+                        return Ok(Err(filesystem::types::ErrorCode::Exist));
+                    }
+                    if truncate {
+                        return Ok(Err(filesystem::types::ErrorCode::IsDirectory));
+                    }
                     return Ok(Ok(self.push_descriptor(DescriptorBacking {
                         path: resolved,
                         is_dir: true,
@@ -1582,6 +1654,12 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if let Some((st, resolved)) = st_opt
             && st.file_type == VfsFileType::Directory
         {
+            if create && exclusive {
+                return Ok(Err(filesystem::types::ErrorCode::Exist));
+            }
+            if truncate {
+                return Ok(Err(filesystem::types::ErrorCode::IsDirectory));
+            }
             return Ok(Ok(self.push_descriptor(DescriptorBacking {
                 path: resolved,
                 is_dir: true,
@@ -1925,12 +2003,15 @@ impl sockets::tcp::HostTcpSocket for DetWasiP2Host {
         let Some(&sock_id) = self.tcp_sockets.get(&self_.rep()) else {
             return Ok(Err(sockets::network::ErrorCode::InvalidState));
         };
-        let res = self
-            .shared
-            .lock()
-            .unwrap()
-            .sockets
-            .start_listen(sock_id, 128);
+        let res = {
+            let mut sh = self.shared.lock().unwrap();
+            let backlog = sh
+                .sockets
+                .tcp_options(sock_id)
+                .map(|o| (o.listen_backlog_size.clamp(1, 4096)) as usize)
+                .unwrap_or(128);
+            sh.sockets.start_listen(sock_id, backlog)
+        };
         Ok(res.map_err(map_sock_err))
     }
 
@@ -2683,27 +2764,23 @@ impl sockets::ip_name_lookup::Host for DetWasiP2Host {
         _network: Resource<ResNetwork>,
         name: String,
     ) -> wasmtime::Result<Result<Resource<ResResolveStream>, sockets::network::ErrorCode>> {
-        let addrs = if name == "localhost" {
-            vec![
-                sockets::network::IpAddress::Ipv4((127, 0, 0, 1)),
-                sockets::network::IpAddress::Ipv6((0, 0, 0, 0, 0, 0, 0, 1)),
-            ]
-        } else if let Ok(ip) = name.parse::<std::net::IpAddr>() {
-            match ip {
-                std::net::IpAddr::V4(v4) => {
-                    let o = v4.octets();
-                    vec![sockets::network::IpAddress::Ipv4((o[0], o[1], o[2], o[3]))]
-                }
-                std::net::IpAddr::V6(v6) => {
-                    let s = v6.segments();
-                    vec![sockets::network::IpAddress::Ipv6((
-                        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-                    ))]
-                }
-            }
-        } else {
-            return Ok(Err(sockets::network::ErrorCode::NameUnresolvable));
+        let resolved = match self.shared.lock().unwrap().sockets.resolve_dns(&name) {
+            Ok(ips) => ips,
+            Err(_) => return Ok(Err(sockets::network::ErrorCode::NameUnresolvable)),
         };
+        let addrs = resolved
+            .into_iter()
+            .map(|ip| match ip {
+                VirtIp::V4(o) => {
+                    sockets::network::IpAddress::Ipv4((o[0], o[1], o[2], o[3]))
+                }
+                VirtIp::V6(s) => {
+                    sockets::network::IpAddress::Ipv6((
+                        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                    ))
+                }
+            })
+            .collect();
         let r = self.alloc_rep();
         self.resolve_streams
             .insert(r, ResolveStreamBacking { addrs, cursor: 0 });
@@ -2967,6 +3044,16 @@ impl DetWasiP2Cluster {
                     } => {
                         let mut sh = self.shared.lock().unwrap();
                         sh.sockets.set_link_partition(src, dst, partitioned);
+                        sh.record_trace(
+                            src,
+                            if partitioned {
+                                detwasm_types::trace_kind::PARTITION_ON
+                            } else {
+                                detwasm_types::trace_kind::PARTITION_OFF
+                            },
+                            dst.0,
+                            [0u8; 32],
+                        );
                         sh.io_progress = true;
                     }
                     WasiClusterFault::SetDiskQuota {
@@ -2975,6 +3062,12 @@ impl DetWasiP2Cluster {
                         if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
                             node_vfs[pos].lock().unwrap().set_max_disk_bytes(max_bytes);
                         }
+                        self.shared.lock().unwrap().record_trace(
+                            node,
+                            detwasm_types::trace_kind::NODE_CRASH,
+                            max_bytes.unwrap_or(u64::MAX).min(u64::from(u32::MAX)) as u32,
+                            [0u8; 32],
+                        );
                     }
                     WasiClusterFault::InjectNextSyncEio { node, .. } => {
                         if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
@@ -3056,6 +3149,12 @@ impl DetWasiP2Cluster {
                                 .unwrap()
                                 .crash_power_loss(&mut disk_rng, &disk_cfg);
                             self.crash_reports.push((node, rep));
+                            self.shared.lock().unwrap().record_trace(
+                                node,
+                                detwasm_types::trace_kind::NODE_CRASH,
+                                node_cfgs[pos].incarnation as u32,
+                                [0u8; 32],
+                            );
 
                             // 4. Optional clean process restart (incarnation + 1).
                             if let Some(new_args) = restart_args {
@@ -3096,6 +3195,12 @@ impl DetWasiP2Cluster {
                                 });
                                 final_vfs[pos] = Some(vfs_snap);
                                 remaining -= 1;
+                            } else {
+                                let vfs_snap = node_vfs[pos].lock().unwrap().clone();
+                                if let Some(out) = outcomes[pos].as_mut() {
+                                    out.vfs_merkle_root = vfs_snap.merkle_root();
+                                }
+                                final_vfs[pos] = Some(vfs_snap);
                             }
                         }
                     }

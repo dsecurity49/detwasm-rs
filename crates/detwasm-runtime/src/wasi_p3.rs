@@ -115,6 +115,7 @@ pub struct DetWasiP3Host {
     pub virtual_sleeps: u64,
     /// Guest exit code once `wasi:cli/exit` or `wasi:cli/run` completes.
     pub exit_code: Option<i32>,
+    insecure_seed: (u64, u64),
     limits: StoreLimits,
     cluster_mode: bool,
     wait_deadlines: Arc<Mutex<BTreeMap<u64, u64>>>,
@@ -128,11 +129,14 @@ pub struct DetWasiP3Host {
 impl DetWasiP3Host {
     /// Constructs a new WASI 0.3.0 host state bound to `vfs` and `shared` cluster resources.
     pub fn new(cfg: DetWasiConfig, vfs: DetVfs, shared: Arc<Mutex<ClusterShared>>) -> Self {
-        let rng = cfg
+        let mut rng = cfg
             .seed
             .derive_node_rng(cfg.node_id, IncarnationId(cfg.incarnation));
+        let insecure_seed = (rng.next_u64(), rng.next_u64());
         let limits = StoreLimitsBuilder::new()
             .memory_size(cfg.max_memory_bytes)
+            .tables(32)
+            .instances(16)
             .build();
         Self {
             node_id: cfg.node_id,
@@ -148,6 +152,7 @@ impl DetWasiP3Host {
             shared,
             virtual_sleeps: 0,
             exit_code: None,
+            insecure_seed,
             limits,
             cluster_mode: false,
             wait_deadlines: Arc::new(Mutex::new(BTreeMap::new())),
@@ -521,10 +526,10 @@ impl Drop for DetWasiP3Host {
     fn drop(&mut self) {
         if let Ok(mut sh) = self.shared.lock() {
             for sid in self.tcp_sockets.values() {
-                sh.sockets.close(*sid);
+                sh.sockets.close_any(*sid);
             }
             for sid in self.udp_sockets.values() {
-                sh.sockets.close(*sid);
+                sh.sockets.close_any(*sid);
             }
         }
     }
@@ -556,6 +561,9 @@ impl clocks::monotonic_clock::HostWithStore<DetWasiP3Host> for P3HostData {
                     local_monotonic_to_global_ns(when, host.clock_offset_ns, host.clock_drift_ppm);
                 if !host.cluster_mode {
                     host.advance_time_to(gw);
+                    let mut sh = host.shared.lock().unwrap();
+                    let now = sh.now;
+                    sh.sockets.deliver_ready(now);
                 }
                 let tid = host.next_timer_id;
                 host.next_timer_id = host.next_timer_id.wrapping_add(1).max(1);
@@ -646,7 +654,7 @@ impl random::insecure::Host for DetWasiP3Host {
 
 impl random::insecure_seed::Host for DetWasiP3Host {
     fn get_insecure_seed(&mut self) -> wasmtime::Result<(u64, u64)> {
-        Ok((self.rng.next_u64(), self.rng.next_u64()))
+        Ok(self.insecure_seed)
     }
 }
 
@@ -1023,10 +1031,10 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
         accessor: &Accessor<DetWasiP3Host, Self>,
         self_: Resource<ResP3Descriptor>,
     ) -> wasmtime::Result<Result<(), filesystem::types::ErrorCode>> {
-        Ok(accessor.with(|mut store| {
+        let (res, wait_info) = accessor.with(|mut store| {
             let host = store.get();
             let Some(d) = host.descriptors.get(&self_.rep()).cloned() else {
-                return Err(filesystem::types::ErrorCode::BadDescriptor);
+                return (Err(filesystem::types::ErrorCode::BadDescriptor), None);
             };
             let (res, lat_ns) = {
                 let mut vfs = host.vfs.lock().unwrap();
@@ -1038,12 +1046,55 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 let lat = vfs.sample_io_latency_ns(crate::vfs::DiskOpKind::Sync);
                 (r, lat)
             };
-            if lat_ns > 0 {
+            if lat_ns == 0 {
+                return (res, None);
+            }
+            if !host.cluster_mode {
                 let mut sh = host.shared.lock().unwrap();
                 sh.now = sh.now.saturating_add(lat_ns);
+                let now = sh.now;
+                sh.sockets.deliver_ready(now);
+                return (res, None);
             }
-            res
-        }))
+            let deadline_ns = host.now_ns().saturating_add(lat_ns);
+            let tid = host.next_timer_id;
+            host.next_timer_id = host.next_timer_id.wrapping_add(1).max(1);
+            (
+                res,
+                Some((
+                    deadline_ns,
+                    tid,
+                    host.wait_deadlines.clone(),
+                    host.shared.clone(),
+                )),
+            )
+        });
+        if let Some((deadline_ns, timer_id, deadlines, shared)) = wait_info {
+            let _guard = TimerDeadlineGuard {
+                deadlines: deadlines.clone(),
+                timer_id,
+            };
+            loop {
+                let done = accessor.with(|mut store| {
+                    let host = store.get();
+                    if host.now_ns() >= deadline_ns {
+                        host.wait_deadlines.lock().unwrap().remove(&timer_id);
+                        true
+                    } else {
+                        host.wait_deadlines
+                            .lock()
+                            .unwrap()
+                            .insert(timer_id, deadline_ns);
+                        false
+                    }
+                });
+                if done {
+                    break;
+                }
+                YieldToCluster::new(shared.clone()).await;
+            }
+        }
+        Ok(res)
     }
 
     async fn get_flags(
@@ -1410,10 +1461,22 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                     if st.file_type != VfsFileType::Directory {
                         return Err(filesystem::types::ErrorCode::NotDirectory);
                     }
+                    if create && exclusive {
+                        return Err(filesystem::types::ErrorCode::Exist);
+                    }
+                    if truncate {
+                        return Err(filesystem::types::ErrorCode::IsDirectory);
+                    }
                     (res, true)
                 } else {
                     match vfs.stat_with_follow(&full, follow) {
                         Ok(st) if st.file_type == VfsFileType::Directory => {
+                            if create && exclusive {
+                                return Err(filesystem::types::ErrorCode::Exist);
+                            }
+                            if truncate {
+                                return Err(filesystem::types::ErrorCode::IsDirectory);
+                            }
                             let res = vfs
                                 .resolve_path_following(&full, follow)
                                 .map_err(map_vfs_err)?;
@@ -1863,11 +1926,11 @@ impl StreamConsumer<DetWasiP3Host> for TcpSendConsumer {
 
 impl Drop for TcpSendConsumer {
     fn drop(&mut self) {
-        let mut sh = self.shared.lock().unwrap();
-        let _ = sh.sockets.shutdown(self.sock_id, false, true);
-        sh.io_progress = true;
-        sh.wake_all_p3();
-        drop(sh);
+        if let Ok(mut sh) = self.shared.lock() {
+            let _ = sh.sockets.shutdown(self.sock_id, false, true);
+            sh.io_progress = true;
+            sh.wake_all_p3();
+        }
         CompletionState::finish(&self.completion, None);
     }
 }
@@ -2269,7 +2332,12 @@ impl sockets::types::HostTcpSocketWithStore<DetWasiP3Host> for P3HostData {
                 return Ok(Err(sockets::types::ErrorCode::InvalidState));
             };
             let mut sh = host.shared.lock().unwrap();
-            if let Err(e) = sh.sockets.start_listen(id, 128) {
+            let backlog = sh
+                .sockets
+                .tcp_options(id)
+                .map(|o| (o.listen_backlog_size.clamp(1, 4096)) as usize)
+                .unwrap_or(128);
+            if let Err(e) = sh.sockets.start_listen(id, backlog) {
                 return Ok(Err(map_p3_sock_err(e)));
             }
             if let Err(e) = sh.sockets.finish_listen(id) {
@@ -2664,32 +2732,29 @@ impl sockets::ip_name_lookup::Host for DetWasiP3Host {}
 
 impl sockets::ip_name_lookup::HostWithStore<DetWasiP3Host> for P3HostData {
     async fn resolve_addresses(
-        _accessor: &Accessor<DetWasiP3Host, Self>,
+        accessor: &Accessor<DetWasiP3Host, Self>,
         name: String,
     ) -> wasmtime::Result<Result<Vec<sockets::types::IpAddress>, sockets::ip_name_lookup::ErrorCode>>
     {
-        if name == "localhost" {
-            return Ok(Ok(vec![
-                sockets::types::IpAddress::Ipv4((127, 0, 0, 1)),
-                sockets::types::IpAddress::Ipv6((0, 0, 0, 0, 0, 0, 0, 1)),
-            ]));
+        let resolved = accessor.with(|mut store| {
+            store.get().shared.lock().unwrap().sockets.resolve_dns(&name)
+        });
+        match resolved {
+            Ok(ips) => Ok(Ok(ips
+                .into_iter()
+                .map(|ip| match ip {
+                    VirtIp::V4(o) => {
+                        sockets::types::IpAddress::Ipv4((o[0], o[1], o[2], o[3]))
+                    }
+                    VirtIp::V6(s) => {
+                        sockets::types::IpAddress::Ipv6((
+                            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                        ))
+                    }
+                })
+                .collect())),
+            Err(_) => Ok(Err(sockets::ip_name_lookup::ErrorCode::NameUnresolvable)),
         }
-        if let Ok(ip) = name.parse::<std::net::IpAddr>() {
-            let addr = match ip {
-                std::net::IpAddr::V4(v4) => {
-                    let o = v4.octets();
-                    sockets::types::IpAddress::Ipv4((o[0], o[1], o[2], o[3]))
-                }
-                std::net::IpAddr::V6(v6) => {
-                    let s = v6.segments();
-                    sockets::types::IpAddress::Ipv6((
-                        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-                    ))
-                }
-            };
-            return Ok(Ok(vec![addr]));
-        }
-        Ok(Err(sockets::ip_name_lookup::ErrorCode::NameUnresolvable))
     }
 }
 
@@ -2839,8 +2904,16 @@ impl DetWasiP3Cluster {
         let mut fault_cursor = 0usize;
 
         for _round in 0..max_rounds {
-            // Fire scheduled faults due at or before current virtual time.
-            let now_ns = self.shared.lock().unwrap().now.0;
+            // Deliver packets due at or before current virtual time before firing faults at `now`.
+            let now_ns = {
+                let mut sh = self.shared.lock().unwrap();
+                let now = sh.now;
+                if sh.sockets.deliver_ready(now) {
+                    sh.io_progress = true;
+                    sh.wake_all_p3();
+                }
+                now.0
+            };
             while fault_cursor < self.faults.len() && self.faults[fault_cursor].at_ns() <= now_ns {
                 let fault = self.faults[fault_cursor].clone();
                 fault_cursor += 1;
@@ -2869,6 +2942,16 @@ impl DetWasiP3Cluster {
                     } => {
                         let mut sh = self.shared.lock().unwrap();
                         sh.sockets.set_link_partition(src, dst, partitioned);
+                        sh.record_trace(
+                            src,
+                            if partitioned {
+                                detwasm_types::trace_kind::PARTITION_ON
+                            } else {
+                                detwasm_types::trace_kind::PARTITION_OFF
+                            },
+                            dst.0,
+                            [0u8; 32],
+                        );
                         sh.io_progress = true;
                         sh.wake_all_p3();
                     }
@@ -2878,6 +2961,12 @@ impl DetWasiP3Cluster {
                         if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
                             live_vfs[pos].lock().unwrap().set_max_disk_bytes(max_bytes);
                         }
+                        self.shared.lock().unwrap().record_trace(
+                            node,
+                            detwasm_types::trace_kind::NODE_CRASH,
+                            max_bytes.unwrap_or(u64::MAX).min(u64::from(u32::MAX)) as u32,
+                            [0u8; 32],
+                        );
                     }
                     WasiClusterFault::InjectNextSyncEio { node, .. } => {
                         if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
@@ -2907,6 +2996,7 @@ impl DetWasiP3Cluster {
                             [0u8; 32],
                         );
                         sh.io_progress = true;
+                        sh.wake_all_p3();
                     }
                     WasiClusterFault::CorruptDiskSector {
                         node,
@@ -2958,6 +3048,12 @@ impl DetWasiP3Cluster {
                                 .unwrap()
                                 .crash_power_loss(&mut disk_rng, &disk_cfg);
                             self.crash_reports.push((node, rep));
+                            self.shared.lock().unwrap().record_trace(
+                                node,
+                                detwasm_types::trace_kind::NODE_CRASH,
+                                node_cfgs[pos].incarnation as u32,
+                                [0u8; 32],
+                            );
                             if let Some(new_args) = restart_args {
                                 node_cfgs[pos].incarnation += 1;
                                 node_cfgs[pos].args = new_args;
@@ -2988,6 +3084,8 @@ impl DetWasiP3Cluster {
                                     vfs_merkle_root: live_vfs[pos].lock().unwrap().merkle_root(),
                                     sockets_merkle_root: sm,
                                 });
+                            } else if let Some(out) = outcomes[pos].as_mut() {
+                                out.vfs_merkle_root = live_vfs[pos].lock().unwrap().merkle_root();
                             }
                         }
                     }

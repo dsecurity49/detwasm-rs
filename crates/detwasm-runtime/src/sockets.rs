@@ -992,6 +992,35 @@ impl DetSocketHub {
         st.accept_queue.pop_front().ok_or(SocketErr::WouldBlock)
     }
 
+    /// Returns remaining writable byte capacity on connected TCP socket `id`
+    /// (`Ok(0)` when the link is blocked or the peer receive buffer is full).
+    pub fn tcp_send_avail(&self, id: SocketId) -> Result<usize, SocketErr> {
+        let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
+        let peer = match st.phase {
+            TcpPhase::Connected { peer, .. } => peer,
+            TcpPhase::Closed => return Err(SocketErr::Closed),
+            _ => return Err(SocketErr::InvalidState),
+        };
+        if st.peer_reset {
+            return Err(SocketErr::ConnectionReset);
+        }
+        if st.write_shutdown {
+            return Err(SocketErr::Closed);
+        }
+        let peer_st = self.sockets.get(&peer).ok_or(SocketErr::ConnectionReset)?;
+        if peer_st.read_shutdown || peer_st.phase == TcpPhase::Closed {
+            return Err(SocketErr::ConnectionReset);
+        }
+        if self.is_link_blocked(st.owner, peer_st.owner) {
+            return Ok(0);
+        }
+        let inflight_bytes: usize = peer_st.in_flight.iter().map(|(_, b)| b.len()).sum();
+        let cap = (peer_st.options.recv_buf_size as usize)
+            .min(self.max_recv_buf_bytes)
+            .max(1);
+        Ok(cap.saturating_sub(peer_st.recv_buf.len() + inflight_bytes))
+    }
+
     /// Enqueues `data` on a connected TCP stream at `t = 0`.
     pub fn send(&mut self, id: SocketId, data: &[u8]) -> Result<usize, SocketErr> {
         self.send_at(id, data, SimTimeNs::ZERO)

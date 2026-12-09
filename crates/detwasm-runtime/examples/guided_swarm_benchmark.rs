@@ -126,6 +126,7 @@ impl SimNode for StagedActor {
                 globals,
                 tables,
                 rng,
+                fault_rng: None,
                 state_hash,
             },
             1,
