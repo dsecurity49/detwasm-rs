@@ -19,7 +19,7 @@ pub fn snapshot_backend_name() -> &'static str {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix_impl {
     use std::io;
     use std::ptr::NonNull;
@@ -524,21 +524,43 @@ mod unix_impl {
             diff_pages.dedup_by_key(|(idx, _)| *idx);
 
             let mut touched_os_pages = Vec::with_capacity(diff_pages.len());
-            for (p4k, data_opt) in &diff_pages {
-                let byte_off = p4k * SNAP_PAGE_SIZE;
-                let os_page = byte_off >> self.os_page_shift;
-                touched_os_pages.push(os_page);
-                self.mark_range_writable_locked(byte_off, SNAP_PAGE_SIZE)?;
-                // SAFETY: `byte_off + SNAP_PAGE_SIZE <= active_len` and page was just marked RW.
-                unsafe {
-                    let dst = self.base.as_ptr().add(byte_off);
-                    match data_opt {
-                        Some(src) => {
-                            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, SNAP_PAGE_SIZE)
+            // Coalesce contiguous 4 KiB diff runs into minimal mprotect syscalls; restore
+            // dirty_bitmap bits on any error so RW pages are never silently left unmarked.
+            let mut run_start = 0usize;
+            while run_start < diff_pages.len() {
+                let mut run_end = run_start + 1;
+                while run_end < diff_pages.len()
+                    && diff_pages[run_end].0 == diff_pages[run_end - 1].0 + 1
+                {
+                    run_end += 1;
+                }
+                let byte_off = diff_pages[run_start].0 * SNAP_PAGE_SIZE;
+                let byte_len = (run_end - run_start) * SNAP_PAGE_SIZE;
+                if let Err(err) = self.mark_range_writable_locked(byte_off, byte_len) {
+                    for &p in dirty_os_pages.iter().chain(touched_os_pages.iter()) {
+                        let word = p / 64;
+                        let bit = 1u64 << (p % 64);
+                        if let Some(slot) = self.dirty_bitmap.get(word) {
+                            slot.fetch_or(bit, Ordering::Relaxed);
                         }
-                        None => std::ptr::write_bytes(dst, 0, SNAP_PAGE_SIZE),
+                    }
+                    return Err(err);
+                }
+                for (p4k, data_opt) in &diff_pages[run_start..run_end] {
+                    let off = p4k * SNAP_PAGE_SIZE;
+                    touched_os_pages.push(off >> self.os_page_shift);
+                    // SAFETY: `off + SNAP_PAGE_SIZE <= active_len` and run was just marked RW.
+                    unsafe {
+                        let dst = self.base.as_ptr().add(off);
+                        match data_opt {
+                            Some(src) => {
+                                std::ptr::copy_nonoverlapping(src.as_ptr(), dst, SNAP_PAGE_SIZE)
+                            }
+                            None => std::ptr::write_bytes(dst, 0, SNAP_PAGE_SIZE),
+                        }
                     }
                 }
+                run_start = run_end;
             }
 
             touched_os_pages.extend_from_slice(&dirty_os_pages);
@@ -591,26 +613,28 @@ mod unix_impl {
 /// Portable, zero-VEH, 4 KiB chunk-diffing linear-memory tracker used on Windows and non-Unix
 /// hosts. Compiled on all targets so cross-platform Merkle parity is verified in every test run.
 pub(crate) mod portable_impl {
-    use std::cell::UnsafeCell;
+    use std::alloc::{Layout, alloc_zeroed, dealloc};
     use std::io;
+    use std::ptr::NonNull;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use crate::page_tree::{PageTree, SNAP_PAGE_SIZE};
 
     /// Portable logical page size (4 KiB, matching [`SNAP_PAGE_SIZE`]).
-    #[cfg_attr(unix, allow(dead_code))]
+    #[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
     pub fn host_os_page_size() -> usize {
         SNAP_PAGE_SIZE
     }
 
     /// Pinned heap-backed linear-memory region with 4 KiB chunk-hashed diffing into [`PageTree`].
     ///
-    /// Produces bit-identical [`PageTree`] Merkle roots to the Unix `mprotect` backend without
-    /// requiring platform-specific signal or Vectored Exception Handling (VEH).
-    #[cfg_attr(unix, allow(dead_code))]
+    /// Uses raw `alloc_zeroed` + `NonNull<u8>` so `base_ptr(&self)` never constructs an aliasing
+    /// `&mut [u8]` slice over live Wasm linear memory.
+    #[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
     pub struct TrackedRegion {
-        buf: UnsafeCell<Box<[u8]>>,
+        base: NonNull<u8>,
+        layout: Layout,
         reserved_capacity: usize,
         os_page_size: usize,
         active_len: AtomicUsize,
@@ -622,36 +646,54 @@ pub(crate) mod portable_impl {
     unsafe impl Send for TrackedRegion {}
     unsafe impl Sync for TrackedRegion {}
 
-    #[cfg_attr(unix, allow(dead_code))]
+    impl Drop for TrackedRegion {
+        fn drop(&mut self) {
+            if self.reserved_capacity > 0 {
+                // SAFETY: `self.base` was allocated with `alloc_zeroed(self.layout)`.
+                unsafe { dealloc(self.base.as_ptr(), self.layout) };
+            }
+        }
+    }
+
+    #[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
     impl TrackedRegion {
         /// Allocates a pinned zero-initialized linear-memory buffer of `reserved_capacity` bytes.
+        ///
+        /// Rejects non-zero `guard_size` because heap allocations do not provide `PROT_NONE`
+        /// guard pages (callers on the portable backend must use explicit bounds checks).
         pub fn new(
             initial_len: usize,
             reserved_capacity: usize,
             guard_size: usize,
         ) -> io::Result<Arc<Self>> {
             let os_page_size = host_os_page_size();
+            if guard_size != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "portable TrackedRegion requires guard_size == 0 (no PROT_NONE guard pages)",
+                ));
+            }
             if initial_len > reserved_capacity
                 || !initial_len.is_multiple_of(os_page_size)
                 || !reserved_capacity.is_multiple_of(os_page_size)
-                || !guard_size.is_multiple_of(os_page_size)
+                || reserved_capacity == 0
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "invalid TrackedRegion size or alignment",
                 ));
             }
-            if reserved_capacity.checked_add(guard_size).is_none()
-                || reserved_capacity.saturating_add(guard_size) == 0
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid TrackedRegion capacity",
-                ));
-            }
-            let buf = vec![0u8; reserved_capacity].into_boxed_slice();
+            let layout = Layout::from_size_align(reserved_capacity, os_page_size).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid TrackedRegion layout")
+            })?;
+            // SAFETY: `reserved_capacity > 0` and `os_page_size` is a non-zero power of two.
+            let raw = unsafe { alloc_zeroed(layout) };
+            let base = NonNull::new(raw).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::OutOfMemory, "TrackedRegion allocation failed")
+            })?;
             Ok(Arc::new(Self {
-                buf: UnsafeCell::new(buf),
+                base,
+                layout,
                 reserved_capacity,
                 os_page_size,
                 active_len: AtomicUsize::new(initial_len),
@@ -659,10 +701,9 @@ pub(crate) mod portable_impl {
             }))
         }
 
-        /// Returns the pinned base pointer of the linear-memory buffer.
+        /// Returns the pinned base pointer of the linear-memory buffer without creating `&mut`.
         pub fn base_ptr(&self) -> *mut u8 {
-            // SAFETY: `Box<[u8]>` data pointer never relocates for the lifetime of `self`.
-            unsafe { (*self.buf.get()).as_mut_ptr() }
+            self.base.as_ptr()
         }
 
         /// Returns the currently active linear-memory length in bytes.
@@ -823,9 +864,9 @@ pub(crate) mod portable_impl {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub use portable_impl::{TrackedRegion, host_os_page_size};
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use unix_impl::{TrackedRegion, host_os_page_size};
 
 #[cfg(all(test, unix))]
@@ -992,7 +1033,10 @@ mod portable_tests {
     #[test]
     fn portable_backend_matches_canonical_page_tree_snapshot_and_restore() {
         assert!(!snapshot_backend_name().is_empty());
-        let region = PortableRegion::new(2 * SNAP_PAGE_SIZE, 4 * SNAP_PAGE_SIZE, SNAP_PAGE_SIZE)
+        let err = PortableRegion::new(2 * SNAP_PAGE_SIZE, 4 * SNAP_PAGE_SIZE, SNAP_PAGE_SIZE)
+            .err().expect("guard_size != 0 must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let region = PortableRegion::new(2 * SNAP_PAGE_SIZE, 4 * SNAP_PAGE_SIZE, 0)
             .expect("portable region");
         let empty = PageTree::empty(2 * SNAP_PAGE_SIZE);
         unsafe {

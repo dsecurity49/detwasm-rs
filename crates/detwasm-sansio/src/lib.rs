@@ -241,21 +241,40 @@ impl DetHost for WasmHost {
 
 /// Static state container used by [`export_det_state_machine!`].
 ///
-/// Uses a `std::sync::Mutex` on native `std`/`test` builds for full thread safety, and a
-/// `core::cell::RefCell` on single-threaded `wasm32` / `no_std` targets to prevent re-entrant aliasing.
+/// Uses `std::sync::Mutex` on native `std`/`test` builds, `core::cell::RefCell` on single-threaded
+/// `wasm32` (without `atomics`), and an `AtomicBool` spinlock on non-`wasm32` `no_std` or
+/// `wasm32+atomics` targets so `Sync` is sound across all build configurations.
 #[doc(hidden)]
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
 pub struct StateCell<T>(std::sync::Mutex<Option<T>>);
 
-/// Static state container used by [`export_det_state_machine!`] on single-threaded Wasm / `no_std`.
+/// Static state container used by [`export_det_state_machine!`] on single-threaded `wasm32`.
 #[doc(hidden)]
-#[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 pub struct StateCell<T>(core::cell::RefCell<Option<T>>);
 
-// SAFETY: Wasm actors are single-threaded inside `detwasm-runtime` (no wasm-threads),
+// SAFETY: Single-threaded `wasm32` without `atomics` cannot execute concurrently across threads,
 // and `RefCell` dynamically prevents re-entrant `&mut T` aliasing.
-#[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 unsafe impl<T> Sync for StateCell<T> {}
+
+/// Static state container used by [`export_det_state_machine!`] on `no_std` multi-thread-capable targets.
+#[doc(hidden)]
+#[cfg(not(any(
+    all(not(target_arch = "wasm32"), any(test, feature = "std")),
+    all(target_arch = "wasm32", not(target_feature = "atomics"))
+)))]
+pub struct StateCell<T> {
+    locked: core::sync::atomic::AtomicBool,
+    value: core::cell::UnsafeCell<Option<T>>,
+}
+
+// SAFETY: Access to `value` is serialized by `locked` with Acquire/Release ordering.
+#[cfg(not(any(
+    all(not(target_arch = "wasm32"), any(test, feature = "std")),
+    all(target_arch = "wasm32", not(target_feature = "atomics"))
+)))]
+unsafe impl<T: Send> Sync for StateCell<T> {}
 
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
 impl<T: Default> StateCell<T> {
@@ -271,9 +290,17 @@ impl<T: Default> StateCell<T> {
         let state = guard.get_or_insert_with(T::default);
         f(state)
     }
+
+    /// Resets the inner state to `T::default()` and borrows it mutably for `f`.
+    #[inline]
+    pub fn reset_and_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.insert(T::default());
+        f(state)
+    }
 }
 
-#[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 impl<T: Default> StateCell<T> {
     /// Creates an uninitialized cell that lazily instantiates `T::default()` on first access.
     pub const fn new() -> Self {
@@ -286,6 +313,67 @@ impl<T: Default> StateCell<T> {
         let mut guard = self.0.borrow_mut();
         let state = guard.get_or_insert_with(T::default);
         f(state)
+    }
+
+    /// Resets the inner state to `T::default()` and borrows it mutably for `f`.
+    #[inline]
+    pub fn reset_and_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let mut guard = self.0.borrow_mut();
+        let state = guard.insert(T::default());
+        f(state)
+    }
+}
+
+#[cfg(not(any(
+    all(not(target_arch = "wasm32"), any(test, feature = "std")),
+    all(target_arch = "wasm32", not(target_feature = "atomics"))
+)))]
+impl<T: Default> StateCell<T> {
+    /// Creates an uninitialized cell that lazily instantiates `T::default()` on first access.
+    pub const fn new() -> Self {
+        Self {
+            locked: core::sync::atomic::AtomicBool::new(false),
+            value: core::cell::UnsafeCell::new(None),
+        }
+    }
+
+    #[inline]
+    fn with_slot<R>(&self, reset: bool, f: impl FnOnce(&mut T) -> R) -> R {
+        use core::sync::atomic::Ordering;
+        struct UnlockGuard<'a>(&'a core::sync::atomic::AtomicBool);
+        impl Drop for UnlockGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let _guard = UnlockGuard(&self.locked);
+        // SAFETY: `self.locked` guarantees exclusive mutable access until `_guard` drops.
+        let slot = unsafe { &mut *self.value.get() };
+        let state = if reset {
+            slot.insert(T::default())
+        } else {
+            slot.get_or_insert_with(T::default)
+        };
+        f(state)
+    }
+
+    /// Borrows the inner state mutably for the duration of `f`.
+    #[inline]
+    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        self.with_slot(false, f)
+    }
+
+    /// Resets the inner state to `T::default()` and borrows it mutably for `f`.
+    #[inline]
+    pub fn reset_and_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        self.with_slot(true, f)
     }
 }
 
@@ -304,8 +392,9 @@ macro_rules! export_det_state_machine {
 
         #[unsafe(no_mangle)]
         pub extern "C" fn init(node_id: i32, num_nodes: i32, bug_mode: i32) {
-            __DETWASM_STATE
-                .with(|s| <$ty as $crate::DetStateMachine>::init(s, node_id, num_nodes, bug_mode));
+            __DETWASM_STATE.reset_and_with(|s| {
+                <$ty as $crate::DetStateMachine>::init(s, node_id, num_nodes, bug_mode)
+            });
         }
 
         #[unsafe(no_mangle)]
@@ -369,14 +458,77 @@ macro_rules! buggify {
     };
 }
 
+/// Saturating conversion into `i64` for numeric guidance signals without altering the
+/// original typed comparison performed by [`always_lt!`], [`always_gt!`], etc.
+#[doc(hidden)]
+pub trait IntoGuidanceI64: Copy {
+    /// Converts `self` into an `i64` margin coordinate with saturation on overflow.
+    fn into_guidance_i64(self) -> i64;
+}
+
+macro_rules! impl_into_guidance_i64_int {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl IntoGuidanceI64 for $ty {
+                #[inline]
+                fn into_guidance_i64(self) -> i64 {
+                    i64::try_from(self).unwrap_or_else(|_| {
+                        if self > 0 { i64::MAX } else { i64::MIN }
+                    })
+                }
+            }
+        )+
+    };
+}
+
+impl_into_guidance_i64_int!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+impl IntoGuidanceI64 for f32 {
+    #[inline]
+    fn into_guidance_i64(self) -> i64 {
+        if self.is_nan() {
+            0
+        } else if self >= i64::MAX as f32 {
+            i64::MAX
+        } else if self <= i64::MIN as f32 {
+            i64::MIN
+        } else {
+            self as i64
+        }
+    }
+}
+
+impl IntoGuidanceI64 for f64 {
+    #[inline]
+    fn into_guidance_i64(self) -> i64 {
+        if self.is_nan() {
+            0
+        } else if self >= i64::MAX as f64 {
+            i64::MAX
+        } else if self <= i64::MIN as f64 {
+            i64::MIN
+        } else {
+            self as i64
+        }
+    }
+}
+
 /// Asserts `left < right` and guides the explorer to maximize `left - right` (pushing toward violation).
 #[macro_export]
 macro_rules! always_lt {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __l: i64 = ($left) as i64;
-        let __r: i64 = ($right) as i64;
-        $crate::DetHost::always($host, $id, __l < __r);
-        $crate::DetHost::guide_numeric($host, $id, true, __l, __r);
+        let __host = $host;
+        let __id: &str = $id;
+        let __l = $left;
+        let __r = $right;
+        $crate::DetHost::always(__host, __id, __l < __r);
+        $crate::DetHost::guide_numeric(
+            __host,
+            __id,
+            true,
+            $crate::IntoGuidanceI64::into_guidance_i64(__l),
+            $crate::IntoGuidanceI64::into_guidance_i64(__r),
+        );
     }};
 }
 
@@ -384,10 +536,18 @@ macro_rules! always_lt {
 #[macro_export]
 macro_rules! always_le {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __l: i64 = ($left) as i64;
-        let __r: i64 = ($right) as i64;
-        $crate::DetHost::always($host, $id, __l <= __r);
-        $crate::DetHost::guide_numeric($host, $id, true, __l, __r);
+        let __host = $host;
+        let __id: &str = $id;
+        let __l = $left;
+        let __r = $right;
+        $crate::DetHost::always(__host, __id, __l <= __r);
+        $crate::DetHost::guide_numeric(
+            __host,
+            __id,
+            true,
+            $crate::IntoGuidanceI64::into_guidance_i64(__l),
+            $crate::IntoGuidanceI64::into_guidance_i64(__r),
+        );
     }};
 }
 
@@ -395,10 +555,18 @@ macro_rules! always_le {
 #[macro_export]
 macro_rules! always_gt {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __l: i64 = ($left) as i64;
-        let __r: i64 = ($right) as i64;
-        $crate::DetHost::always($host, $id, __l > __r);
-        $crate::DetHost::guide_numeric($host, $id, false, __l, __r);
+        let __host = $host;
+        let __id: &str = $id;
+        let __l = $left;
+        let __r = $right;
+        $crate::DetHost::always(__host, __id, __l > __r);
+        $crate::DetHost::guide_numeric(
+            __host,
+            __id,
+            false,
+            $crate::IntoGuidanceI64::into_guidance_i64(__l),
+            $crate::IntoGuidanceI64::into_guidance_i64(__r),
+        );
     }};
 }
 
@@ -406,10 +574,18 @@ macro_rules! always_gt {
 #[macro_export]
 macro_rules! always_ge {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __l: i64 = ($left) as i64;
-        let __r: i64 = ($right) as i64;
-        $crate::DetHost::always($host, $id, __l >= __r);
-        $crate::DetHost::guide_numeric($host, $id, false, __l, __r);
+        let __host = $host;
+        let __id: &str = $id;
+        let __l = $left;
+        let __r = $right;
+        $crate::DetHost::always(__host, __id, __l >= __r);
+        $crate::DetHost::guide_numeric(
+            __host,
+            __id,
+            false,
+            $crate::IntoGuidanceI64::into_guidance_i64(__l),
+            $crate::IntoGuidanceI64::into_guidance_i64(__r),
+        );
     }};
 }
 
@@ -417,10 +593,18 @@ macro_rules! always_ge {
 #[macro_export]
 macro_rules! sometimes_gt {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __l: i64 = ($left) as i64;
-        let __r: i64 = ($right) as i64;
-        $crate::DetHost::sometimes($host, $id, __l > __r);
-        $crate::DetHost::guide_numeric($host, $id, true, __l, __r);
+        let __host = $host;
+        let __id: &str = $id;
+        let __l = $left;
+        let __r = $right;
+        $crate::DetHost::sometimes(__host, __id, __l > __r);
+        $crate::DetHost::guide_numeric(
+            __host,
+            __id,
+            true,
+            $crate::IntoGuidanceI64::into_guidance_i64(__l),
+            $crate::IntoGuidanceI64::into_guidance_i64(__r),
+        );
     }};
 }
 
@@ -428,10 +612,18 @@ macro_rules! sometimes_gt {
 #[macro_export]
 macro_rules! sometimes_lt {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __l: i64 = ($left) as i64;
-        let __r: i64 = ($right) as i64;
-        $crate::DetHost::sometimes($host, $id, __l < __r);
-        $crate::DetHost::guide_numeric($host, $id, false, __l, __r);
+        let __host = $host;
+        let __id: &str = $id;
+        let __l = $left;
+        let __r = $right;
+        $crate::DetHost::sometimes(__host, __id, __l < __r);
+        $crate::DetHost::guide_numeric(
+            __host,
+            __id,
+            false,
+            $crate::IntoGuidanceI64::into_guidance_i64(__l),
+            $crate::IntoGuidanceI64::into_guidance_i64(__r),
+        );
     }};
 }
 
@@ -439,6 +631,8 @@ macro_rules! sometimes_lt {
 #[macro_export]
 macro_rules! sometimes_all {
     ($host:expr, $id:expr, $($cond:expr),+ $(,)?) => {{
+        let __host = $host;
+        let __id: &str = $id;
         let mut __true_cnt: u32 = 0;
         let mut __total_cnt: u32 = 0;
         $(
@@ -447,8 +641,8 @@ macro_rules! sometimes_all {
                 __true_cnt += 1;
             }
         )+
-        $crate::DetHost::sometimes($host, $id, __true_cnt == __total_cnt);
-        $crate::DetHost::guide_bool($host, $id, __true_cnt, __total_cnt);
+        $crate::DetHost::sometimes(__host, __id, __true_cnt == __total_cnt);
+        $crate::DetHost::guide_bool(__host, __id, __true_cnt, __total_cnt);
     }};
 }
 
@@ -456,6 +650,8 @@ macro_rules! sometimes_all {
 #[macro_export]
 macro_rules! always_some {
     ($host:expr, $id:expr, $($cond:expr),+ $(,)?) => {{
+        let __host = $host;
+        let __id: &str = $id;
         let mut __true_cnt: u32 = 0;
         let mut __total_cnt: u32 = 0;
         $(
@@ -464,8 +660,8 @@ macro_rules! always_some {
                 __true_cnt += 1;
             }
         )+
-        $crate::DetHost::always($host, $id, __true_cnt > 0);
-        $crate::DetHost::guide_bool($host, $id, __total_cnt.saturating_sub(__true_cnt), __total_cnt);
+        $crate::DetHost::always(__host, __id, __true_cnt > 0);
+        $crate::DetHost::guide_bool(__host, __id, __total_cnt.saturating_sub(__true_cnt), __total_cnt);
     }};
 }
 
@@ -476,8 +672,10 @@ macro_rules! always_some {
 pub struct MockHost {
     /// Simulated logical clock in milliseconds returned by [`DetHost::now_ms`].
     pub now_ms: i64,
-    /// Internal xorshift64* PRNG state (kept non-zero by [`MockHost::new`]).
+    /// Internal xorshift64* PRNG state for guest `rand_u64()` (kept non-zero by [`MockHost::new`]).
     pub rng_state: u64,
+    /// Isolated xorshift64* PRNG state for [`DetHost::buggify`] so fault rolls never perturb `rng_state`.
+    pub fault_rng_state: u64,
     /// Outbound messages captured as `(dst, msg_type, term, key, val)`.
     pub sent: std::vec::Vec<(i32, i32, i32, i32, i32)>,
     /// Logged commits captured as `(term, key, val)`.
@@ -505,6 +703,7 @@ impl MockHost {
         Self {
             now_ms: 0,
             rng_state: seed.max(1),
+            fault_rng_state: (seed ^ 0x9E37_79B9_7F4A_7C15).max(1),
             sent: std::vec::Vec::new(),
             commits: std::vec::Vec::new(),
             always_failures: std::vec::Vec::new(),
@@ -574,7 +773,13 @@ impl DetHost for MockHost {
         if ppm >= 1_000_000 {
             return true;
         }
-        (self.rand_u64() % 1_000_000) < u64::from(ppm)
+        let mut x = self.fault_rng_state.max(1);
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.fault_rng_state = x;
+        let roll = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        (roll % 1_000_000) < u64::from(ppm)
     }
 
     fn guide_numeric(&mut self, id: &str, maximize: bool, left: i64, right: i64) {
@@ -767,5 +972,52 @@ mod tests {
         }
         assert_eq!(hits1, hits2);
         assert!(hits1 > 10 && hits1 < 100);
+    }
+
+    #[test]
+    fn mock_host_buggify_does_not_perturb_guest_rng() {
+        let mut h_clean = MockHost::new(77);
+        let mut h_buggify = MockHost::new(77);
+        for _ in 0..50 {
+            let _ = buggify!(&mut h_buggify, "isolated_fault", 500_000);
+        }
+        for _ in 0..10 {
+            assert_eq!(h_clean.rand_u64(), h_buggify.rand_u64());
+        }
+    }
+
+    #[test]
+    fn guidance_macros_preserve_unsigned_float_comparisons_and_single_eval() {
+        let mut h = MockHost::new(11);
+        let big: u64 = (i64::MAX as u64) + 100;
+        always_gt!(&mut h, "u64_gt", big, 1u64);
+        always_lt!(&mut h, "f64_lt", 0.25_f64, 0.75_f64);
+        assert!(h.always_failures.is_empty());
+
+        let mut host_evals = 0u32;
+        let mut id_evals = 0u32;
+        always_le!(
+            {
+                host_evals += 1;
+                &mut h
+            },
+            {
+                id_evals += 1;
+                "single_eval"
+            },
+            5u32,
+            10u32
+        );
+        assert_eq!(host_evals, 1);
+        assert_eq!(id_evals, 1);
+    }
+
+    #[test]
+    fn exported_init_resets_state_cell_on_reinit() {
+        exported_abi_check::init(1, 3, 0);
+        exported_abi_check::on_tick();
+        exported_abi_check::on_tick();
+        exported_abi_check::init(2, 3, 0);
+        assert_eq!(exported_abi_check::on_client_write(1, 2), 1);
     }
 }

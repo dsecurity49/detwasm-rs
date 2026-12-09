@@ -47,6 +47,8 @@ pub struct NodeSnapshot {
     pub tables: Arc<BTreeMap<String, TableSnapshot>>,
     /// Exact PRNG state for the node's isolated stream.
     pub rng: DetRngState,
+    /// Optional isolated fault/buggify PRNG state (preserved across snapshots and hashed when set).
+    pub fault_rng: Option<DetRngState>,
     /// Domain-separated BLAKE3 digest covering all fields above.
     pub state_hash: PageHash,
 }
@@ -118,6 +120,31 @@ impl NodeSnapshot {
         h.update(&rng.stream.to_le_bytes());
         h.update(&rng.word_pos.to_le_bytes());
         PageHash(*h.finalize().as_bytes())
+    }
+
+    /// Computes the canonical BLAKE3 digest including an optional isolated `fault_rng` stream.
+    pub fn compute_hash_with_fault_rng(
+        node_id: NodeId,
+        incarnation: IncarnationId,
+        memory: &PageTree,
+        globals: &BTreeMap<String, DetVal>,
+        tables: &BTreeMap<String, TableSnapshot>,
+        rng: &DetRngState,
+        fault_rng: Option<&DetRngState>,
+    ) -> PageHash {
+        let base = Self::compute_hash(node_id, incarnation, memory, globals, tables, rng);
+        match fault_rng {
+            None => base,
+            Some(fr) => {
+                let mut h = blake3::Hasher::new();
+                h.update(b"detwasm-node-snap-fault-rng-v1:");
+                h.update(&base.0);
+                h.update(&fr.seed);
+                h.update(&fr.stream.to_le_bytes());
+                h.update(&fr.word_pos.to_le_bytes());
+                PageHash(*h.finalize().as_bytes())
+            }
+        }
     }
 }
 
@@ -291,14 +318,23 @@ pub struct NodeStateDiff {
     pub memory_diffs: Vec<MemoryByteDiff>,
     /// Total number of 4 KiB pages whose contents differed.
     pub total_differing_pages: usize,
+    /// Exported `funcref` table names whose size or slots differ.
+    pub table_diffs: Vec<String>,
+    /// Whether the node restart incarnation changed (`(left, right)`).
+    pub incarnation_diff: Option<(IncarnationId, IncarnationId)>,
+    /// Whether the node PRNG or fault PRNG state diverged.
+    pub rng_diff: bool,
 }
 
 impl NodeStateDiff {
-    /// Returns `true` when both snapshots have identical memory length, pages, and globals.
+    /// Returns `true` when memory, globals, tables, incarnation, and PRNGs are bit-identical.
     pub fn is_identical(&self) -> bool {
         self.memory_len_left == self.memory_len_right
             && self.global_diffs.is_empty()
             && self.total_differing_pages == 0
+            && self.table_diffs.is_empty()
+            && self.incarnation_diff.is_none()
+            && !self.rng_diff
     }
 }
 
@@ -360,6 +396,25 @@ pub fn diff_node_snapshots(
         }
     }
 
+    let mut table_diffs = Vec::new();
+    for (k, lv) in left.tables.iter() {
+        match right.tables.get(k) {
+            Some(rv) if rv == lv => {}
+            _ => table_diffs.push(k.clone()),
+        }
+    }
+    for k in right.tables.keys() {
+        if !left.tables.contains_key(k) {
+            table_diffs.push(k.clone());
+        }
+    }
+    let incarnation_diff = if left.incarnation != right.incarnation {
+        Some((left.incarnation, right.incarnation))
+    } else {
+        None
+    };
+    let rng_diff = left.rng != right.rng || left.fault_rng != right.fault_rng;
+
     NodeStateDiff {
         node_id: left.node_id,
         memory_len_left: left.memory.byte_len,
@@ -367,6 +422,9 @@ pub fn diff_node_snapshots(
         global_diffs,
         memory_diffs,
         total_differing_pages,
+        table_diffs,
+        incarnation_diff,
+        rng_diff,
     }
 }
 
@@ -414,6 +472,7 @@ mod tests {
             globals: Arc::new(globals),
             tables: Arc::new(tables),
             rng,
+            fault_rng: None,
             state_hash,
         }
     }
@@ -500,6 +559,7 @@ mod tests {
             globals: Arc::new(g_left),
             tables: Arc::clone(&tables),
             rng,
+            fault_rng: None,
             state_hash: PageHash::ZERO,
         };
         let snap_r = NodeSnapshot {
@@ -509,6 +569,7 @@ mod tests {
             globals: Arc::new(g_right),
             tables,
             rng,
+            fault_rng: None,
             state_hash: PageHash::ZERO,
         };
 
@@ -521,5 +582,60 @@ mod tests {
         assert_eq!(diff.memory_diffs[0].byte_offset, 128);
         assert_eq!(diff.memory_diffs[0].left, vec![0xAA, 0xBB]);
         assert_eq!(diff.memory_diffs[0].right, vec![0xCC, 0xDD]);
+    }
+
+    #[test]
+    fn partial_page_shrink_zeroes_trailing_bytes() {
+        let full = [0xABu8; SNAP_PAGE_SIZE];
+        let tree = PageTree::empty(SNAP_PAGE_SIZE * 2).apply_dirty_batch(
+            SNAP_PAGE_SIZE * 2,
+            &[(0, Some(Arc::new(full))), (1, Some(Arc::new(full)))],
+        );
+        let shrunk = tree.apply_dirty_batch(100, &[]);
+        let mut expected_page = [0u8; SNAP_PAGE_SIZE];
+        expected_page[..100].fill(0xAB);
+        let expected = PageTree::empty(100)
+            .apply_dirty_batch(100, &[(0, Some(Arc::new(expected_page)))]);
+        assert_eq!(shrunk.root_hash, expected.root_hash);
+        assert_eq!(shrunk.get_page(0), expected.get_page(0));
+    }
+
+    #[test]
+    fn diff_node_snapshots_detects_tables_incarnation_and_rng() {
+        let mem = PageTree::empty(SNAP_PAGE_SIZE);
+        let globals = Arc::new(BTreeMap::new());
+        let rng0 = detwasm_types::Seed64(1)
+            .derive_node_rng(NodeId(0), IncarnationId(0))
+            .snapshot();
+        let rng1 = detwasm_types::Seed64(2)
+            .derive_node_rng(NodeId(0), IncarnationId(1))
+            .snapshot();
+        let mut t1 = BTreeMap::new();
+        t1.insert("tbl".to_string(), TableSnapshot { size: 1, slots: vec![Some(1)] });
+        let snap_l = NodeSnapshot {
+            node_id: NodeId(0),
+            incarnation: IncarnationId(0),
+            memory: mem.clone(),
+            globals: Arc::clone(&globals),
+            tables: Arc::new(BTreeMap::new()),
+            rng: rng0,
+            fault_rng: None,
+            state_hash: PageHash::ZERO,
+        };
+        let snap_r = NodeSnapshot {
+            node_id: NodeId(0),
+            incarnation: IncarnationId(1),
+            memory: mem,
+            globals,
+            tables: Arc::new(t1),
+            rng: rng1,
+            fault_rng: None,
+            state_hash: PageHash::ZERO,
+        };
+        let diff = diff_node_snapshots(&snap_l, &snap_r, 8);
+        assert!(!diff.is_identical());
+        assert_eq!(diff.incarnation_diff, Some((IncarnationId(0), IncarnationId(1))));
+        assert!(diff.rng_diff);
+        assert_eq!(diff.table_diffs.len(), 1);
     }
 }

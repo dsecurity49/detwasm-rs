@@ -147,14 +147,11 @@ impl PageTree {
         }
     }
 
-    /// Looks up the 4 KiB slice for `page_idx` (`None` means canonically all-zero or out of bounds).
-    pub fn get_page(&self, page_idx: usize) -> Option<&[u8; SNAP_PAGE_SIZE]> {
-        if page_idx >= self.byte_len.div_ceil(SNAP_PAGE_SIZE)
-            || page_idx >= (1usize << (TREE_DEPTH * RADIX_BITS))
-        {
+    fn get_page_from_root(root: &TrieNode, page_idx: usize) -> Option<&[u8; SNAP_PAGE_SIZE]> {
+        if page_idx >= (1usize << (TREE_DEPTH * RADIX_BITS)) {
             return None;
         }
-        let mut cur = self.root.as_ref();
+        let mut cur = root;
         for level in (1..=TREE_DEPTH).rev() {
             match cur {
                 TrieNode::Zero(_) => return None,
@@ -171,6 +168,14 @@ impl PageTree {
             TrieNode::Leaf(leaf) => Some(leaf.data.as_ref()),
             TrieNode::Branch(_) => unreachable!("branch at leaf level"),
         }
+    }
+
+    /// Looks up the 4 KiB slice for `page_idx` (`None` means canonically all-zero or out of bounds).
+    pub fn get_page(&self, page_idx: usize) -> Option<&[u8; SNAP_PAGE_SIZE]> {
+        if page_idx >= self.byte_len.div_ceil(SNAP_PAGE_SIZE) {
+            return None;
+        }
+        Self::get_page_from_root(self.root.as_ref(), page_idx)
     }
 
     /// Batched O(D) bottom-up path-copy update.
@@ -212,6 +217,22 @@ impl PageTree {
             }
             if !deduped.is_empty() {
                 root = apply_batch_rec(&root, TREE_DEPTH as u8, &deduped);
+            }
+        }
+        let rem = new_byte_len % SNAP_PAGE_SIZE;
+        if rem != 0 && new_pages > 0 {
+            let last_idx = new_pages - 1;
+            if let Some(existing) = Self::get_page_from_root(root.as_ref(), last_idx)
+                && existing[rem..].iter().any(|&b| b != 0)
+            {
+                let mut trimmed = *existing;
+                trimmed[rem..].fill(0);
+                let leaf = if trimmed.iter().all(|&b| b == 0) {
+                    None
+                } else {
+                    Some(Arc::new(trimmed))
+                };
+                root = apply_batch_rec(&root, TREE_DEPTH as u8, &[(last_idx, leaf)]);
             }
         }
         let root_hash = hash_tree_root(new_byte_len, root.hash());
