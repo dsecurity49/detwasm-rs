@@ -235,6 +235,21 @@ enum Command {
         /// Run native pure-Rust Adya/Elle DSG transactional isolation checker (G0/G1a/G1b/G1c/G-single/G2-item)
         #[arg(long)]
         check_isolation: bool,
+        /// TigerBeetle persistent sector read-bitrot probability (0..=1_000_000 ppm)
+        #[arg(long)]
+        read_bitrot_ppm: Option<u32>,
+        /// TigerBeetle misdirected-write probability on multi-sector files (0..=1_000_000 ppm)
+        #[arg(long)]
+        write_misdirect_ppm: Option<u32>,
+        /// TigerBeetle crash-target sector corruption probability (0..=1_000_000 ppm)
+        #[arg(long)]
+        crash_corrupt_ppm: Option<u32>,
+        /// Antithesis Amnesia fsyncgate EIO probability (0..=1_000_000 ppm)
+        #[arg(long)]
+        fsync_eio_ppm: Option<u32>,
+        /// Enable NVMe fail-slow DiskLatencyModel preset (5% 40x tail spikes)
+        #[arg(long)]
+        disk_fail_slow: bool,
         /// Export a native zstd-compressed Perfetto `.pftrace` cluster timeline
         #[arg(long)]
         perfetto: Option<PathBuf>,
@@ -1564,6 +1579,11 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             wasi,
             export_elle,
             check_isolation,
+            read_bitrot_ppm,
+            write_misdirect_ppm,
+            crash_corrupt_ppm,
+            fsync_eio_ppm,
+            disk_fail_slow,
             perfetto,
             html_report,
         } => {
@@ -1579,6 +1599,21 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 .map_err(|e| DetError::Simulation(format!("parse cluster manifest: {e}")))?;
             if let Some(s) = seed {
                 spec.seed = s;
+            }
+            if let Some(ppm) = read_bitrot_ppm {
+                spec.disk_faults.read_bitrot_prob_ppm = ppm.min(1_000_000);
+            }
+            if let Some(ppm) = write_misdirect_ppm {
+                spec.disk_faults.write_misdirect_prob_ppm = ppm.min(1_000_000);
+            }
+            if let Some(ppm) = crash_corrupt_ppm {
+                spec.disk_faults.crash_corrupt_prob_ppm = ppm.min(1_000_000);
+            }
+            if let Some(ppm) = fsync_eio_ppm {
+                spec.disk_faults.fsync_eio_prob_ppm = ppm.min(1_000_000);
+            }
+            if disk_fail_slow {
+                spec.disk_latency = detwasm_runtime::vfs::DiskLatencyModel::nvme_fail_slow();
             }
             if let Some(ref w) = wasi {
                 spec.wasi_version = match w.as_str() {

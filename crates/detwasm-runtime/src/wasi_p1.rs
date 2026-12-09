@@ -143,6 +143,13 @@ impl DetWasiP1Host {
         self.vfs.set_clock_ns(wall);
     }
 
+    fn charge_disk_latency(&mut self, op: crate::vfs::DiskOpKind) {
+        let lat = self.vfs.sample_io_latency_ns(op);
+        if lat > 0 {
+            self.now_ns = self.now_ns.saturating_add(lat);
+        }
+    }
+
     fn alloc_fd(&mut self, fd: P1Fd) -> u32 {
         let id = self.next_fd;
         self.next_fd += 1;
@@ -816,6 +823,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                                 .vfs
                                 .write_at(&entry.path, entry.offset, &payload)
                         };
+                        caller
+                            .data_mut()
+                            .charge_disk_latency(crate::vfs::DiskOpKind::Write);
                         match res {
                             Ok(n) => {
                                 let new_end =
@@ -894,11 +904,14 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     payload.extend_from_slice(slice);
                 }
                 caller.data_mut().sync_vfs_clock();
-                match caller
+                let res = caller
                     .data_mut()
                     .vfs
-                    .write_at(&entry.path, offset, &payload)
-                {
+                    .write_at(&entry.path, offset, &payload);
+                caller
+                    .data_mut()
+                    .charge_disk_latency(crate::vfs::DiskOpKind::Write);
+                match res {
                     Ok(n) => {
                         let _ = write_u32(&mem, caller.as_context_mut(), nwritten_ptr, n as u32);
                         ERRNO_SUCCESS as u32
@@ -951,11 +964,15 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         if !entry.readable {
                             return ERRNO_ACCES as u32;
                         }
-                        match caller.data_mut().vfs.read_at_with_faults(
+                        let r = caller.data_mut().vfs.read_at_with_faults(
                             &entry.path,
                             entry.offset,
                             buf_len as usize,
-                        ) {
+                        );
+                        caller
+                            .data_mut()
+                            .charge_disk_latency(crate::vfs::DiskOpKind::Read);
+                        match r {
                             Ok(b) => {
                                 if let Some(e) = caller.data_mut().fds.get_mut(&fd) {
                                     e.offset = e.offset.saturating_add(b.len() as u64);
@@ -1018,11 +1035,15 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     if buf_len == 0 {
                         continue;
                     }
-                    let bytes = match caller.data_mut().vfs.read_at_with_faults(
+                    let r = caller.data_mut().vfs.read_at_with_faults(
                         &entry.path,
                         offset,
                         buf_len as usize,
-                    ) {
+                    );
+                    caller
+                        .data_mut()
+                        .charge_disk_latency(crate::vfs::DiskOpKind::Read);
+                    let bytes = match r {
                         Ok(b) => b,
                         Err(e) => return map_vfs_err(e) as u32,
                     };
@@ -1114,7 +1135,11 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     let Some(entry) = caller.data().fds.get(&fd).cloned() else {
                         return ERRNO_BADF as u32;
                     };
-                    match caller.data_mut().vfs.sync_file(&entry.path) {
+                    let r = caller.data_mut().vfs.sync_file(&entry.path);
+                    caller
+                        .data_mut()
+                        .charge_disk_latency(crate::vfs::DiskOpKind::Sync);
+                    match r {
                         Ok(()) => ERRNO_SUCCESS as u32,
                         Err(e) => map_vfs_err(e) as u32,
                     }
