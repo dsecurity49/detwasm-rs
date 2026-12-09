@@ -1,4 +1,4 @@
-use detwasm_sansio::{export_det_state_machine, DetHost, DetStateMachine, Msg};
+use detwasm_sansio::{always_lt, export_det_state_machine, sometimes_gt, DetHost, DetStateMachine, Msg};
 
 const MSG_VOTE_REQ: i32 = 1;
 const MSG_VOTE_RESP: i32 = 2;
@@ -49,6 +49,7 @@ impl DetStateMachine for SansIoLeaseKv {
         }
         if now - self.last_contact_ms >= self.election_timeout_ms {
             self.term += 1;
+            always_lt!(host, "term_bounded", i64::from(self.term), 1000);
             self.voted_for = self.node_id;
             self.votes = 1;
             self.last_contact_ms = now;
@@ -82,6 +83,7 @@ impl DetStateMachine for SansIoLeaseKv {
                     self.votes += 1;
                     if self.votes * 2 > self.num_nodes {
                         self.is_leader = true;
+                        sometimes_gt!(host, "leader_elected_votes", i64::from(self.votes), i64::from(self.num_nodes / 2));
                         self.last_contact_ms = now;
                     }
                 }

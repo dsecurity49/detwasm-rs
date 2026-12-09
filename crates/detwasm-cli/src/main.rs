@@ -1,5 +1,6 @@
 #![deny(clippy::disallowed_types)] // CLI wall-clock reporting intentionally uses Instant.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -26,8 +27,9 @@ use detwasm_sim::{ChaosConfig, FaultTapeMode, SchedulerMode, SimCluster};
 use detwasm_types::trace_kind;
 use detwasm_types::{DetError, IncarnationId, NodeId, PageHash, Seed64, SimTimeNs};
 use detwasm_verify::oracle::{
-    HistoryOp, KvInput, KvOutput, KvRegisterModel, LinearizabilityOracle, LinearizabilityResult,
-    check_elle_isolation, export_elle_history_json, kv_history_to_elle_txns,
+    ElleMicroOp, ElleTxnOp, ElleTxnStatus, HistoryOp, KvInput, KvOutput, KvRegisterModel,
+    LinearizabilityOracle, LinearizabilityResult, check_elle_isolation, export_elle_history_json,
+    kv_history_to_elle_txns,
 };
 use detwasm_verify::perfetto::export_perfetto_pftrace;
 use detwasm_verify::report::{HtmlReportInput, ReportStatus, export_html_report};
@@ -65,7 +67,7 @@ enum Command {
         trace: Option<PathBuf>,
         #[arg(long)]
         check_determinism: bool,
-        /// Event scheduling strategy (`fifo` or `pctcp`)
+        /// Event scheduling strategy (`fifo`, `pctcp`, or `urw`)
         #[arg(long, default_value = "fifo")]
         scheduler: String,
         /// PCTCP bug depth when `--scheduler pctcp` is enabled
@@ -91,7 +93,7 @@ enum Command {
         stop_on_first: bool,
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Event scheduling strategy (`fifo` or `pctcp`)
+        /// Event scheduling strategy (`fifo`, `pctcp`, or `urw`)
         #[arg(long, default_value = "fifo")]
         scheduler: String,
         /// PCTCP bug depth when `--scheduler pctcp` is enabled
@@ -415,6 +417,96 @@ fn parse_kv_history_from_outcomes(
 
 /// Run a manifest and classify guest panics, non-zero exits, and linearizability
 /// failures as shrinkable violations rather than fatal harness errors.
+
+/// Parses multi-operation `TXN` lines from WASI cluster stdout for native Adya/Elle isolation
+/// checking (`G0`, `G1a`, `G1b`, `G1c`, `G-single`, `G2-item` Write Skew, `StrictSerializability`).
+///
+/// Supported stdout line grammar:
+/// - `TXN <txn_id> BEGIN <invoke_ms>`
+/// - `TXN <txn_id> READ <key> VAL <val>` / `TXN <txn_id> READ <key> NONE`
+/// - `TXN <txn_id> WRITE <key> <val>`
+/// - `TXN <txn_id> COMMIT <return_ms>` / `TXN <txn_id> ABORT <return_ms>`
+///
+/// Falls back to single-statement `kv_history_to_elle_txns` when no `TXN` lines are emitted.
+fn parse_elle_txns_from_outcomes(
+    outcomes: &[detwasm_runtime::wasi_p2::WasiP2RunOutcome],
+) -> Vec<ElleTxnOp> {
+    let mut txns: BTreeMap<(u32, u64), ElleTxnOp> = BTreeMap::new();
+    for out in outcomes {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            match parts.as_slice() {
+                ["TXN", tid_s, "BEGIN", inv_s] => {
+                    if let (Ok(tid), Ok(inv)) = (tid_s.parse::<u64>(), inv_s.parse::<u64>()) {
+                        txns.entry((out.node_id.0, tid)).or_insert(ElleTxnOp {
+                            client: out.node_id.0,
+                            invoke_ns: SimTimeNs::from_ms(inv),
+                            return_ns: None,
+                            status: ElleTxnStatus::Info,
+                            ops: Vec::new(),
+                        });
+                    }
+                }
+                ["TXN", tid_s, "READ", k_s, "VAL", v_s] => {
+                    if let (Ok(tid), Ok(key), Ok(val)) =
+                        (tid_s.parse::<u64>(), k_s.parse::<i64>(), v_s.parse::<i64>())
+                        && let Some(t) = txns.get_mut(&(out.node_id.0, tid))
+                    {
+                        t.ops.push(ElleMicroOp::Read {
+                            key,
+                            value: Some(serde_json::json!(val)),
+                        });
+                    }
+                }
+                ["TXN", tid_s, "READ", k_s, "NONE"] => {
+                    if let (Ok(tid), Ok(key)) = (tid_s.parse::<u64>(), k_s.parse::<i64>())
+                        && let Some(t) = txns.get_mut(&(out.node_id.0, tid))
+                    {
+                        t.ops.push(ElleMicroOp::Read { key, value: None });
+                    }
+                }
+                ["TXN", tid_s, "WRITE", k_s, v_s] => {
+                    if let (Ok(tid), Ok(key), Ok(val)) =
+                        (tid_s.parse::<u64>(), k_s.parse::<i64>(), v_s.parse::<i64>())
+                        && let Some(t) = txns.get_mut(&(out.node_id.0, tid))
+                    {
+                        t.ops.push(ElleMicroOp::Write {
+                            key,
+                            value: serde_json::json!(val),
+                        });
+                    }
+                }
+                ["TXN", tid_s, "COMMIT", ret_s] => {
+                    if let (Ok(tid), Ok(ret)) = (tid_s.parse::<u64>(), ret_s.parse::<u64>())
+                        && let Some(t) = txns.get_mut(&(out.node_id.0, tid))
+                    {
+                        t.return_ns = Some(SimTimeNs::from_ms(ret));
+                        t.status = ElleTxnStatus::Ok;
+                    }
+                }
+                ["TXN", tid_s, "ABORT", ret_s] => {
+                    if let (Ok(tid), Ok(ret)) = (tid_s.parse::<u64>(), ret_s.parse::<u64>())
+                        && let Some(t) = txns.get_mut(&(out.node_id.0, tid))
+                    {
+                        t.return_ns = Some(SimTimeNs::from_ms(ret));
+                        t.status = ElleTxnStatus::Fail;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !txns.is_empty() {
+        let mut out: Vec<ElleTxnOp> = txns.into_values().collect();
+        out.sort_by_key(|t| (t.invoke_ns, t.client));
+        out
+    } else {
+        let history = parse_kv_history_from_outcomes(outcomes);
+        kv_history_to_elle_txns(&history)
+    }
+}
+
 fn check_manifest_violation(
     base_dir: &std::path::Path,
     manifest: &WasiClusterManifest,
@@ -673,8 +765,9 @@ fn parse_scheduler_mode(name: &str, depth: usize) -> Result<SchedulerMode, DetEr
             depth: depth.max(1),
             window_ms: 40,
         }),
+        "urw" => Ok(SchedulerMode::Urw { window_ms: 40 }),
         other => Err(DetError::Simulation(format!(
-            "invalid --scheduler `{other}` (expected `fifo` or `pctcp`)"
+            "invalid --scheduler `{other}` (expected `fifo`, `pctcp`, or `urw`)"
         ))),
     }
 }
@@ -1495,8 +1588,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 }
 
                 if check_isolation {
-                    let history = parse_kv_history_from_outcomes(&rep1.outcomes);
-                    let txns = kv_history_to_elle_txns(&history);
+                    let txns = parse_elle_txns_from_outcomes(&rep1.outcomes);
                     let iso = check_elle_isolation(&txns);
                     println!(
                         "  elle_isolation txns={} dsg_edges={} anomalies={}",
@@ -2064,5 +2156,48 @@ mod tests {
             }
         );
         assert!(parse_probe_mem_spec("1:64").is_err());
+    }
+}
+
+#[cfg(test)]
+mod cli_unit_tests {
+    use super::*;
+    use detwasm_runtime::wasi_core::WasiP2RunOutcome;
+    use detwasm_verify::oracle::IsolationAnomaly;
+
+    #[test]
+    fn parse_elle_txns_detects_multi_op_g2_item_write_skew() {
+        let mk = |node: u32, stdout: &[u8]| WasiP2RunOutcome {
+            node_id: NodeId(node),
+            exit_code: 0,
+            final_time: SimTimeNs(0),
+            virtual_sleeps: 0,
+            fuel_consumed: 0,
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+            vfs_merkle_root: PageHash([0u8; 32]),
+            sockets_merkle_root: PageHash([0u8; 32]),
+        };
+        let outcomes = vec![
+            mk(
+                0,
+                b"TXN 1 BEGIN 0\nTXN 1 WRITE 1 10\nTXN 1 WRITE 2 20\nTXN 1 COMMIT 5\nTXN 2 BEGIN 10\nTXN 2 READ 1 VAL 10\nTXN 2 READ 2 VAL 20\nTXN 2 WRITE 1 11\nTXN 2 COMMIT 25\n",
+            ),
+            mk(
+                1,
+                b"TXN 3 BEGIN 12\nTXN 3 READ 1 VAL 10\nTXN 3 READ 2 VAL 20\nTXN 3 WRITE 2 21\nTXN 3 COMMIT 28\n",
+            ),
+        ];
+        let txns = parse_elle_txns_from_outcomes(&outcomes);
+        assert_eq!(txns.len(), 3);
+        let report = check_elle_isolation(&txns);
+        assert!(
+            report
+                .anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::G2ItemWriteSkew { .. })),
+            "expected G2-item Write Skew from multi-op TXN logs, got {:?}",
+            report.anomalies
+        );
     }
 }

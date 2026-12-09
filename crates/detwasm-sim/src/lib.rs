@@ -459,6 +459,79 @@ pub enum SchedulerMode {
         /// Concurrent event reordering window in virtual milliseconds.
         window_ms: u64,
     },
+    /// Selectively Uniform Random Walk (URW / SURW, Zhao et al., ASPLOS '25).
+    ///
+    /// Samples concurrent events within `window_ms` weighted by each node's remaining event
+    /// budget (`e_i / sum_j e_j`), eliminating the binomial concentration bias of naive random
+    /// scheduling so extreme asymmetric interleavings are sampled uniformly.
+    Urw {
+        /// Concurrent event reordering window in virtual milliseconds.
+        window_ms: u64,
+    },
+}
+
+/// Deterministic ASPLOS '25 Uniform Random Walk (URW) scheduler state (snapshotted for CoW rewind).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct UrwState {
+    remaining_per_node: Vec<u64>,
+    rng_state: DetRngState,
+}
+
+impl Default for UrwState {
+    fn default() -> Self {
+        Self::new(Seed64(1), 1, 200)
+    }
+}
+
+impl UrwState {
+    fn new(seed: Seed64, num_nodes: usize, horizon_per_node: u64) -> Self {
+        let rng = seed.derive_node_rng(NodeId(u32::MAX - 2), IncarnationId(0));
+        Self {
+            remaining_per_node: vec![horizon_per_node.max(16); num_nodes.max(1)],
+            rng_state: rng.snapshot(),
+        }
+    }
+
+    fn pick_index(&mut self, candidates: &[ScheduledEvent]) -> usize {
+        if candidates.len() <= 1 {
+            return 0;
+        }
+        let mut total_weight: u64 = 0;
+        for c in candidates {
+            let w = self
+                .remaining_per_node
+                .get(c.target.0 as usize)
+                .copied()
+                .unwrap_or(1)
+                .max(1);
+            total_weight = total_weight.saturating_add(w);
+        }
+        if total_weight == 0 {
+            return 0;
+        }
+        let mut rng = DetRng::restore(&self.rng_state);
+        let mut r = rng.next_u64() % total_weight;
+        self.rng_state = rng.snapshot();
+        for (i, c) in candidates.iter().enumerate() {
+            let w = self
+                .remaining_per_node
+                .get(c.target.0 as usize)
+                .copied()
+                .unwrap_or(1)
+                .max(1);
+            if r < w {
+                return i;
+            }
+            r -= w;
+        }
+        candidates.len() - 1
+    }
+
+    fn on_step(&mut self, node: NodeId) {
+        if let Some(rem) = self.remaining_per_node.get_mut(node.0 as usize) {
+            *rem = rem.saturating_sub(1).max(1);
+        }
+    }
 }
 
 /// Deterministic PCTCP priority-chain scheduler state (snapshotted for CoW rewind).
@@ -724,6 +797,8 @@ pub struct SimStateSnapshot {
     trace_entries_len: usize,
     last_merkle_root: [u8; 32],
     pctcp: PctcpState,
+    #[serde(default)]
+    urw: UrwState,
     hb_novelty: BTreeSet<(u16, u16, u16, u16)>,
     last_node_event: BTreeMap<u16, (u16, u16)>,
     last_global_event: Option<(u16, u16)>,
@@ -821,6 +896,7 @@ pub struct SimCluster<N: SimNode> {
     /// Reference-counted CoW snapshot store for time-travel restore and shrinking.
     pub snapshots: SnapshotStore<SimStateSnapshot>,
     pctcp: PctcpState,
+    urw: UrwState,
     /// Unique happens-before causality pairs observed during this run.
     pub hb_novelty: BTreeSet<(u16, u16, u16, u16)>,
     last_node_event: BTreeMap<u16, (u16, u16)>,
@@ -853,7 +929,11 @@ impl<N: SimNode> SimCluster<N> {
             SchedulerMode::Pctcp { depth, .. } => {
                 PctcpState::new(seed, num_nodes as usize, depth, 600)
             }
-            SchedulerMode::Fifo => PctcpState::default(),
+            SchedulerMode::Fifo | SchedulerMode::Urw { .. } => PctcpState::default(),
+        };
+        let urw = match chaos.scheduler {
+            SchedulerMode::Urw { .. } => UrwState::new(seed, num_nodes as usize, 200),
+            SchedulerMode::Fifo | SchedulerMode::Pctcp { .. } => UrwState::default(),
         };
         let mut cluster = Self {
             seed,
@@ -884,6 +964,7 @@ impl<N: SimNode> SimCluster<N> {
             cov_edges: BTreeSet::new(),
             snapshots: SnapshotStore::new(),
             pctcp,
+            urw,
             hb_novelty: BTreeSet::new(),
             last_node_event: BTreeMap::new(),
             last_global_event: None,
@@ -926,8 +1007,14 @@ impl<N: SimNode> SimCluster<N> {
 
         self.chaos = new_chaos;
         self.fault_mode = FaultTapeMode::Record;
-        if let SchedulerMode::Pctcp { depth, .. } = self.chaos.scheduler {
-            self.pctcp = PctcpState::new(branch_seed, self.nodes.len(), depth, 600);
+        match self.chaos.scheduler {
+            SchedulerMode::Pctcp { depth, .. } => {
+                self.pctcp = PctcpState::new(branch_seed, self.nodes.len(), depth, 600);
+            }
+            SchedulerMode::Urw { .. } => {
+                self.urw = UrwState::new(branch_seed, self.nodes.len(), 200);
+            }
+            SchedulerMode::Fifo => {}
         }
     }
 
@@ -1178,6 +1265,26 @@ impl<N: SimNode> SimCluster<N> {
                 }
                 Some(chosen)
             }
+            SchedulerMode::Urw { window_ms } => {
+                let first = self.queue.pop()?.0;
+                let window_end = first
+                    .deliver_at
+                    .saturating_add(window_ms.saturating_mul(1_000_000));
+                let mut candidates = vec![first];
+                while let Some(Reverse(peek)) = self.queue.peek() {
+                    if peek.deliver_at <= window_end {
+                        candidates.push(self.queue.pop().unwrap().0);
+                    } else {
+                        break;
+                    }
+                }
+                let best_idx = self.urw.pick_index(&candidates);
+                let chosen = candidates.swap_remove(best_idx);
+                for rem in candidates {
+                    self.queue.push(Reverse(rem));
+                }
+                Some(chosen)
+            }
         }
     }
 
@@ -1212,10 +1319,12 @@ impl<N: SimNode> SimCluster<N> {
             self.inject_replay_faults_for_step(current_step)?;
             return Ok(true);
         }
-        if matches!(self.chaos.scheduler, SchedulerMode::Pctcp { .. })
-            && self.lifecycle[idx] == NodeLifecycle::Running
-        {
-            self.pctcp.on_step(current_step, ev.target);
+        if self.lifecycle[idx] == NodeLifecycle::Running {
+            match self.chaos.scheduler {
+                SchedulerMode::Pctcp { .. } => self.pctcp.on_step(current_step, ev.target),
+                SchedulerMode::Urw { .. } => self.urw.on_step(ev.target),
+                SchedulerMode::Fifo => {}
+            }
         }
 
         match ev.kind {
@@ -1489,6 +1598,7 @@ impl<N: SimNode> SimCluster<N> {
             trace_entries_len: self.trace_entries.len(),
             last_merkle_root: self.last_merkle_root,
             pctcp: self.pctcp.clone(),
+            urw: self.urw.clone(),
             hb_novelty: self.hb_novelty.clone(),
             last_node_event: self.last_node_event.clone(),
             last_global_event: self.last_global_event,
@@ -2098,5 +2208,32 @@ mod tests {
         );
         g1.merge(&g2);
         assert_eq!(g1.best_by_id["all_ok"].score, 500_000);
+    }
+
+    #[test]
+    fn urw_scheduler_is_deterministic_and_samples_asymmetric_interleavings() {
+        let mut s1 = UrwState::new(Seed64(1337), 3, 50);
+        let mut s2 = UrwState::new(Seed64(1337), 3, 50);
+        let mk = |node: u32, seq: u64| ScheduledEvent {
+            deliver_at: SimTimeNs(10),
+            seq_id: SeqId(seq),
+            target: NodeId(node),
+            target_incarnation: None,
+            kind: EventKind::Tick,
+        };
+        let cands = vec![mk(0, 1), mk(1, 2), mk(2, 3)];
+        let mut counts = [0usize; 3];
+        for _ in 0..90 {
+            let p1 = s1.pick_index(&cands);
+            let p2 = s2.pick_index(&cands);
+            assert_eq!(p1, p2, "URW scheduler must be bit-for-bit deterministic");
+            counts[p1] += 1;
+            s1.on_step(NodeId(p1 as u32));
+            s2.on_step(NodeId(p2 as u32));
+        }
+        assert!(
+            counts.iter().all(|&c| c > 0),
+            "URW must sample all runnable nodes: {counts:?}"
+        );
     }
 }
