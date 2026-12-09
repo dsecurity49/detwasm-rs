@@ -1242,7 +1242,7 @@ impl<N: SimNode> SimCluster<N> {
                             src.0, key, val, term, hi_node.0, hi_val, hi_term, self.now.as_ms()
                         ),
                     });
-                } else if term == hi_term && val != hi_val {
+                } else if term == hi_term && val != hi_val && src != hi_node {
                     self.record_trace(seq, src, trace_kind::VIOLATION, &p);
                     self.violations.push(InvariantViolation {
                         kind: "SAME_TERM_SPLIT_BRAIN".to_string(),

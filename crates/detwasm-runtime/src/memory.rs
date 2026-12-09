@@ -6,7 +6,7 @@
 //! worker via a thread-local slot (`take_created_regions`) immediately after instantiation.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use detwasm_snap::TrackedRegion;
 use wasmtime::{LinearMemory, MemoryCreator, MemoryType};
@@ -14,6 +14,37 @@ use wasmtime::{LinearMemory, MemoryCreator, MemoryType};
 thread_local! {
     /// Scoped buffer capturing newly allocated `TrackedRegion`s during `Instance::new`.
     static CREATED_REGIONS: RefCell<Vec<Arc<TrackedRegion>>> = const { RefCell::new(Vec::new()) };
+    /// Optional early-binding target populated as soon as the first `TrackedRegion` is created,
+    /// so signal handlers installed before `linker.instantiate` can handle `start`-function writes.
+    static SIGNAL_TARGET: RefCell<Option<Arc<OnceLock<Arc<TrackedRegion>>>>> = const { RefCell::new(None) };
+}
+
+/// RAII scope guard that clears thread-local `CREATED_REGIONS` and `SIGNAL_TARGET` even on panic/error.
+pub struct CreatedRegionsGuard;
+
+impl CreatedRegionsGuard {
+    /// Clears stale TLS buffers and installs an optional early-binding `signal_target`.
+    pub fn enter(signal_target: Option<Arc<OnceLock<Arc<TrackedRegion>>>>) -> Self {
+        clear_created_regions();
+        SIGNAL_TARGET.with(|cell| {
+            *cell.borrow_mut() = signal_target;
+        });
+        Self
+    }
+
+    /// Takes all [`TrackedRegion`]s created during the guarded instantiation scope.
+    pub fn take_regions(self) -> Vec<Arc<TrackedRegion>> {
+        take_created_regions()
+    }
+}
+
+impl Drop for CreatedRegionsGuard {
+    fn drop(&mut self) {
+        clear_created_regions();
+        SIGNAL_TARGET.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
 }
 
 /// Clears any stale `TrackedRegion` handles buffered on this thread before instantiation.
@@ -108,6 +139,11 @@ unsafe impl MemoryCreator for DetMemoryCreator {
         let region = TrackedRegion::new(init_len, cap, guard)
             .map_err(|e| format!("TrackedRegion::new failed: {e}"))?;
 
+        SIGNAL_TARGET.with(|cell| {
+            if let Some(target) = cell.borrow().as_ref() {
+                let _ = target.set(Arc::clone(&region));
+            }
+        });
         CREATED_REGIONS.with(|cell| {
             cell.borrow_mut().push(Arc::clone(&region));
         });

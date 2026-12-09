@@ -350,6 +350,7 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
         let ops = func.get_operators_reader()?;
         for op in ops {
             let op = op?;
+            const CMP_UNSIGNED_FLAG: u32 = 0x8000_0000;
             let is_i32_cmp = matches!(
                 op,
                 wasmparser::Operator::I32Eq
@@ -361,6 +362,13 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
                     | wasmparser::Operator::I32LeS
                     | wasmparser::Operator::I32LeU
                     | wasmparser::Operator::I32GeS
+                    | wasmparser::Operator::I32GeU
+            );
+            let is_i32_unsigned = matches!(
+                op,
+                wasmparser::Operator::I32LtU
+                    | wasmparser::Operator::I32GtU
+                    | wasmparser::Operator::I32LeU
                     | wasmparser::Operator::I32GeU
             );
             let is_i64_cmp = matches!(
@@ -376,27 +384,66 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
                     | wasmparser::Operator::I64GeS
                     | wasmparser::Operator::I64GeU
             );
+            let is_i64_unsigned = matches!(
+                op,
+                wasmparser::Operator::I64LtU
+                    | wasmparser::Operator::I64GtU
+                    | wasmparser::Operator::I64LeU
+                    | wasmparser::Operator::I64GeU
+            );
             if is_i32_cmp {
-                let site_id = self.next_cmp_site_id;
+                let raw_id = self.next_cmp_site_id & 0x7FFF_FFFF;
                 self.next_cmp_site_id = self.next_cmp_site_id.saturating_add(1);
-                // Stack-invariant operand capture: [lhs, rhs] -> [lhs, rhs]
+                let encoded_id = if is_i32_unsigned {
+                    raw_id | CMP_UNSIGNED_FLAG
+                } else {
+                    raw_id
+                };
+                // Stack-invariant operand capture: [lhs, rhs] -> [lhs, rhs] (exactly 7 instructions)
                 f.instruction(&wasm_encoder::Instruction::LocalSet(tmp_i32_b));
                 f.instruction(&wasm_encoder::Instruction::LocalTee(tmp_i32_a));
                 f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i32_b));
-                f.instruction(&wasm_encoder::Instruction::I32Const(site_id as i32));
+                f.instruction(&wasm_encoder::Instruction::I32Const(encoded_id as i32));
                 f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i32_a));
                 f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i32_b));
                 f.instruction(&wasm_encoder::Instruction::Call(self.cmp_i32_func_idx));
-            } else if is_i64_cmp {
-                let site_id = self.next_cmp_site_id;
+            } else if matches!(op, wasmparser::Operator::I32Eqz) {
+                let raw_id = self.next_cmp_site_id & 0x7FFF_FFFF;
                 self.next_cmp_site_id = self.next_cmp_site_id.saturating_add(1);
-                // Stack-invariant operand capture: [lhs, rhs] -> [lhs, rhs]
+                // Stack-invariant unary compare vs 0: [lhs] -> [lhs] (exactly 7 instructions)
+                f.instruction(&wasm_encoder::Instruction::LocalSet(tmp_i32_a));
+                f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i32_a));
+                f.instruction(&wasm_encoder::Instruction::I32Const(raw_id as i32));
+                f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i32_a));
+                f.instruction(&wasm_encoder::Instruction::I32Const(0));
+                f.instruction(&wasm_encoder::Instruction::Nop);
+                f.instruction(&wasm_encoder::Instruction::Call(self.cmp_i32_func_idx));
+            } else if is_i64_cmp {
+                let raw_id = self.next_cmp_site_id & 0x7FFF_FFFF;
+                self.next_cmp_site_id = self.next_cmp_site_id.saturating_add(1);
+                let encoded_id = if is_i64_unsigned {
+                    raw_id | CMP_UNSIGNED_FLAG
+                } else {
+                    raw_id
+                };
+                // Stack-invariant operand capture: [lhs, rhs] -> [lhs, rhs] (exactly 7 instructions)
                 f.instruction(&wasm_encoder::Instruction::LocalSet(tmp_i64_b));
                 f.instruction(&wasm_encoder::Instruction::LocalTee(tmp_i64_a));
                 f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i64_b));
-                f.instruction(&wasm_encoder::Instruction::I32Const(site_id as i32));
+                f.instruction(&wasm_encoder::Instruction::I32Const(encoded_id as i32));
                 f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i64_a));
                 f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i64_b));
+                f.instruction(&wasm_encoder::Instruction::Call(self.cmp_i64_func_idx));
+            } else if matches!(op, wasmparser::Operator::I64Eqz) {
+                let raw_id = self.next_cmp_site_id & 0x7FFF_FFFF;
+                self.next_cmp_site_id = self.next_cmp_site_id.saturating_add(1);
+                // Stack-invariant unary compare vs 0: [lhs] -> [lhs] (exactly 7 instructions)
+                f.instruction(&wasm_encoder::Instruction::LocalSet(tmp_i64_a));
+                f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i64_a));
+                f.instruction(&wasm_encoder::Instruction::I32Const(raw_id as i32));
+                f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i64_a));
+                f.instruction(&wasm_encoder::Instruction::I64Const(0));
+                f.instruction(&wasm_encoder::Instruction::Nop);
                 f.instruction(&wasm_encoder::Instruction::Call(self.cmp_i64_func_idx));
             }
 

@@ -33,7 +33,11 @@ pub mod wasi_p2;
 pub mod wasi_p3;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Fuel headroom armed above the requested step budget so instrumentation probes can
+/// distinguish genuine budget exhaustion from probe overhead without granting free fuel.
+const FUEL_HEADROOM: u64 = 16;
 
 use detwasm_sim::{HostOutbox, NetMessage, SimNode};
 use detwasm_snap::{NodeSnapshot, PageTree, TableSnapshot, TrackedRegion};
@@ -427,9 +431,14 @@ impl WasmActorNode {
                     let edge = (st.cov_prev_loc >> 1) ^ cur;
                     st.cov_prev_loc = cur;
                     st.outbox.cov_edges.push(edge);
-                    // Refund the 2 injected Wasm instructions so coverage probing never perturbs fuel.
+                    // Refund the 2 injected Wasm instructions unless the guest already exhausted
+                    // its real budget (entered the headroom zone), in which case force immediate OOF.
                     if let Ok(rem) = caller.get_fuel() {
-                        let _ = caller.set_fuel(rem.saturating_add(2));
+                        if rem <= FUEL_HEADROOM {
+                            let _ = caller.set_fuel(0);
+                        } else {
+                            let _ = caller.set_fuel(rem.saturating_add(2));
+                        }
                     }
                 },
             )
@@ -440,19 +449,30 @@ impl WasmActorNode {
                 "env",
                 DETWASM_CMP_I32_IMPORT,
                 |mut caller: Caller<'_, ActorHostState>, site_id: i32, lhs: i32, rhs: i32| {
-                    let dist = (i64::from(lhs) - i64::from(rhs)).unsigned_abs();
+                    let raw_id = site_id as u32;
+                    let unsigned = (raw_id & 0x8000_0000) != 0;
+                    let clean_site = raw_id & 0x7FFF_FFFF;
+                    let dist = if unsigned {
+                        u64::from((lhs as u32).abs_diff(rhs as u32))
+                    } else {
+                        (i64::from(lhs) - i64::from(rhs)).unsigned_abs()
+                    };
                     let entry = caller
                         .data_mut()
                         .outbox
                         .cmp_distances
-                        .entry(site_id as u32)
+                        .entry(clean_site)
                         .or_insert(u64::MAX);
                     if dist < *entry {
                         *entry = dist;
                     }
-                    // Refund the 7 injected stack-invariant CmpLog instructions.
+                    // Refund the 7 injected stack-invariant CmpLog instructions unless in headroom.
                     if let Ok(rem) = caller.get_fuel() {
-                        let _ = caller.set_fuel(rem.saturating_add(7));
+                        if rem <= FUEL_HEADROOM {
+                            let _ = caller.set_fuel(0);
+                        } else {
+                            let _ = caller.set_fuel(rem.saturating_add(7));
+                        }
                     }
                 },
             )
@@ -463,21 +483,32 @@ impl WasmActorNode {
                 "env",
                 DETWASM_CMP_I64_IMPORT,
                 |mut caller: Caller<'_, ActorHostState>, site_id: i32, lhs: i64, rhs: i64| {
-                    let dist = (i128::from(lhs) - i128::from(rhs))
-                        .unsigned_abs()
-                        .min(u128::from(u64::MAX)) as u64;
+                    let raw_id = site_id as u32;
+                    let unsigned = (raw_id & 0x8000_0000) != 0;
+                    let clean_site = raw_id & 0x7FFF_FFFF;
+                    let dist = if unsigned {
+                        (lhs as u64).abs_diff(rhs as u64)
+                    } else {
+                        (i128::from(lhs) - i128::from(rhs))
+                            .unsigned_abs()
+                            .min(u128::from(u64::MAX)) as u64
+                    };
                     let entry = caller
                         .data_mut()
                         .outbox
                         .cmp_distances
-                        .entry(site_id as u32)
+                        .entry(clean_site)
                         .or_insert(u64::MAX);
                     if dist < *entry {
                         *entry = dist;
                     }
-                    // Refund the 7 injected stack-invariant CmpLog instructions.
+                    // Refund the 7 injected stack-invariant CmpLog instructions unless in headroom.
                     if let Ok(rem) = caller.get_fuel() {
-                        let _ = caller.set_fuel(rem.saturating_add(7));
+                        if rem <= FUEL_HEADROOM {
+                            let _ = caller.set_fuel(0);
+                        } else {
+                            let _ = caller.set_fuel(rem.saturating_add(7));
+                        }
                     }
                 },
             )
@@ -499,16 +530,43 @@ impl WasmActorNode {
                         .guidance_hits
                         .push(detwasm_sim::GuidanceHit::Bool {
                             id,
-                            true_count: true_count.max(0) as u32,
-                            total_count: total_count.max(0) as u32,
+                            true_count: true_count as u32,
+                            total_count: total_count as u32,
                         });
                 },
             )
             .map_err(|e| DetError::Runtime(e.to_string()))?;
 
-        memory::clear_created_regions();
+        // Install the per-store Unix write-fault handler BEFORE `linker.instantiate` so any
+        // module `start` function that writes or grows linear memory is handled cleanly.
+        let sig_region_slot: Arc<OnceLock<Arc<TrackedRegion>>> = Arc::new(OnceLock::new());
+        #[cfg(unix)]
+        {
+            // SAFETY: `OnceLock::get` (atomic load) and `TrackedRegion::handle_write_fault` are
+            // strictly async-signal-safe (zero allocations, zero locks).
+            let slot_for_sig = Arc::clone(&sig_region_slot);
+            unsafe {
+                store.set_signal_handler(move |signum, siginfo, _ucontext| {
+                    #[cfg(target_os = "linux")]
+                    let is_write_sig = signum == libc::SIGSEGV;
+                    #[cfg(target_os = "macos")]
+                    let is_write_sig = signum == libc::SIGBUS || signum == libc::SIGSEGV;
+
+                    if !is_write_sig || siginfo.is_null() {
+                        return false;
+                    }
+                    let Some(region) = slot_for_sig.get() else {
+                        return false;
+                    };
+                    let fault_addr = (*siginfo).si_addr() as usize;
+                    region.handle_write_fault(fault_addr)
+                });
+            }
+        }
+
+        let regions_guard = memory::CreatedRegionsGuard::enter(Some(Arc::clone(&sig_region_slot)));
         let inst_res = linker.instantiate(&mut store, module);
-        let regions = memory::take_created_regions();
+        let regions = regions_guard.take_regions();
         let instance =
             inst_res.map_err(|e| DetError::Runtime(format!("instantiate failed: {e}")))?;
 
@@ -525,12 +583,9 @@ impl WasmActorNode {
                         .into(),
                 )
             })?;
-
-        // Wire Wasmtime's per-store signal handler directly to `TrackedRegion::handle_write_fault` on Unix.
-        // On Windows/non-Unix, `TrackedRegion` uses portable 4 KiB chunk-diffing with zero VEH.
+        // Ensure the signal handler binds to the exact exported `memory` if a module had multiple memories.
         #[cfg(unix)]
-        {
-            // SAFETY: `TrackedRegion::handle_write_fault` is strictly async-signal-safe (zero allocs, zero locks).
+        if sig_region_slot.get().map(|r| r.base_ptr()) != Some(mem_ptr) {
             let region_for_sig = Arc::clone(&tracked);
             unsafe {
                 store.set_signal_handler(move |signum, siginfo, _ucontext| {
@@ -553,9 +608,23 @@ impl WasmActorNode {
         for exp in module.exports() {
             if let wasmtime::ExternType::Global(gty) = exp.ty()
                 && gty.mutability() == Mutability::Var
-                && let Some(g) = instance.get_global(&mut store, exp.name())
             {
-                globals_map.insert(exp.name().to_string(), g);
+                match gty.content() {
+                    wasmtime::ValType::I32
+                    | wasmtime::ValType::I64
+                    | wasmtime::ValType::F32
+                    | wasmtime::ValType::F64
+                    | wasmtime::ValType::V128 => {}
+                    other => {
+                        return Err(DetError::Runtime(format!(
+                            "unsupported mutable reference global `{}` of type {other:?} cannot be snapshotted",
+                            exp.name()
+                        )));
+                    }
+                }
+                if let Some(g) = instance.get_global(&mut store, exp.name()) {
+                    globals_map.insert(exp.name().to_string(), g);
+                }
             }
         }
         let mutable_globals: Vec<(String, Global)> = globals_map.into_iter().collect();
@@ -644,7 +713,7 @@ impl WasmActorNode {
     /// Invokes a zero-argument exported `() -> i32` function with the given fuel budget.
     pub fn call_exported_i32(&mut self, name: &str, fuel: u64) -> Result<i32, DetError> {
         self.store
-            .set_fuel(fuel)
+            .set_fuel(fuel.saturating_add(FUEL_HEADROOM))
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         let f = self
             .instance
@@ -662,7 +731,7 @@ impl WasmActorNode {
         fuel: u64,
     ) -> Result<i32, DetError> {
         self.store
-            .set_fuel(fuel)
+            .set_fuel(fuel.saturating_add(FUEL_HEADROOM))
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         let f = self
             .instance
@@ -675,7 +744,7 @@ impl WasmActorNode {
     /// Invokes a zero-argument exported `() -> ()` function with the given fuel budget.
     pub fn call_exported_void(&mut self, name: &str, fuel: u64) -> Result<(), DetError> {
         self.store
-            .set_fuel(fuel)
+            .set_fuel(fuel.saturating_add(FUEL_HEADROOM))
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         let f = self
             .instance
@@ -697,27 +766,44 @@ impl WasmActorNode {
         self.quiescent = false;
         self.store.data_mut().now = now;
         self.store.data_mut().outbox = HostOutbox::default();
+        let armed_fuel = fuel.saturating_add(FUEL_HEADROOM);
         self.store
-            .set_fuel(fuel)
+            .set_fuel(armed_fuel)
             .map_err(|e| DetError::Runtime(format!("set_fuel failed: {e}")))?;
 
         let call_res = f(&mut self.store, &self.instance);
-        let outbox = std::mem::take(&mut self.store.data_mut().outbox);
+        let mut outbox = std::mem::take(&mut self.store.data_mut().outbox);
         self.quiescent = true;
 
         match call_res {
             Ok(()) => {
                 let rem = self.store.get_fuel().unwrap_or(0);
+                let consumed = armed_fuel.saturating_sub(rem);
+                if consumed > fuel {
+                    let _ = self.store.set_fuel(0);
+                    outbox.sent_msgs.clear();
+                    outbox.commits.clear();
+                    return Ok((
+                        StepOutcome::FuelExhausted {
+                            consumed_fuel: fuel,
+                        },
+                        outbox,
+                    ));
+                }
                 Ok((
                     StepOutcome::Completed {
-                        consumed_fuel: fuel.saturating_sub(rem),
+                        consumed_fuel: consumed,
                     },
                     outbox,
                 ))
             }
             Err(err) => {
-                // Seal post-trap fuel imprecision by zeroing residual store fuel.
+                // Seal post-trap fuel imprecision by zeroing residual store fuel, and drop
+                // uncommitted network/commit side-effects from the aborted step while preserving
+                // diagnostic/coverage/CmpLog signals.
                 let _ = self.store.set_fuel(0);
+                outbox.sent_msgs.clear();
+                outbox.commits.clear();
                 let reason = classify_trap(&err);
                 let outcome = if matches!(reason, TrapReason::OutOfFuel) {
                     StepOutcome::FuelExhausted {
@@ -767,7 +853,7 @@ impl WasmActorNode {
         Ok(())
     }
 
-    fn read_tables(&mut self) -> BTreeMap<String, TableSnapshot> {
+    fn read_tables(&mut self) -> Result<BTreeMap<String, TableSnapshot>, DetError> {
         let mut out = BTreeMap::new();
         for (name, tbl) in &self.funcref_tables {
             let size = tbl.size(&self.store) as u32;
@@ -776,7 +862,12 @@ impl WasmActorNode {
                 let slot = match tbl.get(&mut self.store, i) {
                     Some(Ref::Func(Some(f))) => {
                         let raw = f.to_raw(&mut self.store) as usize;
-                        self.idx_by_raw.get(&raw).copied()
+                        let idx = self.idx_by_raw.get(&raw).copied().ok_or_else(|| {
+                            DetError::Snapshot(format!(
+                                "unmapped non-null funcref in table `{name}`[{i}]; compile with export_mutable_globals"
+                            ))
+                        })?;
+                        Some(idx)
                     }
                     _ => None,
                 };
@@ -784,7 +875,7 @@ impl WasmActorNode {
             }
             out.insert(name.clone(), TableSnapshot { size, slots });
         }
-        out
+        Ok(out)
     }
 
     fn any_table_exceeds(&self, saved: &BTreeMap<String, TableSnapshot>) -> bool {
@@ -920,17 +1011,65 @@ impl SimNode for WasmActorNode {
         next_inc: IncarnationId,
         new_rng: DetRng,
     ) -> Result<(), DetError> {
-        // Wipe volatile region [0x0000..0x1000) while preserving durable region [0x1000..).
-        // Pre-dirty before host write so we don't trigger a host-PC SIGSEGV.
-        let wipe_len = 0x1000usize.min(self.tracked.active_len());
-        self.tracked
-            .mark_range_writable(0, wipe_len)
-            .map_err(|e| DetError::Runtime(format!("crash mark_range_writable: {e}")))?;
-        self.memory.data_mut(&mut self.store)[..wipe_len].fill(0);
+        // Preserve durable memory slice [0x1000..active_len] while cleanly re-instantiating the
+        // Wasm module so all volatile globals, __stack_pointer, tables, RefCells, cov_prev_loc,
+        // and fault_rng reset cleanly on reboot.
+        let active_len = self.tracked.active_len();
+        let durable_bytes = if active_len > 0x1000 {
+            self.memory.data(&self.store)[0x1000..active_len].to_vec()
+        } else {
+            Vec::new()
+        };
+
+        let (
+            store,
+            instance,
+            memory,
+            tracked,
+            mutable_globals,
+            funcref_tables,
+            func_by_idx,
+            idx_by_raw,
+        ) = Self::instantiate_fresh(
+            &self.engine,
+            &self.module,
+            self.node_id,
+            new_rng,
+            self.max_memory_bytes,
+        )?;
+        self.store = store;
+        self.instance = instance;
+        self.memory = memory;
+        self.tracked = tracked;
+        self.mutable_globals = mutable_globals;
+        self.funcref_tables = funcref_tables;
+        self.func_by_idx = func_by_idx;
+        self.idx_by_raw = idx_by_raw;
+
+        if !durable_bytes.is_empty() {
+            let needed = 0x1000 + durable_bytes.len();
+            if self.tracked.active_len() < needed {
+                let delta_pages = ((needed - self.tracked.active_len()).div_ceil(65536)) as u64;
+                self.memory
+                    .grow(&mut self.store, delta_pages)
+                    .map_err(|e| DetError::Runtime(format!("crash restart memory.grow: {e}")))?;
+            }
+            self.tracked
+                .mark_range_writable(0x1000, durable_bytes.len())
+                .map_err(|e| DetError::Runtime(format!("crash mark_range_writable: {e}")))?;
+            self.memory.data_mut(&mut self.store)[0x1000..0x1000 + durable_bytes.len()]
+                .copy_from_slice(&durable_bytes);
+        }
+
+        self.current_tree = PageTree::empty(self.tracked.active_len());
         self.incarnation = next_inc;
-        self.store.data_mut().rng = new_rng;
         if self.last_num_nodes > 0 {
-            let _ = self.call_init(self.last_num_nodes, self.last_bug_mode)?;
+            let outcome = self.call_init(self.last_num_nodes, self.last_bug_mode)?;
+            if !matches!(outcome, StepOutcome::Completed { .. }) {
+                return Err(DetError::Runtime(format!(
+                    "guest init failed after crash/restart: {outcome:?}"
+                )));
+            }
         }
         Ok(())
     }
@@ -947,15 +1086,17 @@ impl SimNode for WasmActorNode {
             .map_err(|e| DetError::Snapshot(format!("snapshot_into_tree: {e}")))?;
         self.current_tree = new_tree.clone();
         let globals = self.read_globals();
-        let tables = self.read_tables();
+        let tables = self.read_tables()?;
         let rng = self.store.data().rng.snapshot();
-        let state_hash = NodeSnapshot::compute_hash(
+        let fault_rng = self.store.data().fault_rng.snapshot();
+        let state_hash = NodeSnapshot::compute_hash_with_fault_rng(
             self.node_id,
             self.incarnation,
             &new_tree,
             &globals,
             &tables,
             &rng,
+            Some(&fault_rng),
         );
         Ok((
             NodeSnapshot {
@@ -965,6 +1106,7 @@ impl SimNode for WasmActorNode {
                 globals: Arc::new(globals),
                 tables: Arc::new(tables),
                 rng,
+                fault_rng: Some(fault_rng),
                 state_hash,
             },
             dirty_4k,
@@ -1035,6 +1177,9 @@ impl SimNode for WasmActorNode {
         self.current_tree = snap.memory.clone();
         self.incarnation = snap.incarnation;
         self.store.data_mut().rng = DetRng::restore(&snap.rng);
+        if let Some(fr) = &snap.fault_rng {
+            self.store.data_mut().fault_rng = DetRng::restore(fr);
+        }
         self.write_globals(&snap.globals)?;
         self.write_tables(&snap.tables)?;
         Ok(patched)
@@ -1427,5 +1572,110 @@ mod tests {
         assert_eq!(inst_node.cov_prev_loc(), 0xDEAD);
         inst_node.set_cov_prev_loc(prev_before);
         assert_eq!(inst_node.cov_prev_loc(), prev_before);
+    }
+
+    #[test]
+    fn coverage_instrumented_infinite_loop_halts_with_fuel_exhausted() {
+        let wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "init") (param i32 i32 i32))
+              (func (export "on_tick")
+                (loop $l
+                  (br $l)
+                )
+              )
+              (func (export "on_message") (param i32 i32 i32 i32 i32))
+              (func (export "on_client_write") (param i32 i32) (result i32) (i32.const 0))
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let (module, edges) = WasmActorNode::compile_with_coverage(&engine, &wasm).unwrap();
+        assert!(edges >= 2);
+        let rng = detwasm_types::Seed64(1).derive_node_rng(NodeId(0), IncarnationId(0));
+        let mut node =
+            WasmActorNode::new(engine, module, NodeId(0), IncarnationId(0), rng, 4 << 20).unwrap();
+        let (outcome, outbox) = node.call_tick(SimTimeNs::from_ms(1), 500).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::FuelExhausted { consumed_fuel: 500 }),
+            "expected FuelExhausted, got {outcome:?}"
+        );
+        assert!(outbox.sent_msgs.is_empty());
+        assert!(outbox.commits.is_empty());
+    }
+
+    #[test]
+    fn cmplog_handles_unsigned_and_eqz_distances_accurately() {
+        let wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "init") (param i32 i32 i32))
+              (func (export "on_tick")
+                ;; unsigned comparison: 0xFFFF_FFFF (-1i32) vs 0u32 -> unsigned abs_diff = u32::MAX
+                (drop (i32.lt_u (i32.const -1) (i32.const 0)))
+                ;; unary eqz: 42 vs 0 -> distance = 42
+                (drop (i32.eqz (i32.const 42)))
+              )
+              (func (export "on_message") (param i32 i32 i32 i32 i32))
+              (func (export "on_client_write") (param i32 i32) (result i32) (i32.const 0))
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let (module, _) = WasmActorNode::compile_with_coverage(&engine, &wasm).unwrap();
+        let rng = detwasm_types::Seed64(2).derive_node_rng(NodeId(0), IncarnationId(0));
+        let mut node =
+            WasmActorNode::new(engine, module, NodeId(0), IncarnationId(0), rng, 4 << 20).unwrap();
+        let (outcome, outbox) = node.call_tick(SimTimeNs::from_ms(1), 10_000).unwrap();
+        assert!(matches!(outcome, StepOutcome::Completed { .. }));
+        let dists: Vec<u64> = outbox.cmp_distances.values().copied().collect();
+        assert!(dists.contains(&(u32::MAX as u64)), "expected unsigned u32::MAX dist, got {dists:?}");
+        assert!(dists.contains(&42), "expected i32.eqz dist 42, got {dists:?}");
+    }
+
+    #[test]
+    fn start_function_memory_write_and_fault_rng_snapshot_restore() {
+        let wat = r#"
+            (module
+              (import "env" "det_buggify" (func $buggify (param i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (global $g (mut i32) (i32.const 7))
+              (func $start
+                (i32.store (i32.const 0) (i32.const 12345))
+              )
+              (start $start)
+              (func (export "init") (param i32 i32 i32))
+              (func (export "on_tick")
+                (global.set $g (call $buggify (i32.const 0) (i32.const 0) (i32.const 500000)))
+              )
+              (func (export "on_message") (param i32 i32 i32 i32 i32))
+              (func (export "on_client_write") (param i32 i32) (result i32) (global.get $g))
+              (func (export "get_g") (result i32) (global.get $g))
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let module = WasmActorNode::compile_instrumented(&engine, &wasm).unwrap();
+        let rng = detwasm_types::Seed64(3).derive_node_rng(NodeId(0), IncarnationId(0));
+        let mut node =
+            WasmActorNode::new(engine, module, NodeId(0), IncarnationId(0), rng, 4 << 20).unwrap();
+        let bytes = node.probe_memory(0, 4);
+        assert_eq!(i32::from_le_bytes(bytes.try_into().unwrap()), 12345);
+
+        let (snap, _) = node.capture_snapshot().unwrap();
+        assert!(snap.fault_rng.is_some());
+        let mut seq1 = Vec::new();
+        for _ in 0..8 {
+            node.call_tick(SimTimeNs::from_ms(1), 10_000).unwrap();
+            seq1.push(node.call_exported_i32("get_g", 10_000).unwrap());
+        }
+        node.restore_snapshot(&snap).unwrap();
+        let mut seq2 = Vec::new();
+        for _ in 0..8 {
+            node.call_tick(SimTimeNs::from_ms(1), 10_000).unwrap();
+            seq2.push(node.call_exported_i32("get_g", 10_000).unwrap());
+        }
+        assert_eq!(seq1, seq2, "fault_rng must restore identically across snapshots");
     }
 }

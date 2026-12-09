@@ -517,7 +517,7 @@ impl IntoGuidanceI64 for f64 {
 #[macro_export]
 macro_rules! always_lt {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __host = $host;
+        let __host = &mut *($host);
         let __id: &str = $id;
         let __l = $left;
         let __r = $right;
@@ -536,7 +536,7 @@ macro_rules! always_lt {
 #[macro_export]
 macro_rules! always_le {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __host = $host;
+        let __host = &mut *($host);
         let __id: &str = $id;
         let __l = $left;
         let __r = $right;
@@ -555,7 +555,7 @@ macro_rules! always_le {
 #[macro_export]
 macro_rules! always_gt {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __host = $host;
+        let __host = &mut *($host);
         let __id: &str = $id;
         let __l = $left;
         let __r = $right;
@@ -574,7 +574,7 @@ macro_rules! always_gt {
 #[macro_export]
 macro_rules! always_ge {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __host = $host;
+        let __host = &mut *($host);
         let __id: &str = $id;
         let __l = $left;
         let __r = $right;
@@ -593,7 +593,7 @@ macro_rules! always_ge {
 #[macro_export]
 macro_rules! sometimes_gt {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __host = $host;
+        let __host = &mut *($host);
         let __id: &str = $id;
         let __l = $left;
         let __r = $right;
@@ -612,7 +612,7 @@ macro_rules! sometimes_gt {
 #[macro_export]
 macro_rules! sometimes_lt {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __host = $host;
+        let __host = &mut *($host);
         let __id: &str = $id;
         let __l = $left;
         let __r = $right;
@@ -631,7 +631,7 @@ macro_rules! sometimes_lt {
 #[macro_export]
 macro_rules! sometimes_all {
     ($host:expr, $id:expr, $($cond:expr),+ $(,)?) => {{
-        let __host = $host;
+        let __host = &mut *($host);
         let __id: &str = $id;
         let mut __true_cnt: u32 = 0;
         let mut __total_cnt: u32 = 0;
@@ -650,7 +650,7 @@ macro_rules! sometimes_all {
 #[macro_export]
 macro_rules! always_some {
     ($host:expr, $id:expr, $($cond:expr),+ $(,)?) => {{
-        let __host = $host;
+        let __host = &mut *($host);
         let __id: &str = $id;
         let mut __true_cnt: u32 = 0;
         let mut __total_cnt: u32 = 0;
