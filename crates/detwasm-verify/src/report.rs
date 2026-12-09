@@ -107,9 +107,7 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
     let mut violation_count = 0usize;
     let mut fault_count = 0usize;
     for e in &input.entries {
-        if e.node_id != u16::MAX {
-            nodes.insert(e.node_id);
-        }
+        nodes.insert(e.node_id);
         if e.sim_time_ns > max_t {
             max_t = e.sim_time_ns;
         }
@@ -260,10 +258,15 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
     for (idx, &nid) in node_list.iter().enumerate() {
         let y = top_pad + idx * lane_h + lane_h / 2;
         lane_y.insert(nid, y);
+        let lane_label = if nid == u16::MAX {
+            "Cluster".to_string()
+        } else {
+            format!("Node {nid}")
+        };
         let _ = writeln!(
             html,
             r##"      <line x1="{left_pad}" y1="{y}" x2="{}" y2="{y}" stroke="#374151" stroke-width="1.5"/>
-      <text x="12" y="{}" fill="#e5e7eb" font-size="12" font-family="ui-monospace,monospace">Node {nid}</text>"##,
+      <text x="12" y="{}" fill="#e5e7eb" font-size="12" font-family="ui-monospace,monospace">{lane_label}</text>"##,
             left_pad + plot_w,
             y + 4
         );
@@ -371,7 +374,36 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
     <table id="ev-table"><thead><tr><th>Seq</th><th>Time (ms)</th><th>Node</th><th>Event</th><th>Flags</th><th>State Merkle</th></tr></thead><tbody>
 "#,
     );
-    for e in input.entries.iter().take(300) {
+    let mut ledger_indices: Vec<usize> = input
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            matches!(
+                e.event_kind,
+                trace_kind::VIOLATION
+                    | trace_kind::NODE_CRASH
+                    | trace_kind::NODE_RESTART
+                    | trace_kind::PARTITION_ON
+                    | trace_kind::PARTITION_OFF
+            )
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if ledger_indices.len() < 300 {
+        let priority_set: BTreeSet<usize> = ledger_indices.iter().copied().collect();
+        for idx in 0..input.entries.len() {
+            if ledger_indices.len() >= 300 {
+                break;
+            }
+            if !priority_set.contains(&idx) {
+                ledger_indices.push(idx);
+            }
+        }
+    }
+    ledger_indices.sort_unstable();
+    for idx in ledger_indices {
+        let e = &input.entries[idx];
         let kname = trace_kind::name(e.event_kind);
         let _ = writeln!(
             html,

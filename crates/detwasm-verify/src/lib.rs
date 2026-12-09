@@ -37,6 +37,17 @@ use detwasm_sim::{
 use detwasm_types::{DetError, PageHash, Seed64, SnapshotId};
 use serde::{Deserialize, Serialize};
 
+/// Single deterministic trace-prefix branch step (`fork_branch`) recorded during guided swarm exploration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchStep {
+    /// Discrete cluster step at which [`SimCluster::fork_branch`] is applied.
+    pub at_step: u64,
+    /// Fresh deterministic RNG seed injected at this branch point.
+    pub branch_seed: Seed64,
+    /// Chaos regime applied from `at_step` onward.
+    pub chaos: ChaosConfig,
+}
+
 /// Portable `.detrepro` artifact for reproducing or shrinking a failing seed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReproArtifact {
@@ -62,6 +73,9 @@ pub struct ReproArtifact {
     pub violation: InvariantViolation,
     /// Hex-encoded cluster Merkle root at failure.
     pub merkle_root: String,
+    /// Optional multi-stage guided-swarm prefix branch chain required to replay branched failures.
+    #[serde(default)]
+    pub branch_chain: Vec<BranchStep>,
 }
 
 impl ReproArtifact {
@@ -123,6 +137,8 @@ pub struct SwarmFailure {
     pub merkle_root: PageHash,
     /// Optional per-seed [`ChaosConfig`] override used (e.g., from a VOPR [`SwarmProfile`]).
     pub chaos_used: Option<ChaosConfig>,
+    /// Multi-stage prefix branch chain if this failure was reached via guided trace-prefix branching.
+    pub branch_chain: Vec<BranchStep>,
 }
 
 /// Aggregated outcome of [`run_swarm`].
@@ -216,6 +232,7 @@ where
                             recorded_faults: report.recorded_faults,
                             merkle_root: report.cluster_merkle_root,
                             chaos_used: None,
+                            branch_chain: Vec::new(),
                         });
                         if cfg.stop_on_first {
                             earliest_fail_offset.fetch_min(offset, Ordering::AcqRel);
@@ -671,6 +688,59 @@ where
         }
     }
 
+    // Final cold-replay verification from step 0 so the returned minimal tape is guaranteed
+    // to reproduce cleanly without relying on baseline CoW snapshots.
+    let mut cold_ok = false;
+    if let Ok(mut cold) = cluster_factory(FaultTapeMode::Replay(current.clone())) {
+        let mut hit = None;
+        for _ in 0..state.step_limit {
+            if !cold.step_once()? {
+                break;
+            }
+            if let Some(v) = cold
+                .violations
+                .iter()
+                .find(|v| FailureSignature::from_violation(v) == target_sig)
+            {
+                hit = Some(v.clone());
+                break;
+            }
+        }
+        if let Some(v) = hit {
+            best_violation = v;
+            cold_ok = true;
+        }
+    }
+    if !cold_ok
+        && let Ok(mut anchored) = cluster_factory(FaultTapeMode::ReplayAnchored(current.clone()))
+    {
+        let mut hit = None;
+        for _ in 0..state.step_limit {
+            if !anchored.step_once()? {
+                break;
+            }
+            if let Some(v) = anchored
+                .violations
+                .iter()
+                .find(|v| FailureSignature::from_violation(v) == target_sig)
+            {
+                hit = Some(v.clone());
+                break;
+            }
+        }
+        if let Some(v) = hit {
+            best_violation = v;
+            cold_ok = true;
+        }
+    }
+    if !cold_ok {
+        current = full_tape
+            .iter()
+            .filter(|f| f.trigger_step <= fail_step)
+            .cloned()
+            .collect();
+    }
+
     Ok(ShrinkResult {
         original_faults,
         minimal_faults: current,
@@ -685,7 +755,7 @@ where
 ///
 /// Works identically for both Core Actors and WASI 0.2/0.3 clusters without requiring
 /// live async-fiber snapshotting.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ChampionRecipe {
     /// Guidance assertion ID this recipe leads on.
     pub assertion_id: String,
@@ -697,6 +767,8 @@ pub struct ChampionRecipe {
     pub prefix_profile: SwarmProfile,
     /// Discrete step at which the extremum was reached (branching cut point).
     pub prefix_step: u64,
+    /// Prior branch steps executed before `prefix_step` (empty for fresh root seeds).
+    pub branch_chain: Vec<BranchStep>,
 }
 
 /// Configuration for [`run_guided_swarm`] (VOPR Swarm Testing + Antithesis-style Numeric/Boolean
@@ -787,8 +859,9 @@ where
 
     struct BatchOutcome {
         run_idx: u64,
-        seed: Seed64,
-        profile: SwarmProfile,
+        root_seed: Seed64,
+        root_profile: SwarmProfile,
+        branch_chain: Vec<BranchStep>,
         was_branch: bool,
         report: detwasm_sim::RunReport,
     }
@@ -809,10 +882,19 @@ where
     let mut cursor = 0u64;
     while cursor < cfg.total_runs {
         let end = (cursor + batch_size).min(cfg.total_runs);
-        let flat_champions: Vec<ChampionRecipe> = champions_by_id
-            .values()
-            .flat_map(|v| v.iter().cloned())
-            .collect();
+        let mut non_cmplog: Vec<ChampionRecipe> = Vec::new();
+        let mut cmplog_champs: Vec<ChampionRecipe> = Vec::new();
+        for (aid, v) in &champions_by_id {
+            if aid.starts_with("__cmplog") {
+                cmplog_champs.extend(v.iter().cloned());
+            } else {
+                non_cmplog.extend(v.iter().cloned());
+            }
+        }
+        let cmplog_cap = non_cmplog.len().max(k_cap);
+        cmplog_champs.truncate(cmplog_cap);
+        let mut flat_champions = non_cmplog;
+        flat_champions.extend(cmplog_champs);
 
         let mut batch: Vec<WorkItem> = Vec::with_capacity((end - cursor) as usize);
         for run_idx in cursor..end {
@@ -820,7 +902,7 @@ where
             let profile = SwarmProfile::sample(seed, base_chaos);
             let do_branch = !flat_champions.is_empty() && (run_idx % 2 == 1);
             if do_branch {
-                let champ = flat_champions[(run_idx as usize) % flat_champions.len()].clone();
+                let champ = flat_champions[((run_idx / 2) as usize) % flat_champions.len()].clone();
                 let branch_seed =
                     Seed64(seed.0.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
                 let suffix_profile = SwarmProfile::sample(branch_seed, base_chaos);
@@ -867,8 +949,9 @@ where
                                     let rep = c.run(cfg.max_steps_per_run, true)?;
                                     Ok(BatchOutcome {
                                         run_idx: *run_idx,
-                                        seed: *seed,
-                                        profile: profile.clone(),
+                                        root_seed: *seed,
+                                        root_profile: profile.clone(),
+                                        branch_chain: Vec::new(),
                                         was_branch: false,
                                         report: rep,
                                     })
@@ -884,7 +967,16 @@ where
                                 factory_ref(champion.base_seed, prefix_chaos).and_then(|mut c| {
                                     let prefix_steps =
                                         champion.prefix_step.min(cfg.max_steps_per_run);
-                                    for _ in 0..prefix_steps {
+                                    let mut chain_cursor = 0usize;
+                                    while c.steps_executed < prefix_steps {
+                                        while chain_cursor < champion.branch_chain.len()
+                                            && champion.branch_chain[chain_cursor].at_step
+                                                <= c.steps_executed
+                                        {
+                                            let st = &champion.branch_chain[chain_cursor];
+                                            c.fork_branch(st.branch_seed, st.chaos.clone());
+                                            chain_cursor += 1;
+                                        }
                                         if !c.step_once()? {
                                             break;
                                         }
@@ -892,16 +984,28 @@ where
                                             break;
                                         }
                                     }
+                                    let mut next_chain: Vec<BranchStep> = champion
+                                        .branch_chain
+                                        .iter()
+                                        .take(chain_cursor)
+                                        .cloned()
+                                        .collect();
                                     let rem =
                                         cfg.max_steps_per_run.saturating_sub(c.steps_executed);
                                     if c.violations.is_empty() && rem > 0 {
                                         let suffix_chaos = suffix_profile.apply(base_chaos);
+                                        next_chain.push(BranchStep {
+                                            at_step: c.steps_executed,
+                                            branch_seed: *branch_seed,
+                                            chaos: suffix_chaos.clone(),
+                                        });
                                         c.fork_branch(*branch_seed, suffix_chaos);
                                         let rep = c.run(rem, true)?;
                                         Ok(BatchOutcome {
                                             run_idx: *run_idx,
-                                            seed: *branch_seed,
-                                            profile: suffix_profile.clone(),
+                                            root_seed: champion.base_seed,
+                                            root_profile: champion.prefix_profile.clone(),
+                                            branch_chain: next_chain,
                                             was_branch: true,
                                             report: rep,
                                         })
@@ -909,8 +1013,9 @@ where
                                         let rep = c.run(0, true)?;
                                         Ok(BatchOutcome {
                                             run_idx: *run_idx,
-                                            seed: *branch_seed,
-                                            profile: suffix_profile.clone(),
+                                            root_seed: champion.base_seed,
+                                            root_profile: champion.prefix_profile.clone(),
+                                            branch_chain: next_chain,
                                             was_branch: true,
                                             report: rep,
                                         })
@@ -958,9 +1063,10 @@ where
                 pool.push(ChampionRecipe {
                     assertion_id: "__wasm_cov_novelty".to_string(),
                     score: merged_cov.len() as i128,
-                    base_seed: o.seed,
-                    prefix_profile: o.profile.clone(),
+                    base_seed: o.root_seed,
+                    prefix_profile: o.root_profile.clone(),
                     prefix_step: (o.report.steps / 2).max(1),
+                    branch_chain: o.branch_chain.clone(),
                 });
                 pool.sort_by(|a, b| {
                     b.score
@@ -979,9 +1085,10 @@ where
                 pool.push(ChampionRecipe {
                     assertion_id: aid.clone(),
                     score: best.score,
-                    base_seed: o.seed,
-                    prefix_profile: o.profile.clone(),
+                    base_seed: o.root_seed,
+                    prefix_profile: o.root_profile.clone(),
                     prefix_step: best.step,
+                    branch_chain: o.branch_chain.clone(),
                 });
                 pool.sort_by(|a, b| {
                     b.score
@@ -995,12 +1102,13 @@ where
 
             if let Some(v) = o.report.violations.first() {
                 all_failures.push(SwarmFailure {
-                    seed: o.seed,
+                    seed: o.root_seed,
                     steps: o.report.steps,
                     violation: v.clone(),
                     recorded_faults: o.report.recorded_faults,
                     merkle_root: o.report.cluster_merkle_root,
-                    chaos_used: Some(o.profile.apply(base_chaos)),
+                    chaos_used: Some(o.root_profile.apply(base_chaos)),
+                    branch_chain: o.branch_chain,
                 });
                 hit_failure = true;
             }
@@ -1008,6 +1116,7 @@ where
 
         cursor = end;
         if cfg.stop_on_first && hit_failure {
+            all_failures.truncate(1);
             break;
         }
     }
@@ -1166,6 +1275,7 @@ mod tests {
                     globals: Arc::new(globals),
                     tables: Arc::new(tables),
                     rng,
+                    fault_rng: None,
                     state_hash,
                 },
                 0,
@@ -1235,6 +1345,7 @@ mod tests {
                 message: "boom".into(),
             },
             merkle_root: PageHash::ZERO.to_hex(),
+        branch_chain: Vec::new(),
         };
         let path = std::env::temp_dir().join(format!("detwasm_repro_{}.json", std::process::id()));
         art.save(&path).unwrap();

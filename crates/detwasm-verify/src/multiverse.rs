@@ -86,6 +86,7 @@ fn eval_checkpoint_prob<N: SimNode>(
     let mut failures = 0usize;
     for b in 0..branches {
         cluster.restore(snap_id)?;
+        cluster.enable_trace_recording(false);
         *total_cow_restores += 1;
         if !cluster.violations().is_empty() {
             failures += 1;
@@ -241,7 +242,7 @@ where
     let branches = cfg.branches_per_checkpoint.max(1);
     let mut checkpoints = Vec::with_capacity(captured.len() + 8);
     let mut total_cow_restores = 0usize;
-    let remaining_horizon = failure_step.saturating_add(32).min(cfg.max_steps);
+    let remaining_horizon = cfg.max_steps;
 
     for (idx, &(ckpt_step, snap_id, merkle_root, _)) in captured.iter().enumerate() {
         let (failures, failure_prob_pct) = eval_checkpoint_prob(
@@ -286,8 +287,9 @@ where
     let mut hi_trace_len = captured[best_to_idx].3;
     let mut hi_prob = checkpoints[best_to_idx].failure_prob_pct;
 
+    let max_refine_iters = (hi_step.saturating_sub(lo_step).max(1).ilog2() as u64).saturating_add(2);
     let mut refine_iter = 0u64;
-    while hi_step.saturating_sub(lo_step) > 2 && refine_iter < 10 {
+    while hi_step.saturating_sub(lo_step) > 2 && refine_iter < max_refine_iters {
         refine_iter += 1;
         let mid_step = lo_step + (hi_step - lo_step) / 2;
         if mid_step <= lo_step || mid_step >= hi_step {
@@ -296,6 +298,7 @@ where
         // Advance along the exact baseline timeline from lo_snap to mid_step.
         cluster.restore(lo_snap)?;
         total_cow_restores += 1;
+        let base_trace_len = cluster.trace_entries.len();
         cluster.enable_trace_recording(true);
         let mut cur = lo_step;
         while cur < mid_step {
@@ -304,13 +307,16 @@ where
             }
             cur += 1;
         }
+        if cur <= lo_step {
+            break;
+        }
         let (mid_snap, _) = cluster.snapshot(Some(lo_snap))?;
         let mid_hash = cluster
             .snapshots
             .get(mid_snap)
             .map(|s| s.cluster_hash)
             .unwrap_or(PageHash([0u8; 32]));
-        let mid_trace_len = cluster.trace_entries.len();
+        let mid_trace_len = lo_trace_len + cluster.trace_entries.len().saturating_sub(base_trace_len);
 
         let (mid_failures, mid_prob) = eval_checkpoint_prob(
             &mut cluster,
@@ -390,6 +396,7 @@ fn html_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 /// Renders a self-contained HTML + inline SVG counterfactual causality report (`P(bug | t)` curve,
@@ -494,7 +501,7 @@ pub fn export_blame_html_report(report: &BlameReport) -> String {
   <text x="8" y="{y_top_lbl:.1}" font-size="11" fill="#475569">100%</text>
   <text x="16" y="{y_axis_end:.1}" font-size="11" fill="#475569">0%</text>
   <text x="{pad_l}" y="{h_lbl:.1}" font-size="11" fill="#475569">step 0</text>
-  <text x="{x_end_lbl:.1}" y="{h_lbl:.1}" font-size="11" fill="#475569">step {max_step_int}</text>
+  <text x="{x_axis_end:.1}" y="{h_lbl:.1}" text-anchor="end" font-size="11" fill="#475569">step {max_step_int}</text>
   <polyline fill="none" stroke="#2563eb" stroke-width="2.5" points="{poly_pts}" />
   {circles}
 </svg>
@@ -529,7 +536,6 @@ pub fn export_blame_html_report(report: &BlameReport) -> String {
         x_axis_end = pad_l + plot_w,
         y_top_lbl = pad_t + 4.0,
         h_lbl = h - 10.0,
-        x_end_lbl = w - 76.0,
         max_step_int = max_step as u64,
         poly_pts = poly_pts,
         circles = circles,
@@ -631,14 +637,18 @@ pub struct ExploreReport {
 }
 
 fn build_semantic_actions(num_nodes: u32, branch_factor: usize) -> Vec<ExploreAction> {
-    let mut actions = vec![
-        ExploreAction::Normal,
+    let mut actions = vec![ExploreAction::Normal];
+    if num_nodes > 0 {
+        actions.push(ExploreAction::PartitionNode(0));
+        actions.push(ExploreAction::CrashRestart(0));
+    }
+    actions.extend([
         ExploreAction::DropBurst,
         ExploreAction::HealPartitions,
         ExploreAction::UrwSchedule,
         ExploreAction::PctcpSchedule,
-    ];
-    for n in 0..num_nodes {
+    ]);
+    for n in 1..num_nodes {
         actions.push(ExploreAction::PartitionNode(n));
         actions.push(ExploreAction::CrashRestart(n));
     }
@@ -695,6 +705,7 @@ where
             break;
         };
         if depth >= cfg.max_depth {
+            cluster.release_snapshot(snap_id);
             continue;
         }
 
@@ -785,11 +796,15 @@ where
             if visited.insert(child_hash) {
                 if next_depth < cfg.max_depth {
                     frontier.push_back((child_id, next_depth, next_path, next_actions));
+                } else {
+                    cluster.release_snapshot(child_id);
                 }
             } else {
                 states_pruned += 1;
+                cluster.release_snapshot(child_id);
             }
         }
+        cluster.release_snapshot(snap_id);
     }
 
     Ok(ExploreReport {
@@ -935,6 +950,7 @@ mod tests {
                     memory: tree,
                     globals: Arc::new(globals),
                     tables: Arc::new(tables),
+                    fault_rng: None,
                     state_hash,
                 },
                 1,

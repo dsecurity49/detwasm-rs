@@ -82,11 +82,6 @@ impl ProtoWriter {
         self.write_varint(v);
     }
 
-    fn write_fixed64(&mut self, field_number: u32, v: u64) {
-        self.write_tag(field_number, 1);
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
     fn write_uint32(&mut self, field_number: u32, v: u32) {
         self.write_tag(field_number, 0);
         self.write_varint(v as u64);
@@ -310,11 +305,10 @@ pub fn encode_perfetto_protobuf(entries: &[TraceEntry]) -> Vec<u8> {
                 te.write_uint64(9, event_type);
                 te.write_uint64(11, track_uuid);
 
-                // Attach deterministic non-zero correlation flow_id on message delivery.
+                // Attach payload_hash debug annotation on message delivery (do not emit
+                // synthetic unpaired flow_ids derived from payload hashes).
                 if e.event_kind == trace_kind::DELIVER_MSG {
-                    let raw = u64::from_le_bytes(e.payload_hash[0..8].try_into().unwrap());
-                    let flow_id = if raw == 0 { e.seq_id.max(1) } else { raw };
-                    te.write_fixed64(47, flow_id);
+                    write_debug_str(te, "payload_hash", &hex_short(&e.payload_hash[..8]));
                 }
 
                 write_debug_uint(te, "seq_id", e.seq_id);
@@ -528,7 +522,7 @@ mod tests {
         }
         assert_eq!(td_count, 6);
         assert_eq!(te_count, 7);
-        assert_eq!(flow_count, 1);
+        assert_eq!(flow_count, 0);
         assert_eq!(slice_begins, 2); // PARTITION_ON + NODE_CRASH
         assert_eq!(slice_ends, 2); // PARTITION_OFF + NODE_RESTART
 
