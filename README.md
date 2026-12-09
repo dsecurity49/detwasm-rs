@@ -124,3 +124,11 @@ cargo test --locked --workspace
 ## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+## New in v0.3.0
+
+- **4 KiB CoW Multiverse Counterfactual Causality (`detwasm blame`)**: Forks independent counterfactual futures from CoW checkpoints along a failing seed, binary-refines the steepest `Delta P(bug)` cliff down to a `<= 2`-step causal window, extracts exact `TraceEntry` events and byte-exact Wasm memory/global diffs, and exports an inline SVG HTML report (`--html-report`).
+- **Merkle Explicit-State Model Checker (`detwasm explore`)**: BFS/DFS snapshot-tree exploration over unmodified `.wasm` binaries using explicit semantic fault/schedule actions (`Normal`, `DropBurst`, `PartitionNode`, `HealPartitions`, `CrashRestart`, `UrwSchedule`, `PctcpSchedule`) and canonical `protocol_state_hash` deduplication.
+- **Zero-Source-Change AFL++ Edge-Pair + CmpLog Instrumentation (`--coverage --guided`)**: Stack-invariant load-time Wasm bytecode rewriting (`(prev_loc >> 1) ^ cur_loc` + `i32`/`i64` operand-distance `CmpLog`) with exact zero-fuel-perturbation refunds and `cov_prev_loc` snapshot preservation.
+- **TigerBeetle Storage Fault Atlas & Amnesia `fsyncgate`**: Persistent sector-seeded read bitrot, misdirected writes, crash-target corruption, `errseq_t` `fsync` `EIO` dirty-bit clearing, and `DiskLatencyModel` across WASI 0.1/0.2/0.3 (`--read-bitrot-ppm`, `--write-misdirect-ppm`, `--fsync-eio-ppm`, `--crash-corrupt-ppm`, `--disk-fail-slow`).
+- **ASPLOS '25 URW Scheduler, ProbDD Shrinking & Native Adya/Elle Isolation Checker**: `--scheduler urw`, `--shrinker probdd`, and `--check-isolation` (G0/G1a/G1b/G1c/G2-item/G2) over multi-op `TXN` logs.

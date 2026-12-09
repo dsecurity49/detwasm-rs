@@ -134,6 +134,9 @@ pub struct SwarmProfile {
     pub crash_scale_pct: u32,
     /// Optional PCTCP priority-change depth override (`0` keeps base scheduler).
     pub pctcp_depth: usize,
+    /// When `true`, enables ASPLOS '25 Selectively Uniform Random Walk (`SchedulerMode::Urw`).
+    #[serde(default)]
+    pub use_urw: bool,
 }
 
 impl SwarmProfile {
@@ -143,7 +146,7 @@ impl SwarmProfile {
         h.update(b"detwasm-swarm-profile-v1:");
         h.update(&seed.0.to_le_bytes());
         let mut rng = DetRng::from_seed(*h.finalize().as_bytes(), 0);
-        let mode = rng.gen_range_u64(0, 5);
+        let mode = rng.gen_range_u64(0, 6);
         match mode {
             0 => Self {
                 regime: "partition_heavy".to_string(),
@@ -154,6 +157,7 @@ impl SwarmProfile {
                 partition_scale_pct: rng.gen_range_u64(150, 300) as u32,
                 crash_scale_pct: rng.gen_range_u64(0, 80) as u32,
                 pctcp_depth: 0,
+                use_urw: false,
             },
             1 => Self {
                 regime: "crash_storm".to_string(),
@@ -164,6 +168,7 @@ impl SwarmProfile {
                 partition_scale_pct: rng.gen_range_u64(50, 150) as u32,
                 crash_scale_pct: rng.gen_range_u64(150, 300) as u32,
                 pctcp_depth: 0,
+                use_urw: false,
             },
             2 => Self {
                 regime: "drop_reorder_heavy".to_string(),
@@ -174,6 +179,7 @@ impl SwarmProfile {
                 partition_scale_pct: rng.gen_range_u64(50, 150) as u32,
                 crash_scale_pct: rng.gen_range_u64(25, 100) as u32,
                 pctcp_depth: 0,
+                use_urw: false,
             },
             3 => Self {
                 regime: "pctcp_deep".to_string(),
@@ -184,6 +190,18 @@ impl SwarmProfile {
                 partition_scale_pct: rng.gen_range_u64(80, 200) as u32,
                 crash_scale_pct: rng.gen_range_u64(80, 200) as u32,
                 pctcp_depth: rng.gen_range_u64(2, 5) as usize,
+                use_urw: false,
+            },
+            4 => Self {
+                regime: "urw_uniform".to_string(),
+                enable_drops: rng.chance_ppm(700_000),
+                enable_partitions: true,
+                enable_crashes: rng.chance_ppm(700_000),
+                drop_scale_pct: rng.gen_range_u64(70, 170) as u32,
+                partition_scale_pct: rng.gen_range_u64(70, 180) as u32,
+                crash_scale_pct: rng.gen_range_u64(70, 180) as u32,
+                pctcp_depth: 0,
+                use_urw: true,
             },
             _ => Self {
                 regime: "balanced_sparse".to_string(),
@@ -194,6 +212,7 @@ impl SwarmProfile {
                 partition_scale_pct: rng.gen_range_u64(50, 150) as u32,
                 crash_scale_pct: rng.gen_range_u64(50, 150) as u32,
                 pctcp_depth: 0,
+                use_urw: false,
             },
         }
     }
@@ -230,6 +249,8 @@ impl SwarmProfile {
                 depth: self.pctcp_depth,
                 window_ms: 40,
             };
+        } else if self.use_urw {
+            c.scheduler = SchedulerMode::Urw { window_ms: 40 };
         }
         c
     }
@@ -754,6 +775,14 @@ pub trait SimNode {
     fn capture_snapshot(&mut self) -> Result<(NodeSnapshot, usize), DetError>;
     /// Restores the node to `snap` and returns the number of 4 KiB pages patched.
     fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError>;
+
+    /// Returns the guest's AFL++ edge-pair coverage `prev_loc` register (default `0`).
+    fn cov_prev_loc(&self) -> u32 {
+        0
+    }
+
+    /// Restores the guest's AFL++ edge-pair coverage `prev_loc` register after CoW rewind.
+    fn set_cov_prev_loc(&mut self, _val: u32) {}
 }
 
 /// Serializable snapshot of [`SimCluster`]'s host-side scheduling state.
@@ -804,6 +833,8 @@ pub struct SimStateSnapshot {
     hb_novelty: BTreeSet<(u16, u16, u16, u16)>,
     last_node_event: BTreeMap<u16, (u16, u16)>,
     last_global_event: Option<(u16, u16)>,
+    #[serde(default)]
+    cov_prev_locs: Vec<u32>,
 }
 
 /// Final summary returned by [`SimCluster::run`].
@@ -1018,6 +1049,40 @@ impl<N: SimNode> SimCluster<N> {
             }
             SchedulerMode::Fifo => {}
         }
+    }
+
+    /// Symmetrically isolates `target` from all other nodes in the cluster immediately.
+    pub fn isolate_node_now(&mut self, target: NodeId) {
+        let n = self.nodes.len() as u32;
+        if target.0 >= n {
+            return;
+        }
+        self.matrix.set_isolated(target, true);
+        self.sometimes.hit("network_partitioned");
+    }
+
+    /// Immediately heals all active network partitions across the cluster.
+    pub fn heal_all_partitions_now(&mut self) {
+        self.matrix = PartitionMatrix::all_open(self.nodes.len() as u32);
+        self.sometimes.hit("partition_healed");
+    }
+
+    /// Schedules an immediate deterministic crash + restart for `target` at the current virtual clock.
+    pub fn schedule_crash_now(&mut self, target: NodeId, restart_delay_ms: u64) {
+        if (target.0 as usize) >= self.nodes.len() {
+            return;
+        }
+        self.push_event(
+            self.now,
+            target,
+            None,
+            EventKind::CrashNode { restart_delay_ms },
+        );
+    }
+
+    /// Returns the number of nodes in the cluster.
+    pub fn num_nodes(&self) -> usize {
+        self.nodes.len()
     }
 
     /// Switches fault mode and resets `replay_cursor` to `0`.
@@ -1620,6 +1685,7 @@ impl<N: SimNode> SimCluster<N> {
             hb_novelty: self.hb_novelty.clone(),
             last_node_event: self.last_node_event.clone(),
             last_global_event: self.last_global_event,
+            cov_prev_locs: self.nodes.iter().map(|n| n.cov_prev_loc()).collect(),
         };
 
         let id = self
@@ -1630,6 +1696,92 @@ impl<N: SimNode> SimCluster<N> {
         }
         self.trace_hashers.insert(id, self.trace_hasher.clone());
         Ok((id, total_dirty_pages))
+    }
+
+    /// Computes a canonical BLAKE3 digest of the **semantic distributed protocol state** at
+    /// `snap_id` for explicit-state model checking deduplication (`detwasm explore`).
+    ///
+    /// Hashes each node's 4 KiB linear-memory + global Merkle root, node lifecycles, network
+    /// partition topology, committed protocol records, and sorted pending wire messages — while
+    /// intentionally **excluding** PRNG cursors, `steps_executed`, `next_seq`, virtual timestamps,
+    /// and trace buffer lengths so isomorphic executions collapse to the exact same fingerprint.
+    pub fn protocol_state_hash(&self, snap_id: SnapshotId) -> Option<PageHash> {
+        let snap = self.snapshots.get(snap_id)?;
+        let mut h = blake3::Hasher::new();
+        h.update(b"detwasm-protocol-state-v1:");
+        for ns in snap.nodes.iter() {
+            h.update(&ns.node_id.0.to_le_bytes());
+            h.update(&ns.memory.root.hash().0);
+            for (gname, gval) in ns.globals.iter() {
+                h.update(&(gname.len() as u32).to_le_bytes());
+                h.update(gname.as_bytes());
+                match gval {
+                    detwasm_types::DetVal::I32(v) => {
+                        h.update(&[1]);
+                        h.update(&v.to_le_bytes());
+                    }
+                    detwasm_types::DetVal::I64(v) => {
+                        h.update(&[2]);
+                        h.update(&v.to_le_bytes());
+                    }
+                    detwasm_types::DetVal::F32Bits(v) => {
+                        h.update(&[3]);
+                        h.update(&v.to_le_bytes());
+                    }
+                    detwasm_types::DetVal::F64Bits(v) => {
+                        h.update(&[4]);
+                        h.update(&v.to_le_bytes());
+                    }
+                    detwasm_types::DetVal::V128Bits(v) => {
+                        h.update(&[5]);
+                        h.update(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
+        let st = snap.sim_state.as_ref();
+        for lc in &st.lifecycle {
+            let tag: u8 = match lc {
+                NodeLifecycle::Running => 1,
+                NodeLifecycle::Crashed => 2,
+            };
+            h.update(&[tag]);
+        }
+        let num_nodes = snap.nodes.len();
+        for i in 0..num_nodes {
+            for j in 0..num_nodes {
+                let b = u8::from(!st.matrix.is_open(NodeId(i as u32), NodeId(j as u32)));
+                h.update(&[b]);
+            }
+        }
+        h.update(&(st.commits.len() as u64).to_le_bytes());
+        for c in &st.commits {
+            h.update(&c.node.0.to_le_bytes());
+            h.update(&c.term.to_le_bytes());
+            h.update(&c.key.to_le_bytes());
+            h.update(&c.val.to_le_bytes());
+        }
+        let mut pending_msgs: Vec<(u32, u32, i32, i32, i32, i32)> = st
+            .events
+            .iter()
+            .filter_map(|ev| match &ev.kind {
+                EventKind::DeliverMsg(m) => {
+                    Some((ev.target.0, m.src.0, m.msg_type, m.term, m.key, m.val))
+                }
+                _ => None,
+            })
+            .collect();
+        pending_msgs.sort_unstable();
+        h.update(&(pending_msgs.len() as u64).to_le_bytes());
+        for (tgt, src_id, mt, term, key, val) in pending_msgs {
+            h.update(&tgt.to_le_bytes());
+            h.update(&src_id.to_le_bytes());
+            h.update(&mt.to_le_bytes());
+            h.update(&term.to_le_bytes());
+            h.update(&key.to_le_bytes());
+            h.update(&val.to_le_bytes());
+        }
+        Some(PageHash(*h.finalize().as_bytes()))
     }
 
     /// Rewinds the entire cluster (nodes, event queue, clocks, PRNGs, partitions, and counters)
@@ -1668,9 +1820,13 @@ impl<N: SimNode> SimCluster<N> {
         self.trace_entries.truncate(st.trace_entries_len);
         self.last_merkle_root = st.last_merkle_root;
         self.pctcp = st.pctcp.clone();
+        self.urw = st.urw.clone();
         self.hb_novelty = st.hb_novelty.clone();
         self.last_node_event = st.last_node_event.clone();
         self.last_global_event = st.last_global_event;
+        for (node, &prev) in self.nodes.iter_mut().zip(st.cov_prev_locs.iter()) {
+            node.set_cov_prev_loc(prev);
+        }
         if let Some(h) = self.trace_hashers.get(&target_id) {
             self.trace_hasher = h.clone();
         }

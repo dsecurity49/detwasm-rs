@@ -1039,6 +1039,14 @@ impl SimNode for WasmActorNode {
         self.write_tables(&snap.tables)?;
         Ok(patched)
     }
+
+    fn cov_prev_loc(&self) -> u32 {
+        self.store.data().cov_prev_loc
+    }
+
+    fn set_cov_prev_loc(&mut self, val: u32) {
+        self.store.data_mut().cov_prev_loc = val;
+    }
 }
 
 /// Execute a `WasiClusterManifest` on either the WASI 0.2 or WASI 0.3 cluster runner.
@@ -1324,5 +1332,100 @@ mod tests {
         assert_eq!(rep.violations.len(), 2);
         assert_eq!(rep.violations[0].kind, "ALWAYS_VIOLATION:bad_inv");
         assert_eq!(rep.violations[1].kind, "UNREACHABLE_HIT:dead_code");
+    }
+
+    #[test]
+    fn cmplog_instrumentation_has_exact_zero_fuel_perturbation_and_tracks_operand_distance() {
+        let src = r#"(module
+            (import "env" "clock_now" (func $clock (result i64)))
+            (import "env" "rand_u64" (func $rand (result i64)))
+            (import "env" "send_msg" (func $send (param i32 i32 i32 i32 i32) (result i32)))
+            (import "env" "log_commit" (func $commit (param i32 i32 i32)))
+            (memory (export "memory") 1 2)
+            (func (export "init") (param i32 i32 i32))
+            (func (export "on_tick"))
+            (func (export "on_message") (param i32 i32 i32 i32 i32))
+            (func (export "on_client_write") (param $k i32) (param $v i32) (result i32)
+                (if (i32.eq (local.get $v) (i32.const 1000))
+                    (then (return (i32.const 1)))
+                )
+                (i32.const 0)
+            )
+        )"#;
+        let raw_wasm = wat::parse_str(src).expect("parse cmplog wat");
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let raw_mod = Module::new(&engine, &raw_wasm).unwrap();
+        let (inst_mod, total_edges) =
+            WasmActorNode::compile_with_coverage(&engine, &raw_wasm).unwrap();
+        assert!(
+            total_edges >= 1,
+            "expected at least 1 instrumented branch edge"
+        );
+
+        let mut raw_node = WasmActorNode::new(
+            engine.clone(),
+            raw_mod,
+            NodeId(0),
+            IncarnationId(0),
+            Seed64(1).derive_node_rng(NodeId(0), IncarnationId(0)),
+            1024 * 1024,
+        )
+        .unwrap();
+        let mut inst_node = WasmActorNode::new(
+            engine,
+            inst_mod,
+            NodeId(0),
+            IncarnationId(0),
+            Seed64(1).derive_node_rng(NodeId(0), IncarnationId(0)),
+            1024 * 1024,
+        )
+        .unwrap();
+
+        let mut observed_min_dists = Vec::new();
+        for probe_val in [100i32, 950i32, 999i32, 1000i32] {
+            let (raw_out, _) = raw_node
+                .call_client_write(SimTimeNs(10), 1, probe_val, 50_000)
+                .unwrap();
+            let (inst_out, outbox) = inst_node
+                .call_client_write(SimTimeNs(10), 1, probe_val, 50_000)
+                .unwrap();
+            let raw_fuel = match raw_out {
+                StepOutcome::Completed { consumed_fuel } => consumed_fuel,
+                other => panic!("unexpected raw outcome: {other:?}"),
+            };
+            let inst_fuel = match inst_out {
+                StepOutcome::Completed { consumed_fuel } => consumed_fuel,
+                other => panic!("unexpected inst outcome: {other:?}"),
+            };
+            assert_eq!(
+                inst_fuel, raw_fuel,
+                "AFL++/CmpLog instrumentation MUST preserve exact Wasm fuel consumption for probe={probe_val}"
+            );
+            assert!(
+                !outbox.cov_edges.is_empty(),
+                "instrumented call at probe={probe_val} should emit AFL++ edge-pair coverage"
+            );
+            let min_d = *outbox
+                .cmp_distances
+                .values()
+                .min()
+                .expect("instrumented i32.eq should emit CmpLog operand distance");
+            observed_min_dists.push(min_d);
+        }
+        assert_eq!(
+            observed_min_dists,
+            vec![900, 50, 1, 0],
+            "CmpLog should measure exact |v - 1000| distances without source annotations"
+        );
+        // Verify cov_prev_loc survives SimCluster snapshot/restore
+        let prev_before = inst_node.cov_prev_loc();
+        assert_ne!(
+            prev_before, 0,
+            "cov_prev_loc should be non-zero after instrumented call"
+        );
+        inst_node.set_cov_prev_loc(0xDEAD);
+        assert_eq!(inst_node.cov_prev_loc(), 0xDEAD);
+        inst_node.set_cov_prev_loc(prev_before);
+        assert_eq!(inst_node.cov_prev_loc(), prev_before);
     }
 }

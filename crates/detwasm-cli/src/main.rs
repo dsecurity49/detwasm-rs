@@ -27,8 +27,8 @@ use detwasm_sim::{ChaosConfig, FaultTapeMode, SchedulerMode, SimCluster};
 use detwasm_types::trace_kind;
 use detwasm_types::{DetError, IncarnationId, NodeId, PageHash, Seed64, SimTimeNs};
 use detwasm_verify::multiverse::{
-    BlameConfig, ExploreConfig, ExploreStrategy, run_counterfactual_blame,
-    run_snapshot_tree_explorer,
+    BlameConfig, ExploreConfig, ExploreStrategy, export_blame_html_report,
+    run_counterfactual_blame, run_snapshot_tree_explorer,
 };
 use detwasm_verify::oracle::{
     ElleMicroOp, ElleTxnOp, ElleTxnStatus, HistoryOp, KvInput, KvOutput, KvRegisterModel,
@@ -294,6 +294,9 @@ enum Command {
         scheduler: String,
         #[arg(long, default_value_t = 3)]
         pctcp_depth: usize,
+        /// Optional path to write a self-contained HTML + SVG counterfactual blame report.
+        #[arg(long)]
+        html_report: Option<PathBuf>,
     },
     /// Stateright-style explicit-state BFS/DFS model checking over compiled Wasm binaries via 4 KiB CoW Merkle deduplication
     Explore {
@@ -1969,6 +1972,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             branches,
             scheduler,
             pctcp_depth,
+            html_report,
         } => {
             let wasm_bytes = std::fs::read(&wasm)?;
             let chaos = ChaosConfig {
@@ -2029,6 +2033,18 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     ckpt.merkle_root.to_hex()
                 );
             }
+            if !report.causal_events.is_empty() {
+                println!("  causal_events_in_window: {}", report.causal_events.len());
+                for ev in report.causal_events.iter().take(12) {
+                    println!(
+                        "    seq={} kind={} node={} t={}ns",
+                        ev.seq_id,
+                        detwasm_types::trace_kind::name(ev.event_kind),
+                        ev.node_id,
+                        ev.sim_time_ns
+                    );
+                }
+            }
             for diff in &report.causal_memory_diffs {
                 println!(
                     "  causal_diff node={} dirty_4k_pages={} mem_diffs={} global_diffs={}",
@@ -2037,6 +2053,11 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     diff.memory_diffs.len(),
                     diff.global_diffs.len()
                 );
+            }
+            if let Some(path) = html_report {
+                let html = export_blame_html_report(&report);
+                std::fs::write(&path, html)?;
+                println!("  wrote HTML blame report -> {}", path.display());
             }
             Ok(ExitCode::from(1))
         }
