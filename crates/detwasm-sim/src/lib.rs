@@ -704,8 +704,10 @@ pub struct HostOutbox {
     pub unreachable_hits: Vec<String>,
     /// Guest numeric/boolean guidance observations emitted during the step.
     pub guidance_hits: Vec<GuidanceHit>,
-    /// Load-time instrumented Wasm bytecode branch-edge IDs hit during the step.
+    /// Load-time instrumented Wasm bytecode AFL++ edge-pair hashes hit during the step.
     pub cov_edges: Vec<u32>,
+    /// Minimum CmpLog operand distance `|lhs - rhs|` observed per Wasm comparison site.
+    pub cmp_distances: BTreeMap<u32, u64>,
 }
 
 /// Deterministic guest actor interface decoupled from any specific Wasm runtime.
@@ -1159,6 +1161,17 @@ impl<N: SimNode> SimCluster<N> {
         }
         for edge in outbox.cov_edges {
             self.cov_edges.insert(edge);
+        }
+        for (site_id, dist) in outbox.cmp_distances {
+            let id = format!("wasm_cmp_{site_id}");
+            let clamped = dist.min(i64::MAX as u64) as i64;
+            let hit = GuidanceHit::Numeric {
+                id,
+                maximize: false,
+                left: clamped,
+                right: 0,
+            };
+            self.guidance.record(&hit, self.steps_executed, self.now);
         }
 
         for id in outbox.unreachable_hits {
@@ -2135,6 +2148,7 @@ mod tests {
                 right: 10,
             }],
             cov_edges: Vec::new(),
+            cmp_distances: BTreeMap::new(),
         };
         c.drain_outbox(NodeId(0), SeqId(1), outbox);
         assert_eq!(c.sometimes.counts.get("saw_recovery"), Some(&1));

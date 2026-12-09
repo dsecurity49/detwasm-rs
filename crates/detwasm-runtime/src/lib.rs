@@ -48,8 +48,8 @@ use wasmtime::{
 };
 
 use crate::instrument::{
-    DETWASM_COV_HIT_IMPORT, DETWASM_FUNC_EXPORT_PREFIX, export_mutable_globals,
-    instrument_edge_coverage,
+    DETWASM_CMP_I32_IMPORT, DETWASM_CMP_I64_IMPORT, DETWASM_COV_HIT_IMPORT,
+    DETWASM_FUNC_EXPORT_PREFIX, export_mutable_globals, instrument_edge_coverage,
 };
 use crate::memory::DetMemoryCreator;
 
@@ -124,6 +124,8 @@ pub struct ActorHostState {
     pub fault_rng: DetRng,
     /// Buffered outbound messages, commits, and property observations for the current step.
     pub outbox: HostOutbox,
+    /// Previous basic-block location ID for AFL++ edge-pair hashing `(prev >> 1) ^ cur`.
+    pub cov_prev_loc: u32,
     /// Wasmtime linear memory and table resource limits.
     pub limits: StoreLimits,
 }
@@ -253,6 +255,7 @@ impl WasmActorNode {
             rng,
             fault_rng,
             outbox: HostOutbox::default(),
+            cov_prev_loc: 0,
             limits,
         };
 
@@ -417,11 +420,64 @@ impl WasmActorNode {
             .func_wrap(
                 "env",
                 DETWASM_COV_HIT_IMPORT,
-                |mut caller: Caller<'_, ActorHostState>, edge_id: i32| {
-                    caller.data_mut().outbox.cov_edges.push(edge_id as u32);
+                |mut caller: Caller<'_, ActorHostState>, cur_loc: i32| {
+                    let cur = cur_loc as u32;
+                    let st = caller.data_mut();
+                    // AFL++ edge-pair hashing: `(prev_loc >> 1) ^ cur_loc`.
+                    let edge = (st.cov_prev_loc >> 1) ^ cur;
+                    st.cov_prev_loc = cur;
+                    st.outbox.cov_edges.push(edge);
                     // Refund the 2 injected Wasm instructions so coverage probing never perturbs fuel.
                     if let Ok(rem) = caller.get_fuel() {
                         let _ = caller.set_fuel(rem.saturating_add(2));
+                    }
+                },
+            )
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                DETWASM_CMP_I32_IMPORT,
+                |mut caller: Caller<'_, ActorHostState>, site_id: i32, lhs: i32, rhs: i32| {
+                    let dist = (i64::from(lhs) - i64::from(rhs)).unsigned_abs();
+                    let entry = caller
+                        .data_mut()
+                        .outbox
+                        .cmp_distances
+                        .entry(site_id as u32)
+                        .or_insert(u64::MAX);
+                    if dist < *entry {
+                        *entry = dist;
+                    }
+                    // Refund the 7 injected stack-invariant CmpLog instructions.
+                    if let Ok(rem) = caller.get_fuel() {
+                        let _ = caller.set_fuel(rem.saturating_add(7));
+                    }
+                },
+            )
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                DETWASM_CMP_I64_IMPORT,
+                |mut caller: Caller<'_, ActorHostState>, site_id: i32, lhs: i64, rhs: i64| {
+                    let dist = (i128::from(lhs) - i128::from(rhs))
+                        .unsigned_abs()
+                        .min(u128::from(u64::MAX)) as u64;
+                    let entry = caller
+                        .data_mut()
+                        .outbox
+                        .cmp_distances
+                        .entry(site_id as u32)
+                        .or_insert(u64::MAX);
+                    if dist < *entry {
+                        *entry = dist;
+                    }
+                    // Refund the 7 injected stack-invariant CmpLog instructions.
+                    if let Ok(rem) = caller.get_fuel() {
+                        let _ = caller.set_fuel(rem.saturating_add(7));
                     }
                 },
             )
