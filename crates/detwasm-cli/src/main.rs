@@ -468,9 +468,6 @@ fn parse_kv_history_from_outcomes(
     history
 }
 
-/// Run a manifest and classify guest panics, non-zero exits, and linearizability
-/// failures as shrinkable violations rather than fatal harness errors.
-
 /// Parses multi-operation `TXN` lines from WASI cluster stdout for native Adya/Elle isolation
 /// checking (`G0`, `G1a`, `G1b`, `G1c`, `G-single`, `G2-item` Write Skew, `StrictSerializability`).
 ///

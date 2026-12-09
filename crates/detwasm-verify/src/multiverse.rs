@@ -1,6 +1,6 @@
 //! 4 KiB CoW Multiverse Counterfactual Causality (`blame`) and Snapshot-Tree Model Checking (`explore`).
 //!
-//! Powered directly by `detwasm-snap`'s microsecond 4 KiB copy-on-write [`ClusterSnapshot`]
+//! Powered directly by `detwasm-snap`'s microsecond 4 KiB copy-on-write `ClusterSnapshot`
 //! engine and BLAKE3 Merkle state hashing — enabling Antithesis-style counterfactual failure
 //! probability attribution and Stateright-style explicit-state BFS/DFS model checking directly
 //! over unmodified compiled `.wasm` binaries.

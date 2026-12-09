@@ -912,33 +912,33 @@ fn cli_blame_and_explore_on_real_raft_wasm() {
         "expected CoW restore count, stdout={explore_stdout}"
     );
 
-    // 2. Run `detwasm blame` counterfactual causality with ASPLOS '25 URW scheduler
+    // 2. Run `detwasm blame` counterfactual causality on real failing seed 79 of kv_raft.wasm
     let blame_out = Command::new(detwasm_bin())
         .args([
             "blame",
             "--wasm",
             wasm.to_str().unwrap(),
             "--seed",
-            "1",
+            "79",
             "--nodes",
             "3",
             "--steps",
-            "400",
+            "650",
             "--bug-mode",
             "1",
             "--checkpoints",
             "5",
             "--branches",
             "8",
-            "--scheduler",
-            "urw",
         ])
         .output()
         .expect("run detwasm blame");
     let blame_stdout = String::from_utf8_lossy(&blame_out.stdout);
     let blame_stderr = String::from_utf8_lossy(&blame_out.stderr);
     assert!(
-        blame_stdout.contains("BLAME seed=1"),
-        "expected BLAME output, stdout={blame_stdout} stderr={blame_stderr}"
+        blame_stdout.contains("BLAME seed=79 failure_step=594")
+            && blame_stdout.contains("causal_window=")
+            && blame_stdout.contains("causal_diff node="),
+        "expected BLAME causal curve and memory diffs, stdout={blame_stdout} stderr={blame_stderr}"
     );
 }
