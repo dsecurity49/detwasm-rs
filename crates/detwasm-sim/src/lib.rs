@@ -99,7 +99,7 @@ pub struct ScheduledFault {
 }
 
 /// Controls whether chaos faults are sampled stochastically (`Record`) or replayed from a tape (`Replay`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FaultTapeMode {
     /// Sample faults from `fault_rng` and append them to `recorded_faults`.
     #[default]
@@ -146,7 +146,7 @@ impl SwarmProfile {
         h.update(b"detwasm-swarm-profile-v1:");
         h.update(&seed.0.to_le_bytes());
         let mut rng = DetRng::from_seed(*h.finalize().as_bytes(), 0);
-        let mode = rng.gen_range_u64(0, 6);
+        let mode = rng.gen_range_u64(0, 5);
         match mode {
             0 => Self {
                 regime: "partition_heavy".to_string(),
@@ -357,11 +357,11 @@ impl GuidanceSummary {
     /// Merges another [`GuidanceSummary`] into `self`, keeping the highest score per assertion.
     pub fn merge(&mut self, other: &GuidanceSummary) {
         for (id, b) in &other.best_by_id {
-            if self
-                .best_by_id
-                .get(id)
-                .is_none_or(|cur| b.score > cur.score)
-            {
+            let b_key = (b.score, Reverse(b.step), Reverse(b.sim_time_ns));
+            if self.best_by_id.get(id).is_none_or(|cur| {
+                let cur_key = (cur.score, Reverse(cur.step), Reverse(cur.sim_time_ns));
+                b_key > cur_key
+            }) {
                 self.best_by_id.insert(id.clone(), b.clone());
             }
         }
@@ -513,39 +513,53 @@ impl UrwState {
         }
     }
 
-    fn pick_index(&mut self, candidates: &[ScheduledEvent]) -> usize {
+    fn pick_index(&mut self, candidates: &[ScheduledEvent], lifecycle: &[NodeLifecycle]) -> usize {
         if candidates.len() <= 1 {
             return 0;
         }
+        let mut per_node: BTreeMap<u32, usize> = BTreeMap::new();
+        for (i, c) in candidates.iter().enumerate() {
+            let is_running = lifecycle
+                .get(c.target.0 as usize)
+                .copied()
+                .unwrap_or(NodeLifecycle::Running)
+                == NodeLifecycle::Running;
+            if is_running {
+                per_node.entry(c.target.0).or_insert(i);
+            }
+        }
+        if per_node.is_empty() {
+            return 0;
+        }
         let mut total_weight: u64 = 0;
-        for c in candidates {
+        for &node_idx in per_node.keys() {
             let w = self
                 .remaining_per_node
-                .get(c.target.0 as usize)
+                .get(node_idx as usize)
                 .copied()
                 .unwrap_or(1)
                 .max(1);
             total_weight = total_weight.saturating_add(w);
         }
         if total_weight == 0 {
-            return 0;
+            return *per_node.values().next().unwrap_or(&0);
         }
         let mut rng = DetRng::restore(&self.rng_state);
         let mut r = rng.next_u64() % total_weight;
         self.rng_state = rng.snapshot();
-        for (i, c) in candidates.iter().enumerate() {
+        for (&node_idx, &cand_idx) in &per_node {
             let w = self
                 .remaining_per_node
-                .get(c.target.0 as usize)
+                .get(node_idx as usize)
                 .copied()
                 .unwrap_or(1)
                 .max(1);
             if r < w {
-                return i;
+                return cand_idx;
             }
             r -= w;
         }
-        candidates.len() - 1
+        *per_node.values().last().unwrap_or(&0)
     }
 
     fn on_step(&mut self, node: NodeId) {
@@ -566,18 +580,28 @@ struct PctcpState {
 
 impl PctcpState {
     fn new(seed: Seed64, num_nodes: usize, depth: usize, horizon_steps: u64) -> Self {
+        Self::new_at_step(seed, num_nodes, depth, 0, horizon_steps)
+    }
+
+    fn new_at_step(
+        seed: Seed64,
+        num_nodes: usize,
+        depth: usize,
+        base_step: u64,
+        horizon_steps: u64,
+    ) -> Self {
         let mut rng = seed.derive_node_rng(NodeId(u32::MAX - 1), IncarnationId(0));
         let n = num_nodes.max(1);
         let d = depth.max(1);
         let mut prios: Vec<u32> = (0..n).map(|i| (d + i) as u32).collect();
         for i in (1..prios.len()).rev() {
-            let j = (rng.next_u64() as usize) % (i + 1);
+            let j = (rng.next_u64() % ((i + 1) as u64)) as usize;
             prios.swap(i, j);
         }
         let mut change_points = Vec::with_capacity(d.saturating_sub(1));
         let bound = horizon_steps.max(16);
         for _ in 0..d.saturating_sub(1) {
-            change_points.push(rng.gen_range_u64(1, bound));
+            change_points.push(base_step.saturating_add(rng.gen_range_u64(1, bound)));
         }
         change_points.sort_unstable();
         for i in 1..change_points.len() {
@@ -604,10 +628,7 @@ impl PctcpState {
         if self.next_drop_idx < self.change_points.len()
             && step >= self.change_points[self.next_drop_idx]
         {
-            let new_prio = self
-                .depth
-                .saturating_sub(2)
-                .saturating_sub(self.next_drop_idx) as u32;
+            let new_prio = self.next_drop_idx as u32;
             if let Some(slot) = self.chain_priorities.get_mut(active_node.0 as usize) {
                 *slot = new_prio;
             }
@@ -785,6 +806,8 @@ pub trait SimNode {
     fn set_cov_prev_loc(&mut self, _val: u32) {}
 }
 
+fn default_seed64() -> Seed64 { Seed64(0) }
+
 /// Serializable snapshot of [`SimCluster`]'s host-side scheduling state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimStateSnapshot {
@@ -835,6 +858,14 @@ pub struct SimStateSnapshot {
     last_global_event: Option<(u16, u16)>,
     #[serde(default)]
     cov_prev_locs: Vec<u32>,
+    #[serde(default = "default_seed64")]
+    seed: Seed64,
+    #[serde(default)]
+    chaos: ChaosConfig,
+    #[serde(default)]
+    fault_mode: FaultTapeMode,
+    #[serde(skip)]
+    trace_entries: Vec<TraceEntry>,
 }
 
 /// Final summary returned by [`SimCluster::run`].
@@ -957,6 +988,10 @@ impl<N: SimNode> SimCluster<N> {
         bug_mode: i32,
         fault_mode: FaultTapeMode,
     ) -> Result<Self, DetError> {
+        let mut fault_mode = fault_mode;
+        if let FaultTapeMode::ReplayAnchored(ref mut tape) = fault_mode {
+            tape.sort_by_key(|f| (f.deliver_at, f.target.0));
+        }
         let num_nodes = nodes.len() as u32;
         let pctcp = match chaos.scheduler {
             SchedulerMode::Pctcp { depth, .. } => {
@@ -1028,6 +1063,7 @@ impl<N: SimNode> SimCluster<N> {
     /// Forks the simulator's network/fault RNG streams and swaps the active [`ChaosConfig`]
     /// at the current quiescent step, enabling deterministic trace-prefix branching.
     pub fn fork_branch(&mut self, branch_seed: Seed64, new_chaos: ChaosConfig) {
+        self.seed = branch_seed;
         let mut hn = blake3::Hasher::new();
         hn.update(b"detwasm-branch-net-v1:");
         hn.update(&branch_seed.0.to_le_bytes());
@@ -1040,9 +1076,16 @@ impl<N: SimNode> SimCluster<N> {
 
         self.chaos = new_chaos;
         self.fault_mode = FaultTapeMode::Record;
+        self.replay_cursor = 0;
         match self.chaos.scheduler {
             SchedulerMode::Pctcp { depth, .. } => {
-                self.pctcp = PctcpState::new(branch_seed, self.nodes.len(), depth, 600);
+                self.pctcp = PctcpState::new_at_step(
+                    branch_seed,
+                    self.nodes.len(),
+                    depth,
+                    self.steps_executed,
+                    600,
+                );
             }
             SchedulerMode::Urw { .. } => {
                 self.urw = UrwState::new(branch_seed, self.nodes.len(), 200);
@@ -1057,14 +1100,21 @@ impl<N: SimNode> SimCluster<N> {
         if target.0 >= n {
             return;
         }
+        let seq = SeqId(self.next_seq);
+        self.next_seq += 1;
         self.matrix.set_isolated(target, true);
         self.sometimes.hit("network_partitioned");
+        self.sometimes.hit("partition_injected");
+        self.record_trace(seq, target, trace_kind::PARTITION_ON, &[1]);
     }
 
     /// Immediately heals all active network partitions across the cluster.
     pub fn heal_all_partitions_now(&mut self) {
+        let seq = SeqId(self.next_seq);
+        self.next_seq += 1;
         self.matrix = PartitionMatrix::all_open(self.nodes.len() as u32);
         self.sometimes.hit("partition_healed");
+        self.record_trace(seq, NodeId(u16::MAX as u32), trace_kind::PARTITION_OFF, &[0]);
     }
 
     /// Schedules an immediate deterministic crash + restart for `target` at the current virtual clock.
@@ -1086,7 +1136,10 @@ impl<N: SimNode> SimCluster<N> {
     }
 
     /// Switches fault mode and resets `replay_cursor` to `0`.
-    pub fn set_fault_mode(&mut self, mode: FaultTapeMode) {
+    pub fn set_fault_mode(&mut self, mut mode: FaultTapeMode) {
+        if let FaultTapeMode::ReplayAnchored(ref mut tape) = mode {
+            tape.sort_by_key(|f| (f.deliver_at, f.target.0));
+        }
         self.fault_mode = mode;
         self.replay_cursor = 0;
     }
@@ -1177,11 +1230,10 @@ impl<N: SimNode> SimCluster<N> {
             p[8..12].copy_from_slice(&val.to_le_bytes());
             self.record_trace(seq, src, trace_kind::COMMIT, &p);
 
-            if let Some(&(hi_term, hi_node, hi_val)) = self.highest_committed_term_by_key.get(&key)
-                && term < hi_term
-            {
-                self.record_trace(seq, src, trace_kind::VIOLATION, &p);
-                self.violations.push(InvariantViolation {
+            if let Some(&(hi_term, hi_node, hi_val)) = self.highest_committed_term_by_key.get(&key) {
+                if term < hi_term {
+                    self.record_trace(seq, src, trace_kind::VIOLATION, &p);
+                    self.violations.push(InvariantViolation {
                         kind: "STALE_LEADER_SPLIT_BRAIN".to_string(),
                         sim_time_ns: self.now,
                         seq_id: seq,
@@ -1190,6 +1242,18 @@ impl<N: SimNode> SimCluster<N> {
                             src.0, key, val, term, hi_node.0, hi_val, hi_term, self.now.as_ms()
                         ),
                     });
+                } else if term == hi_term && val != hi_val {
+                    self.record_trace(seq, src, trace_kind::VIOLATION, &p);
+                    self.violations.push(InvariantViolation {
+                        kind: "SAME_TERM_SPLIT_BRAIN".to_string(),
+                        sim_time_ns: self.now,
+                        seq_id: seq,
+                        message: format!(
+                            "Node {} committed key={} val={} in term={} conflicting with Node {}'s val={} in the same term at t={}ms",
+                            src.0, key, val, term, hi_node.0, hi_val, self.now.as_ms()
+                        ),
+                    });
+                }
             }
             let replace = match self.highest_committed_term_by_key.get(&key) {
                 Some(&(hi_term, _, _)) => term >= hi_term,
@@ -1304,6 +1368,55 @@ impl<N: SimNode> SimCluster<N> {
         Ok(())
     }
 
+    fn enqueue_due_anchored_faults(&mut self) -> Result<(), DetError> {
+        let horizon = self.queue.peek().map(|Reverse(ev)| ev.deliver_at);
+        let mut to_enqueue = Vec::new();
+        if let FaultTapeMode::ReplayAnchored(ref tape) = self.fault_mode {
+            while self.replay_cursor < tape.len() {
+                let due = match horizon {
+                    Some(next_ts) => tape[self.replay_cursor].deliver_at <= next_ts,
+                    None => true,
+                };
+                if !due {
+                    break;
+                }
+                to_enqueue.push(tape[self.replay_cursor].clone());
+                self.replay_cursor += 1;
+            }
+        }
+        for sf in to_enqueue {
+            let idx = sf.target.0 as usize;
+            if idx >= self.nodes.len() {
+                return Err(DetError::Simulation(format!(
+                    "replay fault targets invalid NodeId({}) for cluster of {} nodes",
+                    sf.target.0,
+                    self.nodes.len()
+                )));
+            }
+            let deliver_at = sf.deliver_at.max(self.now);
+            match sf.op {
+                FaultOp::PartitionNode { isolated } => {
+                    self.push_event(
+                        deliver_at,
+                        sf.target,
+                        None,
+                        EventKind::PartitionNode { isolated },
+                    );
+                }
+                FaultOp::CrashNode { restart_delay_ms } => {
+                    let inc = self.nodes[idx].incarnation();
+                    self.push_event(
+                        deliver_at,
+                        sf.target,
+                        Some(inc),
+                        EventKind::CrashNode { restart_delay_ms },
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn pop_next_event(&mut self) -> Option<ScheduledEvent> {
         match self.chaos.scheduler {
             SchedulerMode::Fifo => self.queue.pop().map(|Reverse(ev)| ev),
@@ -1311,6 +1424,7 @@ impl<N: SimNode> SimCluster<N> {
                 let first = self.queue.pop()?.0;
                 let window_end = first
                     .deliver_at
+                    .max(self.now)
                     .saturating_add(window_ms.saturating_mul(1_000_000));
                 let mut candidates = vec![first];
                 while let Some(Reverse(peek)) = self.queue.peek() {
@@ -1347,6 +1461,7 @@ impl<N: SimNode> SimCluster<N> {
                 let first = self.queue.pop()?.0;
                 let window_end = first
                     .deliver_at
+                    .max(self.now)
                     .saturating_add(window_ms.saturating_mul(1_000_000));
                 let mut candidates = vec![first];
                 while let Some(Reverse(peek)) = self.queue.peek() {
@@ -1356,7 +1471,7 @@ impl<N: SimNode> SimCluster<N> {
                         break;
                     }
                 }
-                let best_idx = self.urw.pick_index(&candidates);
+                let best_idx = self.urw.pick_index(&candidates, &self.lifecycle);
                 let chosen = candidates.swap_remove(best_idx);
                 for rem in candidates {
                     self.queue.push(Reverse(rem));
@@ -1375,6 +1490,7 @@ impl<N: SimNode> SimCluster<N> {
     ///
     /// Returns `Ok(false)` when the event queue is empty.
     pub fn step_once(&mut self) -> Result<bool, DetError> {
+        self.enqueue_due_anchored_faults()?;
         let Some(mut ev) = self.pop_next_event() else {
             return Ok(false);
         };
@@ -1413,6 +1529,10 @@ impl<N: SimNode> SimCluster<N> {
         match ev.kind {
             EventKind::Tick => {
                 if self.lifecycle[idx] == NodeLifecycle::Crashed {
+                    if ev.target_incarnation.is_some() {
+                        self.sometimes.hit("stale_event_dropped");
+                        self.record_trace(ev.seq_id, ev.target, trace_kind::STALE_DROPPED, &[]);
+                    }
                     self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
@@ -1479,6 +1599,10 @@ impl<N: SimNode> SimCluster<N> {
             }
             EventKind::DeliverMsg(msg) => {
                 if self.lifecycle[idx] == NodeLifecycle::Crashed {
+                    if ev.target_incarnation.is_some() {
+                        self.sometimes.hit("stale_event_dropped");
+                        self.record_trace(ev.seq_id, ev.target, trace_kind::STALE_DROPPED, &[]);
+                    }
                     self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
@@ -1496,6 +1620,10 @@ impl<N: SimNode> SimCluster<N> {
             }
             EventKind::ClientWrite { key, val } => {
                 if self.lifecycle[idx] == NodeLifecycle::Crashed {
+                    if ev.target_incarnation.is_some() {
+                        self.sometimes.hit("stale_event_dropped");
+                        self.record_trace(ev.seq_id, ev.target, trace_kind::STALE_DROPPED, &[]);
+                    }
                     self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
@@ -1617,7 +1745,7 @@ impl<N: SimNode> SimCluster<N> {
         }
         let (snap_id, _) = self.snapshot(None)?;
         let root = self.snapshots.get(snap_id).unwrap().cluster_hash;
-        self.snapshots.release(snap_id);
+        self.release_snapshot(snap_id);
 
         Ok(RunReport {
             seed: self.seed,
@@ -1686,6 +1814,14 @@ impl<N: SimNode> SimCluster<N> {
             last_node_event: self.last_node_event.clone(),
             last_global_event: self.last_global_event,
             cov_prev_locs: self.nodes.iter().map(|n| n.cov_prev_loc()).collect(),
+            seed: self.seed,
+            chaos: self.chaos.clone(),
+            fault_mode: self.fault_mode.clone(),
+            trace_entries: if self.record_trace_entries {
+                self.trace_entries.clone()
+            } else {
+                Vec::new()
+            },
         };
 
         let id = self
@@ -1705,13 +1841,25 @@ impl<N: SimNode> SimCluster<N> {
     /// partition topology, committed protocol records, and sorted pending wire messages — while
     /// intentionally **excluding** PRNG cursors, `steps_executed`, `next_seq`, virtual timestamps,
     /// and trace buffer lengths so isomorphic executions collapse to the exact same fingerprint.
+    /// Releases a snapshot from [`Self::snapshots`] and prunes its cached `trace_hasher` if evicted.
+    pub fn release_snapshot(&mut self, id: SnapshotId) -> bool {
+        let evicted = self.snapshots.release(id);
+        if evicted {
+            self.trace_hashers.remove(&id);
+        }
+        evicted
+    }
+
+    /// Computes a canonical BLAKE3 digest of the semantic distributed protocol state at `snap_id`.
     pub fn protocol_state_hash(&self, snap_id: SnapshotId) -> Option<PageHash> {
         let snap = self.snapshots.get(snap_id)?;
         let mut h = blake3::Hasher::new();
-        h.update(b"detwasm-protocol-state-v1:");
+        h.update(b"detwasm-protocol-state-v2:");
+        h.update(&(snap.nodes.len() as u32).to_le_bytes());
         for ns in snap.nodes.iter() {
             h.update(&ns.node_id.0.to_le_bytes());
-            h.update(&ns.memory.root.hash().0);
+            h.update(&ns.memory.root_hash.0);
+            h.update(&(ns.globals.len() as u32).to_le_bytes());
             for (gname, gval) in ns.globals.iter() {
                 h.update(&(gname.len() as u32).to_le_bytes());
                 h.update(gname.as_bytes());
@@ -1738,6 +1886,24 @@ impl<N: SimNode> SimCluster<N> {
                     }
                 }
             }
+            h.update(&(ns.tables.len() as u32).to_le_bytes());
+            for (tname, tsnap) in ns.tables.iter() {
+                h.update(&(tname.len() as u32).to_le_bytes());
+                h.update(tname.as_bytes());
+                h.update(&tsnap.size.to_le_bytes());
+                h.update(&(tsnap.slots.len() as u32).to_le_bytes());
+                for slot in &tsnap.slots {
+                    match slot {
+                        Some(idx) => {
+                            h.update(&[1]);
+                            h.update(&idx.to_le_bytes());
+                        }
+                        None => {
+                            h.update(&[0]);
+                        }
+                    }
+                }
+            }
         }
         let st = snap.sim_state.as_ref();
         for lc in &st.lifecycle {
@@ -1754,32 +1920,61 @@ impl<N: SimNode> SimCluster<N> {
                 h.update(&[b]);
             }
         }
-        h.update(&(st.commits.len() as u64).to_le_bytes());
-        for c in &st.commits {
-            h.update(&c.node.0.to_le_bytes());
-            h.update(&c.term.to_le_bytes());
-            h.update(&c.key.to_le_bytes());
-            h.update(&c.val.to_le_bytes());
-        }
-        let mut pending_msgs: Vec<(u32, u32, i32, i32, i32, i32)> = st
-            .events
+        let mut canon_commits: Vec<(u32, i32, i32, i32)> = st
+            .commits
             .iter()
-            .filter_map(|ev| match &ev.kind {
-                EventKind::DeliverMsg(m) => {
-                    Some((ev.target.0, m.src.0, m.msg_type, m.term, m.key, m.val))
-                }
-                _ => None,
-            })
+            .map(|c| (c.node.0, c.term, c.key, c.val))
             .collect();
-        pending_msgs.sort_unstable();
-        h.update(&(pending_msgs.len() as u64).to_le_bytes());
-        for (tgt, src_id, mt, term, key, val) in pending_msgs {
-            h.update(&tgt.to_le_bytes());
-            h.update(&src_id.to_le_bytes());
-            h.update(&mt.to_le_bytes());
+        canon_commits.sort_unstable();
+        h.update(&(canon_commits.len() as u64).to_le_bytes());
+        for (node, term, key, val) in canon_commits {
+            h.update(&node.to_le_bytes());
             h.update(&term.to_le_bytes());
             h.update(&key.to_le_bytes());
             h.update(&val.to_le_bytes());
+        }
+        h.update(&(st.violations.len() as u64).to_le_bytes());
+        for v in &st.violations {
+            h.update(&(v.kind.len() as u32).to_le_bytes());
+            h.update(v.kind.as_bytes());
+        }
+        let mut pending_semantic: Vec<(u8, u32, u64, i32, i32, i32, i32)> = st
+            .events
+            .iter()
+            .filter(|ev| {
+                if let Some(exp_inc) = ev.target_incarnation {
+                    snap.nodes
+                        .get(ev.target.0 as usize)
+                        .is_some_and(|n| n.incarnation == exp_inc)
+                } else {
+                    true
+                }
+            })
+            .filter_map(|ev| match &ev.kind {
+                EventKind::DeliverMsg(m) => {
+                    Some((1, ev.target.0, u64::from(m.src.0), m.msg_type, m.term, m.key, m.val))
+                }
+                EventKind::ClientWrite { key, val } => Some((2, ev.target.0, 0, 0, 0, *key, *val)),
+                EventKind::CrashNode { restart_delay_ms } => {
+                    Some((3, ev.target.0, *restart_delay_ms, 0, 0, 0, 0))
+                }
+                EventKind::RestartNode => Some((4, ev.target.0, 0, 0, 0, 0, 0)),
+                EventKind::PartitionNode { isolated } => {
+                    Some((5, ev.target.0, u64::from(*isolated), 0, 0, 0, 0))
+                }
+                EventKind::Tick => None,
+            })
+            .collect();
+        pending_semantic.sort_unstable();
+        h.update(&(pending_semantic.len() as u64).to_le_bytes());
+        for (tag, tgt, a, b, c, d, e) in pending_semantic {
+            h.update(&[tag]);
+            h.update(&tgt.to_le_bytes());
+            h.update(&a.to_le_bytes());
+            h.update(&b.to_le_bytes());
+            h.update(&c.to_le_bytes());
+            h.update(&d.to_le_bytes());
+            h.update(&e.to_le_bytes());
         }
         Some(PageHash(*h.finalize().as_bytes()))
     }
@@ -1816,9 +2011,16 @@ impl<N: SimNode> SimCluster<N> {
         self.sometimes = st.sometimes.clone();
         self.guidance = st.guidance.clone();
         self.cov_edges = st.cov_edges.clone();
+        self.seed = st.seed;
+        self.chaos = st.chaos.clone();
+        self.fault_mode = st.fault_mode.clone();
         self.violations = st.violations.clone();
-        self.trace_entries.truncate(st.trace_entries_len);
-        self.last_merkle_root = st.last_merkle_root;
+        if self.record_trace_entries || !st.trace_entries.is_empty() {
+            self.trace_entries = st.trace_entries.clone();
+        } else {
+            self.trace_entries.truncate(st.trace_entries_len);
+        }
+        self.last_merkle_root = snap.cluster_hash.0;
         self.pctcp = st.pctcp.clone();
         self.urw = st.urw.clone();
         self.hb_novelty = st.hb_novelty.clone();
@@ -1954,6 +2156,7 @@ mod tests {
                     globals: Arc::new(globals),
                     tables: Arc::new(tables),
                     rng,
+                    fault_rng: None,
                     state_hash,
                 },
                 0,
@@ -2399,8 +2602,8 @@ mod tests {
         let cands = vec![mk(0, 1), mk(1, 2), mk(2, 3)];
         let mut counts = [0usize; 3];
         for _ in 0..90 {
-            let p1 = s1.pick_index(&cands);
-            let p2 = s2.pick_index(&cands);
+            let p1 = s1.pick_index(&cands, &[]);
+            let p2 = s2.pick_index(&cands, &[]);
             assert_eq!(p1, p2, "URW scheduler must be bit-for-bit deterministic");
             counts[p1] += 1;
             s1.on_step(NodeId(p1 as u32));
@@ -2410,5 +2613,136 @@ mod tests {
             counts.iter().all(|&c| c > 0),
             "URW must sample all runnable nodes: {counts:?}"
         );
+    }
+
+    #[test]
+    fn restore_preserves_chaos_fault_mode_and_isolates_sibling_traces() {
+        let seed = Seed64(101);
+        let nodes = vec![
+            MockNode::new(NodeId(0), seed, 1),
+            MockNode::new(NodeId(1), seed, 2),
+        ];
+        let mut cluster = SimCluster::new(seed, nodes, ChaosConfig::default(), 0).unwrap();
+        cluster.enable_trace_recording(true);
+        cluster.run(5, false).unwrap();
+        let (snap_a, _) = cluster.snapshot(None).unwrap();
+        let trace_a = cluster.trace_entries.clone();
+
+        // Branch 1: mutate chaos + fault_mode + trace entries
+        let branch_chaos = ChaosConfig {
+            drop_prob_ppm: 900_000,
+            ..Default::default()
+        };
+        cluster.fork_branch(Seed64(202), branch_chaos);
+        cluster.run(5, false).unwrap();
+        let (snap_b, _) = cluster.snapshot(Some(snap_a)).unwrap();
+        let trace_b = cluster.trace_entries.clone();
+        assert!(trace_b.len() > trace_a.len());
+
+        // Restore back to snap_a and run Branch 2 (different actions)
+        cluster.restore(snap_a).unwrap();
+        assert_eq!(cluster.seed, seed);
+        assert_eq!(cluster.chaos.drop_prob_ppm, ChaosConfig::default().drop_prob_ppm);
+        assert_eq!(cluster.trace_entries.len(), trace_a.len());
+        cluster.isolate_node_now(NodeId(0));
+        cluster.run(5, false).unwrap();
+
+        // Restore back to snap_b: must NOT contain Branch 2's trace entries!
+        cluster.restore(snap_b).unwrap();
+        assert_eq!(cluster.seed, Seed64(202));
+        assert_eq!(cluster.chaos.drop_prob_ppm, 900_000);
+        assert_eq!(cluster.trace_entries.len(), trace_b.len());
+        assert_eq!(cluster.trace_entries[trace_a.len()].event_kind, trace_b[trace_a.len()].event_kind);
+    }
+
+    #[test]
+    fn same_term_conflicting_commit_triggers_split_brain_violation() {
+        let seed = Seed64(303);
+        let mut n0 = MockNode::new(NodeId(0), seed, 1);
+        n0.commit_term = Some(3);
+        let mut n1 = MockNode::new(NodeId(1), seed, 2);
+        n1.commit_term = Some(3);
+        let mut cluster = SimCluster::new(seed, vec![n0, n1], ChaosConfig::default(), 0).unwrap();
+        cluster.push_event(SimTimeNs::from_ms(1), NodeId(0), None, EventKind::ClientWrite { key: 7, val: 111 });
+        cluster.push_event(SimTimeNs::from_ms(2), NodeId(1), None, EventKind::ClientWrite { key: 7, val: 222 });
+        cluster.run(10, false).unwrap();
+        assert!(
+            cluster.violations.iter().any(|v| v.kind == "SAME_TERM_SPLIT_BRAIN"),
+            "expected SAME_TERM_SPLIT_BRAIN violation, got {:?}",
+            cluster.violations
+        );
+    }
+
+    #[test]
+    fn replay_anchored_injects_due_faults_before_later_events() {
+        let seed = Seed64(404);
+        let nodes = vec![
+            MockNode::new(NodeId(0), seed, 1),
+            MockNode::new(NodeId(1), seed, 2),
+        ];
+        let tape = vec![
+            ScheduledFault {
+                trigger_step: 99,
+                deliver_at: SimTimeNs::from_ms(15),
+                target: NodeId(0),
+                op: FaultOp::PartitionNode { isolated: true },
+            },
+            ScheduledFault {
+                trigger_step: 1,
+                deliver_at: SimTimeNs::from_ms(5),
+                target: NodeId(1),
+                op: FaultOp::PartitionNode { isolated: true },
+            },
+        ];
+        let mut cluster = SimCluster::with_fault_mode(
+            seed,
+            nodes,
+            ChaosConfig::default(),
+            0,
+            FaultTapeMode::ReplayAnchored(tape),
+        )
+        .unwrap();
+        cluster.step_once().unwrap();
+        // Node 1's anchored fault at t=5ms must fire BEFORE initial ticks at t=10ms.
+        assert_eq!(cluster.now, SimTimeNs::from_ms(5));
+        assert!(!cluster.matrix.is_open(NodeId(1), NodeId(0)));
+    }
+
+    #[test]
+    fn pctcp_fork_branch_offsets_change_points_and_urw_groups_by_runnable_node() {
+        let seed = Seed64(505);
+        let nodes = vec![
+            MockNode::new(NodeId(0), seed, 1),
+            MockNode::new(NodeId(1), seed, 2),
+        ];
+        let mut cluster = SimCluster::new(seed, nodes, ChaosConfig::default(), 0).unwrap();
+        cluster.run(25, false).unwrap();
+        let chaos = ChaosConfig {
+            scheduler: SchedulerMode::Pctcp { depth: 3, window_ms: 40 },
+            ..Default::default()
+        };
+        cluster.fork_branch(Seed64(606), chaos);
+        assert!(cluster.pctcp.change_points.iter().all(|&cp| cp > 25));
+
+        let mut urw = UrwState::new(Seed64(707), 2, 100);
+        let cands = vec![
+            ScheduledEvent {
+                deliver_at: SimTimeNs::from_ms(1),
+                seq_id: SeqId(1),
+                target: NodeId(0),
+                target_incarnation: None,
+                kind: EventKind::Tick,
+            },
+            ScheduledEvent {
+                deliver_at: SimTimeNs::from_ms(2),
+                seq_id: SeqId(2),
+                target: NodeId(1),
+                target_incarnation: None,
+                kind: EventKind::Tick,
+            },
+        ];
+        // Node 0 is crashed -> URW must pick runnable Node 1 (index 1).
+        let picked = urw.pick_index(&cands, &[NodeLifecycle::Crashed, NodeLifecycle::Running]);
+        assert_eq!(picked, 1);
     }
 }
