@@ -499,7 +499,8 @@ fn parse_kv_history_from_outcomes(
 fn parse_elle_txns_from_outcomes(
     outcomes: &[detwasm_runtime::wasi_p2::WasiP2RunOutcome],
 ) -> Vec<ElleTxnOp> {
-    let mut txns: BTreeMap<(u32, u64), ElleTxnOp> = BTreeMap::new();
+    let mut txns: Vec<ElleTxnOp> = Vec::new();
+    let mut active: BTreeMap<(u32, u64), usize> = BTreeMap::new();
     for out in outcomes {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
@@ -507,39 +508,59 @@ fn parse_elle_txns_from_outcomes(
             match parts.as_slice() {
                 ["TXN", tid_s, "BEGIN", inv_s] => {
                     if let (Ok(tid), Ok(inv)) = (tid_s.parse::<u64>(), inv_s.parse::<u64>()) {
-                        txns.entry((out.node_id.0, tid)).or_insert(ElleTxnOp {
+                        let idx = txns.len();
+                        txns.push(ElleTxnOp {
                             client: out.node_id.0,
                             invoke_ns: SimTimeNs::from_ms(inv),
                             return_ns: None,
                             status: ElleTxnStatus::Info,
                             ops: Vec::new(),
                         });
+                        active.insert((out.node_id.0, tid), idx);
                     }
                 }
-                ["TXN", tid_s, "READ", k_s, "VAL", v_s] => {
-                    if let (Ok(tid), Ok(key), Ok(val)) =
-                        (tid_s.parse::<u64>(), k_s.parse::<i64>(), v_s.parse::<i64>())
-                        && let Some(t) = txns.get_mut(&(out.node_id.0, tid))
+                ["TXN", tid_s, "READ", k_s, "VAL", v_s]
+                | ["TXN", tid_s, "READ", k_s, "LIST", v_s] => {
+                    if let (Ok(tid), Ok(key)) = (tid_s.parse::<u64>(), k_s.parse::<i64>())
+                        && let Some(&idx) = active.get(&(out.node_id.0, tid))
                     {
-                        t.ops.push(ElleMicroOp::Read {
-                            key,
-                            value: Some(serde_json::json!(val)),
-                        });
+                        let parsed = if let Ok(v) = v_s.parse::<i64>() {
+                            Some(serde_json::json!(v))
+                        } else {
+                            serde_json::from_str::<serde_json::Value>(v_s).ok()
+                        };
+                        if let Some(val) = parsed {
+                            txns[idx].ops.push(ElleMicroOp::Read {
+                                key,
+                                value: Some(val),
+                            });
+                        }
                     }
                 }
                 ["TXN", tid_s, "READ", k_s, "NONE"] => {
                     if let (Ok(tid), Ok(key)) = (tid_s.parse::<u64>(), k_s.parse::<i64>())
-                        && let Some(t) = txns.get_mut(&(out.node_id.0, tid))
+                        && let Some(&idx) = active.get(&(out.node_id.0, tid))
                     {
-                        t.ops.push(ElleMicroOp::Read { key, value: None });
+                        txns[idx].ops.push(ElleMicroOp::Read { key, value: None });
                     }
                 }
                 ["TXN", tid_s, "WRITE", k_s, v_s] => {
                     if let (Ok(tid), Ok(key), Ok(val)) =
                         (tid_s.parse::<u64>(), k_s.parse::<i64>(), v_s.parse::<i64>())
-                        && let Some(t) = txns.get_mut(&(out.node_id.0, tid))
+                        && let Some(&idx) = active.get(&(out.node_id.0, tid))
                     {
-                        t.ops.push(ElleMicroOp::Write {
+                        txns[idx].ops.push(ElleMicroOp::Write {
+                            key,
+                            value: serde_json::json!(val),
+                        });
+                    }
+                }
+                ["TXN", tid_s, "APPEND", k_s, v_s] => {
+                    if let (Ok(tid), Ok(key), Ok(val)) =
+                        (tid_s.parse::<u64>(), k_s.parse::<i64>(), v_s.parse::<i64>())
+                        && let Some(&idx) = active.get(&(out.node_id.0, tid))
+                    {
+                        txns[idx].ops.push(ElleMicroOp::Append {
                             key,
                             value: serde_json::json!(val),
                         });
@@ -547,18 +568,18 @@ fn parse_elle_txns_from_outcomes(
                 }
                 ["TXN", tid_s, "COMMIT", ret_s] => {
                     if let (Ok(tid), Ok(ret)) = (tid_s.parse::<u64>(), ret_s.parse::<u64>())
-                        && let Some(t) = txns.get_mut(&(out.node_id.0, tid))
+                        && let Some(idx) = active.remove(&(out.node_id.0, tid))
                     {
-                        t.return_ns = Some(SimTimeNs::from_ms(ret));
-                        t.status = ElleTxnStatus::Ok;
+                        txns[idx].return_ns = Some(SimTimeNs::from_ms(ret));
+                        txns[idx].status = ElleTxnStatus::Ok;
                     }
                 }
                 ["TXN", tid_s, "ABORT", ret_s] => {
                     if let (Ok(tid), Ok(ret)) = (tid_s.parse::<u64>(), ret_s.parse::<u64>())
-                        && let Some(t) = txns.get_mut(&(out.node_id.0, tid))
+                        && let Some(idx) = active.remove(&(out.node_id.0, tid))
                     {
-                        t.return_ns = Some(SimTimeNs::from_ms(ret));
-                        t.status = ElleTxnStatus::Fail;
+                        txns[idx].return_ns = Some(SimTimeNs::from_ms(ret));
+                        txns[idx].status = ElleTxnStatus::Fail;
                     }
                 }
                 _ => {}
@@ -566,9 +587,8 @@ fn parse_elle_txns_from_outcomes(
         }
     }
     if !txns.is_empty() {
-        let mut out: Vec<ElleTxnOp> = txns.into_values().collect();
-        out.sort_by_key(|t| (t.invoke_ns, t.client));
-        out
+        txns.sort_by_key(|t| (t.invoke_ns, t.client));
+        txns
     } else {
         let history = parse_kv_history_from_outcomes(outcomes);
         kv_history_to_elle_txns(&history)
@@ -831,9 +851,9 @@ fn parse_scheduler_mode(name: &str, depth: usize) -> Result<SchedulerMode, DetEr
         "fifo" => Ok(SchedulerMode::Fifo),
         "pctcp" => Ok(SchedulerMode::Pctcp {
             depth: depth.max(1),
-            window_ms: 40,
+            window_ms: 50,
         }),
-        "urw" => Ok(SchedulerMode::Urw { window_ms: 40 }),
+        "urw" => Ok(SchedulerMode::Urw { window_ms: 50 }),
         other => Err(DetError::Simulation(format!(
             "invalid --scheduler `{other}` (expected `fifo`, `pctcp`, or `urw`)"
         ))),
@@ -1021,19 +1041,34 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 );
                 (grep.failures, grep.missing_sometimes)
             } else {
+                let total_cov_edges = AtomicU64::new(0);
                 let rep = run_swarm(&cfg, |seed| {
-                    build_cluster(
+                    let (c, edges) = build_cluster_opt_cov(
                         &wasm_bytes,
                         seed,
                         nodes,
                         bug_mode,
                         chaos.clone(),
                         FaultTapeMode::Record,
-                    )
+                        coverage,
+                    )?;
+                    total_cov_edges.store(u64::from(edges), Ordering::Relaxed);
+                    Ok(c)
                 })?;
                 let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                let tot_e = total_cov_edges.load(Ordering::Relaxed);
+                let cov_str = if coverage && tot_e > 0 {
+                    format!(
+                        " cov_edges={}/{} ({:.1}%)",
+                        rep.total_cov_edges,
+                        tot_e,
+                        (rep.total_cov_edges as f64 / tot_e as f64) * 100.0
+                    )
+                } else {
+                    String::new()
+                };
                 println!(
-                    "swarm workers={} executed={}/{} elapsed={:.1}ms failures={} hb_novelty={} sometimes={:?}",
+                    "swarm workers={} executed={}/{} elapsed={:.1}ms failures={} hb_novelty={}{cov_str} sometimes={:?}",
                     jobs,
                     rep.seeds_executed,
                     seeds,
@@ -1063,6 +1098,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                         fault_tape: first.recorded_faults.clone(),
                         violation: first.violation.clone(),
                         merkle_root: first.merkle_root.to_hex(),
+                        branch_chain: first.branch_chain.clone(),
                     };
                     repro.save(&out_path)?;
                     println!("  saved repro: {}", out_path.display());
@@ -1133,7 +1169,24 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
 
             let mut probe_records: Vec<serde_json::Value> = Vec::new();
             let rep = if probe_ranges.is_empty() {
-                c.run(art.max_steps, true)?
+                if art.branch_chain.is_empty() {
+                    c.run(art.max_steps, true)?
+                } else {
+                    let mut chain_cursor = 0usize;
+                    while c.steps_executed < art.max_steps {
+                        while chain_cursor < art.branch_chain.len()
+                            && art.branch_chain[chain_cursor].at_step <= c.steps_executed
+                        {
+                            let st = &art.branch_chain[chain_cursor];
+                            c.fork_branch(st.branch_seed, st.chaos.clone());
+                            chain_cursor += 1;
+                        }
+                        if !c.step_once()? || !c.violations.is_empty() {
+                            break;
+                        }
+                    }
+                    c.run(0, true)?
+                }
             } else {
                 c.run_with_probe(art.max_steps, true, |step, sim_time, entries, nodes| {
                     let matching: Vec<_> = entries
@@ -1335,7 +1388,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             budget,
             shrinker,
         } => {
-            let algo = match shrinker.as_str() {
+            let algo = match shrinker.to_ascii_lowercase().as_str() {
                 "probdd" => ShrinkAlgorithm::ProbDd,
                 "ddmin" => ShrinkAlgorithm::Ddmin,
                 other => {
@@ -1374,9 +1427,22 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             )?;
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
+            let shrunk_merkle = build_cluster(
+                &wasm_bytes,
+                art.seed,
+                art.num_nodes,
+                art.bug_mode,
+                art.chaos.clone(),
+                FaultTapeMode::Replay(res.minimal_faults.clone()),
+            )
+            .and_then(|mut c| c.run(art.max_steps, true))
+            .map(|r| r.cluster_merkle_root.to_hex())
+            .unwrap_or_else(|_| art.merkle_root.clone());
+
             let min_art = ReproArtifact {
                 fault_tape: res.minimal_faults.clone(),
                 violation: res.reproduced_violation.clone(),
+                merkle_root: shrunk_merkle,
                 ..art
             };
             min_art.save(&out)?;
@@ -1665,8 +1731,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 }
 
                 if let Some(ref elle_path) = export_elle {
-                    let history = parse_kv_history_from_outcomes(&rep1.outcomes);
-                    let txns = kv_history_to_elle_txns(&history);
+                    let txns = parse_elle_txns_from_outcomes(&rep1.outcomes);
                     export_elle_history_json(elle_path, &txns)?;
                     println!(
                         "  elle history exported={} ({} ops)",
@@ -1786,8 +1851,15 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                             seed_spec.seed = base_seed.wrapping_add(offset);
                             apply_fuzz_faults(&mut seed_spec, fuzz_faults, fuzz_window_ms);
                             match check_manifest_violation(base_dir, &seed_spec) {
-                                Ok((rep, viol)) => {
+                                Ok((rep, mut viol)) => {
                                     executed.fetch_add(1, Ordering::Relaxed);
+                                    if viol.is_none() && check_isolation {
+                                        let txns = parse_elle_txns_from_outcomes(&rep.outcomes);
+                                        let iso = check_elle_isolation(&txns);
+                                        if let Some(a) = iso.anomalies.first() {
+                                            viol = Some(format!("elle isolation anomaly: {a:?}"));
+                                        }
+                                    }
                                     if let Some(reason) = viol {
                                         earliest_fail_offset.fetch_min(offset, Ordering::Release);
                                         failures
@@ -1852,14 +1924,44 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     reason,
                 );
                 if let Some(ref elle_path) = export_elle {
-                    let history = parse_kv_history_from_outcomes(&fail_rep.outcomes);
-                    let txns = kv_history_to_elle_txns(&history);
+                    let txns = parse_elle_txns_from_outcomes(&fail_rep.outcomes);
                     export_elle_history_json(elle_path, &txns)?;
                     println!(
                         "  elle history exported={} ({} ops)",
                         elle_path.display(),
                         txns.len()
                     );
+                }
+                if let Some(ref pf_path) = perfetto {
+                    let (raw_b, zst_b) = export_perfetto_pftrace(pf_path, &fail_rep.trace_entries)?;
+                    println!(
+                        "  perfetto exported={} ({} entries, {}B proto -> {}B zstd)",
+                        pf_path.display(),
+                        fail_rep.trace_entries.len(),
+                        raw_b,
+                        zst_b
+                    );
+                }
+                if let Some(ref hp) = html_report {
+                    let bytes = export_html_report(
+                        hp,
+                        &HtmlReportInput {
+                            title: format!("WASI Cluster: {}", manifest.display()),
+                            seed: fail_spec.seed,
+                            status: ReportStatus::Failed(reason.clone()),
+                            merkle_root: fail_rep.final_sockets_merkle.to_hex(),
+                            replay_cmd: Some(format!(
+                                "detwasm cluster {} --seed {}",
+                                manifest.display(),
+                                fail_spec.seed
+                            )),
+                            entries: fail_rep.trace_entries.clone(),
+                            sometimes_counts: std::collections::BTreeMap::new(),
+                            missing_sometimes: Vec::new(),
+                            guidance: None,
+                        },
+                    )?;
+                    println!("  html_report exported={} ({bytes}B)", hp.display());
                 }
                 if let Some(out_path) = shrink_out {
                     let orig_faults = fail_spec.faults.len();
@@ -2129,8 +2231,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             );
             if report.counterexample_found {
                 println!(
-                    "  counterexample_depth={} branch_seeds={:?} violation={}",
+                    "  counterexample_depth={} actions={:?} branch_seeds={:?} violation={}",
                     report.counterexample_depth.unwrap_or(0),
+                    report.counterexample_actions,
                     report.counterexample_branch_seeds,
                     report.violation_message.as_deref().unwrap_or("")
                 );
@@ -2326,8 +2429,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     d.right_seq,
                     d.right_time_ns
                 );
-                // Re-run both builds to the EXACT first divergent step (`d.index + 1`) for a surgical RAM diff.
-                let div_steps = (d.index as u64).saturating_add(1).min(steps);
+                // Re-run both builds until the exact step that emits trace index `d.index`.
                 let mut cg_exact = build_cluster(
                     &good_bytes,
                     Seed64(seed),
@@ -2336,7 +2438,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     ChaosConfig::default(),
                     FaultTapeMode::Record,
                 )?;
-                let _ = cg_exact.run(div_steps, false)?;
+                cg_exact.enable_trace_recording(true);
+                for _ in 0..steps {
+                    if cg_exact.trace_entries.len() > d.index || !cg_exact.step_once()? {
+                        break;
+                    }
+                }
                 let mut cb_exact = build_cluster(
                     &bad_bytes,
                     Seed64(seed),
@@ -2345,7 +2452,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     ChaosConfig::default(),
                     FaultTapeMode::Record,
                 )?;
-                let _ = cb_exact.run(div_steps, false)?;
+                cb_exact.enable_trace_recording(true);
+                for _ in 0..steps {
+                    if cb_exact.trace_entries.len() > d.index || !cb_exact.step_once()? {
+                        break;
+                    }
+                }
                 if let (Ok((snap_g, _)), Ok((snap_b, _))) =
                     (cg_exact.snapshot(None), cb_exact.snapshot(None))
                     && let (Some(cg), Some(cb)) = (
@@ -2463,6 +2575,46 @@ mod cli_unit_tests {
                 .any(|a| matches!(a, IsolationAnomaly::G2ItemWriteSkew { .. })),
             "expected G2-item Write Skew from multi-op TXN logs, got {:?}",
             report.anomalies
+        );
+    }
+
+    #[test]
+    fn parse_elle_txns_handles_reused_txn_ids_append_and_array_reads() {
+        let out = detwasm_runtime::wasi_p2::WasiP2RunOutcome {
+            node_id: NodeId(0),
+            exit_code: 0,
+            final_time: SimTimeNs::from_ms(100),
+            virtual_sleeps: 0,
+            fuel_consumed: 0,
+            stdout: concat!(
+                "TXN 1 BEGIN 10\n",
+                "TXN 1 APPEND 7 101\n",
+                "TXN 1 COMMIT 20\n",
+                "TXN 1 BEGIN 30\n",
+                "TXN 1 READ 7 LIST [101]\n",
+                "TXN 1 COMMIT 40\n"
+            )
+            .as_bytes()
+            .to_vec(),
+            stderr: Vec::new(),
+            vfs_merkle_root: detwasm_types::PageHash([0u8; 32]),
+            sockets_merkle_root: detwasm_types::PageHash([0u8; 32]),
+        };
+        let txns = parse_elle_txns_from_outcomes(&[out]);
+        assert_eq!(txns.len(), 2);
+        assert_eq!(
+            txns[0].ops,
+            vec![ElleMicroOp::Append {
+                key: 7,
+                value: serde_json::json!(101)
+            }]
+        );
+        assert_eq!(
+            txns[1].ops,
+            vec![ElleMicroOp::Read {
+                key: 7,
+                value: Some(serde_json::json!([101]))
+            }]
         );
     }
 }

@@ -1011,6 +1011,9 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
     let mut edge_set: std::collections::BTreeSet<(usize, usize, AdyaEdgeKind)> =
         std::collections::BTreeSet::new();
     let mut key_append_lists: BTreeMap<i64, Vec<Vec<usize>>> = BTreeMap::new();
+    // Per-key proven version-order edges (w1 -> w2 on `key`), inferred from list-append order
+    // or in-transaction read-modify-write (reading w1's version of `key` then writing `key`).
+    let mut key_ww: BTreeMap<i64, std::collections::BTreeSet<(usize, usize)>> = BTreeMap::new();
 
     for (ti, txn) in txns.iter().enumerate() {
         if txn.status != ElleTxnStatus::Ok {
@@ -1030,15 +1033,16 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
                                 entries.iter().find(|&&(_, st, _)| st == ElleTxnStatus::Ok)
                             {
                                 if is_inter && w_ti != ti {
-                                    let rest_has_same_writer = arr[idx_in_arr + 1..].iter().any(|e2| {
-                                        val_writers
-                                            .get(&(*key, e2.to_string()))
-                                            .is_some_and(|es| {
-                                                es.iter().any(|&(w2, st2, _)| {
-                                                    w2 == w_ti && st2 == ElleTxnStatus::Ok
-                                                })
-                                            })
-                                    });
+                                    let rest_has_same_writer =
+                                        arr[idx_in_arr + 1..].iter().any(|e2| {
+                                            val_writers.get(&(*key, e2.to_string())).is_some_and(
+                                                |es| {
+                                                    es.iter().any(|&(w2, st2, _)| {
+                                                        w2 == w_ti && st2 == ElleTxnStatus::Ok
+                                                    })
+                                                },
+                                            )
+                                        });
                                     if !rest_has_same_writer {
                                         anomalies.push(IsolationAnomaly::G1bIntermediateRead {
                                             writer_txn: w_ti,
@@ -1051,8 +1055,9 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
                                     edge_set.insert((w_ti, ti, AdyaEdgeKind::Wr));
                                 }
                                 writers_seq.push(w_ti);
-                            } else if let Some(&(w_ti, _, _)) =
-                                entries.iter().find(|&&(_, st, _)| st == ElleTxnStatus::Fail)
+                            } else if let Some(&(w_ti, _, _)) = entries
+                                .iter()
+                                .find(|&&(_, st, _)| st == ElleTxnStatus::Fail)
                             {
                                 anomalies.push(IsolationAnomaly::G1aAbortedRead {
                                     aborted_txn: w_ti,
@@ -1084,8 +1089,9 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
                         if w_ti != ti {
                             edge_set.insert((w_ti, ti, AdyaEdgeKind::Wr));
                         }
-                    } else if let Some(&(w_ti, _, _)) =
-                        entries.iter().find(|&&(_, st, _)| st == ElleTxnStatus::Fail)
+                    } else if let Some(&(w_ti, _, _)) = entries
+                        .iter()
+                        .find(|&&(_, st, _)| st == ElleTxnStatus::Fail)
                     {
                         anomalies.push(IsolationAnomaly::G1aAbortedRead {
                             aborted_txn: w_ti,
@@ -1111,6 +1117,42 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
                         break;
                     }
                 }
+            }
+        }
+    }
+
+    // Infer per-key ww edges from in-transaction read-modify-write (Read(k, v_from_w) then Write(k, _))
+    // without ever conflating real-time timestamps into ww/rw.
+    for (ti, txn) in txns.iter().enumerate() {
+        if txn.status != ElleTxnStatus::Ok {
+            continue;
+        }
+        let mut read_writers_for_key: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+        for op in &txn.ops {
+            match op {
+                ElleMicroOp::Read {
+                    key,
+                    value: Some(val),
+                } if !val.is_array() => {
+                    if let Some(entries) = val_writers.get(&(*key, val.to_string()))
+                        && let Some(&(w_ti, _, _)) =
+                            entries.iter().find(|&&(_, st, _)| st == ElleTxnStatus::Ok)
+                        && w_ti != ti
+                    {
+                        read_writers_for_key.entry(*key).or_default().push(w_ti);
+                    }
+                }
+                ElleMicroOp::Write { key, .. } => {
+                    if let Some(prev_writers) = read_writers_for_key.get(key) {
+                        for &w_ti in prev_writers {
+                            if w_ti != ti {
+                                edge_set.insert((w_ti, ti, AdyaEdgeKind::Ww));
+                                key_ww.entry(*key).or_default().insert((w_ti, ti));
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1169,7 +1211,21 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
                             }
                         }
                     }
-                    Some(_scalar) => {}
+                    Some(scalar) => {
+                        // Scalar rw-register: if `ti` read `w_ti`'s value of `key` and a proven
+                        // version-order edge `w_ti --ww(key)--> w2` exists, then `ti --rw--> w2`.
+                        if let Some(entries) = val_writers.get(&(*key, scalar.to_string()))
+                            && let Some(&(w_ti, _, _)) =
+                                entries.iter().find(|&&(_, st, _)| st == ElleTxnStatus::Ok)
+                            && let Some(ww_edges) = key_ww.get(key)
+                        {
+                            for &(from_w, to_w) in ww_edges {
+                                if from_w == w_ti && to_w != ti {
+                                    edge_set.insert((ti, to_w, AdyaEdgeKind::Rw));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1801,33 +1857,47 @@ mod tests {
                 invoke_ns: SimTimeNs(10),
                 return_ns: Some(SimTimeNs(20)),
                 status: ElleTxnStatus::Ok,
-                ops: vec![ElleMicroOp::Append { key: 1, value: serde_json::json!(1) }],
+                ops: vec![ElleMicroOp::Append {
+                    key: 1,
+                    value: serde_json::json!(1),
+                }],
             },
             ElleTxnOp {
                 client: 1,
                 invoke_ns: SimTimeNs(10),
                 return_ns: Some(SimTimeNs(20)),
                 status: ElleTxnStatus::Ok,
-                ops: vec![ElleMicroOp::Append { key: 1, value: serde_json::json!(2) }],
+                ops: vec![ElleMicroOp::Append {
+                    key: 1,
+                    value: serde_json::json!(2),
+                }],
             },
             ElleTxnOp {
                 client: 2,
                 invoke_ns: SimTimeNs(30),
                 return_ns: Some(SimTimeNs(40)),
                 status: ElleTxnStatus::Ok,
-                ops: vec![ElleMicroOp::Read { key: 1, value: Some(serde_json::json!([1, 2])) }],
+                ops: vec![ElleMicroOp::Read {
+                    key: 1,
+                    value: Some(serde_json::json!([1, 2])),
+                }],
             },
             ElleTxnOp {
                 client: 3,
                 invoke_ns: SimTimeNs(30),
                 return_ns: Some(SimTimeNs(40)),
                 status: ElleTxnStatus::Ok,
-                ops: vec![ElleMicroOp::Read { key: 1, value: Some(serde_json::json!([2, 1])) }],
+                ops: vec![ElleMicroOp::Read {
+                    key: 1,
+                    value: Some(serde_json::json!([2, 1])),
+                }],
             },
         ];
         let rep = check_elle_isolation(&fractured);
         assert!(
-            rep.anomalies.iter().any(|a| matches!(a, IsolationAnomaly::G0DirtyWrite { .. })),
+            rep.anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::G0DirtyWrite { .. })),
             "expected G0DirtyWrite on fractured list-append, got {:?}",
             rep.anomalies
         );
