@@ -3,6 +3,10 @@
 All notable changes to `detwasm-rs` are documented in this file.
 
 ## [0.3.0] - 2026-12-08
+
+### Hardening & Bug Fixes
+
+- **Full-Workspace Audit Hardening**: Resolved CoW page-tree/signal-handler/aliasing edge cases, `fault_rng` & snapshot/restore fidelity across `detwasm-snap`/`detwasm-sim`/`detwasm-runtime`, WASI 0.1/0.2/0.3 VFS/socket/DNS/sync-latency invariants, Adya/Elle (RMW version-order + fractured list-append) & Porcupine/Eventually oracle soundness, guided-swarm multi-stage `branch_chain` replay, snapshot reclamation in `explore`, and CLI `swarm`/`cluster`/`bisect` wiring.
 - Added 4 KiB CoW multiverse counterfactual causality analysis (`run_counterfactual_blame`, `detwasm blame`) plotting `P(bug | t_i)` across checkpoints with byte-exact Wasm memory/global diffs, plus Stateright-style explicit-state BFS/DFS model checking (`run_snapshot_tree_explorer`, `detwasm explore`) directly over compiled `.wasm` binaries via BLAKE3 Merkle state-hash deduplication.
 - Upgraded load-time Wasm bytecode instrumentation (`instrument_edge_coverage`, `--coverage`) to true AFL++ `(prev_loc >> 1) ^ cur_loc` edge-pair hashing (with `br_if` probes) plus stack-invariant `i32`/`i64` CmpLog operand-distance probes (zero-perturbation `+2`/`+7` fuel refunds) fed directly into `GuidanceSummary` and `run_guided_swarm`.
 - Added TigerBeetle-grade storage fault atlas & Antithesis `fsyncgate` to `DetVfs` (`read_bitrot_prob_ppm` persistent sector-seeded bitrot, `write_misdirect_prob_ppm` misdirected writes, `crash_corrupt_prob_ppm` crash-target corruption, `fsync_eio_prob_ppm` Linux `errseq_t` dirty-bit-cleared EIO) and coupled `DiskLatencyModel` across all WASI 0.1/0.2/0.3 `read`, `write`, `sync`, and `sync_data` paths.
