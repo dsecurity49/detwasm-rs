@@ -1,7 +1,6 @@
 #![deny(clippy::disallowed_types)]
 //! Trace, diagnostic, and regression-bisect CLI commands (`trace`, `diff`, `bisect`, `doctor`).
 
-use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 use detwasm_sim::{ChaosConfig, FaultTapeMode};

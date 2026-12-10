@@ -465,20 +465,20 @@ fn main() -> ExitCode {
 }
 
 fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
-    match &cli.command {
+    match &cli.cmd {
         Command::Run { .. }
         | Command::Swarm { .. }
         | Command::Replay { .. }
         | Command::Shrink { .. }
         | Command::Blame { .. }
-        | Command::Explore { .. } => actor::dispatch(cli.command),
+        | Command::Explore { .. } => actor::dispatch(cli.cmd),
         Command::Wasip1 { .. }
         | Command::Wasip2 { .. }
         | Command::Wasip3 { .. }
         | Command::Cluster { .. }
-        | Command::Pathfinder { .. } => wasi::dispatch(cli.command),
+        | Command::Pathfinder { .. } => wasi::dispatch(cli.cmd),
         Command::Diff { .. } | Command::Trace { .. } | Command::Bisect { .. } | Command::Doctor => {
-            tools::dispatch(cli.command)
+            tools::dispatch(cli.cmd)
         }
     }
 }
