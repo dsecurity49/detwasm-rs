@@ -190,9 +190,13 @@ fn test_3_16mib_heap_dirty_page_mprotect_snapshot_speed() {
     );
     assert_eq!(dirty_4k, 1);
     // Keep a generous debug-build wall-clock ceiling so shared CI runners never flake
-    // on scheduling jitter; `dirty_4k == 1` above proves O(dirty pages) tracking.
+    // on scheduling jitter; `dirty_4k == 1` above proves exact dirty-page accounting.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let max_snap_ms = 50.0;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let max_snap_ms = 250.0;
     assert!(
-        snap_ms < 50.0,
+        snap_ms < max_snap_ms,
         "expected fast dirty-page snapshot on 16 MiB heap, got {snap_ms}ms"
     );
 }

@@ -7,6 +7,11 @@
 //! `PROT_READ | PROT_WRITE` inside an async-signal-safe fault handler while setting a bit
 //! in a lock-free atomic bitmap.
 
+use crate::page_tree::SNAP_PAGE_SIZE;
+
+/// Shared all-zero 4 KiB page for fast `memcmp`-backed zero-page detection.
+static ZERO_PAGE: [u8; SNAP_PAGE_SIZE] = [0u8; SNAP_PAGE_SIZE];
+
 /// Returns the active snapshot tracking backend name for the current platform.
 pub fn snapshot_backend_name() -> &'static str {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -457,13 +462,14 @@ mod unix_impl {
                     let live_slice: &[u8; SNAP_PAGE_SIZE] = unsafe {
                         &*(self.base.as_ptr().add(byte_off) as *const [u8; SNAP_PAGE_SIZE])
                     };
+                    let is_zero = live_slice == &super::ZERO_PAGE;
                     // Skip unchanged 4 KiB sub-pages (critical for 16 KiB Apple Silicon / coalesced 64 KiB pages).
                     let unchanged = match prev_tree.get_page(snap_page_idx) {
                         Some(prev) => prev == live_slice,
-                        None => live_slice.iter().all(|&b| b == 0),
+                        None => is_zero,
                     };
                     if !unchanged {
-                        if live_slice.iter().all(|&b| b == 0) {
+                        if is_zero {
                             updates.push((snap_page_idx, None));
                         } else {
                             updates.push((snap_page_idx, Some(Arc::new(*live_slice))));
@@ -805,12 +811,13 @@ pub(crate) mod portable_impl {
                 // SAFETY: `byte_off + SNAP_PAGE_SIZE <= active_len <= reserved_capacity`.
                 let live_slice: &[u8; SNAP_PAGE_SIZE] =
                     unsafe { &*(self.base_ptr().add(byte_off) as *const [u8; SNAP_PAGE_SIZE]) };
+                let is_zero = live_slice == &super::ZERO_PAGE;
                 let unchanged = match prev_tree.get_page(p4k) {
                     Some(prev) => prev == live_slice,
-                    None => live_slice.iter().all(|&b| b == 0),
+                    None => is_zero,
                 };
                 if !unchanged {
-                    if live_slice.iter().all(|&b| b == 0) {
+                    if is_zero {
                         updates.push((p4k, None));
                     } else {
                         updates.push((p4k, Some(Arc::new(*live_slice))));
@@ -855,7 +862,7 @@ pub(crate) mod portable_impl {
                             }
                         }
                         None => {
-                            if live_slice.iter().any(|&b| b != 0) {
+                            if live_slice != &super::ZERO_PAGE {
                                 std::ptr::write_bytes(dst, 0, SNAP_PAGE_SIZE);
                                 restored += 1;
                             }
