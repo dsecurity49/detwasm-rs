@@ -1,0 +1,831 @@
+#![deny(clippy::disallowed_types)]
+//! Core WebAssembly actor CLI commands (`run`, `swarm`, `replay`, `shrink`, `blame`, `explore`).
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[allow(clippy::disallowed_types)]
+use std::time::Instant;
+
+use detwasm_runtime::{DetEngineOptions, WasmActorNode, build_deterministic_engine};
+use detwasm_sim::{ChaosConfig, FaultTapeMode, SimCluster};
+use detwasm_types::{DetError, IncarnationId, NodeId, Seed64, SimTimeNs, trace_kind};
+use detwasm_verify::multiverse::{
+    BlameConfig, ExploreConfig, ExploreStrategy, export_blame_html_report,
+    run_counterfactual_blame, run_snapshot_tree_explorer,
+};
+use detwasm_verify::perfetto::export_perfetto_pftrace;
+use detwasm_verify::report::{HtmlReportInput, ReportStatus, export_html_report};
+use detwasm_verify::trace::{export_trace_json, write_dettrace};
+use detwasm_verify::{
+    GuidedSwarmConfig, ReproArtifact, ShrinkAlgorithm, ShrinkConfig, SwarmConfig, run_guided_swarm,
+    run_swarm, shrink_fault_tape_with_branches,
+};
+
+use crate::{
+    Command, ProbeMemSlice, ProbeRange, bytes_to_hex, hash_file_bytes, parse_probe_mem_spec,
+    parse_probe_spec, parse_scheduler_mode,
+};
+
+pub(crate) fn build_cluster(
+    wasm_bytes: &[u8],
+    seed: Seed64,
+    num_nodes: u32,
+    bug_mode: i32,
+    chaos: ChaosConfig,
+    fault_mode: FaultTapeMode,
+) -> Result<SimCluster<WasmActorNode>, DetError> {
+    build_cluster_opt_cov(
+        wasm_bytes, seed, num_nodes, bug_mode, chaos, fault_mode, false,
+    )
+    .map(|(c, _)| c)
+}
+
+fn build_cluster_opt_cov(
+    wasm_bytes: &[u8],
+    seed: Seed64,
+    num_nodes: u32,
+    bug_mode: i32,
+    chaos: ChaosConfig,
+    fault_mode: FaultTapeMode,
+    coverage: bool,
+) -> Result<(SimCluster<WasmActorNode>, u32), DetError> {
+    let engine = build_deterministic_engine(&DetEngineOptions::default())?;
+    let (module, total_edges) = if coverage {
+        WasmActorNode::compile_with_coverage(&engine, wasm_bytes)?
+    } else {
+        (WasmActorNode::compile_instrumented(&engine, wasm_bytes)?, 0)
+    };
+    let mut nodes = Vec::with_capacity(num_nodes as usize);
+    for i in 0..num_nodes {
+        let nid = NodeId(i);
+        let rng = seed.derive_node_rng(nid, IncarnationId(0));
+        nodes.push(WasmActorNode::new(
+            engine.clone(),
+            module.clone(),
+            nid,
+            IncarnationId(0),
+            rng,
+            16 * 1024 * 1024,
+        )?);
+    }
+    let cluster = SimCluster::with_fault_mode(seed, nodes, chaos, bug_mode, fault_mode)?;
+    Ok((cluster, total_edges))
+}
+
+
+pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
+    match cmd {
+        Command::Run {
+            wasm,
+            seed,
+            nodes,
+            bug_mode,
+            steps,
+            trace,
+            check_determinism,
+            scheduler,
+            pctcp_depth,
+        } => {
+            let wasm_bytes = std::fs::read(&wasm)?;
+            let wasm_hash = hash_file_bytes(&wasm_bytes);
+            let chaos = ChaosConfig {
+                scheduler: parse_scheduler_mode(&scheduler, pctcp_depth)?,
+                ..ChaosConfig::default()
+            };
+
+            #[allow(clippy::disallowed_types)]
+            let t0 = Instant::now();
+            let mut c1 = build_cluster(
+                &wasm_bytes,
+                Seed64(seed),
+                nodes,
+                bug_mode,
+                chaos.clone(),
+                FaultTapeMode::Record,
+            )?;
+            c1.enable_trace_recording(trace.is_some());
+            let r1 = c1.run(steps, false)?;
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+
+            if check_determinism {
+                let mut c2 = build_cluster(
+                    &wasm_bytes,
+                    Seed64(seed),
+                    nodes,
+                    bug_mode,
+                    chaos,
+                    FaultTapeMode::Record,
+                )?;
+                let r2 = c2.run(steps, false)?;
+                if r1.cluster_merkle_root != r2.cluster_merkle_root
+                    || r1.trace_hash != r2.trace_hash
+                {
+                    eprintln!("NON-DETERMINISM DETECTED on seed={seed}");
+                    return Ok(ExitCode::from(3));
+                }
+            }
+
+            if let Some(ref trace_path) = trace {
+                write_dettrace(trace_path, Seed64(seed), wasm_hash, &r1.trace_entries)?;
+            }
+
+            println!(
+                "run seed={seed} steps={} t={}ms fuel={} commits={} violations={} faults={} hb_novelty={} elapsed={:.2}ms merkle={} trace={}",
+                r1.steps,
+                r1.sim_time_ns.as_ms(),
+                r1.total_fuel,
+                r1.commits.len(),
+                r1.violations.len(),
+                r1.recorded_faults.len(),
+                r1.hb_novelty.len(),
+                dt,
+                &r1.cluster_merkle_root.to_hex()[..16],
+                &r1.trace_hash.to_hex()[..16],
+            );
+            if !r1.violations.is_empty() {
+                println!("  VIOLATION: {}", r1.violations[0].message);
+                return Ok(ExitCode::from(1));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Swarm {
+            wasm,
+            base_seed,
+            seeds,
+            jobs,
+            nodes,
+            bug_mode,
+            steps,
+            stop_on_first,
+            out,
+            scheduler,
+            pctcp_depth,
+            require_sometimes,
+            guided,
+            champions_per_assertion,
+            coverage,
+        } => {
+            let wasm_bytes = std::fs::read(&wasm)?;
+            let wasm_hash = hash_file_bytes(&wasm_bytes);
+            let chaos = ChaosConfig {
+                scheduler: parse_scheduler_mode(&scheduler, pctcp_depth)?,
+                ..ChaosConfig::default()
+            };
+            let cfg = SwarmConfig {
+                base_seed,
+                total_seeds: seeds,
+                workers: jobs,
+                max_steps_per_seed: steps,
+                stop_on_first,
+                required_sometimes: {
+                    let mut req = vec![
+                        "commit_recorded".to_string(),
+                        "partition_injected".to_string(),
+                        "node_crashed".to_string(),
+                    ];
+                    req.extend(require_sometimes);
+                    req
+                },
+            };
+
+            #[allow(clippy::disallowed_types)]
+            let t0 = Instant::now();
+            let (failures, missing_sometimes) = if guided {
+                let gcfg = GuidedSwarmConfig {
+                    base_seed,
+                    total_runs: seeds,
+                    batch_size: (jobs * 4).max(8),
+                    workers: jobs,
+                    max_steps_per_run: steps,
+                    champions_per_assertion,
+                    stop_on_first,
+                    required_sometimes: cfg.required_sometimes.clone(),
+                };
+                let total_cov_edges = AtomicU64::new(0);
+                let grep = run_guided_swarm(&gcfg, &chaos, |seed, chaos_override| {
+                    let (c, edges) = build_cluster_opt_cov(
+                        &wasm_bytes,
+                        seed,
+                        nodes,
+                        bug_mode,
+                        chaos_override,
+                        FaultTapeMode::Record,
+                        coverage,
+                    )?;
+                    total_cov_edges.store(u64::from(edges), Ordering::Relaxed);
+                    Ok(c)
+                })?;
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                let tot_e = total_cov_edges.load(Ordering::Relaxed);
+                let cov_str = if coverage && tot_e > 0 {
+                    format!(
+                        " cov_edges={}/{} ({:.1}%)",
+                        grep.total_cov_edges,
+                        tot_e,
+                        (grep.total_cov_edges as f64 / tot_e as f64) * 100.0
+                    )
+                } else {
+                    String::new()
+                };
+                println!(
+                    "guided_swarm workers={} executed={}/{} branches={} champions={} elapsed={:.1}ms failures={} hb_novelty={}{cov_str} sometimes={:?}",
+                    jobs,
+                    grep.runs_executed,
+                    seeds,
+                    grep.prefix_branches_executed,
+                    grep.champions.len(),
+                    dt,
+                    grep.failures.len(),
+                    grep.total_hb_novelty,
+                    grep.sometimes.counts
+                );
+                (grep.failures, grep.missing_sometimes)
+            } else {
+                let total_cov_edges = AtomicU64::new(0);
+                let rep = run_swarm(&cfg, |seed| {
+                    let (c, edges) = build_cluster_opt_cov(
+                        &wasm_bytes,
+                        seed,
+                        nodes,
+                        bug_mode,
+                        chaos.clone(),
+                        FaultTapeMode::Record,
+                        coverage,
+                    )?;
+                    total_cov_edges.store(u64::from(edges), Ordering::Relaxed);
+                    Ok(c)
+                })?;
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                let tot_e = total_cov_edges.load(Ordering::Relaxed);
+                let cov_str = if coverage && tot_e > 0 {
+                    format!(
+                        " cov_edges={}/{} ({:.1}%)",
+                        rep.total_cov_edges,
+                        tot_e,
+                        (rep.total_cov_edges as f64 / tot_e as f64) * 100.0
+                    )
+                } else {
+                    String::new()
+                };
+                println!(
+                    "swarm workers={} executed={}/{} elapsed={:.1}ms failures={} hb_novelty={}{cov_str} sometimes={:?}",
+                    jobs,
+                    rep.seeds_executed,
+                    seeds,
+                    dt,
+                    rep.failures.len(),
+                    rep.hb_novelty_edges,
+                    rep.sometimes.counts
+                );
+                (rep.failures, rep.missing_sometimes)
+            };
+
+            if let Some(first) = failures.first() {
+                println!(
+                    "  FAIL seed={} steps={} violation=[{}] {}",
+                    first.seed.0, first.steps, first.violation.kind, first.violation.message
+                );
+                if let Some(out_path) = out {
+                    let repro = ReproArtifact {
+                        wasm_path: wasm.to_string_lossy().to_string(),
+                        wasm_blake3: wasm_hash.to_hex(),
+                        seed: first.seed,
+                        num_nodes: nodes,
+                        bug_mode,
+                        max_steps: steps,
+                        chaos: first.chaos_used.clone().unwrap_or(chaos),
+                        original_fault_count: first.recorded_faults.len(),
+                        fault_tape: first.recorded_faults.clone(),
+                        violation: first.violation.clone(),
+                        merkle_root: first.merkle_root.to_hex(),
+                        branch_chain: first.branch_chain.clone(),
+                    };
+                    repro.save(&out_path)?;
+                    println!("  saved repro: {}", out_path.display());
+                }
+                return Ok(ExitCode::from(1));
+            }
+
+            if !missing_sometimes.is_empty() {
+                eprintln!(
+                    "VACUOUS PROPERTY: unreached sometimes assertions: {:?}",
+                    missing_sometimes
+                );
+                return Ok(ExitCode::from(2));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Replay {
+            repro,
+            wasm,
+            trace,
+            export_json,
+            perfetto,
+            html_report,
+            probes,
+            probe_mem,
+            probe_out,
+        } => {
+            let art = ReproArtifact::load(&repro)?;
+            let wasm_path = wasm.unwrap_or_else(|| PathBuf::from(&art.wasm_path));
+            let wasm_bytes = std::fs::read(&wasm_path)?;
+            art.verify_wasm_bytes(&wasm_bytes)?;
+            let wasm_hash = hash_file_bytes(&wasm_bytes);
+
+            let probe_ranges: Vec<ProbeRange> = probes
+                .iter()
+                .map(|sp| parse_probe_spec(sp))
+                .collect::<Result<_, _>>()?;
+            let mem_slices: Vec<ProbeMemSlice> = probe_mem
+                .iter()
+                .map(|sp| parse_probe_mem_spec(sp))
+                .collect::<Result<_, _>>()?;
+            for ms in &mem_slices {
+                if ms.node_id >= art.num_nodes {
+                    return Err(DetError::Simulation(format!(
+                        "--probe-mem node_id {} out of bounds for cluster of {} nodes",
+                        ms.node_id, art.num_nodes
+                    )));
+                }
+            }
+            let need_trace = trace.is_some()
+                || export_json.is_some()
+                || perfetto.is_some()
+                || html_report.is_some()
+                || !probe_ranges.is_empty();
+
+            #[allow(clippy::disallowed_types)]
+            let t0 = Instant::now();
+            let mut c = build_cluster(
+                &wasm_bytes,
+                art.seed,
+                art.num_nodes,
+                art.bug_mode,
+                art.chaos.clone(),
+                FaultTapeMode::Replay(art.fault_tape.clone()),
+            )?;
+            c.enable_trace_recording(need_trace);
+
+            let mut probe_records: Vec<serde_json::Value> = Vec::new();
+            let rep = if art.branch_chain.is_empty() {
+                if probe_ranges.is_empty() {
+                    c.run(art.max_steps, true)?
+                } else {
+                    c.run_with_probe(art.max_steps, true, |step, sim_time, entries, nodes| {
+                        record_step_probes(
+                            step,
+                            sim_time,
+                            entries,
+                            nodes,
+                            &probe_ranges,
+                            &mem_slices,
+                            &mut probe_records,
+                        );
+                    })?
+                }
+            } else {
+                let mut chain_cursor = 0usize;
+                while c.steps_executed < art.max_steps {
+                    while chain_cursor < art.branch_chain.len()
+                        && art.branch_chain[chain_cursor].at_step <= c.steps_executed
+                    {
+                        let st = &art.branch_chain[chain_cursor];
+                        c.apply_branch_replay(st.branch_seed, st.chaos.clone());
+                        chain_cursor += 1;
+                    }
+                    let prev_trace_len = c.trace_entries.len();
+                    if !c.step_once()? {
+                        break;
+                    }
+                    if !probe_ranges.is_empty() {
+                        let entries = &c.trace_entries[prev_trace_len..];
+                        record_step_probes(
+                            c.steps_executed,
+                            c.now,
+                            entries,
+                            &mut c.nodes,
+                            &probe_ranges,
+                            &mem_slices,
+                            &mut probe_records,
+                        );
+                    }
+                    if !c.violations.is_empty() {
+                        break;
+                    }
+                }
+                let executed_steps = c.steps_executed;
+                let mut rep = c.run(0, true)?;
+                rep.steps = executed_steps;
+                rep
+            };
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+
+            if let Some(ref tp) = trace {
+                write_dettrace(tp, art.seed, wasm_hash, &rep.trace_entries)?;
+            }
+            if let Some(ref jp) = export_json {
+                export_trace_json(jp, &rep.trace_entries)?;
+            }
+            if let Some(ref pf) = perfetto {
+                let (raw_b, zst_b) = export_perfetto_pftrace(pf, &rep.trace_entries)?;
+                println!(
+                    "  perfetto exported={} ({} entries, {}B proto -> {}B zstd)",
+                    pf.display(),
+                    rep.trace_entries.len(),
+                    raw_b,
+                    zst_b
+                );
+            }
+            if let Some(ref hp) = html_report {
+                let status = if let Some(v) = rep.violations.first() {
+                    ReportStatus::Failed(format!("[{}] {}", v.kind, v.message))
+                } else {
+                    ReportStatus::Passed
+                };
+                let bytes = export_html_report(
+                    hp,
+                    &HtmlReportInput {
+                        title: format!("Replay: {}", repro.display()),
+                        seed: art.seed.0,
+                        status,
+                        merkle_root: rep.cluster_merkle_root.to_hex(),
+                        replay_cmd: Some(format!("detwasm replay {}", repro.display())),
+                        entries: rep.trace_entries.clone(),
+                        sometimes_counts: rep.sometimes.counts.clone(),
+                        missing_sometimes: Vec::new(),
+                        guidance: Some(rep.guidance.clone()),
+                    },
+                )?;
+                println!("  html_report exported={} ({bytes}B)", hp.display());
+            }
+            if !probe_records.is_empty() {
+                println!(
+                    "  probed {} matching seq_id(s) (host-side, 0 fuel/RNG perturbation)",
+                    probe_records.len()
+                );
+                for rec in &probe_records {
+                    println!(
+                        "    probe seq_id={} t={}ns kind={} node={}",
+                        rec["seq_id"], rec["sim_time_ns"], rec["event_kind"], rec["node_id"]
+                    );
+                }
+            }
+            if let Some(ref po) = probe_out {
+                let body = serde_json::to_string_pretty(&probe_records)
+                    .map_err(|e| DetError::Simulation(format!("encode probe json: {e}")))?;
+                std::fs::write(po, body)?;
+                println!("  probe report written={}", po.display());
+            }
+
+            println!(
+                "replay seed={} faults={} steps={} violations={} elapsed={:.2}ms merkle={}",
+                art.seed.0,
+                art.fault_tape.len(),
+                rep.steps,
+                rep.violations.len(),
+                dt,
+                &rep.cluster_merkle_root.to_hex()[..16]
+            );
+            if let Some(v) = rep.violations.first() {
+                println!("  REPRODUCED [{}]: {}", v.kind, v.message);
+                return Ok(ExitCode::from(1));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+
+        Command::Shrink {
+            repro,
+            wasm,
+            out,
+            snap_interval,
+            budget,
+            shrinker,
+        } => {
+            let algo = match shrinker.to_ascii_lowercase().as_str() {
+                "probdd" => ShrinkAlgorithm::ProbDd,
+                "ddmin" => ShrinkAlgorithm::Ddmin,
+                other => {
+                    return Err(DetError::Simulation(format!(
+                        "invalid --shrinker `{other}` (expected `probdd` or `ddmin`)"
+                    )));
+                }
+            };
+            let art = ReproArtifact::load(&repro)?;
+            let wasm_path = wasm.unwrap_or_else(|| PathBuf::from(&art.wasm_path));
+            let wasm_bytes = std::fs::read(&wasm_path)?;
+            art.verify_wasm_bytes(&wasm_bytes)?;
+
+            #[allow(clippy::disallowed_types)]
+            let t0 = Instant::now();
+            let res = shrink_fault_tape_with_branches(
+                |mode| {
+                    build_cluster(
+                        &wasm_bytes,
+                        art.seed,
+                        art.num_nodes,
+                        art.bug_mode,
+                        art.chaos.clone(),
+                        mode,
+                    )
+                },
+                &art.fault_tape,
+                &art.branch_chain,
+                &art.violation.kind,
+                art.max_steps,
+                &ShrinkConfig {
+                    snap_interval,
+                    max_evals: budget,
+                    step_slack: 64,
+                },
+                algo,
+            )?;
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let shrunk_merkle = build_cluster(
+                &wasm_bytes,
+                art.seed,
+                art.num_nodes,
+                art.bug_mode,
+                art.chaos.clone(),
+                FaultTapeMode::Replay(res.minimal_faults.clone()),
+            )
+            .and_then(|mut c| {
+                if art.branch_chain.is_empty() {
+                    c.run(art.max_steps, true)
+                } else {
+                    let mut chain_cursor = 0usize;
+                    while c.steps_executed < art.max_steps {
+                        while chain_cursor < art.branch_chain.len()
+                            && art.branch_chain[chain_cursor].at_step <= c.steps_executed
+                        {
+                            let st = &art.branch_chain[chain_cursor];
+                            c.apply_branch_replay(st.branch_seed, st.chaos.clone());
+                            chain_cursor += 1;
+                        }
+                        if !c.step_once()? || !c.violations.is_empty() {
+                            break;
+                        }
+                    }
+                    c.run(0, true)
+                }
+            })
+            .map(|r| r.cluster_merkle_root.to_hex())
+            .unwrap_or_else(|_| art.merkle_root.clone());
+
+            let min_art = ReproArtifact {
+                fault_tape: res.minimal_faults.clone(),
+                violation: res.reproduced_violation.clone(),
+                merkle_root: shrunk_merkle,
+                ..art
+            };
+            min_art.save(&out)?;
+            println!(
+                "shrink faults: {} -> {} | evals={} | snapshots_cached={} | steps_skipped_via_snap={} | elapsed={:.1}ms | saved={}",
+                res.original_faults,
+                res.minimal_faults.len(),
+                res.evals,
+                res.snapshots_cached,
+                res.steps_skipped_via_snap,
+                dt,
+                out.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+
+
+        Command::Blame {
+            wasm,
+            seed,
+            nodes,
+            steps,
+            bug_mode,
+            checkpoints,
+            branches,
+            scheduler,
+            pctcp_depth,
+            html_report,
+        } => {
+            let wasm_bytes = std::fs::read(&wasm)?;
+            let chaos = ChaosConfig {
+                scheduler: parse_scheduler_mode(&scheduler, pctcp_depth)?,
+                ..ChaosConfig::default()
+            };
+            let engine = build_deterministic_engine(&DetEngineOptions::default())?;
+            let module = WasmActorNode::compile_instrumented(&engine, &wasm_bytes)?;
+            let cfg = BlameConfig {
+                failing_seed: Seed64(seed),
+                num_nodes: nodes,
+                max_steps: steps,
+                bug_mode,
+                checkpoints,
+                branches_per_checkpoint: branches,
+                chaos,
+            };
+            let report = run_counterfactual_blame(&cfg, |s, n| {
+                let mut v = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    let nid = NodeId(i);
+                    let rng = s.derive_node_rng(nid, IncarnationId(0));
+                    v.push(WasmActorNode::new(
+                        engine.clone(),
+                        module.clone(),
+                        nid,
+                        IncarnationId(0),
+                        rng,
+                        16 * 1024 * 1024,
+                    )?);
+                }
+                Ok(v)
+            })?;
+            if !report.baseline_failed {
+                println!(
+                    "BLAME seed={seed} baseline_failed=false (no invariant violation in {steps} steps)"
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            println!(
+                "BLAME seed={seed} failure_step={} cow_restores={} causal_window=[{}..{}] delta_prob={:+.1}%",
+                report.failure_step,
+                report.total_cow_restores,
+                report.causal_jump_from_step,
+                report.causal_jump_to_step,
+                report.causal_jump_delta_pct,
+            );
+            if let Some(msg) = &report.failure_message {
+                println!("  violation: {msg}");
+            }
+            for ckpt in &report.checkpoints {
+                println!(
+                    "  step={:>4} P(bug)={:>5.1}% ({}/{}) merkle={}",
+                    ckpt.step,
+                    ckpt.failure_prob_pct,
+                    ckpt.failures,
+                    ckpt.branches,
+                    ckpt.merkle_root.to_hex()
+                );
+            }
+            if !report.causal_events.is_empty() {
+                println!("  causal_events_in_window: {}", report.causal_events.len());
+                for ev in report.causal_events.iter().take(12) {
+                    println!(
+                        "    seq={} kind={} node={} t={}ns",
+                        ev.seq_id,
+                        detwasm_types::trace_kind::name(ev.event_kind),
+                        ev.node_id,
+                        ev.sim_time_ns
+                    );
+                }
+            }
+            for diff in &report.causal_memory_diffs {
+                println!(
+                    "  causal_diff node={} dirty_4k_pages={} mem_diffs={} global_diffs={}",
+                    diff.node_id.0,
+                    diff.total_differing_pages,
+                    diff.memory_diffs.len(),
+                    diff.global_diffs.len()
+                );
+            }
+            if let Some(path) = html_report {
+                let html = export_blame_html_report(&report);
+                std::fs::write(&path, html)?;
+                println!("  wrote HTML blame report -> {}", path.display());
+            }
+            Ok(ExitCode::from(1))
+        }
+        Command::Explore {
+            wasm,
+            seed,
+            nodes,
+            bug_mode,
+            strategy,
+            max_depth,
+            branch_factor,
+            stride_steps,
+            max_states,
+            scheduler,
+            pctcp_depth,
+        } => {
+            let wasm_bytes = std::fs::read(&wasm)?;
+            let strat = match strategy.to_ascii_lowercase().as_str() {
+                "bfs" => ExploreStrategy::Bfs,
+                "dfs" => ExploreStrategy::Dfs,
+                other => {
+                    return Err(DetError::Simulation(format!(
+                        "invalid --strategy `{other}` (expected `bfs` or `dfs`)"
+                    )));
+                }
+            };
+            let chaos = ChaosConfig {
+                scheduler: parse_scheduler_mode(&scheduler, pctcp_depth)?,
+                ..ChaosConfig::default()
+            };
+            let engine = build_deterministic_engine(&DetEngineOptions::default())?;
+            let module = WasmActorNode::compile_instrumented(&engine, &wasm_bytes)?;
+            let cfg = ExploreConfig {
+                base_seed: Seed64(seed),
+                num_nodes: nodes,
+                bug_mode,
+                strategy: strat,
+                max_depth,
+                branch_factor,
+                stride_steps,
+                max_states,
+                chaos,
+            };
+            let report = run_snapshot_tree_explorer(&cfg, |s, n| {
+                let mut v = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    let nid = NodeId(i);
+                    let rng = s.derive_node_rng(nid, IncarnationId(0));
+                    v.push(WasmActorNode::new(
+                        engine.clone(),
+                        module.clone(),
+                        nid,
+                        IncarnationId(0),
+                        rng,
+                        16 * 1024 * 1024,
+                    )?);
+                }
+                Ok(v)
+            })?;
+            println!(
+                "EXPLORE strategy={:?} states_explored={} unique_states={} states_pruned={} max_depth={} cow_restores={} counterexample={}",
+                report.strategy,
+                report.states_explored,
+                report.unique_states,
+                report.states_pruned,
+                report.max_depth_reached,
+                report.total_cow_restores,
+                report.counterexample_found,
+            );
+            if report.counterexample_found {
+                println!(
+                    "  counterexample_depth={} actions={:?} branch_seeds={:?} violation={}",
+                    report.counterexample_depth.unwrap_or(0),
+                    report.counterexample_actions,
+                    report.counterexample_branch_seeds,
+                    report.violation_message.as_deref().unwrap_or("")
+                );
+                Ok(ExitCode::from(1))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn record_step_probes(
+    step: u64,
+    sim_time: SimTimeNs,
+    entries: &[detwasm_types::TraceEntry],
+    nodes: &mut [WasmActorNode],
+    probe_ranges: &[ProbeRange],
+    mem_slices: &[ProbeMemSlice],
+    probe_records: &mut Vec<serde_json::Value>,
+) {
+    let matching: Vec<_> = entries
+        .iter()
+        .filter(|e| probe_ranges.iter().any(|r| r.contains(e.seq_id)))
+        .collect();
+    if matching.is_empty() {
+        return;
+    }
+    let mut globals_by_node = serde_json::Map::new();
+    for (idx, node) in nodes.iter_mut().enumerate() {
+        let globals: serde_json::Map<String, serde_json::Value> = node
+            .probe_globals()
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::Value::String(v)))
+            .collect();
+        globals_by_node.insert(format!("node_{idx}"), serde_json::Value::Object(globals));
+    }
+    let mut mem_dumps = Vec::new();
+    for ms in mem_slices {
+        if let Some(node) = nodes.get(ms.node_id as usize) {
+            let bytes = node.probe_memory(ms.offset, ms.len);
+            mem_dumps.push(serde_json::json!({
+                "node_id": ms.node_id,
+                "offset": ms.offset,
+                "len": bytes.len(),
+                "hex": bytes_to_hex(&bytes),
+            }));
+        }
+    }
+    for entry in matching {
+        probe_records.push(serde_json::json!({
+            "step": step,
+            "seq_id": entry.seq_id,
+            "sim_time_ns": sim_time.0,
+            "node_id": entry.node_id,
+            "event_kind": trace_kind::name(entry.event_kind),
+            "globals": globals_by_node,
+            "memory": mem_dumps,
+        }));
+    }
+}
+
