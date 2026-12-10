@@ -21,6 +21,7 @@ use crate::instrument::{
     DETWASM_CMP_I32_IMPORT, DETWASM_CMP_I64_IMPORT, DETWASM_COV_HIT_IMPORT,
     DETWASM_FUNC_EXPORT_PREFIX, export_mutable_globals, instrument_edge_coverage,
 };
+use crate::memory;
 
 /// Fuel headroom armed above the requested step budget so instrumentation probes can
 /// distinguish genuine budget exhaustion from probe overhead without granting free fuel.
