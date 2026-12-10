@@ -1062,9 +1062,10 @@ impl<N: SimNode> SimCluster<N> {
         self.record_trace_entries = enabled;
     }
 
-    /// Forks the simulator's network/fault RNG streams and swaps the active [`ChaosConfig`]
-    /// at the current quiescent step, enabling deterministic trace-prefix branching.
-    pub fn fork_branch(&mut self, branch_seed: Seed64, new_chaos: ChaosConfig) {
+    /// Applies a recorded trace-prefix branch transition (`seed`, `net_rng`, `fault_rng`,
+    /// `chaos`, and scheduler state) while preserving the active [`FaultTapeMode`] and
+    /// `replay_cursor` for deterministic replay and fault-tape shrinking.
+    pub fn apply_branch_replay(&mut self, branch_seed: Seed64, new_chaos: ChaosConfig) {
         self.seed = branch_seed;
         let mut hn = blake3::Hasher::new();
         hn.update(b"detwasm-branch-net-v1:");
@@ -1077,8 +1078,6 @@ impl<N: SimNode> SimCluster<N> {
         self.fault_rng = DetRng::from_seed(*hf.finalize().as_bytes(), 1);
 
         self.chaos = new_chaos;
-        self.fault_mode = FaultTapeMode::Record;
-        self.replay_cursor = 0;
         match self.chaos.scheduler {
             SchedulerMode::Pctcp { depth, .. } => {
                 self.pctcp = PctcpState::new_at_step(
@@ -1094,6 +1093,15 @@ impl<N: SimNode> SimCluster<N> {
             }
             SchedulerMode::Fifo => {}
         }
+    }
+
+    /// Forks the simulator's network/fault RNG streams, swaps the active [`ChaosConfig`],
+    /// and switches to [`FaultTapeMode::Record`] at the current quiescent step for
+    /// deterministic trace-prefix branching.
+    pub fn fork_branch(&mut self, branch_seed: Seed64, new_chaos: ChaosConfig) {
+        self.apply_branch_replay(branch_seed, new_chaos);
+        self.fault_mode = FaultTapeMode::Record;
+        self.replay_cursor = 0;
     }
 
     /// Symmetrically isolates `target` from all other nodes in the cluster immediately.

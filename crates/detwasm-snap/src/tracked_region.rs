@@ -9,11 +9,11 @@
 
 /// Returns the active snapshot tracking backend name for the current platform.
 pub fn snapshot_backend_name() -> &'static str {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         "unix-mprotect-cow"
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         "portable-chunk-diff"
     }
@@ -873,7 +873,7 @@ pub use portable_impl::{TrackedRegion, host_os_page_size};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use unix_impl::{TrackedRegion, host_os_page_size};
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod unix_tests {
     use super::unix_impl::*;
     use crate::page_tree::PageTree;

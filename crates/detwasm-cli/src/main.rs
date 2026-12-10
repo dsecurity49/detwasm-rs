@@ -40,7 +40,7 @@ use detwasm_verify::report::{HtmlReportInput, ReportStatus, export_html_report};
 use detwasm_verify::trace::{diff_traces, export_trace_json, read_dettrace, write_dettrace};
 use detwasm_verify::{
     GuidedSwarmConfig, ReproArtifact, ShrinkAlgorithm, ShrinkConfig, SwarmConfig, run_guided_swarm,
-    run_swarm, shrink_fault_tape_with_algorithm,
+    run_swarm, shrink_fault_tape_with_branches,
 };
 
 #[derive(Parser)]
@@ -1168,68 +1168,56 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             c.enable_trace_recording(need_trace);
 
             let mut probe_records: Vec<serde_json::Value> = Vec::new();
-            let rep = if probe_ranges.is_empty() {
-                if art.branch_chain.is_empty() {
+            let rep = if art.branch_chain.is_empty() {
+                if probe_ranges.is_empty() {
                     c.run(art.max_steps, true)?
                 } else {
-                    let mut chain_cursor = 0usize;
-                    while c.steps_executed < art.max_steps {
-                        while chain_cursor < art.branch_chain.len()
-                            && art.branch_chain[chain_cursor].at_step <= c.steps_executed
-                        {
-                            let st = &art.branch_chain[chain_cursor];
-                            c.fork_branch(st.branch_seed, st.chaos.clone());
-                            chain_cursor += 1;
-                        }
-                        if !c.step_once()? || !c.violations.is_empty() {
-                            break;
-                        }
-                    }
-                    c.run(0, true)?
+                    c.run_with_probe(art.max_steps, true, |step, sim_time, entries, nodes| {
+                        record_step_probes(
+                            step,
+                            sim_time,
+                            entries,
+                            nodes,
+                            &probe_ranges,
+                            &mem_slices,
+                            &mut probe_records,
+                        );
+                    })?
                 }
             } else {
-                c.run_with_probe(art.max_steps, true, |step, sim_time, entries, nodes| {
-                    let matching: Vec<_> = entries
-                        .iter()
-                        .filter(|e| probe_ranges.iter().any(|r| r.contains(e.seq_id)))
-                        .collect();
-                    if matching.is_empty() {
-                        return;
+                let mut chain_cursor = 0usize;
+                while c.steps_executed < art.max_steps {
+                    while chain_cursor < art.branch_chain.len()
+                        && art.branch_chain[chain_cursor].at_step <= c.steps_executed
+                    {
+                        let st = &art.branch_chain[chain_cursor];
+                        c.apply_branch_replay(st.branch_seed, st.chaos.clone());
+                        chain_cursor += 1;
                     }
-                    let mut globals_by_node = serde_json::Map::new();
-                    for (idx, node) in nodes.iter_mut().enumerate() {
-                        let globals: serde_json::Map<String, serde_json::Value> = node
-                            .probe_globals()
-                            .into_iter()
-                            .map(|(k, v)| (k, serde_json::Value::String(v)))
-                            .collect();
-                        globals_by_node
-                            .insert(format!("node_{idx}"), serde_json::Value::Object(globals));
+                    let prev_trace_len = c.trace_entries.len();
+                    if !c.step_once()? {
+                        break;
                     }
-                    let mut mem_dumps = Vec::new();
-                    for ms in &mem_slices {
-                        if let Some(node) = nodes.get(ms.node_id as usize) {
-                            let bytes = node.probe_memory(ms.offset, ms.len);
-                            mem_dumps.push(serde_json::json!({
-                                "node_id": ms.node_id,
-                                "offset": ms.offset,
-                                "len": bytes.len(),
-                                "hex": bytes_to_hex(&bytes),
-                            }));
-                        }
+                    if !probe_ranges.is_empty() {
+                        let entries = &c.trace_entries[prev_trace_len..];
+                        record_step_probes(
+                            c.steps_executed,
+                            c.now,
+                            entries,
+                            &mut c.nodes,
+                            &probe_ranges,
+                            &mem_slices,
+                            &mut probe_records,
+                        );
                     }
-                    for entry in matching {
-                        probe_records.push(serde_json::json!({
-                            "step": step,
-                            "seq_id": entry.seq_id,
-                            "sim_time_ns": sim_time.0,
-                            "node_id": entry.node_id,
-                            "event_kind": trace_kind::name(entry.event_kind),
-                            "globals": globals_by_node,
-                            "memory": mem_dumps,
-                        }));
+                    if !c.violations.is_empty() {
+                        break;
                     }
-                })?
+                }
+                let executed_steps = c.steps_executed;
+                let mut rep = c.run(0, true)?;
+                rep.steps = executed_steps;
+                rep
             };
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -1404,7 +1392,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
 
             #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
-            let res = shrink_fault_tape_with_algorithm(
+            let res = shrink_fault_tape_with_branches(
                 |mode| {
                     build_cluster(
                         &wasm_bytes,
@@ -1416,6 +1404,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                     )
                 },
                 &art.fault_tape,
+                &art.branch_chain,
                 &art.violation.kind,
                 art.max_steps,
                 &ShrinkConfig {
@@ -1435,7 +1424,26 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 art.chaos.clone(),
                 FaultTapeMode::Replay(res.minimal_faults.clone()),
             )
-            .and_then(|mut c| c.run(art.max_steps, true))
+            .and_then(|mut c| {
+                if art.branch_chain.is_empty() {
+                    c.run(art.max_steps, true)
+                } else {
+                    let mut chain_cursor = 0usize;
+                    while c.steps_executed < art.max_steps {
+                        while chain_cursor < art.branch_chain.len()
+                            && art.branch_chain[chain_cursor].at_step <= c.steps_executed
+                        {
+                            let st = &art.branch_chain[chain_cursor];
+                            c.apply_branch_replay(st.branch_seed, st.chaos.clone());
+                            chain_cursor += 1;
+                        }
+                        if !c.step_once()? || !c.violations.is_empty() {
+                            break;
+                        }
+                    }
+                    c.run(0, true)
+                }
+            })
             .map(|r| r.cluster_merkle_root.to_hex())
             .unwrap_or_else(|_| art.merkle_root.clone());
 
@@ -2500,6 +2508,56 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 Ok(ExitCode::SUCCESS)
             }
         }
+    }
+}
+
+fn record_step_probes(
+    step: u64,
+    sim_time: SimTimeNs,
+    entries: &[detwasm_types::TraceEntry],
+    nodes: &mut [WasmActorNode],
+    probe_ranges: &[ProbeRange],
+    mem_slices: &[ProbeMemSlice],
+    probe_records: &mut Vec<serde_json::Value>,
+) {
+    let matching: Vec<_> = entries
+        .iter()
+        .filter(|e| probe_ranges.iter().any(|r| r.contains(e.seq_id)))
+        .collect();
+    if matching.is_empty() {
+        return;
+    }
+    let mut globals_by_node = serde_json::Map::new();
+    for (idx, node) in nodes.iter_mut().enumerate() {
+        let globals: serde_json::Map<String, serde_json::Value> = node
+            .probe_globals()
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::Value::String(v)))
+            .collect();
+        globals_by_node.insert(format!("node_{idx}"), serde_json::Value::Object(globals));
+    }
+    let mut mem_dumps = Vec::new();
+    for ms in mem_slices {
+        if let Some(node) = nodes.get(ms.node_id as usize) {
+            let bytes = node.probe_memory(ms.offset, ms.len);
+            mem_dumps.push(serde_json::json!({
+                "node_id": ms.node_id,
+                "offset": ms.offset,
+                "len": bytes.len(),
+                "hex": bytes_to_hex(&bytes),
+            }));
+        }
+    }
+    for entry in matching {
+        probe_records.push(serde_json::json!({
+            "step": step,
+            "seq_id": entry.seq_id,
+            "sim_time_ns": sim_time.0,
+            "node_id": entry.node_id,
+            "event_kind": trace_kind::name(entry.event_kind),
+            "globals": globals_by_node,
+            "memory": mem_dumps,
+        }));
     }
 }
 

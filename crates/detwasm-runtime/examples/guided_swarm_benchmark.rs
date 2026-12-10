@@ -286,7 +286,7 @@ fn main() {
 
     // 3. 4 KiB CoW TrackedRegion Snapshot/Restore Benchmark (4 MiB linear memory, 2 dirty pages)
     let mem_bytes = 4 * 1024 * 1024;
-    let region = TrackedRegion::new(mem_bytes, mem_bytes, SNAP_PAGE_SIZE).unwrap();
+    let region = TrackedRegion::new(mem_bytes, mem_bytes, 0).unwrap();
     let base_tree = PageTree::empty(mem_bytes);
     let (snap0, _) = region.snapshot_into_tree(&base_tree).unwrap();
 

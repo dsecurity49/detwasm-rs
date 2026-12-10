@@ -44,7 +44,7 @@ use detwasm_snap::{NodeSnapshot, PageTree, TableSnapshot, TrackedRegion};
 use detwasm_types::{
     DetError, DetRng, DetVal, IncarnationId, NodeId, SimTimeNs, StepOutcome, TrapReason,
 };
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use wasmtime::unix::StoreExt;
 use wasmtime::{
     Caller, Config, Engine, Func, Global, Instance, InstanceAllocationStrategy, Linker, Memory,
@@ -84,10 +84,13 @@ impl Default for DetEngineOptions {
 /// Build a Wasmtime engine with NaN canonicalization, fuel metering, fixed-base
 /// linear memory, and no threads or relaxed SIMD for cross-run determinism.
 pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, DetError> {
-    let mem_creator = DetMemoryCreator::new(
-        opts.memory_reservation_bytes as usize,
-        opts.memory_guard_bytes as usize,
-    );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let guard_bytes = opts.memory_guard_bytes;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let guard_bytes = 0u64;
+
+    let mem_creator =
+        DetMemoryCreator::new(opts.memory_reservation_bytes as usize, guard_bytes as usize);
 
     let mut cfg = Config::new();
     cfg.cranelift_nan_canonicalization(true);
@@ -104,10 +107,7 @@ pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, Det
     cfg.memory_reservation(opts.memory_reservation_bytes);
     cfg.memory_reservation_for_growth(0);
     cfg.memory_may_move(false);
-    #[cfg(unix)]
-    cfg.memory_guard_size(opts.memory_guard_bytes);
-    #[cfg(not(unix))]
-    cfg.memory_guard_size(0);
+    cfg.memory_guard_size(guard_bytes);
     cfg.with_host_memory(mem_creator);
     cfg.max_wasm_stack(opts.max_wasm_stack_bytes);
     #[cfg(target_os = "macos")]
@@ -540,7 +540,7 @@ impl WasmActorNode {
         // Install the per-store Unix write-fault handler BEFORE `linker.instantiate` so any
         // module `start` function that writes or grows linear memory is handled cleanly.
         let sig_region_slot: Arc<OnceLock<Arc<TrackedRegion>>> = Arc::new(OnceLock::new());
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             // SAFETY: `OnceLock::get` (atomic load) and `TrackedRegion::handle_write_fault` are
             // strictly async-signal-safe (zero allocations, zero locks).
@@ -584,7 +584,7 @@ impl WasmActorNode {
                 )
             })?;
         // Ensure the signal handler binds to the exact exported `memory` if a module had multiple memories.
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if sig_region_slot.get().map(|r| r.base_ptr()) != Some(mem_ptr) {
             let region_for_sig = Arc::clone(&tracked);
             unsafe {

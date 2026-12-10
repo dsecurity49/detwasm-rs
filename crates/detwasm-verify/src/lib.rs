@@ -388,6 +388,7 @@ struct ShrinkEvalState {
 fn eval_candidate<N: SimNode>(
     cand: &[ScheduledFault],
     base_tape: &[ScheduledFault],
+    branch_chain: &[BranchStep],
     sig: &FailureSignature,
     cluster: &mut SimCluster<N>,
     checkpoints: &BTreeMap<u64, SnapshotId>,
@@ -407,8 +408,16 @@ fn eval_candidate<N: SimNode>(
     let replay_cursor = cand.iter().filter(|f| f.trigger_step < snap_step).count();
     cluster.fault_mode = FaultTapeMode::Replay(cand.to_vec());
     cluster.replay_cursor = replay_cursor;
+    let mut branch_cursor = branch_chain.iter().filter(|st| st.at_step < snap_step).count();
 
     while cluster.steps_executed < state.step_limit {
+        while branch_cursor < branch_chain.len()
+            && branch_chain[branch_cursor].at_step <= cluster.steps_executed
+        {
+            let st = &branch_chain[branch_cursor];
+            cluster.apply_branch_replay(st.branch_seed, st.chaos.clone());
+            branch_cursor += 1;
+        }
         if !cluster.step_once()? {
             break;
         }
@@ -432,9 +441,10 @@ where
     N: SimNode,
     F: Fn(FaultTapeMode) -> Result<SimCluster<N>, DetError>,
 {
-    shrink_fault_tape_with_algorithm(
+    shrink_fault_tape_with_branches(
         cluster_factory,
         full_tape,
+        &[],
         target_kind,
         max_steps,
         cfg,
@@ -456,6 +466,32 @@ where
     N: SimNode,
     F: Fn(FaultTapeMode) -> Result<SimCluster<N>, DetError>,
 {
+    shrink_fault_tape_with_branches(
+        cluster_factory,
+        full_tape,
+        &[],
+        target_kind,
+        max_steps,
+        cfg,
+        algorithm,
+    )
+}
+
+/// Snapshot-accelerated fault shrinker that also replays recorded guided-swarm
+/// [`BranchStep`] transitions across baseline capture, CoW checkpoint jumps, and cold replay.
+pub fn shrink_fault_tape_with_branches<N, F>(
+    cluster_factory: F,
+    full_tape: &[ScheduledFault],
+    branch_chain: &[BranchStep],
+    target_kind: &str,
+    max_steps: u64,
+    cfg: &ShrinkConfig,
+    algorithm: ShrinkAlgorithm,
+) -> Result<ShrinkResult, DetError>
+where
+    N: SimNode,
+    F: Fn(FaultTapeMode) -> Result<SimCluster<N>, DetError>,
+{
     let original_faults = full_tape.len();
 
     // Baseline run with periodic CoW snapshots to verify reproducibility and cache checkpoints.
@@ -466,10 +502,16 @@ where
 
     let mut baseline_violation: Option<InvariantViolation> = None;
     let mut fail_step = max_steps;
+    let mut branch_cursor = 0usize;
     for step in 0..max_steps {
         if cfg.snap_interval > 0 && step > 0 && step % cfg.snap_interval == 0 {
             let (sid, _) = cluster.snapshot(None)?;
             checkpoints.insert(step, sid);
+        }
+        while branch_cursor < branch_chain.len() && branch_chain[branch_cursor].at_step <= step {
+            let st = &branch_chain[branch_cursor];
+            cluster.apply_branch_replay(st.branch_seed, st.chaos.clone());
+            branch_cursor += 1;
         }
         if !cluster.step_once()? {
             break;
@@ -508,6 +550,7 @@ where
         && let Some(v) = eval_candidate(
             &[],
             full_tape,
+            branch_chain,
             &target_sig,
             &mut cluster,
             &checkpoints,
@@ -563,6 +606,7 @@ where
                 if let Some(v) = eval_candidate(
                     &cand,
                     full_tape,
+                    branch_chain,
                     &target_sig,
                     &mut cluster,
                     &checkpoints,
@@ -608,6 +652,7 @@ where
                     if let Some(v) = eval_candidate(
                         &cand,
                         full_tape,
+                        branch_chain,
                         &target_sig,
                         &mut cluster,
                         &checkpoints,
@@ -640,6 +685,7 @@ where
         if let Some(v) = eval_candidate(
             &cand,
             full_tape,
+            branch_chain,
             &target_sig,
             &mut cluster,
             &checkpoints,
@@ -674,6 +720,7 @@ where
             if let Some(v) = eval_candidate(
                 &cand,
                 full_tape,
+                branch_chain,
                 &target_sig,
                 &mut cluster,
                 &checkpoints,
@@ -693,7 +740,15 @@ where
     let mut cold_ok = false;
     if let Ok(mut cold) = cluster_factory(FaultTapeMode::Replay(current.clone())) {
         let mut hit = None;
-        for _ in 0..state.step_limit {
+        let mut cold_branch_cursor = 0usize;
+        while cold.steps_executed < state.step_limit {
+            while cold_branch_cursor < branch_chain.len()
+                && branch_chain[cold_branch_cursor].at_step <= cold.steps_executed
+            {
+                let st = &branch_chain[cold_branch_cursor];
+                cold.apply_branch_replay(st.branch_seed, st.chaos.clone());
+                cold_branch_cursor += 1;
+            }
             if !cold.step_once()? {
                 break;
             }
@@ -715,7 +770,15 @@ where
         && let Ok(mut anchored) = cluster_factory(FaultTapeMode::ReplayAnchored(current.clone()))
     {
         let mut hit = None;
-        for _ in 0..state.step_limit {
+        let mut anchored_branch_cursor = 0usize;
+        while anchored.steps_executed < state.step_limit {
+            while anchored_branch_cursor < branch_chain.len()
+                && branch_chain[anchored_branch_cursor].at_step <= anchored.steps_executed
+            {
+                let st = &branch_chain[anchored_branch_cursor];
+                anchored.apply_branch_replay(st.branch_seed, st.chaos.clone());
+                anchored_branch_cursor += 1;
+            }
             if !anchored.step_once()? {
                 break;
             }
@@ -1475,6 +1538,88 @@ mod tests {
             }
         );
         assert!(res.snapshots_cached >= 2);
+    }
+
+    #[test]
+    fn shrink_fault_tape_with_branches_preserves_branch_chain_and_replay_mode() {
+        let seed = Seed64(501);
+        let chaos = ChaosConfig {
+            drop_prob_ppm: 0,
+            partition_prob_ppm: 0,
+            crash_prob_ppm: 0,
+            client_write_prob_ppm: 0,
+            ..ChaosConfig::default()
+        };
+        let branch_chaos = ChaosConfig {
+            drop_prob_ppm: 0,
+            partition_prob_ppm: 0,
+            crash_prob_ppm: 500_000, // Would inject random crashes if branch wiped Replay mode!
+            client_write_prob_ppm: 0,
+            ..ChaosConfig::default()
+        };
+        let branches = vec![BranchStep {
+            at_step: 2,
+            branch_seed: Seed64(999),
+            chaos: branch_chaos,
+        }];
+        let noisy_tape = vec![
+            ScheduledFault {
+                trigger_step: 1,
+                deliver_at: SimTimeNs::from_ms(12),
+                target: NodeId(0),
+                op: FaultOp::PartitionNode { isolated: true },
+            },
+            ScheduledFault {
+                trigger_step: 4,
+                deliver_at: SimTimeNs::from_ms(15),
+                target: NodeId(1),
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 40,
+                },
+            },
+            ScheduledFault {
+                trigger_step: 6,
+                deliver_at: SimTimeNs::from_ms(20),
+                target: NodeId(0),
+                op: FaultOp::PartitionNode { isolated: false },
+            },
+        ];
+
+        let res = shrink_fault_tape_with_branches(
+            |mode| {
+                SimCluster::with_fault_mode(
+                    seed,
+                    vec![
+                        SyntheticNode::new(NodeId(0), seed, u64::MAX, None),
+                        SyntheticNode::new(NodeId(1), seed, 1, None),
+                    ],
+                    chaos.clone(),
+                    0,
+                    mode,
+                )
+            },
+            &noisy_tape,
+            &branches,
+            "STALE_LEADER_SPLIT_BRAIN",
+            100,
+            &ShrinkConfig {
+                snap_interval: 2,
+                max_evals: 100,
+                step_slack: 20,
+            },
+            ShrinkAlgorithm::ProbDd,
+        )
+        .unwrap();
+
+        // Must preserve Replay mode across the branch step (not wipe it to Record) and shrink to 1 fault.
+        assert_eq!(res.minimal_faults.len(), 1);
+        assert_eq!(res.minimal_faults[0].target, NodeId(1));
+        assert_eq!(
+            res.minimal_faults[0].op,
+            FaultOp::CrashNode {
+                restart_delay_ms: 0
+            }
+        );
     }
 
     #[test]

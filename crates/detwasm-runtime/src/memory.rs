@@ -159,7 +159,11 @@ mod tests {
     #[test]
     fn memory_creator_allocates_aligned_region_and_populates_tls_slot() {
         let ps = detwasm_snap::host_os_page_size();
-        let creator = DetMemoryCreator::new(4 * ps, ps);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let guard = ps;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let guard = 0;
+        let creator = DetMemoryCreator::new(4 * ps, guard);
         let mem_ty = MemoryType::new(1, Some(4));
 
         // Non-aligned minimum (100 bytes) must round up to OS page size.

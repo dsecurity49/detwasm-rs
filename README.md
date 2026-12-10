@@ -103,7 +103,7 @@ Only `detwasm-runtime` depends on `wasmtime`; all other crates are runtime-agnos
 
 - **Linux:** `x86_64` (GNU and static musl) and `aarch64`
 - **macOS:** Apple Silicon (`aarch64`) and Intel (`x86_64`, macOS 12+)
-- **Windows:** Not yet supported (`detwasm-snap` currently uses POSIX `mprotect`/`sigaction`)
+- **Windows:** `x86_64` via the portable 4 KiB chunk-diffing `TrackedRegion` backend (zero-VEH, bit-identical canonical `PageTree` hashes)
 
 ## Development
 
@@ -115,7 +115,7 @@ cargo test --locked --workspace
 
 ## Documentation
 
-- [`examples/README.md`](examples/README.md) — runnable end-to-end simulation examples (clock-drift split-brain & WAL/SSTable hard-link crash recovery)
+- [`examples/README.md`](examples/README.md) — runnable end-to-end simulation examples (clock-drift split-brain, WAL/SSTable hard-link crash recovery, Pathfinder double-crash, and guided swarm / ProbDD benchmarks)
 - [`SPEC.md`](SPEC.md) — determinism invariants, snapshot engine, VFS/socket semantics, and trace formats
 - [`COMPATIBILITY.md`](COMPATIBILITY.md) — WASI 0.1 / 0.2 / 0.3 support matrix and guarantee tiers
 - [`CHANGELOG.md`](CHANGELOG.md) — version history

@@ -41,8 +41,8 @@ pub struct ClusterTestHarness {
     fuzz_window_ms: u64,
     tcp_pathology: TcpPathologyConfig,
     udp_pathology: UdpPathologyConfig,
-    disk_latency: DiskLatencyModel,
-    disk_faults: DiskFaultConfig,
+    disk_latency: Option<DiskLatencyModel>,
+    disk_faults: Option<DiskFaultConfig>,
 }
 
 impl ClusterTestHarness {
@@ -60,20 +60,20 @@ impl ClusterTestHarness {
             fuzz_window_ms: 120,
             tcp_pathology: TcpPathologyConfig::default(),
             udp_pathology: UdpPathologyConfig::default(),
-            disk_latency: DiskLatencyModel::default(),
-            disk_faults: DiskFaultConfig::default(),
+            disk_latency: None,
+            disk_faults: None,
         }
     }
 
     /// Configures a deterministic fail-slow [`DiskLatencyModel`] applied to all nodes' `DetVfs`.
     pub fn disk_latency(mut self, model: DiskLatencyModel) -> Self {
-        self.disk_latency = model;
+        self.disk_latency = Some(model);
         self
     }
 
     /// Configures TigerBeetle/Amnesia [`DiskFaultConfig`] applied to all nodes' `DetVfs`.
     pub fn disk_faults(mut self, cfg: DiskFaultConfig) -> Self {
-        self.disk_faults = cfg;
+        self.disk_faults = Some(cfg);
         self
     }
 
@@ -229,6 +229,14 @@ impl ClusterTestHarness {
             };
             let mut full_args = vec![format!("node_{}.wasm", node.id.0)];
             full_args.extend(node.args.iter().cloned());
+            let mut vfs = node.vfs.clone();
+            if let Some(model) = self.disk_latency {
+                vfs.set_disk_latency(model);
+            }
+            if let Some(cfg) = self.disk_faults {
+                vfs.set_disk_faults(cfg);
+            }
+            vfs.set_disk_latency_seed(seed, node.id);
             prepared.push((
                 DetWasiConfig {
                     seed,
@@ -241,7 +249,7 @@ impl ClusterTestHarness {
                     ..Default::default()
                 },
                 comp,
-                node.vfs.clone(),
+                vfs,
             ));
         }
 

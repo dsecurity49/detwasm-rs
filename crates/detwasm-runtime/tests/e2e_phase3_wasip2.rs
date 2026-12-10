@@ -843,11 +843,54 @@ fn test_wasip2_scheduled_enospc_and_eio_cluster_faults() {
 
     // InjectNextSyncEio causes sync_all() to return EIO (guest panics/traps).
     let eio = ClusterTestHarness::new(Seed64(11))
-        .node(NodeId(0), wasm, vec!["write".into()])
+        .node(NodeId(0), wasm.clone(), vec!["write".into()])
         .fault(WasiClusterFault::InjectNextSyncEio {
             at_ms: 0,
             node: NodeId(0),
         })
         .run();
     assert!(eio.is_err(), "expected EIO fault to fail sync_all");
+}
+
+#[test]
+fn test_wasip2_harness_disk_latency_and_disk_faults() {
+    use detwasm_runtime::harness::ClusterTestHarness;
+    use detwasm_runtime::vfs::{DiskFaultConfig, DiskLatencyModel};
+
+    let wasm = compile_wasip2_guest().to_vec();
+
+    let baseline = ClusterTestHarness::new(Seed64(19))
+        .node(NodeId(0), wasm.clone(), vec!["write".into()])
+        .run()
+        .expect("baseline write");
+
+    let with_latency = ClusterTestHarness::new(Seed64(19))
+        .disk_latency(DiskLatencyModel {
+            base_read_ns: 0,
+            base_write_ns: 2_000_000,
+            base_sync_ns: 5_000_000,
+            slow_prob_ppm: 0,
+            slow_multiplier: 1,
+        })
+        .node(NodeId(0), wasm.clone(), vec!["write".into()])
+        .assert_deterministic()
+        .expect("write with disk latency");
+    assert!(
+        with_latency.outcomes[0].final_time.0 >= baseline.outcomes[0].final_time.0 + 5_000_000,
+        "expected disk_latency to advance virtual clock: base={} latency={}",
+        baseline.outcomes[0].final_time.0,
+        with_latency.outcomes[0].final_time.0
+    );
+
+    let with_fsync_eio = ClusterTestHarness::new(Seed64(19))
+        .disk_faults(DiskFaultConfig {
+            fsync_eio_prob_ppm: 1_000_000,
+            ..DiskFaultConfig::default()
+        })
+        .node(NodeId(0), wasm, vec!["write".into()])
+        .run();
+    assert!(
+        with_fsync_eio.is_err(),
+        "expected disk_faults(fsync_eio_prob_ppm=1_000_000) to fail sync_all"
+    );
 }

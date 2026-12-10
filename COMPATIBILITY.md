@@ -27,4 +27,4 @@ Both adapters share `wasi_core`, `DetVfs`, and `DetSocketHub` with zero `tokio` 
 | **Symlinks** (`symlink_at`, `readlink_at`, `SYMLINK_FOLLOW`) | Supported | Supported | Loop detection (`ELOOP`); differential-tested vs Linux. |
 | **Hard Links** (`link_at`) | Supported | Supported | Shared inodes, `nlink`, quota, and ALICE parent-dir `fsync` crash semantics (also WASI 0.1 `path_link`). |
 | **TCP & UDP** (IPv4 + IPv6, DNS, socket options) | Supported | Supported | Wildcard bind, backpressure, latency, partitions, per-socket options, UDP drop/dup, and protocol-honest TCP jitter/clogging/short-reads/RST. |
-| **Fault Injection** (cluster manifests & harness) | Supported | Supported | `PartitionNode`, `LinkPartition`, `PowerLossCrash`, `SetDiskQuota`, `InjectNextSyncEio`. |
+| **Fault Injection** (cluster manifests & harness) | Supported | Supported | `PartitionNode`, `LinkPartition`, `ClogLink`, `PowerLossCrash`, `SetDiskQuota`, `InjectNextSyncEio`, `CorruptDiskSector`. |
