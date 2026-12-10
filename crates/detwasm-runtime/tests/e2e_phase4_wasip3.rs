@@ -198,7 +198,10 @@ fn test_wasip3_differential_conformance_against_native_host_fs() {
         .unwrap();
     let src = root.join("guests/wasip2_fs_conformance/src/main.rs");
     let pid = std::process::id();
-    let native_bin = std::env::temp_dir().join(format!("detwasm_p3_fs_native_{pid}"));
+    let native_bin = std::env::temp_dir().join(format!(
+        "detwasm_p3_fs_native_{pid}{}",
+        std::env::consts::EXE_SUFFIX
+    ));
     let wasm_bin = std::env::temp_dir().join(format!("detwasm_p3_fs_guest_{pid}.wasm"));
     let native_dir = std::env::temp_dir().join(format!("detwasm_p3_fs_root_{pid}"));
     let _ = std::fs::remove_dir_all(&native_dir);

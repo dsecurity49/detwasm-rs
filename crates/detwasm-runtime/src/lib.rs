@@ -108,6 +108,10 @@ pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, Det
     cfg.memory_reservation_for_growth(0);
     cfg.memory_may_move(false);
     cfg.memory_guard_size(guard_bytes);
+    // Portable TrackedRegion (Windows/non-Unix) allocates its full reservation as RW heap memory
+    // without PROT_NONE guard or unmapped tail pages, so Wasmtime must emit explicit bounds checks.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    cfg.signals_based_traps(false);
     cfg.with_host_memory(mem_creator);
     cfg.max_wasm_stack(opts.max_wasm_stack_bytes);
     #[cfg(target_os = "macos")]

@@ -532,7 +532,10 @@ fn test_wasip2_differential_conformance_against_native_host_fs() {
     let tmp = std::env::temp_dir();
 
     // 1. Compile and execute natively against the real host OS filesystem.
-    let native_bin = tmp.join(format!("detwasm_fs_conf_native_{pid}"));
+    let native_bin = tmp.join(format!(
+        "detwasm_fs_conf_native_{pid}{}",
+        std::env::consts::EXE_SUFFIX
+    ));
     let native_root = tmp.join(format!("detwasm_fs_conf_root_{pid}"));
     let _ = std::fs::remove_dir_all(&native_root);
     std::fs::create_dir_all(&native_root).expect("create native temp root");

@@ -85,11 +85,16 @@ fn main() {
 
     // Symlink creation, read_link, symlink_metadata vs metadata, and reading through link
     let sym = dir_b.join("log_link.txt");
-    create_symlink(Path::new("../alpha/log.txt"), &sym).expect("symlink");
+    let sym_target = if cfg!(windows) {
+        Path::new("..\\alpha\\log.txt")
+    } else {
+        Path::new("../alpha/log.txt")
+    };
+    create_symlink(sym_target, &sym).expect("symlink");
     let link_target = fs::read_link(&sym)
         .expect("read_link")
         .to_string_lossy()
-        .to_string();
+        .replace('\\', "/");
     let sym_is_symlink = fs::symlink_metadata(&sym)
         .expect("symlink_metadata")
         .file_type()
