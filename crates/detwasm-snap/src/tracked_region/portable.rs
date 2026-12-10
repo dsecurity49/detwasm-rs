@@ -72,10 +72,9 @@ impl TrackedRegion {
                 "invalid TrackedRegion size or alignment",
             ));
         }
-        let layout =
-            Layout::from_size_align(reserved_capacity, os_page_size).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "invalid TrackedRegion layout")
-            })?;
+        let layout = Layout::from_size_align(reserved_capacity, os_page_size).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid TrackedRegion layout")
+        })?;
         // SAFETY: `reserved_capacity > 0` and `os_page_size` is a non-zero power of two.
         let raw = unsafe { alloc_zeroed(layout) };
         let base = NonNull::new(raw).ok_or_else(|| {

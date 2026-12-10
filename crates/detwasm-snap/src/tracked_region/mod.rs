@@ -7,9 +7,9 @@
 
 use crate::page_tree::SNAP_PAGE_SIZE;
 
+pub(crate) mod portable;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
-pub(crate) mod portable;
 
 /// Shared all-zero 4 KiB page for fast `memcmp`-backed zero-page detection.
 static ZERO_PAGE: [u8; SNAP_PAGE_SIZE] = [0u8; SNAP_PAGE_SIZE];

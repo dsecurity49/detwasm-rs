@@ -73,7 +73,6 @@ fn build_cluster_opt_cov(
     Ok((cluster, total_edges))
 }
 
-
 pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
     match cmd {
         Command::Run {
@@ -496,7 +495,6 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             Ok(ExitCode::SUCCESS)
         }
 
-
         Command::Shrink {
             repro,
             wasm,
@@ -595,7 +593,6 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             );
             Ok(ExitCode::SUCCESS)
         }
-
 
         Command::Blame {
             wasm,
@@ -828,4 +825,3 @@ fn record_step_probes(
         }));
     }
 }
-

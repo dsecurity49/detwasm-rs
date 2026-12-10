@@ -89,7 +89,6 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             Ok(ExitCode::SUCCESS)
         }
 
-
         Command::Diff { left, right } => {
             let a = read_dettrace(&left)?;
             let b = read_dettrace(&right)?;
@@ -119,7 +118,6 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 }
             }
         }
-
 
         Command::Doctor => {
             println!("detwasm {}", env!("CARGO_PKG_VERSION"));
@@ -163,7 +161,6 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             }
             Ok(ExitCode::SUCCESS)
         }
-
 
         Command::Bisect {
             good_wasm,

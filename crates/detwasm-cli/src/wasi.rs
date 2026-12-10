@@ -360,7 +360,6 @@ fn shrink_manifest_faults(
     Ok((out, evals))
 }
 
-
 pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
     match cmd {
         Command::Wasip1 {
@@ -937,7 +936,6 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             }
             Ok(ExitCode::SUCCESS)
         }
-
 
         Command::Pathfinder {
             component,

@@ -31,8 +31,8 @@ use serde::{Deserialize, Serialize};
 pub use faults::{
     ChaosConfig, FaultOp, FaultTapeMode, PartitionMatrix, ScheduledFault, SwarmProfile,
 };
-use scheduler::{PctcpState, UrwState};
 pub use scheduler::{EventKind, NodeLifecycle, ScheduledEvent, SchedulerMode};
+use scheduler::{PctcpState, UrwState};
 
 /// Inter-node message routed through [`SimCluster`]'s simulated network.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,7 +80,6 @@ pub struct InvariantViolation {
     /// Human-readable diagnostic details including offending nodes, terms, and keys.
     pub message: String,
 }
-
 
 /// A single Antithesis-style numeric or boolean guidance observation emitted by a guest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,7 +222,6 @@ impl SometimesSummary {
             .collect()
     }
 }
-
 
 /// Buffered outbound messages and commits emitted by a single [`SimNode`] callback.
 #[derive(Debug, Default, Clone)]

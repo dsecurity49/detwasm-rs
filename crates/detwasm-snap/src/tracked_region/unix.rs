@@ -97,8 +97,8 @@ impl TrackedRegion {
             return Err(io::Error::last_os_error());
         }
 
-        let base = NonNull::new(ptr.cast::<u8>())
-            .ok_or_else(|| io::Error::other("mmap returned null"))?;
+        let base =
+            NonNull::new(ptr.cast::<u8>()).ok_or_else(|| io::Error::other("mmap returned null"))?;
 
         // Initial active bytes start as PROT_READ|PROT_WRITE so Wasm data-segment init works smoothly
         // before the first `arm_all_readonly()` call.
@@ -435,9 +435,8 @@ impl TrackedRegion {
                 }
                 let snap_page_idx = byte_off / SNAP_PAGE_SIZE;
                 // SAFETY: `byte_off + SNAP_PAGE_SIZE <= active_len` and quiescent boundary guarantees no concurrent guest writes.
-                let live_slice: &[u8; SNAP_PAGE_SIZE] = unsafe {
-                    &*(self.base.as_ptr().add(byte_off) as *const [u8; SNAP_PAGE_SIZE])
-                };
+                let live_slice: &[u8; SNAP_PAGE_SIZE] =
+                    unsafe { &*(self.base.as_ptr().add(byte_off) as *const [u8; SNAP_PAGE_SIZE]) };
                 let is_zero = live_slice == &super::ZERO_PAGE;
                 // Skip unchanged 4 KiB sub-pages (critical for 16 KiB Apple Silicon / coalesced 64 KiB pages).
                 let unchanged = match prev_tree.get_page(snap_page_idx) {

@@ -338,7 +338,6 @@ pub(crate) enum Command {
     },
 }
 
-
 pub(crate) fn hash_file_bytes(bytes: &[u8]) -> PageHash {
     PageHash(*blake3::hash(bytes).as_bytes())
 }
@@ -454,7 +453,6 @@ pub(crate) fn parse_scheduler_mode(name: &str, depth: usize) -> Result<Scheduler
     }
 }
 
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match dispatch(cli) {
@@ -479,10 +477,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
         | Command::Wasip3 { .. }
         | Command::Cluster { .. }
         | Command::Pathfinder { .. } => wasi::dispatch(cli.command),
-        Command::Diff { .. }
-        | Command::Trace { .. }
-        | Command::Bisect { .. }
-        | Command::Doctor => tools::dispatch(cli.command),
+        Command::Diff { .. } | Command::Trace { .. } | Command::Bisect { .. } | Command::Doctor => {
+            tools::dispatch(cli.command)
+        }
     }
 }
 
@@ -518,4 +515,3 @@ mod tests {
         assert!(parse_probe_mem_spec("1:64").is_err());
     }
 }
-
