@@ -2,9 +2,10 @@
 //! Load-time WebAssembly bytecode instrumentation for bit-exact state snapshotting.
 //!
 //! Core Wasm modules compiled from Rust/C/C++ keep mutable globals such as `__stack_pointer`
-//! and indirect call tables private by default. [`export_mutable_globals`] rewrites only the
-//! module's export section so `detwasm-runtime` can inspect and restore every mutable global,
-//! table, and `funcref` slot without touching guest code or altering instruction fuel counts.
+//! and indirect call tables private by default. [`crate::instrument::export_mutable_globals`]
+//! rewrites only the module's export section so `detwasm-runtime` can inspect and restore every
+//! mutable global, table, and `funcref` slot without touching guest code or altering instruction
+//! fuel counts.
 
 use detwasm_types::DetError;
 use wasm_encoder::{ExportKind, ExportSection, Module, RawSection};

@@ -2,8 +2,9 @@
 //! Wasmtime `MemoryCreator` adapter backed by `detwasm-snap`'s `TrackedRegion`.
 //!
 //! Because Wasmtime's `MemoryCreator::new_memory` callback does not receive caller-supplied
-//! user data, the most recently allocated [`TrackedRegion`] is handed back to the single-threaded
-//! worker via a thread-local slot (`take_created_regions`) immediately after instantiation.
+//! user data, the most recently allocated [`detwasm_snap::TrackedRegion`] is handed back to the
+//! single-threaded worker via a thread-local slot (`take_created_regions`) immediately after
+//! instantiation.
 
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
