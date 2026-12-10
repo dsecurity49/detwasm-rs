@@ -408,7 +408,10 @@ fn eval_candidate<N: SimNode>(
     let replay_cursor = cand.iter().filter(|f| f.trigger_step < snap_step).count();
     cluster.fault_mode = FaultTapeMode::Replay(cand.to_vec());
     cluster.replay_cursor = replay_cursor;
-    let mut branch_cursor = branch_chain.iter().filter(|st| st.at_step < snap_step).count();
+    let mut branch_cursor = branch_chain
+        .iter()
+        .filter(|st| st.at_step < snap_step)
+        .count();
 
     while cluster.steps_executed < state.step_limit {
         while branch_cursor < branch_chain.len()
