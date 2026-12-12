@@ -107,13 +107,15 @@
       <span>TIME <b id="timeMs">0.0ms</b></span>
       <span>MERKLE <b id="merkle">-</b></span>
       <span>SCRUB <b id="scrubUs">0us</b></span>
+      <span>HB <b id="heartbeat">0</b></span>
       <span id="status" class="ok">CONNECTED</span>
     </div>
   </header>
   <main>
     <section>
       <h2>Cluster Topology &amp; CoW State</h2>
-      <svg id="topology" viewBox="0 0 600 340"></svg>
+      <svg id="topology" viewBox="0 0 600 300"></svg>
+      <div id="memDiffs" style="padding:8px 14px;border-top:1px solid #243044;color:#8b949e;font-size:12px;">CoW Page Diffs: none</div>
     </section>
     <section>
       <h2>Deterministic Event Ledger</h2>
@@ -134,8 +136,15 @@
   let playing = false;
   let maxSteps = 100;
   let currentStep = 0;
+  let eventRows = [];
 
   function renderFrame(frame) {
+    if (frame.heartbeat_seq !== undefined) {
+      $("heartbeat").textContent = String(frame.heartbeat_seq);
+    }
+    if (frame.frame_type === "heartbeat") {
+      return;
+    }
     currentStep = frame.step;
     maxSteps = Math.max(maxSteps, frame.max_steps || 100);
     $("step").textContent = frame.step;
@@ -149,9 +158,17 @@
     $("status").textContent = frame.violation_count > 0 ? "VIOLATION" : "OK";
     $("status").className = frame.violation_count > 0 ? "viol" : "ok";
 
+    const diffs = frame.memory_diffs || [];
+    $("memDiffs").textContent = diffs.length === 0
+      ? "CoW Page Diffs: 0 modified pages since prior checkpoint"
+      : "CoW Page Diffs: " + diffs.map((d) =>
+          `N${d.node_id}: ${d.differing_pages}p/${d.global_diffs}g${d.first_diff_offset != null ? " @0x" + d.first_diff_offset.toString(16) : ""}`
+        ).join(" | ");
+
     const svg = $("topology");
     const n = Math.max(1, frame.num_nodes || 3);
-    const cx = 300, cy = 170, r = 110;
+    const cx = 300, cy = 150, r = 100;
+    const diffSet = new Set(diffs.map((d) => d.node_id));
     let html = "";
     for (let i = 0; i < n; i++) {
       const a = (2 * Math.PI * i) / n - Math.PI / 2;
@@ -165,15 +182,20 @@
     for (let i = 0; i < n; i++) {
       const a = (2 * Math.PI * i) / n - Math.PI / 2;
       const x = cx + r * Math.cos(a), y = cy + r * Math.sin(a);
-      const fill = frame.violation_count > 0 ? "#3b1720" : "#152232";
-      const stroke = frame.violation_count > 0 ? "#f87171" : "#38bdf8";
+      const fill = frame.violation_count > 0 ? "#3b1720" : (diffSet.has(i) ? "#1c2d42" : "#152232");
+      const stroke = frame.violation_count > 0 ? "#f87171" : (diffSet.has(i) ? "#fbbf24" : "#38bdf8");
       html += `<circle cx="${x}" cy="${y}" r="26" fill="${fill}" stroke="${stroke}" stroke-width="2"/>`;
       html += `<text x="${x}" y="${y + 4}" text-anchor="middle" fill="#e6edf3" font-size="12">N${i}</text>`;
     }
     svg.innerHTML = html;
 
+    if (frame.frame_type === "delta") {
+      eventRows = eventRows.concat(frame.delta_events || []).slice(-32);
+    } else {
+      eventRows = (frame.delta_events || frame.recent_events || []).slice(-32);
+    }
     const list = $("events");
-    list.innerHTML = (frame.recent_events || []).map((ev) =>
+    list.innerHTML = eventRows.map((ev) =>
       `<li><span>#${ev.seq_id} N${ev.node_id} ${ev.kind}</span><span>${(ev.sim_time_ns / 1e6).toFixed(2)}ms</span></li>`
     ).join("");
   }
