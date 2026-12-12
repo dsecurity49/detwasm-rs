@@ -237,6 +237,10 @@ struct SnapshotEntry<S> {
     tag: PurgeTag,
     estimated_bytes: usize,
     recipe: Option<EliteRecipe>,
+    /// Per-node sorted `(page_idx, PageId)` handles owned in [`SnapshotStore::slab`].
+    slab_pages: Vec<Vec<(usize, PageId)>>,
+    /// Number of pages stored as Depth-1 `XorDelta4K` entries in this snapshot.
+    delta_page_count: usize,
 }
 
 /// Queries the current process Resident Set Size (RSS) in bytes via `/proc/self/statm` on Linux.
@@ -308,13 +312,16 @@ fn estimate_snapshot_bytes(nodes: &[NodeSnapshot]) -> usize {
 }
 
 /// Deterministic `BTreeMap`-backed CoW snapshot store with refcounted pruning,
-/// Doom [`PurgeTag`] tiers, [`EliteRecipe`] eviction survival, and `BudgetDAG-GC`.
+/// Doom [`PurgeTag`] tiers, [`EliteRecipe`] eviction survival, `BudgetDAG-GC`,
+/// and an embedded 256-bit BLAKE3-deduplicated Depth-1 `XorDelta4K` [`CasSlabArena`].
 pub struct SnapshotStore<S> {
     next_id: u64,
     entries: BTreeMap<SnapshotId, SnapshotEntry<S>>,
     evicted_recipes: BTreeMap<SnapshotId, EliteRecipe>,
     tracked_bytes: usize,
     memory_budget_bytes: Option<usize>,
+    slab: CasSlabArena,
+    total_delta_pages: usize,
 }
 
 impl<S> Default for SnapshotStore<S> {
@@ -332,6 +339,8 @@ impl<S> SnapshotStore<S> {
             evicted_recipes: BTreeMap::new(),
             tracked_bytes: 0,
             memory_budget_bytes: None,
+            slab: CasSlabArena::new(),
+            total_delta_pages: 0,
         }
     }
 
@@ -385,7 +394,66 @@ impl<S> SnapshotStore<S> {
                 r.ancestor_id = parent;
             }
         }
-        let estimated_bytes = estimate_snapshot_bytes(&nodes);
+        let mut slab_pages: Vec<Vec<(usize, PageId)>> = Vec::with_capacity(nodes.len());
+        let mut delta_page_count = 0usize;
+        let mut incremental_slab_bytes = 0usize;
+
+        for (node_idx, node) in nodes.iter().enumerate() {
+            let num_4k = node.memory.byte_len.div_ceil(SNAP_PAGE_SIZE);
+            let mut node_handles = Vec::new();
+            let parent_entry = parent.and_then(|pid| self.entries.get(&pid));
+            let parent_node = parent_entry.and_then(|e| e.snapshot.nodes.get(node_idx));
+            let parent_handles = parent_entry.and_then(|e| e.slab_pages.get(node_idx));
+
+            for page_idx in 0..num_4k {
+                let Some(page_bytes) = node.memory.get_page(page_idx) else {
+                    continue;
+                };
+                let parent_pid = parent_handles.and_then(|hs| {
+                    hs.binary_search_by_key(&page_idx, |(idx, _)| *idx)
+                        .ok()
+                        .map(|pos| hs[pos].1)
+                });
+                let pid = if let Some(ppid) = parent_pid {
+                    let unchanged = parent_node
+                        .and_then(|pn| pn.memory.get_page(page_idx))
+                        .is_some_and(|pb| {
+                            std::ptr::eq(pb.as_ptr(), page_bytes.as_ptr())
+                                || simd_pages_equal_4k(pb, page_bytes)
+                        });
+                    if unchanged {
+                        self.slab.retain(ppid);
+                        ppid
+                    } else {
+                        self.slab
+                            .store_delta_or_keyframe(ppid, page_bytes)
+                            .unwrap_or_else(|_| self.slab.store_keyframe(page_bytes))
+                    }
+                } else {
+                    self.slab.store_keyframe(page_bytes)
+                };
+                if pid.is_delta() {
+                    delta_page_count += 1;
+                }
+                incremental_slab_bytes =
+                    incremental_slab_bytes.saturating_add(SLAB_CLASS_SIZES[pid.size_class()]);
+                node_handles.push((page_idx, pid));
+            }
+            slab_pages.push(node_handles);
+        }
+
+        // Track metadata + radix structural overhead + real compressed slab bytes (or fallback).
+        let base_meta = estimate_snapshot_bytes(&nodes).min(
+            2048usize
+                .saturating_add(incremental_slab_bytes)
+                .saturating_add(
+                    nodes
+                        .iter()
+                        .map(|n| n.globals.len() * 64 + n.tables.len() * 128)
+                        .sum::<usize>(),
+                ),
+        );
+        let estimated_bytes = base_meta.max(incremental_slab_bytes.saturating_add(512));
         let cluster_hash = ClusterSnapshot::<S>::compute_cluster_hash(now, &nodes);
         let zobrist_hash = ClusterSnapshot::<S>::compute_cluster_zobrist(now, &nodes);
         let snap = ClusterSnapshot {
@@ -398,6 +466,7 @@ impl<S> SnapshotStore<S> {
             zobrist_hash,
         };
         self.tracked_bytes = self.tracked_bytes.saturating_add(estimated_bytes);
+        self.total_delta_pages = self.total_delta_pages.saturating_add(delta_page_count);
         self.entries.insert(
             id,
             SnapshotEntry {
@@ -406,6 +475,8 @@ impl<S> SnapshotStore<S> {
                 tag,
                 estimated_bytes,
                 recipe,
+                slab_pages,
+                delta_page_count,
             },
         );
         if let Some(limit) = self.memory_budget_bytes
@@ -414,6 +485,61 @@ impl<S> SnapshotStore<S> {
             self.evict_to_budget(limit);
         }
         id
+    }
+
+    /// Returns total live bytes occupied inside the embedded [`CasSlabArena`].
+    pub fn slab_live_bytes(&self) -> usize {
+        self.slab.live_bytes()
+    }
+
+    /// Returns the number of unique 256-bit BLAKE3-deduplicated keyframes in [`CasSlabArena`].
+    pub fn slab_unique_keyframes(&self) -> usize {
+        self.slab.unique_keyframes()
+    }
+
+    /// Returns the number of 2 MiB slab chunks currently empty (and `MADV_DONTNEED`-reclaimed on Linux).
+    pub fn slab_empty_chunks(&self) -> usize {
+        self.slab.empty_chunks()
+    }
+
+    /// Returns the total number of live Depth-1 `XorDelta4K` page entries stored across retained snapshots.
+    pub fn slab_delta_page_count(&self) -> usize {
+        self.total_delta_pages
+    }
+
+    /// Looks up the packed [`PageId`] inside [`CasSlabArena`] for `(snap_id, node_idx, page_idx)`.
+    pub fn slab_page_id(
+        &self,
+        snap_id: SnapshotId,
+        node_idx: usize,
+        page_idx: usize,
+    ) -> Option<PageId> {
+        let entry = self.entries.get(&snap_id)?;
+        let handles = entry.slab_pages.get(node_idx)?;
+        handles
+            .binary_search_by_key(&page_idx, |(idx, _)| *idx)
+            .ok()
+            .map(|pos| handles[pos].1)
+    }
+
+    /// Attempts an in-place Depth-1 `XorDelta4K` page transition directly on `live_page`
+    /// between `resident_snap` and `target_snap` without copying a full 4 KiB page.
+    pub fn try_restore_page_inplace(
+        &self,
+        resident_snap: SnapshotId,
+        target_snap: SnapshotId,
+        node_idx: usize,
+        page_idx: usize,
+        live_page: &mut [u8; SNAP_PAGE_SIZE],
+    ) -> Result<bool, DeltaError> {
+        let (Some(res_pid), Some(tgt_pid)) = (
+            self.slab_page_id(resident_snap, node_idx, page_idx),
+            self.slab_page_id(target_snap, node_idx, page_idx),
+        ) else {
+            return Ok(false);
+        };
+        self.slab
+            .try_apply_inplace_between(res_pid, tgt_pid, live_page)
     }
 
     /// Updates the Doom [`PurgeTag`] for an existing snapshot.
@@ -493,11 +619,23 @@ impl<S> SnapshotStore<S> {
         evicted
     }
 
+    fn release_entry_slab_pages(&mut self, entry: &SnapshotEntry<S>) {
+        self.total_delta_pages = self
+            .total_delta_pages
+            .saturating_sub(entry.delta_page_count);
+        for node_handles in &entry.slab_pages {
+            for &(_, pid) in node_handles {
+                self.slab.release(pid);
+            }
+        }
+    }
+
     fn evict_entry(&mut self, id: SnapshotId) -> bool {
         let Some(entry) = self.entries.remove(&id) else {
             return false;
         };
         self.tracked_bytes = self.tracked_bytes.saturating_sub(entry.estimated_bytes);
+        self.release_entry_slab_pages(&entry);
         if let Some(recipe) = entry.recipe {
             self.evicted_recipes.insert(id, recipe);
         }
@@ -530,6 +668,7 @@ impl<S> SnapshotStore<S> {
         if should_remove {
             if let Some(entry) = self.entries.remove(&id) {
                 self.tracked_bytes = self.tracked_bytes.saturating_sub(entry.estimated_bytes);
+                self.release_entry_slab_pages(&entry);
             }
             true
         } else {
@@ -997,5 +1136,51 @@ mod tests {
                 .unwrap();
         assert_eq!(region.active_tier(), DirtyBackendTier::SimdPageDiff);
         assert!(region.is_degraded_full_scan());
+    }
+
+    #[test]
+    fn snapshot_store_wires_cas_slab_arena_xor_delta_and_reclaims_on_release() {
+        let mut store: SnapshotStore<u64> = SnapshotStore::new();
+        let mut base_page = [0x11u8; SNAP_PAGE_SIZE];
+        let t0 = PageTree::empty(SNAP_PAGE_SIZE)
+            .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(base_page)))]);
+        let mut n0 = sample_node(0, 0, 1);
+        n0.memory = t0;
+        let s0 = store.insert(None, SimTimeNs(0), vec![n0], 0);
+        assert_eq!(store.slab_unique_keyframes(), 1);
+        assert_eq!(store.slab_delta_page_count(), 0);
+        assert_eq!(store.slab_live_bytes(), SNAP_PAGE_SIZE);
+
+        // Mutate 32 bytes in child snapshot -> stored as Depth-1 XorDelta4K in 64B slab slot!
+        let mut child_page = base_page;
+        for b in &mut child_page[256..288] {
+            *b ^= 0x5A;
+        }
+        let t1 = PageTree::empty(SNAP_PAGE_SIZE)
+            .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(child_page)))]);
+        let mut n1 = sample_node(0, 0, 2);
+        n1.memory = t1;
+        let s1 = store.insert(Some(s0), SimTimeNs(10), vec![n1], 1);
+        assert_eq!(store.slab_unique_keyframes(), 1);
+        assert_eq!(store.slab_delta_page_count(), 1);
+        assert_eq!(store.slab_live_bytes(), SNAP_PAGE_SIZE + 64);
+
+        // In-place rewind from s1 back to s0 using CasSlabArena XOR delta!
+        let mut live = child_page;
+        let applied = store
+            .try_restore_page_inplace(s1, s0, 0, 0, &mut live)
+            .unwrap();
+        assert!(applied);
+        assert_eq!(live, base_page);
+
+        // Releasing both snapshots reclaims all slab slots and empties chunks.
+        assert!(store.release(s1));
+        assert_eq!(store.slab_delta_page_count(), 0);
+        assert!(store.release(s0));
+        assert_eq!(store.slab_live_bytes(), 0);
+        assert_eq!(store.slab_unique_keyframes(), 0);
+        assert!(store.slab_empty_chunks() >= 2);
+        base_page[0] = 0x22;
+        assert_ne!(base_page, child_page);
     }
 }

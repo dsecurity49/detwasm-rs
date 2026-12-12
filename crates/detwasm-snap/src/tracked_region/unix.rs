@@ -15,6 +15,243 @@ use crate::tracked_region::DirtyBackendTier;
 static GLOBAL_VMA_SPLITS: AtomicUsize = AtomicUsize::new(0);
 const GLOBAL_VMA_SPLIT_LIMIT: usize = 48_000;
 
+#[cfg(target_os = "linux")]
+mod pagemap_scan {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const UFFD_USER_MODE_ONLY: libc::c_long = 1;
+    const UFFD_API: u64 = 0xAA;
+    const UFFD_FEATURE_WP_ASYNC: u64 = 1 << 15;
+    const UFFDIO_API: libc::c_ulong = 0xC018_AA3F;
+    const UFFDIO_REGISTER: libc::c_ulong = 0xC020_AA00;
+    const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
+    const UFFDIO_WRITEPROTECT: libc::c_ulong = 0xC018_AA06;
+    const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1 << 0;
+
+    const PAGEMAP_SCAN: libc::c_ulong = 0xC060_6610;
+    const PM_SCAN_WP_MATCHING: u64 = 1 << 0;
+    const PM_SCAN_CHECK_WPASYNC: u64 = 1 << 1;
+    const PAGE_IS_WRITTEN: u64 = 1 << 1;
+
+    #[repr(C)]
+    struct UffdioApi {
+        api: u64,
+        features: u64,
+        ioctls: u64,
+    }
+
+    #[repr(C)]
+    struct UffdioRange {
+        start: u64,
+        len: u64,
+    }
+
+    #[repr(C)]
+    struct UffdioRegister {
+        range: UffdioRange,
+        mode: u64,
+        ioctls: u64,
+    }
+
+    #[repr(C)]
+    struct UffdioWriteProtect {
+        range: UffdioRange,
+        mode: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct PageRegion {
+        start: u64,
+        end: u64,
+        categories: u64,
+    }
+
+    #[repr(C)]
+    struct PmScanArg {
+        size: u64,
+        flags: u64,
+        start: u64,
+        end: u64,
+        walk_end: u64,
+        vec: u64,
+        vec_len: u64,
+        max_pages: u64,
+        category_inverted: u64,
+        category_mask: u64,
+        category_anyof_mask: u64,
+        return_mask: u64,
+    }
+
+    /// Linux >= 6.7 `userfaultfd(UFFD_FEATURE_WP_ASYNC)` + `/proc/self/pagemap` `PAGEMAP_SCAN`
+    /// zero-`SIGSEGV`, zero-VMA-split dirty-page tracking handle.
+    pub(super) struct PagemapScanState {
+        uffd: libc::c_int,
+        pagemap_fd: libc::c_int,
+        initial_armed: AtomicBool,
+    }
+
+    impl PagemapScanState {
+        pub(super) fn try_init(base: usize, reserved_capacity: usize) -> Option<Self> {
+            if reserved_capacity == 0 {
+                return None;
+            }
+            // SAFETY: non-blocking user-mode-only userfaultfd creation.
+            let uffd = unsafe {
+                libc::syscall(
+                    libc::SYS_userfaultfd,
+                    (libc::O_CLOEXEC | libc::O_NONBLOCK) as libc::c_long | UFFD_USER_MODE_ONLY,
+                )
+            } as libc::c_int;
+            if uffd < 0 {
+                return None;
+            }
+            let mut api = UffdioApi {
+                api: UFFD_API,
+                features: UFFD_FEATURE_WP_ASYNC,
+                ioctls: 0,
+            };
+            let rc = unsafe { libc::ioctl(uffd, UFFDIO_API as _, &mut api as *mut UffdioApi) };
+            if rc != 0 || (api.features & UFFD_FEATURE_WP_ASYNC) == 0 {
+                unsafe { libc::close(uffd) };
+                return None;
+            }
+            let mut reg = UffdioRegister {
+                range: UffdioRange {
+                    start: base as u64,
+                    len: reserved_capacity as u64,
+                },
+                mode: UFFDIO_REGISTER_MODE_WP,
+                ioctls: 0,
+            };
+            let rc =
+                unsafe { libc::ioctl(uffd, UFFDIO_REGISTER as _, &mut reg as *mut UffdioRegister) };
+            if rc != 0 {
+                unsafe { libc::close(uffd) };
+                return None;
+            }
+            let pagemap_fd = unsafe {
+                libc::open(
+                    c"/proc/self/pagemap".as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC,
+                )
+            };
+            if pagemap_fd < 0 {
+                unsafe { libc::close(uffd) };
+                return None;
+            }
+            Some(Self {
+                uffd,
+                pagemap_fd,
+                initial_armed: AtomicBool::new(false),
+            })
+        }
+
+        pub(super) fn is_initial_armed(&self) -> bool {
+            self.initial_armed.load(Ordering::Acquire)
+        }
+
+        pub(super) fn mark_initial_armed(&self) {
+            self.initial_armed.store(true, Ordering::Release);
+        }
+
+        pub(super) fn write_protect_range(&self, start: usize, len: usize) -> io::Result<()> {
+            if len == 0 {
+                return Ok(());
+            }
+            let mut wp = UffdioWriteProtect {
+                range: UffdioRange {
+                    start: start as u64,
+                    len: len as u64,
+                },
+                mode: UFFDIO_WRITEPROTECT_MODE_WP,
+            };
+            let rc = unsafe {
+                libc::ioctl(
+                    self.uffd,
+                    UFFDIO_WRITEPROTECT as _,
+                    &mut wp as *mut UffdioWriteProtect,
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        pub(super) fn scan_and_rearm_written_os_pages(
+            &self,
+            base: usize,
+            active_len: usize,
+            os_page_shift: u32,
+            out: &mut Vec<usize>,
+        ) -> io::Result<()> {
+            out.clear();
+            if active_len == 0 {
+                return Ok(());
+            }
+            let mut regions = [PageRegion::default(); 256];
+            let end_addr = (base + active_len) as u64;
+            let mut cursor = base as u64;
+            let page_size = 1u64 << os_page_shift;
+
+            while cursor < end_addr {
+                let mut arg = PmScanArg {
+                    size: std::mem::size_of::<PmScanArg>() as u64,
+                    flags: PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC,
+                    start: cursor,
+                    end: end_addr,
+                    walk_end: 0,
+                    vec: regions.as_mut_ptr() as u64,
+                    vec_len: regions.len() as u64,
+                    max_pages: 0,
+                    category_inverted: 0,
+                    category_mask: PAGE_IS_WRITTEN,
+                    category_anyof_mask: 0,
+                    return_mask: PAGE_IS_WRITTEN,
+                };
+                let count = unsafe {
+                    libc::ioctl(
+                        self.pagemap_fd,
+                        PAGEMAP_SCAN as _,
+                        &mut arg as *mut PmScanArg,
+                    )
+                };
+                if count < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                for reg in &regions[..(count as usize).min(regions.len())] {
+                    if (reg.categories & PAGE_IS_WRITTEN) == 0 {
+                        continue;
+                    }
+                    let mut addr = reg.start.max(base as u64);
+                    let reg_end = reg.end.min(end_addr);
+                    while addr < reg_end {
+                        out.push(((addr as usize) - base) >> os_page_shift);
+                        addr = addr.saturating_add(page_size);
+                    }
+                }
+                if arg.walk_end <= cursor {
+                    break;
+                }
+                cursor = arg.walk_end;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for PagemapScanState {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.pagemap_fd);
+                libc::close(self.uffd);
+            }
+        }
+    }
+}
+
 #[inline]
 fn saturating_sub_global_vma_splits(delta: usize) {
     if delta == 0 {
@@ -67,6 +304,9 @@ pub struct TrackedRegion {
     vma_high_water: usize,
     /// When `true`, `mprotect(PROT_READ)` is bypassed and snapshots use fast SIMD full-scan diffing.
     degraded_full_scan: AtomicBool,
+    /// Optional Linux >= 6.7 `UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN` zero-SIGSEGV backend.
+    #[cfg(target_os = "linux")]
+    pagemap_scan: Option<pagemap_scan::PagemapScanState>,
     /// Serializes host-side memory/metadata mutations (grow, snapshot, restore, mprotect)
     /// so `&self` methods are sound under `Sync`, while `handle_write_fault` remains lock-free.
     host_lock: Mutex<()>,
@@ -87,6 +327,15 @@ impl TrackedRegion {
         initial_len: usize,
         reserved_capacity: usize,
         guard_size: usize,
+    ) -> io::Result<Arc<Self>> {
+        Self::new_inner(initial_len, reserved_capacity, guard_size, false)
+    }
+
+    fn new_inner(
+        initial_len: usize,
+        reserved_capacity: usize,
+        guard_size: usize,
+        try_pagemap_scan: bool,
     ) -> io::Result<Arc<Self>> {
         let os_page_size = host_os_page_size();
         if !os_page_size.is_power_of_two()
@@ -148,6 +397,15 @@ impl TrackedRegion {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        let pagemap_scan = if try_pagemap_scan {
+            pagemap_scan::PagemapScanState::try_init(base.as_ptr() as usize, reserved_capacity)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = try_pagemap_scan;
+
         let max_os_pages = reserved_capacity / os_page_size;
         let words = max_os_pages.div_ceil(64).max(1);
         let l1_words = words.div_ceil(64).max(1);
@@ -172,10 +430,12 @@ impl TrackedRegion {
             dirty_vma_count: AtomicUsize::new(0),
             vma_high_water: 4096,
             degraded_full_scan: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            pagemap_scan,
             host_lock: Mutex::new(()),
         });
 
-        // Mark initial pages dirty until first snapshot arms them read-only.
+        // Mark initial pages dirty until first snapshot arms them read-only / WP-async.
         let init_pages = initial_len / os_page_size;
         for p in 0..init_pages {
             region.set_dirty_bit(p);
@@ -186,25 +446,43 @@ impl TrackedRegion {
 
     /// Creates a [`TrackedRegion`] configured for a specific [`DirtyBackendTier`].
     ///
-    /// Selecting [`DirtyBackendTier::SimdPageDiff`] keeps all active pages writable and
-    /// uses zero-trap runtime-dispatched AVX2/NEON 4 KiB page diffing.
+    /// - [`DirtyBackendTier::PagemapScan`]: enables Linux >= 6.7 `UFFD_FEATURE_WP_ASYNC` +
+    ///   `PAGEMAP_SCAN` when supported by the running kernel, falling back cleanly to
+    ///   `MprotectSigsegv` otherwise.
+    /// - [`DirtyBackendTier::SimdPageDiff`]: keeps all active pages writable and uses
+    ///   zero-trap runtime-dispatched AVX2/NEON 4 KiB page diffing.
     pub fn new_with_tier(
         initial_len: usize,
         reserved_capacity: usize,
         guard_size: usize,
         tier: DirtyBackendTier,
     ) -> io::Result<Arc<Self>> {
-        let region = Self::new(initial_len, reserved_capacity, guard_size)?;
+        let try_pm = matches!(tier, DirtyBackendTier::PagemapScan);
+        let region = Self::new_inner(initial_len, reserved_capacity, guard_size, try_pm)?;
         if matches!(tier, DirtyBackendTier::SimdPageDiff) {
             region.enable_full_scan_mode()?;
         }
         Ok(region)
     }
 
+    #[inline]
+    fn has_pagemap_scan(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.pagemap_scan.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     /// Returns the active dirty-tracking tier currently used by this region.
     pub fn active_tier(&self) -> DirtyBackendTier {
         if self.degraded_full_scan.load(Ordering::Acquire) {
             DirtyBackendTier::SimdPageDiff
+        } else if self.has_pagemap_scan() {
+            DirtyBackendTier::PagemapScan
         } else {
             DirtyBackendTier::MprotectSigsegv
         }
@@ -280,7 +558,7 @@ impl TrackedRegion {
             return Ok(());
         }
         let delta = new_len - old_len;
-        let prot = if self.degraded_full_scan.load(Ordering::Acquire) {
+        let prot = if self.degraded_full_scan.load(Ordering::Acquire) || self.has_pagemap_scan() {
             libc::PROT_READ | libc::PROT_WRITE
         } else {
             libc::PROT_READ
@@ -290,17 +568,49 @@ impl TrackedRegion {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
+        #[cfg(target_os = "linux")]
+        if let Some(pm) = self.pagemap_scan.as_ref()
+            && !self.degraded_full_scan.load(Ordering::Acquire)
+            && pm.is_initial_armed()
+            && pm
+                .write_protect_range(self.base.as_ptr() as usize + old_len, delta)
+                .is_err()
+        {
+            self.degraded_full_scan.store(true, Ordering::Release);
+        }
         self.active_len.store(new_len, Ordering::Release);
         Ok(())
     }
 
-    /// Arms the entire active region as `PROT_READ` and clears the dirty bitmap.
+    /// Arms the entire active region as `PROT_READ` (or `UFFD_FEATURE_WP_ASYNC` on Linux >= 6.7)
+    /// and clears the dirty bitmap.
     pub fn arm_all_readonly(&self) -> io::Result<()> {
         let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.degraded_full_scan.load(Ordering::Acquire) {
             return Ok(());
         }
         let len = self.active_len.load(Ordering::Acquire);
+        #[cfg(target_os = "linux")]
+        if let Some(pm) = self.pagemap_scan.as_ref() {
+            if len > 0 {
+                if let Err(_err) = pm.write_protect_range(self.base.as_ptr() as usize, len) {
+                    self.degraded_full_scan.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                pm.mark_initial_armed();
+            }
+            let active_words = (len >> self.os_page_shift)
+                .div_ceil(64)
+                .min(self.dirty_bitmap.len());
+            let active_l1 = active_words.div_ceil(64).min(self.l1_summary.len());
+            for w in &self.l1_summary[..active_l1] {
+                w.store(0, Ordering::Relaxed);
+            }
+            for w in &self.dirty_bitmap[..active_words] {
+                w.store(0, Ordering::Relaxed);
+            }
+            return Ok(());
+        }
         if len > 0 {
             // SAFETY: `[0, len)` is mapped within our region.
             let rc = unsafe { libc::mprotect(self.base.as_ptr().cast(), len, libc::PROT_READ) };
@@ -350,6 +660,13 @@ impl TrackedRegion {
         let last_page = (end - 1) >> self.os_page_shift;
         let start_byte = first_page << self.os_page_shift;
         let span = (last_page - first_page + 1) << self.os_page_shift;
+
+        if self.degraded_full_scan.load(Ordering::Acquire) || self.has_pagemap_scan() {
+            for p in first_page..=last_page {
+                self.set_dirty_bit(p);
+            }
+            return Ok(());
+        }
 
         // SAFETY: aligned subrange strictly inside active linear memory.
         let rc = unsafe {
@@ -627,7 +944,51 @@ impl TrackedRegion {
         }
 
         let mut dirty_os_pages = Vec::new();
-        self.drain_dirty_os_pages(&mut dirty_os_pages);
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut pagemap_active = false;
+        #[cfg(target_os = "linux")]
+        if let Some(pm) = self.pagemap_scan.as_ref() {
+            pagemap_active = true;
+            if !pm.is_initial_armed() {
+                self.drain_dirty_os_pages(&mut dirty_os_pages);
+            } else if pm
+                .scan_and_rearm_written_os_pages(
+                    self.base.as_ptr() as usize,
+                    active_len,
+                    self.os_page_shift,
+                    &mut dirty_os_pages,
+                )
+                .is_err()
+            {
+                // Seamless fallback to zero-trap SIMD full-scan diffing on unexpected ioctl error.
+                self.degraded_full_scan.store(true, Ordering::Release);
+                let num_4k = active_len / SNAP_PAGE_SIZE;
+                let mut updates: Vec<(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)> = Vec::new();
+                for snap_page_idx in 0..num_4k {
+                    let byte_off = snap_page_idx * SNAP_PAGE_SIZE;
+                    let live_slice: &[u8; SNAP_PAGE_SIZE] = unsafe {
+                        &*(self.base.as_ptr().add(byte_off) as *const [u8; SNAP_PAGE_SIZE])
+                    };
+                    let unchanged = match prev_tree.get_page(snap_page_idx) {
+                        Some(prev) => Self::pages_equal_4k(prev, live_slice),
+                        None => simd_page_is_zero_4k(live_slice),
+                    };
+                    if !unchanged {
+                        if simd_page_is_zero_4k(live_slice) {
+                            updates.push((snap_page_idx, None));
+                        } else {
+                            updates.push((snap_page_idx, Some(Arc::new(*live_slice))));
+                        }
+                    }
+                }
+                let dirty_4k_count = updates.len();
+                let new_tree = prev_tree.apply_dirty_batch(active_len, &updates);
+                return Ok((new_tree, dirty_4k_count));
+            }
+        }
+        if !pagemap_active {
+            self.drain_dirty_os_pages(&mut dirty_os_pages);
+        }
 
         let sub_pages = self.os_page_size / SNAP_PAGE_SIZE;
         let mut updates: Vec<(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)> =
@@ -665,6 +1026,20 @@ impl TrackedRegion {
 
         let dirty_4k_count = updates.len();
         let new_tree = prev_tree.apply_dirty_batch(active_len, &updates);
+        #[cfg(target_os = "linux")]
+        if let Some(pm) = self.pagemap_scan.as_ref() {
+            if !pm.is_initial_armed() && active_len > 0 {
+                if pm
+                    .write_protect_range(self.base.as_ptr() as usize, active_len)
+                    .is_ok()
+                {
+                    pm.mark_initial_armed();
+                } else {
+                    self.degraded_full_scan.store(true, Ordering::Release);
+                }
+            }
+            return Ok((new_tree, dirty_4k_count));
+        }
         let active_os_pages = active_len >> self.os_page_shift;
         dirty_os_pages.retain(|&p| p < active_os_pages);
         if let Err(_err) = self.rearm_os_pages_readonly_locked(&dirty_os_pages) {
@@ -706,6 +1081,8 @@ impl TrackedRegion {
         diff_pages.retain(|(p4k, _)| *p4k < target_4k_pages);
 
         let mut dirty_os_pages = Vec::new();
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut pagemap_restore = false;
         if degraded {
             // In degraded full-scan mode, pages may have been written without dirty bits:
             // scan live memory against `target` directly.
@@ -725,7 +1102,31 @@ impl TrackedRegion {
                 }
             }
         } else {
-            self.drain_dirty_os_pages(&mut dirty_os_pages);
+            #[cfg(target_os = "linux")]
+            if let Some(pm) = self.pagemap_scan.as_ref() {
+                pagemap_restore = true;
+                if pm.is_initial_armed() {
+                    if pm
+                        .scan_and_rearm_written_os_pages(
+                            self.base.as_ptr() as usize,
+                            self.active_len(),
+                            self.os_page_shift,
+                            &mut dirty_os_pages,
+                        )
+                        .is_err()
+                    {
+                        self.degraded_full_scan.store(true, Ordering::Release);
+                        dirty_os_pages.clear();
+                        let active_os = self.active_len() >> self.os_page_shift;
+                        dirty_os_pages.extend(0..active_os);
+                    }
+                } else {
+                    self.drain_dirty_os_pages(&mut dirty_os_pages);
+                }
+            }
+            if !pagemap_restore {
+                self.drain_dirty_os_pages(&mut dirty_os_pages);
+            }
             let sub_pages = self.os_page_size / SNAP_PAGE_SIZE;
             for &os_page in &dirty_os_pages {
                 for sub in 0..sub_pages {
@@ -753,7 +1154,10 @@ impl TrackedRegion {
             }
             let byte_off = diff_pages[run_start].0 * SNAP_PAGE_SIZE;
             let byte_len = (run_end - run_start) * SNAP_PAGE_SIZE;
-            if !degraded && let Err(err) = self.mark_range_writable_locked(byte_off, byte_len) {
+            if !degraded
+                && !pagemap_restore
+                && let Err(err) = self.mark_range_writable_locked(byte_off, byte_len)
+            {
                 for &p in dirty_os_pages.iter().chain(touched_os_pages.iter()) {
                     self.set_dirty_bit(p);
                 }
@@ -794,6 +1198,21 @@ impl TrackedRegion {
         }
 
         if !degraded {
+            #[cfg(target_os = "linux")]
+            if let Some(pm) = self.pagemap_scan.as_ref() {
+                let active = self.active_len();
+                if active > 0 {
+                    if pm
+                        .write_protect_range(self.base.as_ptr() as usize, active)
+                        .is_ok()
+                    {
+                        pm.mark_initial_armed();
+                    } else {
+                        self.degraded_full_scan.store(true, Ordering::Release);
+                    }
+                }
+                return Ok(diff_pages.len());
+            }
             touched_os_pages.extend_from_slice(&dirty_os_pages);
             touched_os_pages.sort_unstable();
             touched_os_pages.dedup();
