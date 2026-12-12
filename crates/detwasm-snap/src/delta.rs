@@ -42,39 +42,42 @@ pub const DEFAULT_SPIN_BITSTATE_BYTES: usize = 16 * 1024 * 1024;
 /// and an unrolled 64-byte `u64` loop on other targets.
 #[inline]
 pub fn simd_pages_equal_4k(a: &[u8; SNAP_PAGE_SIZE], b: &[u8; SNAP_PAGE_SIZE]) -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on all 64-bit ARM (`aarch64`) targets.
+        unsafe { pages_equal_4k_neon(a, b) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability verified via `is_x86_feature_detected!`.
             return unsafe { pages_equal_4k_avx2(a, b) };
         }
+        pages_equal_4k_scalar(a, b)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on all 64-bit ARM (`aarch64`) targets.
-        return unsafe { pages_equal_4k_neon(a, b) };
-    }
-    pages_equal_4k_scalar(a, b)
 }
 
 /// Returns `true` iff every byte in a 4 KiB page is `0x00`, using early-exit SIMD scanning.
 #[inline]
 pub fn simd_page_is_zero_4k(page: &[u8; SNAP_PAGE_SIZE]) -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_arch = "aarch64")]
     {
+        // SAFETY: NEON is mandatory on `aarch64`.
+        unsafe { page_is_zero_4k_neon(page) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability verified via `is_x86_feature_detected!`.
             return unsafe { page_is_zero_4k_avx2(page) };
         }
+        page_is_zero_4k_scalar(page)
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on `aarch64`.
-        return unsafe { page_is_zero_4k_neon(page) };
-    }
-    page_is_zero_4k_scalar(page)
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 #[inline]
 fn pages_equal_4k_scalar(a: &[u8; SNAP_PAGE_SIZE], b: &[u8; SNAP_PAGE_SIZE]) -> bool {
     let mut off = 0usize;
@@ -96,6 +99,7 @@ fn pages_equal_4k_scalar(a: &[u8; SNAP_PAGE_SIZE], b: &[u8; SNAP_PAGE_SIZE]) -> 
     true
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 #[inline]
 fn page_is_zero_4k_scalar(page: &[u8; SNAP_PAGE_SIZE]) -> bool {
     let mut off = 0usize;
@@ -184,14 +188,15 @@ unsafe fn pages_equal_4k_neon(a: &[u8; SNAP_PAGE_SIZE], b: &[u8; SNAP_PAGE_SIZE]
     let mut off = 0usize;
     while off < SNAP_PAGE_SIZE {
         // SAFETY: `off + 64 <= SNAP_PAGE_SIZE`, NEON loads from valid 4 KiB slices.
-        let combined = unsafe {
+        let any_nonzero = unsafe {
             let x0 = veorq_u8(vld1q_u8(pa.add(off)), vld1q_u8(pb.add(off)));
             let x1 = veorq_u8(vld1q_u8(pa.add(off + 16)), vld1q_u8(pb.add(off + 16)));
             let x2 = veorq_u8(vld1q_u8(pa.add(off + 32)), vld1q_u8(pb.add(off + 32)));
             let x3 = veorq_u8(vld1q_u8(pa.add(off + 48)), vld1q_u8(pb.add(off + 48)));
-            vorrq_u8(vorrq_u8(x0, x1), vorrq_u8(x2, x3))
+            let combined = vorrq_u8(vorrq_u8(x0, x1), vorrq_u8(x2, x3));
+            vmaxvq_u8(combined) != 0
         };
-        if vmaxvq_u8(combined) != 0 {
+        if any_nonzero {
             return false;
         }
         off += 64;
@@ -206,14 +211,15 @@ unsafe fn page_is_zero_4k_neon(page: &[u8; SNAP_PAGE_SIZE]) -> bool {
     let mut off = 0usize;
     while off < SNAP_PAGE_SIZE {
         // SAFETY: `off + 64 <= SNAP_PAGE_SIZE`, NEON loads from valid 4 KiB slice.
-        let combined = unsafe {
+        let any_nonzero = unsafe {
             let v0 = vld1q_u8(p.add(off));
             let v1 = vld1q_u8(p.add(off + 16));
             let v2 = vld1q_u8(p.add(off + 32));
             let v3 = vld1q_u8(p.add(off + 48));
-            vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3))
+            let combined = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+            vmaxvq_u8(combined) != 0
         };
-        if vmaxvq_u8(combined) != 0 {
+        if any_nonzero {
             return false;
         }
         off += 64;
@@ -438,9 +444,10 @@ pub fn xor_delta_reconstruct(
 struct SlabChunk {
     #[cfg(unix)]
     ptr: std::ptr::NonNull<u8>,
+    #[cfg(unix)]
+    len: usize,
     #[cfg(not(unix))]
     data: Box<[u8]>,
-    len: usize,
     occupied_slots: u32,
     advised_empty: bool,
 }
@@ -481,7 +488,6 @@ impl SlabChunk {
         {
             Self {
                 data: vec![0u8; len].into_boxed_slice(),
-                len,
                 occupied_slots: 0,
                 advised_empty: true,
             }

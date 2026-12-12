@@ -68,16 +68,19 @@ pub struct StudioFrame {
 /// Generates a 128-bit lowercase hex session token from OS entropy (`/dev/urandom` on Unix).
 pub fn generate_session_token() -> String {
     let mut raw = [0u8; 16];
-    let mut filled = false;
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-            && f.read_exact(&mut raw).is_ok()
+    let filled = {
+        #[cfg(unix)]
         {
-            filled = true;
+            use std::io::Read;
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut raw))
+                .is_ok()
         }
-    }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
     if !filled {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&std::process::id().to_le_bytes());
