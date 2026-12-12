@@ -30,8 +30,10 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Clippy (enforce disallowed non-deterministic types)
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Clippy (workspace + opt-in studio feature)
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p detwasm-cli --all-targets --features studio -- -D warnings
 
       - name: Check rustdoc (zero warnings)
         env:
@@ -39,7 +41,9 @@ jobs:
         run: cargo doc --locked --workspace --no-deps
 
       - name: Run full workspace test suite
-        run: cargo test --locked --workspace -- --nocapture
+        run: |
+          cargo test --locked --workspace -- --nocapture
+          cargo test --locked -p detwasm-cli --lib --features studio -- --nocapture
 
       - name: Run runnable examples
         run: |
@@ -47,3 +51,4 @@ jobs:
           cargo run --locked -p detwasm-runtime --example wal_sstable_link_crash
           cargo run --locked -p detwasm-runtime --example wal_double_crash_pathfinder
           cargo run --locked -p detwasm-runtime --example guided_swarm_benchmark
+          cargo run --locked -p detwasm-runtime --example v04_oss_targets_showcase

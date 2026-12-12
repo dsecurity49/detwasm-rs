@@ -2,6 +2,27 @@
 
 All notable changes to `detwasm-rs` are listed below.
 
+## [0.4.0] - 2026-12-12
+
+### Core Engine, Snapshots & Performance
+- **High-Density Snapshot Engine (`detwasm-snap`):** Added 3-tier dirty tracking, AVX2/NEON/scalar 4 KiB SIMD page operations, Depth-1 `XorDelta4K` compression inside a 7-size-class `CasSlabArena`, incremental 128-bit `PageTree::zobrist_hash`, Holzmann `SpinBitstate` state deduplication, `BudgetDAG-GC` with `PurgeTag`/`EliteRecipe`, and Griewank `Revolve` checkpoint scheduling.
+- **Radix Timing Wheel & Survival Ladder (`detwasm-sim`):** Replaced heap bottlenecks with an 11-level 64-way `RadixTimingWheel` + `EventPool`, safe `SparseSetU32`, `WorkerScratch`, `NetFrameArena`, exact `i128` affine per-node clocks (`NodeClockConfig`/`NodeClockState`), Apollo `1202`-style `SurvivalLadder` with a 256 KiB `MemoryParachute`, `OrthogonalPrf`, `TraceEntryV2` (`parent_seq_id`), and `POS`/`DPOR`/`QL` schedulers alongside `PCTCP` epoch watermarks.
+- **Hoisted Runtime & Bounded CmpLog (`detwasm-runtime`):** Added `WasmActorBlueprint` hoisting `Engine` + `Module` + `InstancePre<ActorHostState>` across swarm seeds, exploration branches, blame checkpoints, and shrink evaluations; added optional Wasmtime pooling allocator support (`DetEngineOptions::use_pooling_allocator`); and added bounded load-time CmpLog (`MAX_CMPLOG_SITES = 256`, 4,096-slot ring, `CMPLOG_PER_PC_CAP = 64`).
+
+### Storage, Network & Oracle Upgrades
+- **Filesystem Crash Profiles & Lying `fsync` (`detwasm-runtime::vfs`):** Added `PersistenceProfile::{StrictPosix, Ext4Ordered, XfsReorder}` (modeling zero-filled un-fsynced append extents and out-of-order writeback) plus lying `fsync` phantom writes (`phantom_write_prob_ppm`).
+- **Grey Failures, SwizzleClog & Virtual HTTP (`detwasm-runtime::sockets`):** Added per-node loopback namespaces (`NodeNetNs`), TCP RFC state tracking with closed-socket GC, FoundationDB-style `SwizzleClogConfig`, HotOS '17 `GreyFailureConfig` (asymmetric drops, Pareto tail latency, slow-loris 1-byte TCP reads, token-bucket throttling), and `DetHttpRequest`/`DetHttpResponse`.
+- **Porcupine v2, Elle v2 & Fair-Recovery Liveness (`detwasm-verify::oracle`):** Upgraded linearizability checking with key-disjoint Union-Find partitioning, `PackedBitMask`, 128 MiB memo cap, and witnesses; upgraded Elle to an 8-byte CSR graph + iterative Tarjan SCC adding `GSIa`, `GSIb`, `GNonAdjacent`, and history warnings; and added `FairRecoveryLivenessOracle` (`EventuallyAlways` / `AlwaysEventually`).
+- **Entropic Swarm, Beam Search & Causal-Cone ProbDD (`detwasm-verify`):** Added 4-signal Entropic corpus energy with `SpinBitstate` novelty filtering, `ExploreStrategy::Beam { width }` with a hard `2,048` live-snapshot cap, and Adaptive-Prior `ProbDD` tracing causal cones over `parent_seq_id` (`>= 5x` fewer evaluations than `ddmin` on noisy fault tapes).
+
+### CLI, Triage, Studio & OSS Harnesses
+- **Library Split, Subcommands & Triage (`detwasm-cli`):** Exposed `detwasm_cli` library crate, added global `--mem-limit-mib`, added `init`, `inspect`, `validate`, and `completions` (`bash`/`zsh`/`fish`/`powershell`), upgraded `.detrepro` to schema v2 (backward-compatible with v1), added DWARF/Wasm `name` symbolization via `gimli`, added SARIF 2.1.0 export (`DETWASM001`–`DETWASM007`) and bounded `<= 32 KiB` schema v2 `TriageBundle`, and adopted strict semantic CI exit codes (`0`, `1`, `2`, `10`, `11`, `12`, `13`).
+- **Opt-In `detwasm studio` (`--features studio`):** Added a zero-Tokio localhost HTTP + RFC 6455 WebSocket time-travel debugger with 128-bit `?token=` authentication, `--workspace-root` path confinement, embedded single-file ES2022/SVG UI, and `< 20 ms` `Revolve`-cached timeline scrubbing.
+- **OSS Target Harnesses & CI:** Added `v04_oss_targets_showcase` (OpenRaft-style grey failure/liveness + Turso/Limbo-style WAL profiles) and a TinyGo `-target=wasip2` KV guest harness (`guests/tinygo_wasip2_kv/`), and consolidated macOS release builds onto a single `macos-latest` runner.
+
+### Bug Fixes
+- Resolved all 15 `v0.3.0` audit defects (`D-01`–`D-15`) across snapshot CoW handling, simulation queue/clock determinism, runtime VFS/socket edge cases, and verification oracles.
+
 ## [0.3.0] - 2026-12-10
 
 ### New Features

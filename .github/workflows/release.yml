@@ -29,7 +29,9 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy (enforce disallowed non-deterministic types)
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p detwasm-cli --all-targets --features studio -- -D warnings
 
       - name: Check rustdoc (zero warnings)
         env:
@@ -37,7 +39,9 @@ jobs:
         run: cargo doc --locked --workspace --no-deps
 
       - name: Run full workspace test suite
-        run: cargo test --locked --workspace -- --nocapture
+        run: |
+          cargo test --locked --workspace -- --nocapture
+          cargo test --locked -p detwasm-cli --lib --features studio -- --nocapture
 
       - name: Run runnable examples
         run: |
@@ -45,12 +49,13 @@ jobs:
           cargo run --locked -p detwasm-runtime --example wal_sstable_link_crash
           cargo run --locked -p detwasm-runtime --example wal_double_crash_pathfinder
           cargo run --locked -p detwasm-runtime --example guided_swarm_benchmark
+          cargo run --locked -p detwasm-runtime --example v04_oss_targets_showcase
 
       - name: Verify workspace crate packaging and dependency order
         run: cargo publish --workspace --dry-run --locked
 
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.label }})
     needs: preflight
     if: github.event_name != 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
@@ -58,30 +63,31 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+          - label: linux-x86_64-gnu
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu
+            native_target: x86_64-unknown-linux-gnu
             musl: false
-            native: true
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
+          - label: linux-x86_64-musl
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-musl
+            native_target: x86_64-unknown-linux-musl
             musl: true
-            native: true
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+          - label: linux-aarch64-gnu
+            os: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-gnu
+            native_target: aarch64-unknown-linux-gnu
             musl: false
-            native: true
-          - os: macos-latest
-            target: aarch64-apple-darwin
+          - label: macos-universal-targets
+            os: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            native_target: aarch64-apple-darwin
             musl: false
-            native: true
-          - os: macos-latest
-            target: x86_64-apple-darwin
+          - label: windows-x86_64-msvc
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            native_target: x86_64-pc-windows-msvc
             musl: false
-            native: false
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            musl: false
-            native: true
 
     steps:
       - uses: actions/checkout@v4
@@ -90,10 +96,10 @@ jobs:
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Install Rust target
+      - name: Install Rust targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Configure build environment
         shell: bash
@@ -106,42 +112,37 @@ jobs:
             echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
           fi
 
-      - name: Build detwasm CLI
-        run: cargo build --release --locked -p detwasm-cli --target ${{ matrix.target }}
-
-      - name: Smoke test binary
+      - name: Build, smoke-test, and package detwasm CLI
         shell: bash
         run: |
+          set -euo pipefail
           EXT=""
           if [ "${{ runner.os }}" = "Windows" ]; then EXT=".exe"; fi
-          BIN="target/${{ matrix.target }}/release/detwasm${EXT}"
-          if [ "${{ matrix.native }}" = "true" ]; then
-            "$BIN" --version
-            "$BIN" --help > /dev/null
-          fi
-          if [ "${{ matrix.musl }}" = "true" ]; then
-            file "$BIN" | grep -qE "statically linked|static-pie linked"
-          fi
+          for TARGET in ${{ matrix.targets }}; do
+            cargo build --release --locked -p detwasm-cli --target "$TARGET"
+            BIN="target/${TARGET}/release/detwasm${EXT}"
+            if [ "$TARGET" = "${{ matrix.native_target }}" ]; then
+              "$BIN" --version
+              "$BIN" --help > /dev/null
+            fi
+            if [ "${{ matrix.musl }}" = "true" ]; then
+              file "$BIN" | grep -qE "statically linked|static-pie linked"
+            fi
+            STAGE="detwasm-${GITHUB_REF_NAME}-${TARGET}"
+            mkdir -p "$STAGE"
+            cp "$BIN" "$STAGE/"
+            cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
+            if [ "${{ runner.os }}" = "Windows" ]; then
+              7z a -tzip "${STAGE}.zip" "$STAGE"
+            else
+              tar -czf "${STAGE}.tar.gz" "$STAGE"
+            fi
+          done
 
-      - name: Package release archive
-        shell: bash
-        run: |
-          EXT=""
-          if [ "${{ runner.os }}" = "Windows" ]; then EXT=".exe"; fi
-          STAGE="detwasm-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/detwasm${EXT}" "$STAGE/"
-          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            7z a -tzip "${STAGE}.zip" "$STAGE"
-          else
-            tar -czf "${STAGE}.tar.gz" "$STAGE"
-          fi
-
-      - name: Upload artifact
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: detwasm-${{ matrix.target }}
+          name: detwasm-${{ matrix.label }}
           path: |
             detwasm-*.tar.gz
             detwasm-*.zip
