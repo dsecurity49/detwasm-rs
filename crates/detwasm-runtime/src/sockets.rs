@@ -362,6 +362,7 @@ pub struct TcpPathologyConfig {
 
 /// FoundationDB-style SwizzleClog configuration cycling rolling asymmetric link clogs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SwizzleClogConfig {
     /// Duration of each individual link clog in virtual nanoseconds.
     pub clog_duration_ns: u64,
@@ -383,6 +384,7 @@ impl Default for SwizzleClogConfig {
 /// Models asymmetric one-way link stalls/drops, deterministic Pareto heavy-tail latency,
 /// slow-loris 1-byte TCP trickle links, and per-link token-bucket bandwidth congestion.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GreyFailureConfig {
     /// Directed links `(src -> dst)` experiencing silent one-way drops/stalls while reverse stays healthy.
     pub asymmetric_drop_links: BTreeSet<(NodeId, NodeId)>,

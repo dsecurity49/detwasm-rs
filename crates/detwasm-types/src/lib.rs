@@ -755,6 +755,19 @@ pub enum TrapReason {
     HostError(String),
 }
 
+/// Single captured WebAssembly guest stack frame from a trap or assertion failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmTrapFrame {
+    /// Defined or imported Wasm function index in the module.
+    pub func_index: u32,
+    /// Byte offset of the trapping instruction relative to the start of the Wasm module, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_offset: Option<u64>,
+    /// Optional symbol name from the Wasm `name` custom section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub func_name: Option<String>,
+}
+
 /// Cause of a simulated node crash recorded by the cluster scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CrashReason {

@@ -371,6 +371,35 @@ impl SparseSetU32 {
     pub fn as_slice(&self) -> &[u32] {
         &self.dense[..self.len]
     }
+
+    /// Iterates over all active `u32` elements in insertion order.
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, u32> {
+        self.as_slice().iter()
+    }
+
+    /// Exports the active elements into a canonical sorted `BTreeSet<u32>`.
+    pub fn to_btree_set(&self) -> std::collections::BTreeSet<u32> {
+        self.as_slice().iter().copied().collect()
+    }
+
+    /// Clears the set in $O(1)$ and repopulates it from `iter` without freeing allocated capacity.
+    pub fn restore_from_iter<I: IntoIterator<Item = u32>>(&mut self, iter: I) {
+        self.clear();
+        for v in iter {
+            self.insert(v);
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a SparseSetU32 {
+    type Item = &'a u32;
+    type IntoIter = std::slice::Iter<'a, u32>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
 }
 
 /// Jeff Bonwick-style reusable per-worker scratch buffers reset between simulation branches
@@ -724,6 +753,11 @@ impl NetFrameArena {
     /// Resets the arena while preserving allocated capacity.
     pub fn clear(&mut self) {
         self.buf.clear();
+    }
+
+    /// Truncates the arena back to `len` bytes (used when restoring snapshots).
+    pub fn truncate_bytes(&mut self, len: usize) {
+        self.buf.truncate(len);
     }
 
     /// Current live byte size in the arena.

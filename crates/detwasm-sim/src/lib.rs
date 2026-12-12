@@ -22,13 +22,14 @@ pub mod survival;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use detwasm_snap::{NodeSnapshot, SnapshotStore};
 use detwasm_types::{
     CrashReason, DetError, DetRng, DetRngState, IncarnationId, NodeId, OrthogonalPrf, PageHash,
     PrfCoord, Seed64, SeqId, SimTimeNs, SnapshotId, StepOutcome, TraceEntry, TraceEntryV2,
-    trace_kind,
+    WasmTrapFrame, trace_kind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +89,9 @@ pub struct InvariantViolation {
     pub seq_id: SeqId,
     /// Human-readable diagnostic details including offending nodes, terms, and keys.
     pub message: String,
+    /// Captured WebAssembly guest backtrace frames at the violation/trap site, if available.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wasm_backtrace: Vec<WasmTrapFrame>,
 }
 
 /// Policy governing how [`SimCluster`] handles guest Wasm traps and fuel exhaustion.
@@ -266,6 +270,8 @@ pub struct HostOutbox {
     pub cov_edges: Vec<u32>,
     /// Minimum CmpLog operand distance `|lhs - rhs|` observed per Wasm comparison site.
     pub cmp_distances: BTreeMap<u32, u64>,
+    /// Captured WebAssembly guest backtrace frames from a trap or assertion failure in this step.
+    pub trap_frames: Vec<WasmTrapFrame>,
 }
 
 /// Deterministic guest actor interface decoupled from any specific Wasm runtime.
@@ -402,6 +408,8 @@ pub struct SimStateSnapshot {
     trace_entries: Vec<TraceEntry>,
     #[serde(skip)]
     trace_entries_v2: Vec<TraceEntryV2>,
+    #[serde(default)]
+    net_frames_len: usize,
 }
 
 /// Final summary returned by [`SimCluster::run`].
@@ -493,8 +501,8 @@ pub struct SimCluster<N: SimNode> {
     pub sometimes: SometimesSummary,
     /// Monotonic numeric/boolean guidance extrema observed during this run.
     pub guidance: GuidanceSummary,
-    /// Distinct Wasm bytecode branch-edge IDs reached during this run.
-    pub cov_edges: BTreeSet<u32>,
+    /// Distinct Wasm bytecode branch-edge IDs reached during this run (Briggs-Torczon $O(1)$-clear sparse set).
+    pub cov_edges: SparseSetU32,
     /// Reference-counted CoW snapshot store for time-travel restore and shrinking.
     pub snapshots: SnapshotStore<SimStateSnapshot>,
     pctcp: PctcpState,
@@ -510,6 +518,16 @@ pub struct SimCluster<N: SimNode> {
     last_node_seq: Vec<u64>,
     /// Apollo 11 AGC `1202` 4-tier memory survival ladder.
     pub survival_ladder: SurvivalLadder,
+    /// Optional pre-allocated Dave Plummer / SQLite emergency parachute for `Tier3Red` flush.
+    memory_parachute: Option<MemoryParachute>,
+    /// Optional external async-signal-safe stop flag checked by [`SurvivalLadder`].
+    emergency_stop_flag: Option<Arc<AtomicBool>>,
+    /// Whether `Tier3Red` deployed the parachute and halted execution cleanly.
+    parachute_deployed: bool,
+    /// Last JSON payload flushed by the emergency parachute (if deployed).
+    last_emergency_repro_json: Option<String>,
+    /// Contiguous arena storing variable-length binary frames (up to 64 KiB each).
+    pub net_frames: NetFrameArena,
     /// Reusable worker scratch arena for zero-alloc scheduler candidate windows.
     scratch_candidates: Vec<ScheduledEvent>,
     /// Unique happens-before causality pairs observed during this run.
@@ -595,7 +613,7 @@ impl<N: SimNode> SimCluster<N> {
             replay_cursor: 0,
             sometimes: SometimesSummary::default(),
             guidance: GuidanceSummary::default(),
-            cov_edges: BTreeSet::new(),
+            cov_edges: SparseSetU32::with_universe(4096),
             snapshots: SnapshotStore::new(),
             pctcp,
             urw,
@@ -607,6 +625,11 @@ impl<N: SimNode> SimCluster<N> {
             node_clocks: vec![NodeClockState::default(); num_nodes as usize],
             last_node_seq: vec![0; num_nodes as usize],
             survival_ladder: SurvivalLadder::default(),
+            memory_parachute: None,
+            emergency_stop_flag: None,
+            parachute_deployed: false,
+            last_emergency_repro_json: None,
+            net_frames: NetFrameArena::with_capacity(4096),
             scratch_candidates: Vec::with_capacity(64),
             hb_novelty: BTreeSet::new(),
             last_node_event: BTreeMap::new(),
@@ -618,7 +641,7 @@ impl<N: SimNode> SimCluster<N> {
         for idx in 0..cluster.nodes.len() {
             let id = NodeId(idx as u32);
             let init_out = cluster.nodes[idx].call_init(num_nodes, bug_mode)?;
-            cluster.account_fuel(SeqId(0), id, &init_out);
+            cluster.account_fuel(SeqId(0), id, &init_out, &[]);
             let inc = cluster.nodes[idx].incarnation();
             cluster.push_event(
                 SimTimeNs::from_ms(10 + idx as u64),
@@ -674,8 +697,56 @@ impl<N: SimNode> SimCluster<N> {
         self.survival_ladder.set_budget_bytes(budget);
     }
 
+    /// Arms or clears the Dave Plummer / SQLite pre-allocated [`MemoryParachute`] used on `Tier3Red`.
+    pub fn set_memory_parachute(&mut self, parachute: Option<MemoryParachute>) {
+        self.memory_parachute = parachute;
+    }
+
+    /// Attaches an async-signal-safe emergency stop flag checked by [`Self::survival_ladder`].
+    pub fn set_emergency_stop_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+        self.emergency_stop_flag = flag;
+    }
+
+    /// Returns `true` if `Tier3Red` triggered the emergency parachute and halted the simulation.
+    pub fn is_parachute_deployed(&self) -> bool {
+        self.parachute_deployed
+    }
+
+    /// Returns the emergency `.detrepro` JSON flushed by the parachute (if deployed).
+    pub fn last_emergency_repro_json(&self) -> Option<&str> {
+        self.last_emergency_repro_json.as_deref()
+    }
+
+    /// Stores a binary payload frame (up to 64 KiB) in the cluster's contiguous [`NetFrameArena`].
+    pub fn push_net_frame(&mut self, payload: &[u8]) -> Option<NetFrameRef> {
+        self.net_frames.push(payload)
+    }
+
+    /// Reads a previously stored binary payload frame from [`Self::net_frames`].
+    pub fn get_net_frame(&self, handle: NetFrameRef) -> Option<&[u8]> {
+        self.net_frames.get(handle)
+    }
+
+    /// Computes live memory usage tracked by the simulator (and process RSS when budget >= 16 MiB)
+    /// and runs [`Self::check_memory_pressure`].
+    pub fn evaluate_survival_now(&mut self) -> SurvivalTier {
+        let mut used = self
+            .snapshots
+            .tracked_bytes()
+            .saturating_add(self.net_frames.len_bytes());
+        if let Some(budget) = self.snapshots.memory_budget_bytes()
+            && budget >= 16 * 1024 * 1024
+            && let Some(rss) = detwasm_snap::process_rss_bytes()
+        {
+            used = used.max(rss);
+        }
+        let flag = self.emergency_stop_flag.clone();
+        self.check_memory_pressure(used, flag.as_deref())
+    }
+
     /// Evaluates Apollo `1202` memory pressure against `used_bytes`, shedding `PU_CACHE` on
-    /// `Tier1Yellow` and emitting `trace_kind::BAILOUT_1202` + pruning to budget on `Tier2Orange`.
+    /// `Tier1Yellow`, emitting `trace_kind::BAILOUT_1202` + pruning to budget on `Tier2Orange`,
+    /// and deploying [`MemoryParachute`] with a zero-alloc `.detrepro` flush on `Tier3Red`.
     pub fn check_memory_pressure(
         &mut self,
         used_bytes: usize,
@@ -705,6 +776,31 @@ impl<N: SimNode> SimCluster<N> {
             }
             SurvivalTier::Tier3Red => {
                 self.snapshots.evict_cache_tier();
+                self.parachute_deployed = true;
+                if let Some(ref mut parachute) = self.memory_parachute
+                    && !parachute.is_deployed()
+                {
+                    let branch_hash = u64::from_le_bytes(
+                        self.last_merkle_root[..8].try_into().unwrap_or([0u8; 8]),
+                    );
+                    let input = EmergencyReproInput {
+                        seed: self.seed.0,
+                        steps_executed: self.steps_executed,
+                        sim_time_ns: self.now.0,
+                        branch_hash,
+                        reason: if emergency_flag
+                            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                        {
+                            "emergency_signal"
+                        } else {
+                            "memory_limit_exceeded"
+                        },
+                        recent_trace: &self.trace_entries_v2,
+                    };
+                    if let Ok(json) = parachute.trigger_and_flush(&input) {
+                        self.last_emergency_repro_json = Some(json.to_string());
+                    }
+                }
             }
         }
         tier
@@ -875,13 +971,21 @@ impl<N: SimNode> SimCluster<N> {
         };
 
         if self.record_trace_entries {
+            let payload_ref = if !payload_bytes.is_empty() {
+                self.net_frames
+                    .push(payload_bytes)
+                    .map(|r| u64::from(r.offset))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             self.trace_entries.push(TraceEntry {
                 sim_time_ns: self.now.0,
                 seq_id: seq.0,
                 node_id: target.0 as u16,
                 event_kind: kind,
                 flags: 0,
-                payload_ref: 0,
+                payload_ref,
                 payload_hash,
                 state_merkle_root: self.last_merkle_root,
             });
@@ -982,6 +1086,7 @@ impl<N: SimNode> SimCluster<N> {
                             "Node {} committed key={} val={} in stale term={} AFTER Node {} already committed val={} in higher term={} at t={}ms",
                             src.0, key, val, term, hi_node.0, hi_val, hi_term, self.now.as_ms()
                         ),
+                        wasm_backtrace: Vec::new(),
                     });
                 } else if term == hi_term && val != hi_val && src != hi_node {
                     self.record_trace(seq, src, trace_kind::VIOLATION, &p);
@@ -993,6 +1098,7 @@ impl<N: SimNode> SimCluster<N> {
                             "Node {} committed key={} val={} in term={} conflicting with Node {}'s val={} in the same term at t={}ms",
                             src.0, key, val, term, hi_node.0, hi_val, self.now.as_ms()
                         ),
+                        wasm_backtrace: Vec::new(),
                     });
                 }
             }
@@ -1024,6 +1130,7 @@ impl<N: SimNode> SimCluster<N> {
                 sim_time_ns: self.now,
                 seq_id: seq,
                 message: format!("guest always!(`{id}`) evaluated to false on node {}", src.0),
+                wasm_backtrace: outbox.trap_frames.clone(),
             });
         }
         for hit in outbox.guidance_hits {
@@ -1051,6 +1158,7 @@ impl<N: SimNode> SimCluster<N> {
                 sim_time_ns: self.now,
                 seq_id: seq,
                 message: format!("guest unreachable!(`{id}`) reached on node {}", src.0),
+                wasm_backtrace: outbox.trap_frames.clone(),
             });
         }
     }
@@ -1305,6 +1413,16 @@ impl<N: SimNode> SimCluster<N> {
     ///
     /// Returns `Ok(false)` when the event queue is empty.
     pub fn step_once(&mut self) -> Result<bool, DetError> {
+        if self.parachute_deployed {
+            return Ok(false);
+        }
+        if (self.steps_executed & 63) == 0
+            && (self.snapshots.memory_budget_bytes().is_some()
+                || self.emergency_stop_flag.is_some())
+            && self.evaluate_survival_now() == SurvivalTier::Tier3Red
+        {
+            return Ok(false);
+        }
         self.enqueue_due_anchored_faults()?;
         let Some(mut ev) = self.pop_next_event() else {
             return Ok(false);
@@ -1357,9 +1475,10 @@ impl<N: SimNode> SimCluster<N> {
                     return Ok(true);
                 }
                 self.record_trace(ev.seq_id, ev.target, trace_kind::TICK, &[]);
+                let node_now = SimTimeNs(self.node_clocks[idx].read_monotonic_ns(self.now));
                 let (outcome, outbox) =
-                    self.nodes[idx].call_tick(self.now, self.chaos.fuel_per_step)?;
-                self.account_fuel(ev.seq_id, ev.target, &outcome);
+                    self.nodes[idx].call_tick(node_now, self.chaos.fuel_per_step)?;
+                self.account_fuel(ev.seq_id, ev.target, &outcome, &outbox.trap_frames);
                 self.drain_outbox(ev.target, ev.seq_id, outbox);
 
                 let inc = self.nodes[idx].incarnation();
@@ -1433,9 +1552,10 @@ impl<N: SimNode> SimCluster<N> {
                 p[12..16].copy_from_slice(&msg.key.to_le_bytes());
                 p[16..20].copy_from_slice(&msg.val.to_le_bytes());
                 self.record_trace(ev.seq_id, ev.target, trace_kind::DELIVER_MSG, &p);
+                let node_now = SimTimeNs(self.node_clocks[idx].read_monotonic_ns(self.now));
                 let (outcome, outbox) =
-                    self.nodes[idx].call_msg(self.now, &msg, self.chaos.fuel_per_step)?;
-                self.account_fuel(ev.seq_id, ev.target, &outcome);
+                    self.nodes[idx].call_msg(node_now, &msg, self.chaos.fuel_per_step)?;
+                self.account_fuel(ev.seq_id, ev.target, &outcome, &outbox.trap_frames);
                 self.drain_outbox(ev.target, ev.seq_id, outbox);
             }
             EventKind::ClientWrite { key, val } => {
@@ -1451,13 +1571,14 @@ impl<N: SimNode> SimCluster<N> {
                 p[0..4].copy_from_slice(&key.to_le_bytes());
                 p[4..8].copy_from_slice(&val.to_le_bytes());
                 self.record_trace(ev.seq_id, ev.target, trace_kind::CLIENT_WRITE, &p);
+                let node_now = SimTimeNs(self.node_clocks[idx].read_monotonic_ns(self.now));
                 let (outcome, outbox) = self.nodes[idx].call_client_write(
-                    self.now,
+                    node_now,
                     key,
                     val,
                     self.chaos.fuel_per_step,
                 )?;
-                self.account_fuel(ev.seq_id, ev.target, &outcome);
+                self.account_fuel(ev.seq_id, ev.target, &outcome, &outbox.trap_frames);
                 self.drain_outbox(ev.target, ev.seq_id, outbox);
             }
             EventKind::PartitionNode { isolated } => {
@@ -1525,7 +1646,13 @@ impl<N: SimNode> SimCluster<N> {
         Ok(true)
     }
 
-    fn account_fuel(&mut self, seq: SeqId, target: NodeId, outcome: &StepOutcome) {
+    fn account_fuel(
+        &mut self,
+        seq: SeqId,
+        target: NodeId,
+        outcome: &StepOutcome,
+        trap_frames: &[WasmTrapFrame],
+    ) {
         match outcome {
             StepOutcome::Completed { consumed_fuel } => {
                 self.total_fuel = self.total_fuel.saturating_add(*consumed_fuel);
@@ -1551,6 +1678,7 @@ impl<N: SimNode> SimCluster<N> {
                                 target.0,
                                 self.now.as_ms()
                             ),
+                            wasm_backtrace: trap_frames.to_vec(),
                         });
                     }
                     TrapPolicy::CrashNode { restart_delay_ms } => {
@@ -1583,6 +1711,7 @@ impl<N: SimNode> SimCluster<N> {
                                 target.0,
                                 self.now.as_ms()
                             ),
+                            wasm_backtrace: trap_frames.to_vec(),
                         });
                     }
                     TrapPolicy::CrashNode { restart_delay_ms } => {
@@ -1644,7 +1773,7 @@ impl<N: SimNode> SimCluster<N> {
             cluster_merkle_root: root,
             trace_hash: PageHash(*self.trace_hasher.finalize().as_bytes()),
             hb_novelty: self.hb_novelty.clone(),
-            cov_edges: self.cov_edges.clone(),
+            cov_edges: self.cov_edges.to_btree_set(),
         })
     }
 
@@ -1685,7 +1814,7 @@ impl<N: SimNode> SimCluster<N> {
             replay_cursor: self.replay_cursor,
             sometimes: self.sometimes.clone(),
             guidance: self.guidance.clone(),
-            cov_edges: self.cov_edges.clone(),
+            cov_edges: self.cov_edges.to_btree_set(),
             violations: self.violations.clone(),
             trace_entries_len: self.trace_entries.len(),
             last_merkle_root: self.last_merkle_root,
@@ -1716,6 +1845,7 @@ impl<N: SimNode> SimCluster<N> {
             } else {
                 Vec::new()
             },
+            net_frames_len: self.net_frames.len_bytes(),
         };
 
         let id = self
@@ -1725,6 +1855,9 @@ impl<N: SimNode> SimCluster<N> {
             self.last_merkle_root = snap.cluster_hash.0;
         }
         self.trace_hashers.insert(id, self.trace_hasher.clone());
+        if self.snapshots.memory_budget_bytes().is_some() {
+            let _ = self.evaluate_survival_now();
+        }
         Ok((id, total_dirty_pages))
     }
 
@@ -1910,7 +2043,9 @@ impl<N: SimNode> SimCluster<N> {
         self.replay_cursor = st.replay_cursor;
         self.sometimes = st.sometimes.clone();
         self.guidance = st.guidance.clone();
-        self.cov_edges = st.cov_edges.clone();
+        self.cov_edges
+            .restore_from_iter(st.cov_edges.iter().copied());
+        self.net_frames.truncate_bytes(st.net_frames_len);
         self.seed = st.seed;
         self.chaos = st.chaos.clone();
         self.fault_mode = st.fault_mode.clone();
@@ -2423,6 +2558,7 @@ mod tests {
             }],
             cov_edges: Vec::new(),
             cmp_distances: BTreeMap::new(),
+            trap_frames: Vec::new(),
         };
         c.drain_outbox(NodeId(0), SeqId(1), outbox);
         assert_eq!(c.sometimes.counts.get("saw_recovery"), Some(&1));
@@ -2950,5 +3086,167 @@ mod tests {
                 "scheduler {sched:?} must be bit-exact"
             );
         }
+    }
+
+    #[test]
+    fn node_clock_skew_net_frames_and_sqlite_oom_parachute_work_live_in_cluster() {
+        struct ClockObserverNode {
+            id: NodeId,
+            inc: IncarnationId,
+            rng: DetRng,
+            observed_times: Vec<u64>,
+        }
+        impl SimNode for ClockObserverNode {
+            fn node_id(&self) -> NodeId {
+                self.id
+            }
+            fn incarnation(&self) -> IncarnationId {
+                self.inc
+            }
+            fn is_quiescent(&self) -> bool {
+                true
+            }
+            fn call_init(&mut self, _: u32, _: i32) -> Result<StepOutcome, DetError> {
+                Ok(StepOutcome::Completed { consumed_fuel: 1 })
+            }
+            fn call_tick(
+                &mut self,
+                now: SimTimeNs,
+                _: u64,
+            ) -> Result<(StepOutcome, HostOutbox), DetError> {
+                self.observed_times.push(now.0);
+                let mut out = HostOutbox::default();
+                out.cov_edges.push((now.0 % 100) as u32);
+                Ok((StepOutcome::Completed { consumed_fuel: 1 }, out))
+            }
+            fn call_msg(
+                &mut self,
+                now: SimTimeNs,
+                _: &NetMessage,
+                _: u64,
+            ) -> Result<(StepOutcome, HostOutbox), DetError> {
+                self.observed_times.push(now.0);
+                Ok((
+                    StepOutcome::Completed { consumed_fuel: 1 },
+                    HostOutbox::default(),
+                ))
+            }
+            fn call_client_write(
+                &mut self,
+                now: SimTimeNs,
+                _: i32,
+                _: i32,
+                _: u64,
+            ) -> Result<(StepOutcome, HostOutbox), DetError> {
+                self.observed_times.push(now.0);
+                Ok((
+                    StepOutcome::Completed { consumed_fuel: 1 },
+                    HostOutbox::default(),
+                ))
+            }
+            fn capture_snapshot(&mut self) -> Result<(NodeSnapshot, usize), DetError> {
+                let mem = detwasm_snap::PageTree::empty(detwasm_snap::SNAP_PAGE_SIZE);
+                let globals = std::sync::Arc::new(BTreeMap::new());
+                let tables = std::sync::Arc::new(BTreeMap::new());
+                let rng = self.rng.snapshot();
+                let hash =
+                    NodeSnapshot::compute_hash(self.id, self.inc, &mem, &globals, &tables, &rng);
+                Ok((
+                    NodeSnapshot {
+                        node_id: self.id,
+                        incarnation: self.inc,
+                        memory: mem,
+                        globals,
+                        tables,
+                        rng,
+                        fault_rng: None,
+                        state_hash: hash,
+                    },
+                    0,
+                ))
+            }
+            fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError> {
+                self.inc = snap.incarnation;
+                self.rng = DetRng::restore(&snap.rng);
+                Ok(0)
+            }
+            fn simulate_crash_and_restart(
+                &mut self,
+                next_inc: IncarnationId,
+                new_rng: DetRng,
+            ) -> Result<(), DetError> {
+                self.inc = next_inc;
+                self.rng = new_rng;
+                Ok(())
+            }
+        }
+
+        let seed = Seed64(1234);
+        let nodes = vec![
+            ClockObserverNode {
+                id: NodeId(0),
+                inc: IncarnationId(0),
+                rng: seed.derive_node_rng(NodeId(0), IncarnationId(0)),
+                observed_times: Vec::new(),
+            },
+            ClockObserverNode {
+                id: NodeId(1),
+                inc: IncarnationId(0),
+                rng: seed.derive_node_rng(NodeId(1), IncarnationId(0)),
+                observed_times: Vec::new(),
+            },
+        ];
+        let mut cluster = SimCluster::new(seed, nodes, ChaosConfig::default(), 0).unwrap();
+        cluster.enable_trace_recording(true);
+        // Node 1 runs +10ms ahead with +10,000 ppm (+1%) drift!
+        cluster.set_node_clock(
+            NodeId(1),
+            NodeClockConfig {
+                offset_ns: 10_000_000,
+                drift_ppm: 10_000,
+                realtime_jump_ns: 0,
+            },
+        );
+        let frame_h = cluster
+            .push_net_frame(b"detwasm-binary-frame-v0.4")
+            .unwrap();
+        assert_eq!(
+            cluster.get_net_frame(frame_h).unwrap(),
+            b"detwasm-binary-frame-v0.4"
+        );
+        let _ = cluster.run(10, false).unwrap();
+        assert!(
+            cluster.nodes[1].observed_times[0] > cluster.nodes[0].observed_times[0] + 10_000_000,
+            "node 1 must observe its affine skewed/drifting clock inside call_tick"
+        );
+        assert!(!cluster.cov_edges.is_empty());
+
+        // SQLite-style OOM self-test: arm tight memory budget + MemoryParachute, push pressure
+        // past 90% and prove step_once deploys the parachute cleanly with valid JSON and 0 panics.
+        let tmp = std::env::temp_dir().join(format!(
+            "detwasm_oom_selftest_{}.detrepro",
+            std::process::id()
+        ));
+        let file = std::fs::File::create(&tmp).unwrap();
+        cluster.set_memory_parachute(Some(MemoryParachute::new(
+            DEFAULT_PARACHUTE_RESERVE_BYTES,
+            Some(file),
+        )));
+        cluster.set_memory_budget_bytes(Some(1024));
+        // Push a 2 KiB frame so live arena usage exceeds 90% of the 1 KiB budget.
+        let _ = cluster.push_net_frame(&[0xABu8; 2048]);
+        // Force step alignment at a multiple of 64 so step_once evaluates the survival ladder automatically.
+        cluster.steps_executed = 64;
+        let stepped = cluster.step_once().unwrap();
+        assert!(!stepped, "Tier3Red must halt step_once cleanly without OOM");
+        assert!(cluster.is_parachute_deployed());
+        let flushed = cluster
+            .last_emergency_repro_json()
+            .expect("parachute must flush emergency .detrepro JSON");
+        assert!(flushed.contains("\"emergency_parachute\":true"));
+        assert!(flushed.contains("\"reason\":\"memory_limit_exceeded\""));
+        let on_disk = std::fs::read_to_string(&tmp).unwrap();
+        assert_eq!(on_disk, flushed);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

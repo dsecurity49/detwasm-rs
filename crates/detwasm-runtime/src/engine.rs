@@ -67,10 +67,17 @@ pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, Det
     if opts.use_pooling_allocator {
         let slots = opts.pooling_max_instances.max(1);
         let mut pool = PoolingAllocationConfig::default();
+        pool.total_component_instances(slots);
         pool.total_core_instances(slots);
         pool.total_memories(slots);
-        pool.total_tables(slots.saturating_mul(16));
+        pool.total_tables(slots.saturating_mul(4));
+        pool.total_stacks(0);
+        pool.max_memories_per_module(1);
+        pool.max_tables_per_module(4);
+        pool.table_elements(4096);
         pool.max_memory_size(opts.memory_reservation_bytes as usize);
+        pool.linear_memory_keep_resident(0);
+        pool.table_keep_resident(0);
         cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
     } else {
         let mem_creator =
@@ -83,6 +90,7 @@ pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, Det
         cfg.with_host_memory(mem_creator);
     }
     cfg.max_wasm_stack(opts.max_wasm_stack_bytes);
+    cfg.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
     #[cfg(target_os = "macos")]
     cfg.macos_use_mach_ports(false);
 

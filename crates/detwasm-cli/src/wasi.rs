@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use detwasm_runtime::run_wasi_manifest;
-use detwasm_runtime::sockets::DetSocketHub;
-use detwasm_runtime::vfs::DetVfs;
+use detwasm_runtime::sockets::{DetSocketHub, SwizzleClogConfig};
+use detwasm_runtime::vfs::{DetVfs, PersistenceProfile};
 use detwasm_runtime::wasi_core::{
     DetWasiConfig, WasiVersion, parse_wasi_property_markers, sort_cluster_faults,
     synthesize_fuzz_faults,
@@ -22,9 +22,9 @@ use detwasm_runtime::wasi_p2::{
 use detwasm_runtime::wasi_p3::run_wasip3_bytes;
 use detwasm_types::{DetError, NodeId, PageHash, Seed64, SimTimeNs};
 use detwasm_verify::oracle::{
-    ElleMicroOp, ElleTxnOp, ElleTxnStatus, HistoryOp, KvInput, KvOutput, KvRegisterModel,
-    LinearizabilityOracle, LinearizabilityResult, check_elle_isolation, export_elle_history_json,
-    kv_history_to_elle_txns,
+    ElleMicroOp, ElleTxnOp, ElleTxnStatus, FairRecoveryLivenessConfig, FairRecoveryLivenessOracle,
+    HistoryOp, KvInput, KvOutput, KvRegisterModel, LinearizabilityOracle, LinearizabilityResult,
+    LivenessProperty, check_elle_isolation, export_elle_history_json, kv_history_to_elle_txns,
 };
 use detwasm_verify::perfetto::export_perfetto_pftrace;
 use detwasm_verify::report::{HtmlReportInput, ReportStatus, export_html_report};
@@ -375,6 +375,11 @@ fn check_manifest_violation(
             return Ok((report, Some(format!("ELLE_ISOLATION: {a:?}"))));
         }
     }
+    if manifest.check_liveness
+        && let Some(liveness_err) = evaluate_manifest_liveness(manifest, &report)
+    {
+        return Ok((report, Some(liveness_err)));
+    }
     if let Some((nid, code)) = report
         .outcomes
         .iter()
@@ -384,6 +389,97 @@ fn check_manifest_violation(
         return Ok((report, Some(format!("node {nid} exited with code {code}"))));
     }
     Ok((report, None))
+}
+
+fn evaluate_manifest_liveness(
+    manifest: &WasiClusterManifest,
+    report: &detwasm_runtime::wasi_p2::WasiClusterReport,
+) -> Option<String> {
+    let healing_ms = manifest.liveness_healing_tail_ms.max(1);
+    let convergence_ms = (healing_ms / 2).max(1);
+    let mut oracle = FairRecoveryLivenessOracle::new(
+        LivenessProperty::EventuallyAlways {
+            name: "cluster_recovery_progress".to_string(),
+        },
+        FairRecoveryLivenessConfig::from_ms(convergence_ms, healing_ms, true),
+    );
+
+    let mut obs: Vec<(u64, bool, bool)> = Vec::new();
+    for o in &report.outcomes {
+        let text = String::from_utf8_lossy(&o.stdout);
+        for line in text.lines() {
+            if let Some(json_str) = line.strip_prefix("DETWASM_EVENT ")
+                && let Ok(ev) = serde_json::from_str::<serde_json::Value>(json_str.trim())
+                && ev.get("kind").and_then(|v| v.as_str()) == Some("liveness")
+                && let (Some(t_ms), Some(ok)) = (
+                    ev.get("time_ms").and_then(|v| v.as_u64()),
+                    ev.get("ok").and_then(|v| v.as_bool()),
+                )
+            {
+                let fault_active = ev
+                    .get("fault_active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                obs.push((t_ms.saturating_mul(1_000_000), ok, fault_active));
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if let ["DETWASM_LIVENESS", ok_s, t_ms_s] = parts.as_slice()
+                && let (Ok(ok_n), Ok(t_ms)) = (ok_s.parse::<u8>(), t_ms_s.parse::<u64>())
+            {
+                obs.push((t_ms.saturating_mul(1_000_000), ok_n != 0, false));
+            }
+        }
+    }
+
+    let max_end_ns = report
+        .outcomes
+        .iter()
+        .map(|o| o.final_time.0)
+        .max()
+        .unwrap_or(0);
+
+    if obs.is_empty() {
+        // Synthesize observations from scheduled fault timestamps and clean node completion.
+        let last_fault_ns = manifest
+            .faults
+            .iter()
+            .map(detwasm_runtime::wasi_core::WasiClusterFault::at_ns)
+            .max()
+            .unwrap_or(0);
+        if last_fault_ns > 0 {
+            obs.push((last_fault_ns, false, true));
+        }
+        let all_healthy =
+            !report.outcomes.is_empty() && report.outcomes.iter().all(|o| o.exit_code == 0);
+        let recovery_start = last_fault_ns.saturating_add(1);
+        if max_end_ns >= recovery_start {
+            obs.push((recovery_start, all_healthy, false));
+            obs.push((max_end_ns, all_healthy, false));
+        }
+    }
+
+    obs.sort_by_key(|&(t, _, _)| t);
+    for (t_ns, ok, fault_active) in obs {
+        if let Some(v) = oracle.observe(SimTimeNs(t_ns), ok, fault_active) {
+            return Some(format!(
+                "LIVENESS_VIOLATION: {} (healthy_elapsed={}ms > bound={}ms at t={}ms)",
+                v.property,
+                v.healthy_elapsed_ns / 1_000_000,
+                v.bound_ns / 1_000_000,
+                v.detected_at.as_ms()
+            ));
+        }
+    }
+    oracle.finalize(SimTimeNs(max_end_ns)).map(|v| {
+        format!(
+            "LIVENESS_VIOLATION: {} (healthy_elapsed={}ms > bound={}ms at t={}ms)",
+            v.property,
+            v.healthy_elapsed_ns / 1_000_000,
+            v.bound_ns / 1_000_000,
+            v.detected_at.as_ms()
+        )
+    })
 }
 
 fn check_manifest_determinism(
@@ -650,6 +746,12 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             write_misdirect_ppm,
             crash_corrupt_ppm,
             fsync_eio_ppm,
+            persistence_profile,
+            phantom_write_ppm,
+            swizzle_clog_ms,
+            grey_pareto_ms,
+            check_liveness,
+            pooling_allocator,
             disk_fail_slow,
             perfetto,
             html_report,
@@ -680,6 +782,43 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             }
             if let Some(ppm) = fsync_eio_ppm {
                 spec.disk_faults.fsync_eio_prob_ppm = ppm.min(1_000_000);
+            }
+            if let Some(ref prof) = persistence_profile {
+                spec.disk_faults.persistence_profile = match prof.to_ascii_lowercase().as_str() {
+                    "strict" | "posix" | "strict_posix" => PersistenceProfile::StrictPosix,
+                    "ext4" | "ext4_ordered" => PersistenceProfile::Ext4Ordered,
+                    "xfs" | "xfs_reorder" => PersistenceProfile::XfsReorder,
+                    other => {
+                        return Err(DetError::Simulation(format!(
+                            "invalid --persistence-profile `{other}` (expected `strict`, `ext4`, or `xfs`)"
+                        )));
+                    }
+                };
+            }
+            if let Some(ppm) = phantom_write_ppm {
+                spec.disk_faults.phantom_write_prob_ppm = ppm.min(1_000_000);
+            }
+            if let Some(clog_ms) = swizzle_clog_ms {
+                spec.swizzle_clog = Some(SwizzleClogConfig {
+                    clog_duration_ns: clog_ms.max(1).saturating_mul(1_000_000),
+                    max_clogged_links: 2,
+                });
+            }
+            if let Some(pareto_ms) = grey_pareto_ms {
+                let scale_ns = pareto_ms.max(1).saturating_mul(1_000_000);
+                spec.grey_failure.pareto_scale_ns = scale_ns;
+                if spec.grey_failure.pareto_alpha_x100 < 105 {
+                    spec.grey_failure.pareto_alpha_x100 = 150;
+                }
+                if spec.grey_failure.pareto_max_ns < scale_ns {
+                    spec.grey_failure.pareto_max_ns = scale_ns.saturating_mul(10);
+                }
+            }
+            if check_liveness {
+                spec.check_liveness = true;
+            }
+            if pooling_allocator {
+                spec.use_pooling_allocator = true;
             }
             if disk_fail_slow {
                 spec.disk_latency = detwasm_runtime::vfs::DiskLatencyModel::nvme_fail_slow();
@@ -1340,5 +1479,60 @@ mod cli_unit_tests {
             "expected DETWASM_EVENT JSONL to detect G2-item write skew, got {:?}",
             iso.anomalies
         );
+    }
+
+    #[test]
+    fn evaluate_manifest_liveness_detects_unrecovered_tail_and_passes_clean_recovery() {
+        let manifest: WasiClusterManifest = serde_json::from_str(
+            r#"{
+                "seed": 7,
+                "check_liveness": true,
+                "liveness_healing_tail_ms": 1000,
+                "use_pooling_allocator": true,
+                "swizzle_clog": { "clog_duration_ns": 100000000, "max_clogged_links": 2 },
+                "grey_failure": { "pareto_scale_ns": 5000000, "pareto_alpha_x100": 150, "pareto_max_ns": 50000000 },
+                "nodes": []
+            }"#,
+        )
+        .expect("parse v0.4.0 manifest");
+        assert!(manifest.check_liveness);
+        assert!(manifest.use_pooling_allocator);
+        assert!(manifest.swizzle_clog.is_some());
+        assert_eq!(manifest.grey_failure.pareto_scale_ns, 5_000_000);
+
+        let make_report = |stdout: &str| detwasm_runtime::wasi_p2::WasiClusterReport {
+            outcomes: vec![detwasm_runtime::wasi_p2::WasiP2RunOutcome {
+                node_id: NodeId(0),
+                exit_code: 0,
+                final_time: SimTimeNs::from_ms(2_000),
+                virtual_sleeps: 0,
+                fuel_consumed: 0,
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: Vec::new(),
+                vfs_merkle_root: PageHash::ZERO,
+                sockets_merkle_root: PageHash::ZERO,
+            }],
+            final_sockets_merkle: PageHash::ZERO,
+            trace_entries: Vec::new(),
+        };
+
+        // Healthy stabilization during the post-fault healing tail passes.
+        let healthy = make_report(concat!(
+            "DETWASM_EVENT {\"kind\":\"liveness\",\"time_ms\":100,\"ok\":false,\"fault_active\":true}\n",
+            "DETWASM_EVENT {\"kind\":\"liveness\",\"time_ms\":200,\"ok\":false,\"fault_active\":false}\n",
+            "DETWASM_EVENT {\"kind\":\"liveness\",\"time_ms\":400,\"ok\":true,\"fault_active\":false}\n",
+            "DETWASM_EVENT {\"kind\":\"liveness\",\"time_ms\":1800,\"ok\":true,\"fault_active\":false}\n",
+        ));
+        assert!(evaluate_manifest_liveness(&manifest, &healthy).is_none());
+
+        // Never recovering across the 1000ms healing tail triggers LIVENESS_VIOLATION.
+        let stuck = make_report(concat!(
+            "DETWASM_EVENT {\"kind\":\"liveness\",\"time_ms\":100,\"ok\":false,\"fault_active\":true}\n",
+            "DETWASM_EVENT {\"kind\":\"liveness\",\"time_ms\":200,\"ok\":false,\"fault_active\":false}\n",
+            "DETWASM_EVENT {\"kind\":\"liveness\",\"time_ms\":1800,\"ok\":false,\"fault_active\":false}\n",
+        ));
+        let err = evaluate_manifest_liveness(&manifest, &stuck)
+            .expect("stuck recovery must trigger liveness violation");
+        assert!(err.starts_with("LIVENESS_VIOLATION:"));
     }
 }

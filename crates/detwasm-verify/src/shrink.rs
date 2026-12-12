@@ -4,8 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use detwasm_sim::{FaultTapeMode, InvariantViolation, ScheduledFault, SimCluster, SimNode};
-use detwasm_types::{DetError, SnapshotId, TraceEntryV2};
+use detwasm_sim::{
+    FaultOp, FaultTapeMode, InvariantViolation, ScheduledFault, SimCluster, SimNode,
+};
+use detwasm_types::{DetError, SnapshotId, TraceEntryV2, trace_kind};
 use serde::{Deserialize, Serialize};
 
 use crate::BranchStep;
@@ -322,6 +324,12 @@ where
 
     // Baseline run with periodic CoW snapshots to verify reproducibility and cache checkpoints.
     let mut cluster = cluster_factory(FaultTapeMode::Replay(full_tape.to_vec()))?;
+    let auto_extract_cone = causal_cone_fault_indices.is_none()
+        && !full_tape.is_empty()
+        && algorithm == ShrinkAlgorithm::ProbDd;
+    if auto_extract_cone {
+        cluster.enable_trace_recording(true);
+    }
     let mut checkpoints: BTreeMap<u64, SnapshotId> = BTreeMap::new();
     let (s0, _) = cluster.snapshot(None)?;
     checkpoints.insert(0, s0);
@@ -372,6 +380,37 @@ where
             .enumerate()
             .filter_map(|(new_i, orig_i)| orig_cone.contains(orig_i).then_some(new_i))
             .collect(),
+        None if auto_extract_cone => {
+            let seq_cone = extract_causal_cone(&cluster.trace_entries_v2, best_violation.seq_id.0);
+            let mut in_cone_faults: BTreeSet<(u64, u32, u16)> = BTreeSet::new();
+            for ev in &cluster.trace_entries_v2 {
+                if seq_cone.contains(&ev.seq_id())
+                    && matches!(
+                        ev.kind(),
+                        trace_kind::PARTITION_ON
+                            | trace_kind::PARTITION_OFF
+                            | trace_kind::NODE_CRASH
+                    )
+                {
+                    in_cone_faults.insert((ev.sim_time_ns(), ev.node_id(), ev.kind()));
+                }
+            }
+            cluster.enable_trace_recording(false);
+            current
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, f)| {
+                    let kind = match f.op {
+                        FaultOp::PartitionNode { isolated: true } => trace_kind::PARTITION_ON,
+                        FaultOp::PartitionNode { isolated: false } => trace_kind::PARTITION_OFF,
+                        FaultOp::CrashNode { .. } => trace_kind::NODE_CRASH,
+                    };
+                    in_cone_faults
+                        .contains(&(f.deliver_at.0, f.target.0, kind))
+                        .then_some(idx)
+                })
+                .collect()
+        }
         None => BTreeSet::new(),
     };
 

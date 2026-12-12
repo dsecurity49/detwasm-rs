@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use detwasm_types::{DetError, TraceEntry, trace_kind};
+use detwasm_types::{DetError, TraceEntry, WasmTrapFrame, trace_kind};
 use gimli::{Dwarf, EndianSlice, LittleEndian, SectionId};
 use serde::{Deserialize, Serialize};
 use wasmparser::{Name, NameSectionReader, Parser, Payload};
@@ -169,6 +169,61 @@ impl WasmSymbolizer {
             column: None,
             code_offset,
         }
+    }
+
+    /// Resolves a real captured [`WasmTrapFrame`] (module PC, function index, or name) into a
+    /// symbolized [`SymbolLocation`] via DWARF `.debug_line` and Wasm `name` metadata.
+    pub fn symbolize_trap_frame(&self, frame: &WasmTrapFrame) -> SymbolLocation {
+        if let Some(mod_off) = frame.module_offset
+            && mod_off >= self.code_section_base
+        {
+            let rel_off = mod_off - self.code_section_base;
+            let mut loc = self.symbolize_offset(rel_off);
+            if let Some(ref name) = frame.func_name
+                && (loc.function.starts_with("wasm_pc[") || loc.function.starts_with("wasm_func["))
+            {
+                loc.function = name.clone();
+            }
+            return loc;
+        }
+        if let Some(&(start, _, _)) = self
+            .code_ranges
+            .iter()
+            .find(|(_, _, idx)| *idx == frame.func_index)
+        {
+            let mut loc = self.symbolize_offset(start);
+            if let Some(ref name) = frame.func_name
+                && (loc.function.starts_with("wasm_pc[") || loc.function.starts_with("wasm_func["))
+            {
+                loc.function = name.clone();
+            }
+            return loc;
+        }
+        SymbolLocation {
+            function: frame
+                .func_name
+                .clone()
+                .unwrap_or_else(|| self.symbolize_function(frame.func_index)),
+            file: None,
+            line: None,
+            column: None,
+            code_offset: frame.module_offset.unwrap_or(0),
+        }
+    }
+
+    /// Symbolizes captured guest backtrace frames, falling back to the first defined Wasm
+    /// function offset only for pure protocol violations that have no guest trap/assertion frame.
+    pub fn symbolize_violation_frames(&self, frames: &[WasmTrapFrame]) -> Vec<SymbolLocation> {
+        if !frames.is_empty() {
+            return frames
+                .iter()
+                .map(|f| self.symbolize_trap_frame(f))
+                .collect();
+        }
+        self.first_code_offset()
+            .map(|off| self.symbolize_offset(off))
+            .into_iter()
+            .collect()
     }
 
     fn lookup_dwarf_line(&self, code_offset: u64) -> Option<(String, Option<u64>, Option<u64>)> {
@@ -747,5 +802,21 @@ mod tests {
         let parsed: TriageBundle = serde_json::from_str(&encoded).expect("valid JSON");
         assert_eq!(parsed.schema_version, TRIAGE_BUNDLE_SCHEMA_VERSION);
         assert!(parsed.truncated);
+    }
+
+    #[test]
+    fn symbolize_violation_frames_prefers_real_captured_trap_frames() {
+        let wasm = minimal_wasm_with_name_section();
+        let sym = WasmSymbolizer::from_wasm(&wasm);
+        let first_off = sym.first_code_offset().expect("code offset");
+        let captured = vec![WasmTrapFrame {
+            func_index: 0,
+            module_offset: Some(sym.code_section_base + first_off),
+            func_name: Some("raft_commit_entry".to_string()),
+        }];
+        let locs = sym.symbolize_violation_frames(&captured);
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].function, "raft_commit_entry");
+        assert_eq!(locs[0].code_offset, first_off);
     }
 }

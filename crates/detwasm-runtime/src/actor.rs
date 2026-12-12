@@ -9,12 +9,13 @@ use detwasm_sim::{HostOutbox, NetMessage, SimNode};
 use detwasm_snap::{NodeSnapshot, PageTree, TableSnapshot, TrackedRegion};
 use detwasm_types::{
     DetError, DetRng, DetVal, IncarnationId, NodeId, SimTimeNs, StepOutcome, TrapReason,
+    WasmTrapFrame,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use wasmtime::unix::StoreExt;
 use wasmtime::{
     Caller, Engine, Func, Global, Instance, InstancePre, Linker, Memory, Module, Mutability, Ref,
-    Store, StoreLimits, StoreLimitsBuilder, Table, Trap, Val,
+    Store, StoreLimits, StoreLimitsBuilder, Table, Trap, Val, WasmBacktrace,
 };
 
 use crate::instrument::{
@@ -425,7 +426,13 @@ impl WasmActorNode {
                 move |mut caller: Caller<'_, ActorHostState>, ptr: i32, len: i32, cond: i32| {
                     if cond == 0 {
                         let id = read_guest_str(&mut caller, ptr, len);
-                        caller.data_mut().outbox.always_violations.push(id);
+                        let bt = WasmBacktrace::force_capture(&caller);
+                        let frames = extract_backtrace_frames(&bt);
+                        let outbox = &mut caller.data_mut().outbox;
+                        outbox.always_violations.push(id);
+                        if outbox.trap_frames.is_empty() {
+                            outbox.trap_frames = frames;
+                        }
                     }
                 },
             )
@@ -450,7 +457,13 @@ impl WasmActorNode {
                 "det_unreachable",
                 move |mut caller: Caller<'_, ActorHostState>, ptr: i32, len: i32| {
                     let id = read_guest_str(&mut caller, ptr, len);
-                    caller.data_mut().outbox.unreachable_hits.push(id);
+                    let bt = WasmBacktrace::force_capture(&caller);
+                    let frames = extract_backtrace_frames(&bt);
+                    let outbox = &mut caller.data_mut().outbox;
+                    outbox.unreachable_hits.push(id);
+                    if outbox.trap_frames.is_empty() {
+                        outbox.trap_frames = frames;
+                    }
                 },
             )
             .map_err(|e| DetError::Runtime(e.to_string()))?;
@@ -936,10 +949,13 @@ impl WasmActorNode {
             Err(err) => {
                 // Seal post-trap fuel imprecision by zeroing residual store fuel, and drop
                 // uncommitted network/commit side-effects from the aborted step while preserving
-                // diagnostic/coverage/CmpLog signals.
+                // diagnostic/coverage/CmpLog signals and real Wasm backtrace frames.
                 let _ = self.store.set_fuel(0);
                 outbox.sent_msgs.clear();
                 outbox.commits.clear();
+                if let Some(bt) = err.downcast_ref::<WasmBacktrace>() {
+                    outbox.trap_frames = extract_backtrace_frames(bt);
+                }
                 let reason = classify_trap(&err);
                 let outcome = if matches!(reason, TrapReason::OutOfFuel) {
                     StepOutcome::FuelExhausted {
@@ -1056,6 +1072,17 @@ impl WasmActorNode {
         }
         Ok(())
     }
+}
+
+fn extract_backtrace_frames(bt: &WasmBacktrace) -> Vec<WasmTrapFrame> {
+    bt.frames()
+        .iter()
+        .map(|frame| WasmTrapFrame {
+            func_index: frame.func_index(),
+            module_offset: frame.module_offset().map(|off| off as u64),
+            func_name: frame.func_name().map(str::to_string),
+        })
+        .collect()
 }
 
 fn classify_trap(err: &wasmtime::Error) -> TrapReason {
@@ -1865,5 +1892,84 @@ mod tests {
         }
         assert_eq!(node.cmplog_ring().len(), CMPLOG_RING_CAPACITY);
         assert_eq!(node.cmplog_ring().entries().len(), CMPLOG_RING_CAPACITY);
+    }
+
+    #[test]
+    fn trap_and_always_violation_capture_real_wasm_backtrace_frames() {
+        let wat = r#"
+            (module
+              (import "env" "det_always" (func $always (param i32 i32 i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "invariant_x")
+              (func $helper_trap
+                (unreachable)
+              )
+              (func $helper_always
+                (call $always (i32.const 0) (i32.const 11) (i32.const 0))
+              )
+              (func (export "init") (param i32 i32 i32))
+              (func (export "on_tick")
+                (call $helper_trap)
+              )
+              (func (export "on_message") (param i32 i32 i32 i32 i32)
+                (call $helper_always)
+              )
+              (func (export "on_client_write") (param i32 i32) (result i32) (i32.const 0))
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let module = Module::new(&engine, &wasm).unwrap();
+        let pre = WasmActorNode::precompile(&engine, &module).unwrap();
+        let rng = detwasm_types::Seed64(5).derive_node_rng(NodeId(0), IncarnationId(0));
+        let mut node = WasmActorNode::new_with_pre(
+            engine,
+            module,
+            pre,
+            NodeId(0),
+            IncarnationId(0),
+            rng,
+            4 << 20,
+        )
+        .unwrap();
+
+        let (trap_out, trap_box) = node.call_tick(SimTimeNs::from_ms(1), 100_000).unwrap();
+        assert!(matches!(
+            trap_out,
+            StepOutcome::Trapped {
+                reason: TrapReason::UnreachableCode,
+                ..
+            }
+        ));
+        assert!(
+            !trap_box.trap_frames.is_empty(),
+            "guest trap must capture real WasmTrapFrame backtrace"
+        );
+        assert!(
+            trap_box
+                .trap_frames
+                .iter()
+                .any(|f| f.module_offset.is_some()),
+            "captured trap frame must carry a real module_offset PC: {:?}",
+            trap_box.trap_frames
+        );
+
+        let dummy_msg = NetMessage {
+            src: NodeId(0),
+            dst: NodeId(0),
+            msg_type: 1,
+            term: 1,
+            key: 0,
+            val: 0,
+        };
+        let (msg_out, msg_box) = node
+            .call_msg(SimTimeNs::from_ms(2), &dummy_msg, 100_000)
+            .unwrap();
+        assert!(matches!(msg_out, StepOutcome::Completed { .. }));
+        assert_eq!(msg_box.always_violations, vec!["invariant_x".to_string()]);
+        assert!(
+            !msg_box.trap_frames.is_empty(),
+            "guest always! failure must capture live WasmBacktrace frames"
+        );
     }
 }

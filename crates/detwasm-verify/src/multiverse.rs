@@ -8,7 +8,10 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use detwasm_sim::{ChaosConfig, SchedulerMode, SimCluster, SimNode};
-use detwasm_snap::{NodeStateDiff, SpinBitstate, diff_node_snapshots};
+use detwasm_snap::{
+    NodeStateDiff, SpinBitstate, braid_recency_keep_steps, diff_node_snapshots,
+    revolve_binomial_split,
+};
 use detwasm_types::{DetError, NodeId, PageHash, Seed64, SnapshotId, TraceEntry, trace_kind};
 use serde::{Deserialize, Serialize};
 
@@ -182,10 +185,26 @@ where
                 .unwrap_or(PageHash([0u8; 32]));
             captured.push((step, sid, h, cluster.trace_entries.len()));
             parent = Some(sid);
+            // Enforce strict `num_ckpts` RAM slot ceiling via Braid exponential recency eviction.
+            if captured.len() > num_ckpts {
+                let keep_steps: BTreeSet<u64> = braid_recency_keep_steps(step, num_ckpts)
+                    .into_iter()
+                    .collect();
+                if let Some(evict_pos) = (1..captured.len() - 1)
+                    .find(|&pos| !keep_steps.contains(&captured[pos].0))
+                    .or_else(|| (captured.len() > 2).then_some(1))
+                {
+                    let (_, evict_sid, _, _) = captured.remove(evict_pos);
+                    cluster.release_snapshot(evict_sid);
+                }
+            }
         }
     }
 
     if !baseline_failed {
+        for &(_, sid, _, _) in captured.iter().rev() {
+            cluster.release_snapshot(sid);
+        }
         return Ok(BlameReport {
             failing_seed: cfg.failing_seed,
             baseline_failed: false,
@@ -203,7 +222,8 @@ where
 
     let mut baseline_trace: Vec<TraceEntry> = cluster.trace_entries.to_vec();
 
-    // Re-sample evenly if the bug occurred very early so we have rich checkpoint resolution.
+    // Re-sample using Griewank (2000) optimal binomial Revolve checkpoint placement when the
+    // failure occurred too early for coarse stride resolution.
     if captured.len() < 3 && failure_step >= 2 {
         let fine_nodes = make_nodes(cfg.failing_seed, cfg.num_nodes)?;
         cluster = SimCluster::new(
@@ -221,13 +241,30 @@ where
             .map(|s| s.cluster_hash)
             .unwrap_or(PageHash([0u8; 32]));
         captured.push((0, r_id, r_h, cluster.trace_entries.len()));
+
+        // Compute optimal Griewank Revolve binomial checkpoint positions within `[0, failure_step]`.
+        let mut target_steps: BTreeSet<u64> = BTreeSet::new();
+        target_steps.insert(failure_step);
+        let mut start = 0usize;
+        let total = failure_step as usize;
+        let mut avail = num_ckpts.saturating_sub(1);
+        while avail > 1 && start < total {
+            let span = total - start;
+            let split = revolve_binomial_split(span, avail);
+            if split == 0 || start + split >= total {
+                break;
+            }
+            start += split;
+            target_steps.insert(start as u64);
+            avail -= 1;
+        }
+
         let mut p = Some(r_id);
-        let fine_stride = (failure_step / num_ckpts as u64).max(1);
         for step in 1..=failure_step {
             if !cluster.step_once()? {
                 break;
             }
-            if step == failure_step || step % fine_stride == 0 {
+            if target_steps.contains(&step) {
                 let (sid, _) = cluster.snapshot(p)?;
                 let h = cluster
                     .snapshots
@@ -291,7 +328,7 @@ where
 
     let mut refine_snaps: Vec<SnapshotId> = Vec::new();
     let max_refine_iters =
-        (hi_step.saturating_sub(lo_step).max(1).ilog2() as u64).saturating_add(2);
+        (hi_step.saturating_sub(lo_step).max(1).ilog2() as u64).saturating_add(4);
     let mut refine_iter = 0u64;
     while hi_step.saturating_sub(lo_step) > 2 && refine_iter < max_refine_iters {
         refine_iter += 1;

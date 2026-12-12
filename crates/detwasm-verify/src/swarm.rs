@@ -404,7 +404,7 @@ where
                 champ.entropic_energy_milli =
                     entropic.energy_millibits(&champ.features, champ.times_fuzzed);
                 let item = (aid.clone(), slot_idx, champ.clone());
-                if aid.starts_with("__cmplog") {
+                if aid.starts_with("wasm_cmp_") || aid.starts_with("__cmplog") {
                     cmplog_champs.push(item);
                 } else {
                     non_cmplog.push(item);

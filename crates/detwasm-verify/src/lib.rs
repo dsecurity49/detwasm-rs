@@ -296,12 +296,14 @@ mod tests {
             sim_time_ns: SimTimeNs::ZERO,
             seq_id: SeqId(1),
             message: "Node 1 committed key=1 val=10 in stale term=1".into(),
+            wasm_backtrace: Vec::new(),
         };
         let v10 = InvariantViolation {
             kind: "STALE_LEADER_SPLIT_BRAIN".into(),
             sim_time_ns: SimTimeNs::ZERO,
             seq_id: SeqId(2),
             message: "Node 1 committed key=10 val=10 in stale term=1".into(),
+            wasm_backtrace: Vec::new(),
         };
         let sig = FailureSignature::from_violation(&v1);
         assert_eq!(sig.key_clause.as_deref(), Some("key=1"));
@@ -332,6 +334,7 @@ mod tests {
                 sim_time_ns: SimTimeNs::ZERO,
                 seq_id: SeqId(0),
                 message: "boom".into(),
+                wasm_backtrace: Vec::new(),
             },
             merkle_root: PageHash::ZERO.to_hex(),
             branch_chain: Vec::new(),

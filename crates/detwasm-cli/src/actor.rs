@@ -48,7 +48,16 @@ pub(crate) fn build_cluster_from_blueprint(
         let rng = seed.derive_node_rng(nid, IncarnationId(0));
         nodes.push(blueprint.instantiate_node(nid, IncarnationId(0), rng, max_memory_bytes)?);
     }
-    SimCluster::with_fault_mode(seed, nodes, chaos, bug_mode, fault_mode)
+    let mut cluster = SimCluster::with_fault_mode(seed, nodes, chaos, bug_mode, fault_mode)?;
+    let budget_bytes = max_memory_bytes
+        .saturating_mul((num_nodes as usize).max(1))
+        .saturating_mul(2);
+    cluster.set_memory_budget_bytes(Some(budget_bytes));
+    cluster.set_memory_parachute(Some(detwasm_sim::survival::MemoryParachute::new(
+        64 * 1024,
+        None,
+    )));
+    Ok(cluster)
 }
 
 pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitCode, DetError> {
@@ -300,6 +309,8 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
 
                 let rule_id =
                     SarifRuleId::classify(&first.violation.kind, &first.violation.message);
+                let sym = (sarif.is_some() || triage_bundle.is_some())
+                    .then(|| WasmSymbolizer::from_wasm(&wasm_bytes));
                 if let Some(ref sarif_path) = sarif {
                     let findings: Vec<SarifFinding> = failures
                         .iter()
@@ -307,7 +318,11 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                             rule_id: SarifRuleId::classify(&f.violation.kind, &f.violation.message),
                             message: format!("[{}] {}", f.violation.kind, f.violation.message),
                             artifact_uri: wasm.to_string_lossy().to_string(),
-                            location: None,
+                            location: sym.as_ref().and_then(|s| {
+                                s.symbolize_violation_frames(&f.violation.wasm_backtrace)
+                                    .into_iter()
+                                    .next()
+                            }),
                             seed: f.seed.0,
                             merkle_root: f.merkle_root.to_hex(),
                             replay_command: replay_cmd.clone(),
@@ -317,12 +332,10 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     println!("  sarif exported={} ({bytes}B)", sarif_path.display());
                 }
                 if let Some(ref tb_path) = triage_bundle {
-                    let sym = WasmSymbolizer::from_wasm(&wasm_bytes);
-                    let frames: Vec<_> = sym
-                        .first_code_offset()
-                        .map(|off| sym.symbolize_offset(off))
-                        .into_iter()
-                        .collect();
+                    let frames = sym
+                        .as_ref()
+                        .map(|s| s.symbolize_violation_frames(&first.violation.wasm_backtrace))
+                        .unwrap_or_default();
                     let fault_summary: Vec<String> = first
                         .recorded_faults
                         .iter()
@@ -562,6 +575,8 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 println!("  probe report written={}", po.display());
             }
 
+            let replay_sym = (sarif.is_some() || triage_bundle.is_some())
+                .then(|| WasmSymbolizer::from_wasm(&wasm_bytes));
             if let Some(ref sarif_path) = sarif {
                 let findings: Vec<SarifFinding> = rep
                     .violations
@@ -570,7 +585,11 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                         rule_id: SarifRuleId::classify(&v.kind, &v.message),
                         message: format!("[{}] {}", v.kind, v.message),
                         artifact_uri: wasm_path.to_string_lossy().to_string(),
-                        location: None,
+                        location: replay_sym.as_ref().and_then(|s| {
+                            s.symbolize_violation_frames(&v.wasm_backtrace)
+                                .into_iter()
+                                .next()
+                        }),
                         seed: art.seed.0,
                         merkle_root: rep.cluster_merkle_root.to_hex(),
                         replay_command: format!("detwasm replay {}", repro.display()),
@@ -583,12 +602,10 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             if let Some(ref tb_path) = triage_bundle
                 && let Some(v) = rep.violations.first()
             {
-                let sym = WasmSymbolizer::from_wasm(&wasm_bytes);
-                let frames: Vec<_> = sym
-                    .first_code_offset()
-                    .map(|off| sym.symbolize_offset(off))
-                    .into_iter()
-                    .collect();
+                let frames = replay_sym
+                    .as_ref()
+                    .map(|s| s.symbolize_violation_frames(&v.wasm_backtrace))
+                    .unwrap_or_default();
                 let tail_start = rep.trace_entries.len().saturating_sub(128);
                 let trace_tail: Vec<TriageTraceRow> = rep.trace_entries[tail_start..]
                     .iter()

@@ -310,6 +310,24 @@ pub enum Command {
         /// Antithesis Amnesia fsyncgate EIO probability (`0..=1_000_000` ppm).
         #[arg(long)]
         fsync_eio_ppm: Option<u32>,
+        /// OS filesystem persistence profile (`strict`, `ext4`, or `xfs`).
+        #[arg(long)]
+        persistence_profile: Option<String>,
+        /// Phantom/dropped-write probability on durable storage (`0..=1_000_000` ppm).
+        #[arg(long)]
+        phantom_write_ppm: Option<u32>,
+        /// Enable FoundationDB-style rolling SwizzleClog link clogs with the given duration in ms.
+        #[arg(long)]
+        swizzle_clog_ms: Option<u64>,
+        /// Enable HotOS '17 Pareto heavy-tail latency with the given scale parameter in ms.
+        #[arg(long)]
+        grey_pareto_ms: Option<u64>,
+        /// Evaluate fair-recovery temporal liveness (`<>[] P`) across the post-fault healing tail.
+        #[arg(long)]
+        check_liveness: bool,
+        /// Use Wasmtime's pre-allocated pooling allocator for WASI component instantiation.
+        #[arg(long)]
+        pooling_allocator: bool,
         /// Enable NVMe fail-slow `DiskLatencyModel` preset (5% 40x tail spikes).
         #[arg(long)]
         disk_fail_slow: bool,

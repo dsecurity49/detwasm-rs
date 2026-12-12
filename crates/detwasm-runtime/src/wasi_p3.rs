@@ -19,12 +19,13 @@ use wasmtime::component::{
 };
 use wasmtime::{Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder};
 
-use crate::sockets::{DetSocketHub, SocketErr, SocketId, VirtAddr, VirtIp};
+use crate::sockets::{DetSocketHub, SocketErr, SocketId, SwizzleClogConfig, VirtAddr, VirtIp};
 use crate::vfs::{CrashDiskReport, DetVfs, VfsError, VfsFileType};
 use crate::wasi_core::{
     ClusterShared, DetWasiConfig, DetWasiExit, WasiClusterFault, WasiClusterManifest,
     WasiClusterReport, WasiRunOutcome, apply_monotonic_drift, apply_wall_clock_skew,
-    build_wasi_component_engine, local_monotonic_to_global_ns, noop_waker,
+    build_wasi_component_engine, build_wasi_component_engine_with_options,
+    local_monotonic_to_global_ns, noop_waker,
 };
 
 /// Host resource marker for WASI 0.3 `terminal-input`.
@@ -2830,6 +2831,7 @@ pub struct DetWasiP3Cluster {
     shared: Arc<Mutex<ClusterShared>>,
     nodes: Vec<(DetWasiConfig, Component, DetVfs)>,
     faults: Vec<WasiClusterFault>,
+    swizzle_clog: Option<(SwizzleClogConfig, u64)>,
     /// Disk power-loss reports emitted for each injected `CrashAndRestart` fault.
     pub crash_reports: Vec<(NodeId, CrashDiskReport)>,
 }
@@ -2842,8 +2844,15 @@ impl DetWasiP3Cluster {
             shared: Arc::new(Mutex::new(ClusterShared::new(start_time, sockets))),
             nodes: Vec::new(),
             faults: Vec::new(),
+            swizzle_clog: None,
             crash_reports: Vec::new(),
         }
+    }
+
+    /// Enables FoundationDB-style rolling `SwizzleClog` link-clog waves every `interval_ms` virtual milliseconds.
+    pub fn set_swizzle_clog(&mut self, cfg: SwizzleClogConfig, interval_ms: u64) {
+        let interval_ns = interval_ms.max(1).saturating_mul(1_000_000);
+        self.swizzle_clog = Some((cfg, interval_ns));
     }
 
     /// Registers a WASI 0.3.0 node component and its initial [`DetVfs`] state.
@@ -2962,6 +2971,8 @@ impl DetWasiP3Cluster {
             tasks.push(Some(fut));
         }
 
+        let node_ids: Vec<NodeId> = node_cfgs.iter().map(|c| c.node_id).collect();
+        let mut next_swizzle_ns: Option<u64> = self.swizzle_clog.map(|_| 0u64);
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         let mut fault_cursor = 0usize;
@@ -2974,6 +2985,21 @@ impl DetWasiP3Cluster {
                 if sh.sockets.deliver_ready(now) {
                     sh.io_progress = true;
                     sh.wake_all_p3();
+                }
+                if let (Some((sc, interval_ns)), Some(due_ns)) =
+                    (self.swizzle_clog, next_swizzle_ns)
+                    && now.0 >= due_ns
+                {
+                    let clogged = sh.sockets.swizzle_clog_step(&node_ids, now, &sc);
+                    for (src, dst) in clogged {
+                        sh.record_trace(
+                            src,
+                            detwasm_types::trace_kind::PARTITION_ON,
+                            dst.0,
+                            [0u8; 32],
+                        );
+                    }
+                    next_swizzle_ns = Some(now.0.saturating_add(interval_ns));
                 }
                 now.0
             };
@@ -3363,15 +3389,19 @@ pub fn run_wasip3_manifest(
     base_dir: &std::path::Path,
     manifest: &WasiClusterManifest,
 ) -> Result<WasiClusterReport, DetError> {
-    let engine = build_wasip3_engine()?;
+    let engine = build_wasi_component_engine_with_options(manifest.use_pooling_allocator)?;
     let mut sockets = DetSocketHub::new();
     sockets.set_max_recv_buf_bytes(manifest.tcp_recv_buf_bytes);
     sockets.set_default_delay_ns(manifest.tcp_delay_ms.saturating_mul(1_000_000));
     sockets.set_pathology_seed(Seed64(manifest.seed));
     sockets.set_tcp_pathology(manifest.tcp_pathology.clone());
     sockets.set_udp_pathology(manifest.udp_pathology.clone());
+    sockets.set_grey_failure(manifest.grey_failure.clone());
 
     let mut cluster = DetWasiP3Cluster::new(engine.clone(), SimTimeNs::ZERO, sockets);
+    if let Some(sc) = manifest.swizzle_clog {
+        cluster.set_swizzle_clog(sc, manifest.swizzle_clog_interval_ms);
+    }
     let mut compiled_cache: BTreeMap<String, Component> = BTreeMap::new();
 
     for node in &manifest.nodes {

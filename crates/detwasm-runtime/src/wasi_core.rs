@@ -11,9 +11,11 @@ use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use detwasm_types::{DetError, NodeId, PageHash, Seed64, SimTimeNs, TraceEntry, trace_kind};
 use serde::{Deserialize, Serialize};
-use wasmtime::{Config, Engine};
+use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
 
-use crate::sockets::{DetSocketHub, TcpPathologyConfig, UdpPathologyConfig};
+use crate::sockets::{
+    DetSocketHub, GreyFailureConfig, SwizzleClogConfig, TcpPathologyConfig, UdpPathologyConfig,
+};
 use crate::vfs::{DiskFaultConfig, DiskLatencyModel};
 
 /// Fixed deterministic wall-clock epoch (`2023-11-14T22:13:20Z`).
@@ -230,6 +232,13 @@ pub type WasiP2RunOutcome = WasiRunOutcome;
 /// Seals NaN canonicalization, fuel metering, stack size, async stack zeroing, and disables
 /// relaxed SIMD and macOS Mach ports so execution is bit-exact across hosts.
 pub fn build_wasi_component_engine() -> Result<Engine, DetError> {
+    build_wasi_component_engine_with_options(false)
+}
+
+/// Builds a deterministic Component Model WASI engine with optional pre-allocated pooling allocator.
+pub fn build_wasi_component_engine_with_options(
+    use_pooling_allocator: bool,
+) -> Result<Engine, DetError> {
     let mut cfg = Config::new();
     cfg.wasm_component_model(true);
     cfg.wasm_component_model_async(true);
@@ -241,7 +250,20 @@ pub fn build_wasi_component_engine() -> Result<Engine, DetError> {
     cfg.memory_guard_size(64 * 1024);
     cfg.max_wasm_stack(1024 * 1024);
     cfg.async_stack_zeroing(true);
+    cfg.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
     cfg.macos_use_mach_ports(false);
+    if use_pooling_allocator {
+        let mut pool = PoolingAllocationConfig::default();
+        pool.total_component_instances(32);
+        pool.total_core_instances(64);
+        pool.total_memories(64);
+        pool.total_tables(128);
+        pool.total_stacks(32);
+        pool.max_memory_size(64 * 1024 * 1024);
+        pool.linear_memory_keep_resident(0);
+        pool.table_keep_resident(0);
+        cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+    }
     Engine::new(&cfg).map_err(|e| DetError::Runtime(e.to_string()))
 }
 
@@ -323,7 +345,8 @@ pub enum WasiClusterFault {
 }
 
 impl WasiClusterFault {
-    pub(crate) fn at_ns(&self) -> u64 {
+    /// Returns the scheduled virtual timestamp of this fault in nanoseconds.
+    pub fn at_ns(&self) -> u64 {
         let ms = match self {
             WasiClusterFault::PartitionNode { at_ms, .. }
             | WasiClusterFault::LinkPartition { at_ms, .. }
@@ -404,6 +427,15 @@ pub struct WasiClusterManifest {
     /// Protocol-honest UDP datagram pathologies (loss / duplication).
     #[serde(default)]
     pub udp_pathology: UdpPathologyConfig,
+    /// HotOS '17 grey-failure pathologies (asymmetric drops, Pareto tail, slow-loris, bandwidth).
+    #[serde(default)]
+    pub grey_failure: GreyFailureConfig,
+    /// Optional FoundationDB-style rolling SwizzleClog configuration.
+    #[serde(default)]
+    pub swizzle_clog: Option<SwizzleClogConfig>,
+    /// Virtual interval in milliseconds between SwizzleClog wave rotations (default 500 ms).
+    #[serde(default = "default_swizzle_clog_interval_ms")]
+    pub swizzle_clog_interval_ms: u64,
     /// Deterministic fail-slow disk latency model applied to all WASI filesystem ops (`read`, `write`, `sync`, `sync_data`).
     #[serde(default)]
     pub disk_latency: DiskLatencyModel,
@@ -416,11 +448,28 @@ pub struct WasiClusterManifest {
     /// When `true`, parse KV operation logs from stdout and run Porcupine linearizability checks.
     #[serde(default)]
     pub check_kv_linearizability: bool,
+    /// When `true`, evaluate fair-recovery liveness convergence across the post-fault healing tail.
+    #[serde(default)]
+    pub check_liveness: bool,
+    /// Virtual milliseconds reserved as the post-fault healing tail for liveness checks (default 2000 ms).
+    #[serde(default = "default_liveness_healing_tail_ms")]
+    pub liveness_healing_tail_ms: u64,
+    /// Use Wasmtime's pre-allocated pooling allocator for high-throughput WASI component runs.
+    #[serde(default)]
+    pub use_pooling_allocator: bool,
     /// Cluster node definitions.
     pub nodes: Vec<WasiNodeSpec>,
     /// Explicit scheduled faults.
     #[serde(default)]
     pub faults: Vec<WasiClusterFault>,
+}
+
+fn default_swizzle_clog_interval_ms() -> u64 {
+    500
+}
+
+fn default_liveness_healing_tail_ms() -> u64 {
+    2_000
 }
 
 /// Result of executing a [`WasiClusterManifest`].
