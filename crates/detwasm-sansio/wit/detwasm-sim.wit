@@ -1,0 +1,55 @@
+package detwasm:sim@0.4.0;
+
+/// Deterministic host capabilities imported by Sans-I/O protocol actors.
+interface host {
+    /// Returns the deterministic logical clock in milliseconds for the calling node.
+    clock-now: func() -> s64;
+
+    /// Draws a deterministic 64-bit pseudorandom integer from the node's isolated ChaCha8 stream.
+    rand-u64: func() -> u64;
+
+    /// Enqueues a fixed-layout wire message for delivery to `dst` through the simulated network.
+    send-msg: func(dst: s32, msg-type: s32, term: s32, key: s32, val: s32) -> s32;
+
+    /// Records a protocol commit event visible to `detwasm-verify` safety and linearizability oracles.
+    log-commit: func(term: s32, key: s32, val: s32);
+
+    /// Asserts a safety invariant that must hold on every evaluation (`cond == true`).
+    det-always: func(id: string, cond: bool);
+
+    /// Records a reachability property that should evaluate to `true` at least once across a swarm.
+    det-sometimes: func(id: string, cond: bool);
+
+    /// Marks a code path as unreachable; hitting it immediately records a safety violation.
+    det-unreachable: func(id: string);
+
+    /// Deterministically biases a fault/branch with probability `ppm / 1_000_000` using the isolated fault PRNG.
+    det-buggify: func(id: string, ppm: u32) -> bool;
+
+    /// Emits a scalar numeric guidance signal (`left` vs `right`) for guided multiverse exploration.
+    det-guide-numeric: func(id: string, maximize: bool, left: s64, right: s64);
+
+    /// Emits a boolean conjunction guidance signal (`true-count` satisfied out of `total-count`).
+    det-guide-bool: func(id: string, true-count: u32, total-count: u32);
+}
+
+/// Core Sans-I/O protocol state-machine exports driven by `detwasm-sim`.
+interface actor {
+    /// Initializes node identity, cluster size, and optional fault/bug injection mode.
+    init: func(node-id: s32, num-nodes: s32, bug-mode: s32);
+
+    /// Advances timers, elections, heartbeats, or retry loops on a scheduled deterministic tick.
+    on-tick: func();
+
+    /// Handles a single incoming message delivered by the simulated network.
+    on-message: func(src: s32, msg-type: s32, term: s32, key: s32, val: s32);
+
+    /// Handles an external client write request; returns a protocol-defined status code.
+    on-client-write: func(key: s32, val: s32) -> s32;
+}
+
+/// Complete `detwasm:sim@0.4.0` guest actor world.
+world detwasm-actor {
+    import host;
+    export actor;
+}

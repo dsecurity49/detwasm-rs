@@ -1119,12 +1119,25 @@ mod tests {
         use super::*;
         crate::export_det_state_machine!(EchoActor);
 
+        static EXPORTED_ABI_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
         #[test]
         fn macro_exported_entrypoints_execute_cleanly() {
+            let _guard = EXPORTED_ABI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             init(0, 3, 0);
             on_tick();
             on_message(1, 2, 3, 4, 5);
             assert_eq!(on_client_write(10, 20), 1);
+        }
+
+        #[test]
+        fn exported_init_resets_state_cell_on_reinit() {
+            let _guard = EXPORTED_ABI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            init(1, 3, 0);
+            on_tick();
+            on_tick();
+            init(2, 3, 0);
+            assert_eq!(on_client_write(1, 2), 1);
         }
     }
 
@@ -1193,15 +1206,6 @@ mod tests {
         );
         assert_eq!(host_evals, 1);
         assert_eq!(id_evals, 1);
-    }
-
-    #[test]
-    fn exported_init_resets_state_cell_on_reinit() {
-        exported_abi_check::init(1, 3, 0);
-        exported_abi_check::on_tick();
-        exported_abi_check::on_tick();
-        exported_abi_check::init(2, 3, 0);
-        assert_eq!(exported_abi_check::on_client_write(1, 2), 1);
     }
 
     #[test]
