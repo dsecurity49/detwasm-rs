@@ -106,6 +106,37 @@ fn hash_tree_root(byte_len: usize, root_hash: PageHash) -> PageHash {
     PageHash(*hasher.finalize().as_bytes())
 }
 
+#[inline]
+const fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Albert Zobrist (1970) 128-bit page contribution mixing `(page_idx, page_hash)`.
+///
+/// Zero pages contribute `0`, so XOR-accumulating `zobrist_mix128` across all non-zero pages
+/// yields a history-independent, order-independent 128-bit state digest updated in O(dirty pages).
+#[inline]
+pub fn zobrist_mix128(page_idx: usize, page_hash: &PageHash) -> u128 {
+    let h0 = u64::from_le_bytes(page_hash.0[0..8].try_into().unwrap());
+    let h1 = u64::from_le_bytes(page_hash.0[8..16].try_into().unwrap());
+    let h2 = u64::from_le_bytes(page_hash.0[16..24].try_into().unwrap());
+    let h3 = u64::from_le_bytes(page_hash.0[24..32].try_into().unwrap());
+    let idx = page_idx as u64;
+    let lo = splitmix64(h0 ^ h2.rotate_left(17) ^ idx.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let hi = splitmix64(h1 ^ h3.rotate_right(23) ^ idx.wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ lo);
+    u128::from(lo) | (u128::from(hi) << 64)
+}
+
+#[inline]
+const fn zobrist_len_mix128(byte_len: usize) -> u128 {
+    let lo = splitmix64((byte_len as u64) ^ 0x517C_C1B7_2722_0A95);
+    let hi = splitmix64((byte_len as u64).wrapping_mul(0x94D0_49BB_1331_11EB) ^ lo);
+    (lo as u128) | ((hi as u128) << 64)
+}
+
 impl TrieNode {
     /// Returns the precomputed BLAKE3 hash of this subtree.
     pub fn hash(&self) -> PageHash {
@@ -133,6 +164,8 @@ pub struct PageTree {
     pub root: Arc<TrieNode>,
     /// Canonical BLAKE3 root digest incorporating both `byte_len` and `root.hash()`.
     pub root_hash: PageHash,
+    /// History-independent 128-bit Zobrist XOR-page hash updated incrementally in O(dirty pages).
+    pub zobrist_hash: u128,
 }
 
 impl PageTree {
@@ -140,10 +173,12 @@ impl PageTree {
     pub fn empty(byte_len: usize) -> Self {
         let root = zero_node(TREE_DEPTH as u8);
         let root_hash = hash_tree_root(byte_len, root.hash());
+        let zobrist_hash = zobrist_len_mix128(byte_len);
         Self {
             byte_len,
             root,
             root_hash,
+            zobrist_hash,
         }
     }
 
@@ -192,8 +227,17 @@ impl PageTree {
         }
         let max_tree_pages = 1usize << (TREE_DEPTH * RADIX_BITS);
         let new_pages = new_byte_len.div_ceil(SNAP_PAGE_SIZE).min(max_tree_pages);
+        let mut zobrist_hash = self.zobrist_hash
+            ^ zobrist_len_mix128(self.byte_len)
+            ^ zobrist_len_mix128(new_byte_len);
         let mut root = if new_byte_len < self.byte_len {
-            prune_tail_rec(&self.root, TREE_DEPTH as u8, 0, new_pages)
+            prune_tail_rec(
+                &self.root,
+                TREE_DEPTH as u8,
+                0,
+                new_pages,
+                &mut zobrist_hash,
+            )
         } else {
             Arc::clone(&self.root)
         };
@@ -216,7 +260,7 @@ impl PageTree {
                 deduped.push(item);
             }
             if !deduped.is_empty() {
-                root = apply_batch_rec(&root, TREE_DEPTH as u8, &deduped);
+                root = apply_batch_rec(&root, TREE_DEPTH as u8, &deduped, &mut zobrist_hash);
             }
         }
         let rem = new_byte_len % SNAP_PAGE_SIZE;
@@ -232,7 +276,12 @@ impl PageTree {
                 } else {
                     Some(Arc::new(trimmed))
                 };
-                root = apply_batch_rec(&root, TREE_DEPTH as u8, &[(last_idx, leaf)]);
+                root = apply_batch_rec(
+                    &root,
+                    TREE_DEPTH as u8,
+                    &[(last_idx, leaf)],
+                    &mut zobrist_hash,
+                );
             }
         }
         let root_hash = hash_tree_root(new_byte_len, root.hash());
@@ -240,7 +289,13 @@ impl PageTree {
             byte_len: new_byte_len,
             root,
             root_hash,
+            zobrist_hash,
         }
+    }
+
+    /// Counts non-zero leaf pages stored in this tree (for approximate RAM accounting).
+    pub fn non_zero_page_count(&self) -> usize {
+        count_leaves_rec(&self.root)
     }
 
     /// O(D_diff) structural diff between `self` (current) and `target`, skipping any
@@ -264,17 +319,44 @@ impl PageTree {
     }
 }
 
+fn count_leaves_rec(node: &TrieNode) -> usize {
+    match node {
+        TrieNode::Zero(_) => 0,
+        TrieNode::Leaf(_) => 1,
+        TrieNode::Branch(br) => br.children.iter().map(|c| count_leaves_rec(c)).sum(),
+    }
+}
+
+fn xor_subtree_zobrist(node: &TrieNode, level: u8, base_page: usize, zobrist: &mut u128) {
+    match node {
+        TrieNode::Zero(_) => {}
+        TrieNode::Leaf(leaf) => {
+            *zobrist ^= zobrist_mix128(base_page, &leaf.hash);
+        }
+        TrieNode::Branch(br) => {
+            let child_span = 1usize << (((level - 1) as usize) * RADIX_BITS);
+            for (slot, child) in br.children.iter().enumerate() {
+                if !child.is_zero() {
+                    xor_subtree_zobrist(child, level - 1, base_page + slot * child_span, zobrist);
+                }
+            }
+        }
+    }
+}
+
 fn prune_tail_rec(
     node: &Arc<TrieNode>,
     level: u8,
     base_page: usize,
     keep_pages: usize,
+    zobrist: &mut u128,
 ) -> Arc<TrieNode> {
     if node.is_zero() {
         return Arc::clone(node);
     }
     let span = 1usize << ((level as usize) * RADIX_BITS);
     if base_page >= keep_pages {
+        xor_subtree_zobrist(node, level, base_page, zobrist);
         return zero_node(level);
     }
     if base_page + span <= keep_pages {
@@ -293,11 +375,12 @@ fn prune_tail_rec(
         let child_base = base_page + slot * child_span;
         if child_base >= keep_pages {
             if !child.is_zero() {
+                xor_subtree_zobrist(child, level - 1, child_base, zobrist);
                 *child = zero_node(level - 1);
                 changed = true;
             }
         } else if child_base + child_span > keep_pages {
-            let next = prune_tail_rec(child, level - 1, child_base, keep_pages);
+            let next = prune_tail_rec(child, level - 1, child_base, keep_pages, zobrist);
             if !Arc::ptr_eq(&next, child) {
                 *child = next;
                 changed = true;
@@ -319,19 +402,26 @@ fn apply_batch_rec(
     node: &Arc<TrieNode>,
     level: u8,
     updates: &[(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)],
+    zobrist: &mut u128,
 ) -> Arc<TrieNode> {
     debug_assert!(!updates.is_empty());
     if level == 0 {
         debug_assert_eq!(updates.len(), 1);
+        let page_idx = updates[0].0;
+        if let TrieNode::Leaf(old_leaf) = node.as_ref() {
+            *zobrist ^= zobrist_mix128(page_idx, &old_leaf.hash);
+        }
         return match &updates[0].1 {
             None => zero_node(0),
             Some(bytes) => {
                 // Canonicalize all-zero writes to the shared Zero sentinel.
-                if bytes.as_ref() == zero_page_bytes() {
+                if crate::delta::simd_page_is_zero_4k(bytes.as_ref()) {
                     zero_node(0)
                 } else {
+                    let hash = hash_leaf(bytes.as_ref());
+                    *zobrist ^= zobrist_mix128(page_idx, &hash);
                     Arc::new(TrieNode::Leaf(PageLeaf {
-                        hash: hash_leaf(bytes.as_ref()),
+                        hash,
                         data: Arc::clone(bytes),
                     }))
                 }
@@ -355,7 +445,7 @@ fn apply_batch_rec(
         while i < updates.len() && ((updates[i].0 >> shift) & mask) == slot {
             i += 1;
         }
-        children[slot] = apply_batch_rec(&children[slot], level - 1, &updates[start..i]);
+        children[slot] = apply_batch_rec(&children[slot], level - 1, &updates[start..i], zobrist);
     }
 
     // Collapse branches whose descendants have all been zeroed back to canonical Zero.
@@ -508,5 +598,29 @@ mod tests {
         let clears: Vec<_> = indices.iter().map(|&idx| (idx, None)).collect();
         let t2 = t1.apply_dirty_batch(total, &clears);
         assert_eq!(t2.root_hash, t0.root_hash);
+        assert_eq!(t2.zobrist_hash, t0.zobrist_hash);
+    }
+
+    #[test]
+    fn zobrist_hash_is_history_and_order_independent_including_shrink() {
+        let p_a = filled_page(0xAA);
+        let p_b = filled_page(0xBB);
+        let p_c = filled_page(0xCC);
+        let len = 4 * SNAP_PAGE_SIZE;
+
+        // Path 1: write page 0, then page 2, then overwrite page 0, then shrink to 2 pages.
+        let t1 = PageTree::empty(len)
+            .apply_dirty_batch(len, &[(0, Some(Arc::clone(&p_a)))])
+            .apply_dirty_batch(len, &[(2, Some(Arc::clone(&p_b)))])
+            .apply_dirty_batch(len, &[(0, Some(Arc::clone(&p_c)))])
+            .apply_dirty_batch(2 * SNAP_PAGE_SIZE, &[]);
+
+        // Path 2: directly create 2-page tree with page 0 = p_c.
+        let t2 = PageTree::empty(2 * SNAP_PAGE_SIZE)
+            .apply_dirty_batch(2 * SNAP_PAGE_SIZE, &[(0, Some(p_c))]);
+
+        assert_eq!(t1.root_hash, t2.root_hash);
+        assert_eq!(t1.zobrist_hash, t2.zobrist_hash);
+        assert_eq!(t1.non_zero_page_count(), 1);
     }
 }

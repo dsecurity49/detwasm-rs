@@ -135,9 +135,10 @@ impl SimNode for StagedActor {
     fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError> {
         self.incarnation = snap.incarnation;
         self.rng = DetRng::restore(&snap.rng);
-        if let Some(p0) = snap.memory.get_page(0) {
-            self.stage = u32::from_le_bytes([p0[0], p0[1], p0[2], p0[3]]);
-        }
+        self.stage = match snap.memory.get_page(0) {
+            Some(p0) => u32::from_le_bytes([p0[0], p0[1], p0[2], p0[3]]),
+            None => 0,
+        };
         Ok(1)
     }
     fn simulate_crash_and_restart(

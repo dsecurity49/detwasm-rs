@@ -13,8 +13,8 @@ use detwasm_types::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use wasmtime::unix::StoreExt;
 use wasmtime::{
-    Caller, Engine, Func, Global, Instance, Linker, Memory, Module, Mutability, Ref, Store,
-    StoreLimits, StoreLimitsBuilder, Table, Trap, Val,
+    Caller, Engine, Func, Global, Instance, InstancePre, Linker, Memory, Module, Mutability, Ref,
+    Store, StoreLimits, StoreLimitsBuilder, Table, Trap, Val,
 };
 
 use crate::instrument::{
@@ -23,9 +23,113 @@ use crate::instrument::{
 };
 use crate::memory;
 
-/// Fuel headroom armed above the requested step budget so instrumentation probes can
-/// distinguish genuine budget exhaustion from probe overhead without granting free fuel.
-const FUEL_HEADROOM: u64 = 16;
+/// Fixed capacity of the per-actor bounded CmpLog operand ring buffer (4,096 slots).
+pub const CMPLOG_RING_CAPACITY: usize = 4_096;
+
+/// Maximum CmpLog observations accepted per comparison site (`site_id`) during a single actor step.
+pub const CMPLOG_PER_PC_CAP: u32 = 64;
+
+/// Single comparison operand observation recorded into [`CmpLogRing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CmpLogEntry {
+    /// Deterministic comparison site identifier.
+    pub site_id: u32,
+    /// Left-hand comparison operand (sign- or zero-extended to `u64`).
+    pub lhs: u64,
+    /// Right-hand comparison operand (sign- or zero-extended to `u64`).
+    pub rhs: u64,
+    /// Whether the comparison opcode was unsigned.
+    pub unsigned: bool,
+}
+
+/// Bounded 4,096-slot ring buffer with per-PC saturation capping (`64` hits per site per step).
+#[derive(Debug, Clone)]
+pub struct CmpLogRing {
+    slots: Vec<CmpLogEntry>,
+    head: usize,
+    len: usize,
+    total_recorded: u64,
+    saturated_drops: u64,
+    per_site_hits: BTreeMap<u32, u32>,
+}
+
+impl Default for CmpLogRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CmpLogRing {
+    /// Creates an empty 4,096-slot CmpLog ring buffer.
+    pub fn new() -> Self {
+        Self {
+            slots: vec![CmpLogEntry::default(); CMPLOG_RING_CAPACITY],
+            head: 0,
+            len: 0,
+            total_recorded: 0,
+            saturated_drops: 0,
+            per_site_hits: BTreeMap::new(),
+        }
+    }
+
+    /// Resets per-site step hit counters at the start of a new actor step while preserving ring history.
+    pub fn reset_step(&mut self) {
+        self.per_site_hits.clear();
+    }
+
+    /// Attempts to record a comparison observation; returns `false` once `site_id` hits [`CMPLOG_PER_PC_CAP`].
+    pub fn record(&mut self, site_id: u32, lhs: u64, rhs: u64, unsigned: bool) -> bool {
+        let count = self.per_site_hits.entry(site_id).or_insert(0);
+        if *count >= CMPLOG_PER_PC_CAP {
+            self.saturated_drops = self.saturated_drops.saturating_add(1);
+            return false;
+        }
+        *count += 1;
+        let idx = (self.head + self.len) % CMPLOG_RING_CAPACITY;
+        if self.len == CMPLOG_RING_CAPACITY {
+            self.head = (self.head + 1) % CMPLOG_RING_CAPACITY;
+        } else {
+            self.len += 1;
+        }
+        self.slots[idx] = CmpLogEntry {
+            site_id,
+            lhs,
+            rhs,
+            unsigned,
+        };
+        self.total_recorded = self.total_recorded.saturating_add(1);
+        true
+    }
+
+    /// Number of valid entries currently retained in the bounded ring (`<= 4096`).
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if no entries have been recorded.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Total number of non-saturated observations recorded across steps.
+    pub fn total_recorded(&self) -> u64 {
+        self.total_recorded
+    }
+
+    /// Total observations suppressed by the per-PC saturation cap.
+    pub fn saturated_drops(&self) -> u64 {
+        self.saturated_drops
+    }
+
+    /// Returns entries in chronological order (oldest to newest).
+    pub fn entries(&self) -> Vec<CmpLogEntry> {
+        let mut out = Vec::with_capacity(self.len);
+        for i in 0..self.len {
+            out.push(self.slots[(self.head + i) % CMPLOG_RING_CAPACITY]);
+        }
+        out
+    }
+}
 
 /// Host state held inside `wasmtime::Store<ActorHostState>`.
 pub struct ActorHostState {
@@ -39,18 +143,81 @@ pub struct ActorHostState {
     pub fault_rng: DetRng,
     /// Buffered outbound messages, commits, and property observations for the current step.
     pub outbox: HostOutbox,
+    /// Bounded 4,096-slot CmpLog operand ring with per-PC saturation cap.
+    pub cmplog: CmpLogRing,
     /// Previous basic-block location ID for AFL++ edge-pair hashing `(prev >> 1) ^ cur`.
     pub cov_prev_loc: u32,
+    /// Exact fuel budget armed for the active guest call (used to bound instrumentation refunds).
+    pub step_fuel_budget: u64,
     /// Wasmtime linear memory and table resource limits.
     pub limits: StoreLimits,
 }
 
-/// Single-node deterministic Wasm actor runtime with `mprotect` dirty-page CoW snapshots.
+/// Pre-compiled, pre-linked actor blueprint holding a hoisted `Engine`, `Module`, and `InstancePre`.
+///
+/// Reusing one `WasmActorBlueprint` across all swarm seeds, exploration branches, counterfactual
+/// blame checkpoints, and shrink evaluations eliminates repeated JIT compilation and `Linker` setup.
+#[derive(Clone)]
+pub struct WasmActorBlueprint {
+    engine: Engine,
+    module: Module,
+    instance_pre: InstancePre<ActorHostState>,
+    total_edges: u32,
+}
+
+impl WasmActorBlueprint {
+    /// Compiles and pre-links `raw_wasm` once with optional load-time edge-coverage instrumentation.
+    pub fn compile(
+        raw_wasm: &[u8],
+        options: &crate::engine::DetEngineOptions,
+        coverage: bool,
+    ) -> Result<Self, DetError> {
+        let engine = crate::engine::build_deterministic_engine(options)?;
+        let (module, total_edges) = if coverage {
+            WasmActorNode::compile_with_coverage(&engine, raw_wasm)?
+        } else {
+            (WasmActorNode::compile_instrumented(&engine, raw_wasm)?, 0)
+        };
+        let instance_pre = WasmActorNode::precompile(&engine, &module)?;
+        Ok(Self {
+            engine,
+            module,
+            instance_pre,
+            total_edges,
+        })
+    }
+
+    /// Total instrumented branch edges when compiled with `coverage = true` (`0` otherwise).
+    pub fn total_edges(&self) -> u32 {
+        self.total_edges
+    }
+
+    /// Instantiates a fresh [`WasmActorNode`] directly from the hoisted [`InstancePre`].
+    pub fn instantiate_node(
+        &self,
+        node_id: NodeId,
+        incarnation: IncarnationId,
+        rng: DetRng,
+        max_memory_bytes: usize,
+    ) -> Result<WasmActorNode, DetError> {
+        WasmActorNode::new_with_pre(
+            self.engine.clone(),
+            self.module.clone(),
+            self.instance_pre.clone(),
+            node_id,
+            incarnation,
+            rng,
+            max_memory_bytes,
+        )
+    }
+}
+
 /// Single guest actor backed by an `mprotect`-tracked linear memory region
 /// and load-time exported private globals/tables for CoW snapshot restore.
 pub struct WasmActorNode {
     engine: Engine,
     module: Module,
+    instance_pre: InstancePre<ActorHostState>,
     node_id: NodeId,
     incarnation: IncarnationId,
     store: Store<ActorHostState>,
@@ -90,10 +257,45 @@ impl WasmActorNode {
         Ok((module, res.total_edges))
     }
 
+    /// Pre-links all deterministic actor host imports into a reusable [`InstancePre`].
+    ///
+    /// Hoisting `InstancePre` eliminates per-crash and per-run `Linker` setup overhead.
+    pub fn precompile(
+        engine: &Engine,
+        module: &Module,
+    ) -> Result<InstancePre<ActorHostState>, DetError> {
+        let linker = Self::build_linker(engine)?;
+        linker
+            .instantiate_pre(module)
+            .map_err(|e| DetError::Runtime(format!("instantiate_pre failed: {e}")))
+    }
+
     /// Instantiates a fresh deterministic Wasm actor backed by an `mprotect`-tracked memory region.
     pub fn new(
         engine: Engine,
         module: Module,
+        node_id: NodeId,
+        incarnation: IncarnationId,
+        rng: DetRng,
+        max_memory_bytes: usize,
+    ) -> Result<Self, DetError> {
+        let instance_pre = Self::precompile(&engine, &module)?;
+        Self::new_with_pre(
+            engine,
+            module,
+            instance_pre,
+            node_id,
+            incarnation,
+            rng,
+            max_memory_bytes,
+        )
+    }
+
+    /// Instantiates a fresh deterministic Wasm actor from an already-hoisted [`InstancePre`].
+    pub fn new_with_pre(
+        engine: Engine,
+        module: Module,
+        instance_pre: InstancePre<ActorHostState>,
         node_id: NodeId,
         incarnation: IncarnationId,
         rng: DetRng,
@@ -108,13 +310,21 @@ impl WasmActorNode {
             funcref_tables,
             func_by_idx,
             idx_by_raw,
-        ) = Self::instantiate_fresh(&engine, &module, node_id, rng, max_memory_bytes)?;
+        ) = Self::instantiate_fresh(
+            &engine,
+            &module,
+            &instance_pre,
+            node_id,
+            rng,
+            max_memory_bytes,
+        )?;
         let initial_len = tracked.active_len();
         let current_tree = PageTree::empty(initial_len);
 
         Ok(Self {
             engine,
             module,
+            instance_pre,
             node_id,
             incarnation,
             store,
@@ -133,53 +343,7 @@ impl WasmActorNode {
         })
     }
 
-    #[allow(clippy::type_complexity)]
-    fn instantiate_fresh(
-        engine: &Engine,
-        module: &Module,
-        node_id: NodeId,
-        rng: DetRng,
-        max_memory_bytes: usize,
-    ) -> Result<
-        (
-            Store<ActorHostState>,
-            Instance,
-            Memory,
-            Arc<TrackedRegion>,
-            Vec<(String, Global)>,
-            Vec<(String, Table)>,
-            BTreeMap<u32, Func>,
-            BTreeMap<usize, u32>,
-        ),
-        DetError,
-    > {
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(max_memory_bytes)
-            .tables(16)
-            .instances(4)
-            .build();
-
-        let fault_rng = detwasm_types::Seed64(
-            u64::from_le_bytes(rng.snapshot().seed[0..8].try_into().unwrap())
-                ^ (u64::from(node_id.0) << 32),
-        )
-        .derive_fault_rng();
-        let host_state = ActorHostState {
-            node_id,
-            now: SimTimeNs::ZERO,
-            rng,
-            fault_rng,
-            outbox: HostOutbox::default(),
-            cov_prev_loc: 0,
-            limits,
-        };
-
-        let mut store = Store::new(engine, host_state);
-        store.limiter(|s| &mut s.limits);
-        store
-            .set_fuel(1_000_000)
-            .map_err(|e| DetError::Runtime(format!("set_fuel failed: {e}")))?;
-
+    fn build_linker(engine: &Engine) -> Result<Linker<ActorHostState>, DetError> {
         let mut linker: Linker<ActorHostState> = Linker::new(engine);
         linker
             .func_wrap(
@@ -342,14 +506,12 @@ impl WasmActorNode {
                     let edge = (st.cov_prev_loc >> 1) ^ cur;
                     st.cov_prev_loc = cur;
                     st.outbox.cov_edges.push(edge);
-                    // Refund the 2 injected Wasm instructions unless the guest already exhausted
-                    // its real budget (entered the headroom zone), in which case force immediate OOF.
-                    if let Ok(rem) = caller.get_fuel() {
-                        if rem <= FUEL_HEADROOM {
-                            let _ = caller.set_fuel(0);
-                        } else {
-                            let _ = caller.set_fuel(rem.saturating_add(2));
-                        }
+                    // Refund the 2 injected Wasm instructions without ever exceeding `step_fuel_budget`.
+                    let max_budget = caller.data().step_fuel_budget;
+                    if let Ok(rem) = caller.get_fuel()
+                        && rem > 0
+                    {
+                        let _ = caller.set_fuel(rem.saturating_add(2).min(max_budget));
                     }
                 },
             )
@@ -363,27 +525,34 @@ impl WasmActorNode {
                     let raw_id = site_id as u32;
                     let unsigned = (raw_id & 0x8000_0000) != 0;
                     let clean_site = raw_id & 0x7FFF_FFFF;
-                    let dist = if unsigned {
-                        u64::from((lhs as u32).abs_diff(rhs as u32))
-                    } else {
-                        (i64::from(lhs) - i64::from(rhs)).unsigned_abs()
-                    };
-                    let entry = caller
-                        .data_mut()
-                        .outbox
-                        .cmp_distances
-                        .entry(clean_site)
-                        .or_insert(u64::MAX);
-                    if dist < *entry {
-                        *entry = dist;
-                    }
-                    // Refund the 7 injected stack-invariant CmpLog instructions unless in headroom.
-                    if let Ok(rem) = caller.get_fuel() {
-                        if rem <= FUEL_HEADROOM {
-                            let _ = caller.set_fuel(0);
+                    let recorded = caller.data_mut().cmplog.record(
+                        clean_site,
+                        u64::from(lhs as u32),
+                        u64::from(rhs as u32),
+                        unsigned,
+                    );
+                    if recorded {
+                        let dist = if unsigned {
+                            u64::from((lhs as u32).abs_diff(rhs as u32))
                         } else {
-                            let _ = caller.set_fuel(rem.saturating_add(7));
+                            (i64::from(lhs) - i64::from(rhs)).unsigned_abs()
+                        };
+                        let entry = caller
+                            .data_mut()
+                            .outbox
+                            .cmp_distances
+                            .entry(clean_site)
+                            .or_insert(u64::MAX);
+                        if dist < *entry {
+                            *entry = dist;
                         }
+                    }
+                    // Refund the 7 injected stack-invariant CmpLog instructions without exceeding budget.
+                    let max_budget = caller.data().step_fuel_budget;
+                    if let Ok(rem) = caller.get_fuel()
+                        && rem > 0
+                    {
+                        let _ = caller.set_fuel(rem.saturating_add(7).min(max_budget));
                     }
                 },
             )
@@ -397,29 +566,34 @@ impl WasmActorNode {
                     let raw_id = site_id as u32;
                     let unsigned = (raw_id & 0x8000_0000) != 0;
                     let clean_site = raw_id & 0x7FFF_FFFF;
-                    let dist = if unsigned {
-                        (lhs as u64).abs_diff(rhs as u64)
-                    } else {
-                        (i128::from(lhs) - i128::from(rhs))
-                            .unsigned_abs()
-                            .min(u128::from(u64::MAX)) as u64
-                    };
-                    let entry = caller
+                    let recorded = caller
                         .data_mut()
-                        .outbox
-                        .cmp_distances
-                        .entry(clean_site)
-                        .or_insert(u64::MAX);
-                    if dist < *entry {
-                        *entry = dist;
-                    }
-                    // Refund the 7 injected stack-invariant CmpLog instructions unless in headroom.
-                    if let Ok(rem) = caller.get_fuel() {
-                        if rem <= FUEL_HEADROOM {
-                            let _ = caller.set_fuel(0);
+                        .cmplog
+                        .record(clean_site, lhs as u64, rhs as u64, unsigned);
+                    if recorded {
+                        let dist = if unsigned {
+                            (lhs as u64).abs_diff(rhs as u64)
                         } else {
-                            let _ = caller.set_fuel(rem.saturating_add(7));
+                            (i128::from(lhs) - i128::from(rhs))
+                                .unsigned_abs()
+                                .min(u128::from(u64::MAX)) as u64
+                        };
+                        let entry = caller
+                            .data_mut()
+                            .outbox
+                            .cmp_distances
+                            .entry(clean_site)
+                            .or_insert(u64::MAX);
+                        if dist < *entry {
+                            *entry = dist;
                         }
+                    }
+                    // Refund the 7 injected stack-invariant CmpLog instructions without exceeding budget.
+                    let max_budget = caller.data().step_fuel_budget;
+                    if let Ok(rem) = caller.get_fuel()
+                        && rem > 0
+                    {
+                        let _ = caller.set_fuel(rem.saturating_add(7).min(max_budget));
                     }
                 },
             )
@@ -448,7 +622,60 @@ impl WasmActorNode {
             )
             .map_err(|e| DetError::Runtime(e.to_string()))?;
 
-        // Install the per-store Unix write-fault handler BEFORE `linker.instantiate` so any
+        Ok(linker)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn instantiate_fresh(
+        engine: &Engine,
+        module: &Module,
+        instance_pre: &InstancePre<ActorHostState>,
+        node_id: NodeId,
+        rng: DetRng,
+        max_memory_bytes: usize,
+    ) -> Result<
+        (
+            Store<ActorHostState>,
+            Instance,
+            Memory,
+            Arc<TrackedRegion>,
+            Vec<(String, Global)>,
+            Vec<(String, Table)>,
+            BTreeMap<u32, Func>,
+            BTreeMap<usize, u32>,
+        ),
+        DetError,
+    > {
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(max_memory_bytes)
+            .tables(16)
+            .instances(4)
+            .build();
+
+        let fault_rng = detwasm_types::Seed64(
+            u64::from_le_bytes(rng.snapshot().seed[0..8].try_into().unwrap())
+                ^ (u64::from(node_id.0) << 32),
+        )
+        .derive_fault_rng();
+        let host_state = ActorHostState {
+            node_id,
+            now: SimTimeNs::ZERO,
+            rng,
+            fault_rng,
+            outbox: HostOutbox::default(),
+            cmplog: CmpLogRing::new(),
+            cov_prev_loc: 0,
+            step_fuel_budget: 1_000_000,
+            limits,
+        };
+
+        let mut store = Store::new(engine, host_state);
+        store.limiter(|s| &mut s.limits);
+        store
+            .set_fuel(1_000_000)
+            .map_err(|e| DetError::Runtime(format!("set_fuel failed: {e}")))?;
+
+        // Install the per-store Unix write-fault handler BEFORE `instance_pre.instantiate` so any
         // module `start` function that writes or grows linear memory is handled cleanly.
         let sig_region_slot: Arc<OnceLock<Arc<TrackedRegion>>> = Arc::new(OnceLock::new());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -476,7 +703,7 @@ impl WasmActorNode {
         }
 
         let regions_guard = memory::CreatedRegionsGuard::enter(Some(Arc::clone(&sig_region_slot)));
-        let inst_res = linker.instantiate(&mut store, module);
+        let inst_res = instance_pre.instantiate(&mut store);
         let regions = regions_guard.take_regions();
         let instance =
             inst_res.map_err(|e| DetError::Runtime(format!("instantiate failed: {e}")))?;
@@ -585,6 +812,11 @@ impl WasmActorNode {
         &self.tracked
     }
 
+    /// Returns the actor's bounded 4,096-slot CmpLog operand ring buffer.
+    pub fn cmplog_ring(&self) -> &CmpLogRing {
+        &self.store.data().cmplog
+    }
+
     /// Returns the active linear memory size in bytes.
     pub fn memory_byte_len(&self) -> usize {
         self.memory.data_size(&self.store)
@@ -623,8 +855,9 @@ impl WasmActorNode {
 
     /// Invokes a zero-argument exported `() -> i32` function with the given fuel budget.
     pub fn call_exported_i32(&mut self, name: &str, fuel: u64) -> Result<i32, DetError> {
+        self.store.data_mut().step_fuel_budget = fuel;
         self.store
-            .set_fuel(fuel.saturating_add(FUEL_HEADROOM))
+            .set_fuel(fuel)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         let f = self
             .instance
@@ -641,8 +874,9 @@ impl WasmActorNode {
         arg: i32,
         fuel: u64,
     ) -> Result<i32, DetError> {
+        self.store.data_mut().step_fuel_budget = fuel;
         self.store
-            .set_fuel(fuel.saturating_add(FUEL_HEADROOM))
+            .set_fuel(fuel)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         let f = self
             .instance
@@ -654,8 +888,9 @@ impl WasmActorNode {
 
     /// Invokes a zero-argument exported `() -> ()` function with the given fuel budget.
     pub fn call_exported_void(&mut self, name: &str, fuel: u64) -> Result<(), DetError> {
+        self.store.data_mut().step_fuel_budget = fuel;
         self.store
-            .set_fuel(fuel.saturating_add(FUEL_HEADROOM))
+            .set_fuel(fuel)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         let f = self
             .instance
@@ -677,9 +912,10 @@ impl WasmActorNode {
         self.quiescent = false;
         self.store.data_mut().now = now;
         self.store.data_mut().outbox = HostOutbox::default();
-        let armed_fuel = fuel.saturating_add(FUEL_HEADROOM);
+        self.store.data_mut().cmplog.reset_step();
+        self.store.data_mut().step_fuel_budget = fuel;
         self.store
-            .set_fuel(armed_fuel)
+            .set_fuel(fuel)
             .map_err(|e| DetError::Runtime(format!("set_fuel failed: {e}")))?;
 
         let call_res = f(&mut self.store, &self.instance);
@@ -689,18 +925,7 @@ impl WasmActorNode {
         match call_res {
             Ok(()) => {
                 let rem = self.store.get_fuel().unwrap_or(0);
-                let consumed = armed_fuel.saturating_sub(rem);
-                if consumed > fuel {
-                    let _ = self.store.set_fuel(0);
-                    outbox.sent_msgs.clear();
-                    outbox.commits.clear();
-                    return Ok((
-                        StepOutcome::FuelExhausted {
-                            consumed_fuel: fuel,
-                        },
-                        outbox,
-                    ));
-                }
+                let consumed = fuel.saturating_sub(rem);
                 Ok((
                     StepOutcome::Completed {
                         consumed_fuel: consumed,
@@ -944,6 +1169,7 @@ impl SimNode for WasmActorNode {
         ) = Self::instantiate_fresh(
             &self.engine,
             &self.module,
+            &self.instance_pre,
             self.node_id,
             new_rng,
             self.max_memory_bytes,
@@ -1049,6 +1275,7 @@ impl SimNode for WasmActorNode {
             ) = Self::instantiate_fresh(
                 &self.engine,
                 &self.module,
+                &self.instance_pre,
                 self.node_id,
                 rng,
                 self.max_memory_bytes,
@@ -1587,5 +1814,56 @@ mod tests {
             seq1, seq2,
             "fault_rng must restore identically across snapshots"
         );
+    }
+
+    #[test]
+    fn cmplog_ring_enforces_per_pc_saturation_cap_and_4096_slot_bound() {
+        let wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "init") (param i32 i32 i32))
+              (func (export "on_tick")
+                (local $i i32)
+                (local.set $i (i32.const 0))
+                (loop $l
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br_if $l (i32.lt_u (local.get $i) (i32.const 200)))
+                )
+              )
+              (func (export "on_message") (param i32 i32 i32 i32 i32))
+              (func (export "on_client_write") (param i32 i32) (result i32) (i32.const 0))
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let (module, _) = WasmActorNode::compile_with_coverage(&engine, &wasm).unwrap();
+        let pre = WasmActorNode::precompile(&engine, &module).unwrap();
+        let rng = detwasm_types::Seed64(99).derive_node_rng(NodeId(0), IncarnationId(0));
+        let mut node = WasmActorNode::new_with_pre(
+            engine,
+            module,
+            pre,
+            NodeId(0),
+            IncarnationId(0),
+            rng,
+            4 << 20,
+        )
+        .unwrap();
+
+        let (outcome, _) = node.call_tick(SimTimeNs::from_ms(1), 100_000).unwrap();
+        assert!(matches!(outcome, StepOutcome::Completed { .. }));
+        assert_eq!(node.cmplog_ring().len(), CMPLOG_PER_PC_CAP as usize);
+        assert_eq!(
+            node.cmplog_ring().saturated_drops(),
+            200 - u64::from(CMPLOG_PER_PC_CAP)
+        );
+
+        // Run 80 ticks (80 * 64 = 5,120 > 4,096) and verify ring never exceeds 4,096 slots.
+        for t in 2..=81u64 {
+            let (out, _) = node.call_tick(SimTimeNs::from_ms(t), 100_000).unwrap();
+            assert!(matches!(out, StepOutcome::Completed { .. }));
+        }
+        assert_eq!(node.cmplog_ring().len(), CMPLOG_RING_CAPACITY);
+        assert_eq!(node.cmplog_ring().entries().len(), CMPLOG_RING_CAPACITY);
     }
 }

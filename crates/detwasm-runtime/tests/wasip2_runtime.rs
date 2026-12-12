@@ -714,6 +714,7 @@ fn test_wasip2_unmodified_tokio_cluster_determinism() {
         .unwrap();
     let manifest = root.join("guests/wasip2_tokio_cluster/Cargo.toml");
     let status = Command::new("cargo")
+        .env_remove("CARGO_TARGET_DIR")
         .env("RUSTFLAGS", "--cfg tokio_unstable")
         .args([
             "build",

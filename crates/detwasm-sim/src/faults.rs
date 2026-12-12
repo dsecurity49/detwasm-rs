@@ -194,7 +194,7 @@ impl SwarmProfile {
 }
 
 /// Stochastic network, workload, and fault-injection parameters for [`crate::SimCluster`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChaosConfig {
     /// Probability (in parts per million) that an outbound message is dropped.
     pub drop_prob_ppm: u32,

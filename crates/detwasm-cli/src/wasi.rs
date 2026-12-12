@@ -30,6 +30,12 @@ use detwasm_verify::perfetto::export_perfetto_pftrace;
 use detwasm_verify::report::{HtmlReportInput, ReportStatus, export_html_report};
 
 use crate::Command;
+use crate::exit_codes::{EXIT_NONDETERMINISM, EXIT_PASS, EXIT_VIOLATION, to_exit_code};
+use crate::hash_file_bytes;
+use crate::triage::{
+    SarifFinding, SarifRuleId, TRIAGE_BUNDLE_SCHEMA_VERSION, TriageBundle, TriageTraceRow,
+    export_sarif_2_1_0,
+};
 
 fn parse_kv_history_from_outcomes(
     outcomes: &[detwasm_runtime::wasi_p2::WasiP2RunOutcome],
@@ -39,6 +45,52 @@ fn parse_kv_history_from_outcomes(
     for out in outcomes {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
+            if let Some(json_str) = line.strip_prefix("DETWASM_EVENT ")
+                && let Ok(ev) = serde_json::from_str::<serde_json::Value>(json_str.trim())
+                && ev.get("kind").and_then(|v| v.as_str()) == Some("kv_op")
+            {
+                let client = ev
+                    .get("client")
+                    .and_then(|v| v.as_u64())
+                    .map(|c| c as u32)
+                    .unwrap_or(out.node_id.0);
+                let inv = ev.get("invoke_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                let ret = ev.get("return_ms").and_then(|v| v.as_u64());
+                let op = ev.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                let key = ev.get("key").and_then(|v| v.as_i64()).map(|k| k as i32);
+                match (op, key) {
+                    ("put", Some(k)) => {
+                        if let Some(val) = ev.get("val").and_then(|v| v.as_i64()) {
+                            history.push(HistoryOp {
+                                id: op_id,
+                                client,
+                                invoke_ns: SimTimeNs::from_ms(inv),
+                                return_ns: ret.map(SimTimeNs::from_ms),
+                                input: KvInput::Put {
+                                    key: k,
+                                    val: val as i32,
+                                },
+                                output: ret.map(|_| KvOutput::Ack),
+                            });
+                            op_id += 1;
+                        }
+                    }
+                    ("get", Some(k)) => {
+                        let val = ev.get("val").and_then(|v| v.as_i64()).map(|v| v as i32);
+                        history.push(HistoryOp {
+                            id: op_id,
+                            client,
+                            invoke_ns: SimTimeNs::from_ms(inv),
+                            return_ns: ret.map(SimTimeNs::from_ms),
+                            input: KvInput::Get { key: k },
+                            output: ret.map(|_| KvOutput::Value(val)),
+                        });
+                        op_id += 1;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             let parts: Vec<&str> = line.split_whitespace().collect();
             match parts.as_slice() {
                 ["OP", "PUT", k_s, v_s, "OK", inv_s, ret_s] => {
@@ -101,16 +153,20 @@ fn parse_kv_history_from_outcomes(
     history
 }
 
-/// Parses multi-operation `TXN` lines from WASI cluster stdout for native Adya/Elle isolation
-/// checking (`G0`, `G1a`, `G1b`, `G1c`, `G-single`, `G2-item` Write Skew, `StrictSerializability`).
+/// Parses multi-operation `DETWASM_EVENT` JSONL and legacy `TXN` lines from WASI cluster stdout
+/// for native Adya/Elle isolation checking (`G0`, `G1a`, `G1b`, `G1c`, `G-single`, `G2-item`
+/// Write Skew, `StrictSerializability`).
 ///
-/// Supported stdout line grammar:
+/// Supported structured JSONL protocol:
+/// - `DETWASM_EVENT {"kind":"txn","client":0,"invoke_ms":10,"return_ms":20,"status":"ok","ops":[...]}`
+///
+/// Supported legacy stdout line grammar:
 /// - `TXN <txn_id> BEGIN <invoke_ms>`
 /// - `TXN <txn_id> READ <key> VAL <val>` / `TXN <txn_id> READ <key> NONE`
-/// - `TXN <txn_id> WRITE <key> <val>`
+/// - `TXN <txn_id> WRITE <key> <val>` / `TXN <txn_id> APPEND <key> <val>`
 /// - `TXN <txn_id> COMMIT <return_ms>` / `TXN <txn_id> ABORT <return_ms>`
 ///
-/// Falls back to single-statement `kv_history_to_elle_txns` when no `TXN` lines are emitted.
+/// Falls back to single-statement `kv_history_to_elle_txns` when no transactional events are emitted.
 fn parse_elle_txns_from_outcomes(
     outcomes: &[detwasm_runtime::wasi_p2::WasiP2RunOutcome],
 ) -> Vec<ElleTxnOp> {
@@ -119,6 +175,57 @@ fn parse_elle_txns_from_outcomes(
     for out in outcomes {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
+            if let Some(json_str) = line.strip_prefix("DETWASM_EVENT ")
+                && let Ok(ev) = serde_json::from_str::<serde_json::Value>(json_str.trim())
+                && ev.get("kind").and_then(|v| v.as_str()) == Some("txn")
+            {
+                let client = ev
+                    .get("client")
+                    .and_then(|v| v.as_u64())
+                    .map(|c| c as u32)
+                    .unwrap_or(out.node_id.0);
+                let inv = ev.get("invoke_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                let ret = ev.get("return_ms").and_then(|v| v.as_u64());
+                let status = match ev.get("status").and_then(|v| v.as_str()) {
+                    Some("ok") | Some("commit") => ElleTxnStatus::Ok,
+                    Some("fail") | Some("abort") => ElleTxnStatus::Fail,
+                    _ => ElleTxnStatus::Info,
+                };
+                let mut ops = Vec::new();
+                if let Some(arr) = ev.get("ops").and_then(|v| v.as_array()) {
+                    for mop in arr {
+                        let mkind = mop.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                        let Some(key) = mop.get("key").and_then(|v| v.as_i64()) else {
+                            continue;
+                        };
+                        match mkind {
+                            "r" | "read" => {
+                                let val = mop.get("value").filter(|v| !v.is_null()).cloned();
+                                ops.push(ElleMicroOp::Read { key, value: val });
+                            }
+                            "w" | "write" => {
+                                if let Some(val) = mop.get("value").cloned() {
+                                    ops.push(ElleMicroOp::Write { key, value: val });
+                                }
+                            }
+                            "append" | "a" => {
+                                if let Some(val) = mop.get("value").cloned() {
+                                    ops.push(ElleMicroOp::Append { key, value: val });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                txns.push(ElleTxnOp {
+                    client,
+                    invoke_ns: SimTimeNs::from_ms(inv),
+                    return_ns: ret.map(SimTimeNs::from_ms),
+                    status,
+                    ops,
+                });
+                continue;
+            }
             let parts: Vec<&str> = line.split_whitespace().collect();
             match parts.as_slice() {
                 ["TXN", tid_s, "BEGIN", inv_s] => {
@@ -213,6 +320,7 @@ fn parse_elle_txns_from_outcomes(
 fn check_manifest_violation(
     base_dir: &std::path::Path,
     manifest: &WasiClusterManifest,
+    check_isolation: bool,
 ) -> Result<(detwasm_runtime::wasi_p2::WasiClusterReport, Option<String>), DetError> {
     let report = match run_wasi_manifest(base_dir, manifest) {
         Ok(rep) => rep,
@@ -226,6 +334,14 @@ fn check_manifest_violation(
                 trace_entries: Vec::new(),
             };
             return Ok((empty, Some(format!("GUEST TRAP: {summary}"))));
+        }
+        Err(DetError::Simulation(msg)) if msg.contains("cluster deadlock") => {
+            let empty = detwasm_runtime::wasi_p2::WasiClusterReport {
+                outcomes: Vec::new(),
+                final_sockets_merkle: PageHash::ZERO,
+                trace_entries: Vec::new(),
+            };
+            return Ok((empty, Some(format!("CLUSTER DEADLOCK: {msg}"))));
         }
         Err(e) => return Err(e),
     };
@@ -252,6 +368,13 @@ fn check_manifest_violation(
             }
         }
     }
+    if check_isolation {
+        let txns = parse_elle_txns_from_outcomes(&report.outcomes);
+        let iso = check_elle_isolation(&txns);
+        if let Some(a) = iso.anomalies.first() {
+            return Ok((report, Some(format!("ELLE_ISOLATION: {a:?}"))));
+        }
+    }
     if let Some((nid, code)) = report
         .outcomes
         .iter()
@@ -266,10 +389,11 @@ fn check_manifest_violation(
 fn check_manifest_determinism(
     base_dir: &std::path::Path,
     manifest: &WasiClusterManifest,
+    check_isolation: bool,
     rep1: &detwasm_runtime::wasi_p2::WasiClusterReport,
     viol1: &Option<String>,
 ) -> Result<bool, DetError> {
-    let (rep2, viol2) = check_manifest_violation(base_dir, manifest)?;
+    let (rep2, viol2) = check_manifest_violation(base_dir, manifest, check_isolation)?;
     let same_nodes = rep1.outcomes.len() == rep2.outcomes.len()
         && rep1
             .outcomes
@@ -333,6 +457,7 @@ fn shrink_manifest_faults(
     base_dir: &std::path::Path,
     manifest: &WasiClusterManifest,
     target_violation: &str,
+    check_isolation: bool,
 ) -> Result<(WasiClusterManifest, usize), DetError> {
     let target_cls = violation_class(target_violation);
     let mut current = manifest.faults.clone();
@@ -345,7 +470,7 @@ fn shrink_manifest_faults(
         let mut cand = manifest.clone();
         cand.faults = cand_faults;
         evals += 1;
-        let (_, viol) = check_manifest_violation(base_dir, &cand)?;
+        let (_, viol) = check_manifest_violation(base_dir, &cand, check_isolation)?;
         if viol
             .as_deref()
             .is_some_and(|v| violation_class(v) == target_cls)
@@ -421,13 +546,13 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     || out1.vfs_merkle_root != out2.vfs_merkle_root
                 {
                     eprintln!("NON-DETERMINISM DETECTED on wasip1 seed={seed}");
-                    return Ok(ExitCode::from(3));
+                    return Ok(to_exit_code(EXIT_NONDETERMINISM));
                 }
             }
             Ok(if out1.exit_code == 0 {
-                ExitCode::SUCCESS
+                to_exit_code(EXIT_PASS)
             } else {
-                ExitCode::from(1)
+                to_exit_code(EXIT_VIOLATION)
             })
         }
         Command::Wasip2 {
@@ -484,7 +609,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     || r1.sockets_merkle_root != r2.sockets_merkle_root
                 {
                     eprintln!("NON-DETERMINISM DETECTED on wasip2 seed={seed}");
-                    return Ok(ExitCode::from(3));
+                    return Ok(to_exit_code(EXIT_NONDETERMINISM));
                 }
             }
 
@@ -504,9 +629,9 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 &r1.vfs_merkle_root.to_hex()[..16],
             );
             if r1.exit_code != 0 {
-                return Ok(ExitCode::from(1));
+                return Ok(to_exit_code(EXIT_VIOLATION));
             }
-            Ok(ExitCode::SUCCESS)
+            Ok(to_exit_code(EXIT_PASS))
         }
         Command::Cluster {
             manifest,
@@ -528,6 +653,8 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             disk_fail_slow,
             perfetto,
             html_report,
+            sarif,
+            triage_bundle,
         } => {
             if seeds == 0 {
                 return Err(DetError::Simulation("--seeds must be >= 1".to_string()));
@@ -573,13 +700,14 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 apply_fuzz_faults(&mut spec, fuzz_faults, fuzz_window_ms);
                 #[allow(clippy::disallowed_types)]
                 let t0 = Instant::now();
-                let (rep1, viol1) = check_manifest_violation(base_dir, &spec)?;
+                let (rep1, viol1) = check_manifest_violation(base_dir, &spec, check_isolation)?;
                 let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
-                if check_determinism && !check_manifest_determinism(base_dir, &spec, &rep1, &viol1)?
+                if check_determinism
+                    && !check_manifest_determinism(base_dir, &spec, check_isolation, &rep1, &viol1)?
                 {
                     eprintln!("NON-DETERMINISM DETECTED on cluster seed={}", spec.seed);
-                    return Ok(ExitCode::from(3));
+                    return Ok(to_exit_code(EXIT_NONDETERMINISM));
                 }
 
                 println!(
@@ -622,11 +750,8 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                         iso.dsg_edges,
                         iso.anomalies.len()
                     );
-                    if !iso.anomalies.is_empty() {
-                        for a in &iso.anomalies {
-                            println!("    ANOMALY: {a:?}");
-                        }
-                        return Ok(ExitCode::from(1));
+                    for a in &iso.anomalies {
+                        println!("    ANOMALY: {a:?}");
                     }
                 }
 
@@ -669,9 +794,55 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
 
                 if let Some(reason) = viol1 {
                     println!("  VIOLATION: {reason}");
+                    let replay_cmd = format!(
+                        "detwasm cluster {} --seed {}",
+                        manifest.display(),
+                        spec.seed
+                    );
+                    let rule_id = SarifRuleId::classify(&reason, &reason);
+                    if let Some(ref sarif_path) = sarif {
+                        let bytes = export_sarif_2_1_0(
+                            sarif_path,
+                            &[SarifFinding {
+                                rule_id,
+                                message: reason.clone(),
+                                artifact_uri: manifest.to_string_lossy().to_string(),
+                                location: None,
+                                seed: spec.seed,
+                                merkle_root: rep1.final_sockets_merkle.to_hex(),
+                                replay_command: replay_cmd.clone(),
+                            }],
+                        )?;
+                        println!("  sarif exported={} ({bytes}B)", sarif_path.display());
+                    }
+                    if let Some(ref tb_path) = triage_bundle {
+                        let tail_start = rep1.trace_entries.len().saturating_sub(128);
+                        let bundle = TriageBundle {
+                            schema_version: TRIAGE_BUNDLE_SCHEMA_VERSION,
+                            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                            rule_id: rule_id.as_str().to_string(),
+                            seed: spec.seed,
+                            target_blake3: hash_file_bytes(raw.as_bytes()).to_hex(),
+                            merkle_root: rep1.final_sockets_merkle.to_hex(),
+                            replay_command: replay_cmd,
+                            violation_kind: violation_class(&reason).to_string(),
+                            violation_message: reason.clone(),
+                            fault_count: spec.faults.len(),
+                            fault_summary: spec.faults.iter().map(|f| format!("{f:?}")).collect(),
+                            trace_tail: rep1.trace_entries[tail_start..]
+                                .iter()
+                                .map(TriageTraceRow::from_entry)
+                                .collect(),
+                            symbolized_frames: Vec::new(),
+                            truncated: false,
+                        };
+                        let bytes = bundle.write_to_file(tb_path)?;
+                        println!("  triage_bundle exported={} ({bytes}B)", tb_path.display());
+                    }
                     if let Some(out_path) = shrink_out {
                         let orig_faults = spec.faults.len();
-                        let (min_spec, evals) = shrink_manifest_faults(base_dir, &spec, &reason)?;
+                        let (min_spec, evals) =
+                            shrink_manifest_faults(base_dir, &spec, &reason, check_isolation)?;
                         save_shrunk_manifest(base_dir, &out_path, &min_spec)?;
                         println!(
                             "  shrunk faults: {} -> {} (evals={evals}) saved={}",
@@ -680,9 +851,13 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                             out_path.display()
                         );
                     }
-                    return Ok(ExitCode::from(1));
+                    return Ok(to_exit_code(EXIT_VIOLATION));
                 }
-                return Ok(ExitCode::SUCCESS);
+                if let Some(ref sarif_path) = sarif {
+                    let bytes = export_sarif_2_1_0(sarif_path, &[])?;
+                    println!("  sarif exported={} ({bytes}B)", sarif_path.display());
+                }
+                return Ok(to_exit_code(EXIT_PASS));
             }
 
             // Multi-seed parallel WASI P2 cluster swarm mode with scheduling-deterministic
@@ -723,16 +898,9 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                             let mut seed_spec = spec.clone();
                             seed_spec.seed = base_seed.wrapping_add(offset);
                             apply_fuzz_faults(&mut seed_spec, fuzz_faults, fuzz_window_ms);
-                            match check_manifest_violation(base_dir, &seed_spec) {
-                                Ok((rep, mut viol)) => {
+                            match check_manifest_violation(base_dir, &seed_spec, check_isolation) {
+                                Ok((rep, viol)) => {
                                     executed.fetch_add(1, Ordering::Relaxed);
-                                    if viol.is_none() && check_isolation {
-                                        let txns = parse_elle_txns_from_outcomes(&rep.outcomes);
-                                        let iso = check_elle_isolation(&txns);
-                                        if let Some(a) = iso.anomalies.first() {
-                                            viol = Some(format!("elle isolation anomaly: {a:?}"));
-                                        }
-                                    }
                                     if let Some(reason) = viol {
                                         earliest_fail_offset.fetch_min(offset, Ordering::Release);
                                         failures
@@ -779,6 +947,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     && !check_manifest_determinism(
                         base_dir,
                         fail_spec,
+                        check_isolation,
                         fail_rep,
                         &Some(reason.clone()),
                     )?
@@ -787,7 +956,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                         "NON-DETERMINISM DETECTED on cluster seed={}",
                         fail_spec.seed
                     );
-                    return Ok(ExitCode::from(3));
+                    return Ok(to_exit_code(EXIT_NONDETERMINISM));
                 }
                 println!(
                     "  FAIL seed={} faults={} sockets_merkle={} violation={}",
@@ -796,6 +965,12 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     &fail_rep.final_sockets_merkle.to_hex()[..16],
                     reason,
                 );
+                let replay_cmd = format!(
+                    "detwasm cluster {} --seed {}",
+                    manifest.display(),
+                    fail_spec.seed
+                );
+                let rule_id = SarifRuleId::classify(reason, reason);
                 if let Some(ref elle_path) = export_elle {
                     let txns = parse_elle_txns_from_outcomes(&fail_rep.outcomes);
                     export_elle_history_json(elle_path, &txns)?;
@@ -823,11 +998,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                             seed: fail_spec.seed,
                             status: ReportStatus::Failed(reason.clone()),
                             merkle_root: fail_rep.final_sockets_merkle.to_hex(),
-                            replay_cmd: Some(format!(
-                                "detwasm cluster {} --seed {}",
-                                manifest.display(),
-                                fail_spec.seed
-                            )),
+                            replay_cmd: Some(replay_cmd.clone()),
                             entries: fail_rep.trace_entries.clone(),
                             sometimes_counts: std::collections::BTreeMap::new(),
                             missing_sometimes: Vec::new(),
@@ -836,9 +1007,49 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     )?;
                     println!("  html_report exported={} ({bytes}B)", hp.display());
                 }
+                if let Some(ref sarif_path) = sarif {
+                    let bytes = export_sarif_2_1_0(
+                        sarif_path,
+                        &[SarifFinding {
+                            rule_id,
+                            message: reason.clone(),
+                            artifact_uri: manifest.to_string_lossy().to_string(),
+                            location: None,
+                            seed: fail_spec.seed,
+                            merkle_root: fail_rep.final_sockets_merkle.to_hex(),
+                            replay_command: replay_cmd.clone(),
+                        }],
+                    )?;
+                    println!("  sarif exported={} ({bytes}B)", sarif_path.display());
+                }
+                if let Some(ref tb_path) = triage_bundle {
+                    let tail_start = fail_rep.trace_entries.len().saturating_sub(128);
+                    let bundle = TriageBundle {
+                        schema_version: TRIAGE_BUNDLE_SCHEMA_VERSION,
+                        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                        rule_id: rule_id.as_str().to_string(),
+                        seed: fail_spec.seed,
+                        target_blake3: hash_file_bytes(raw.as_bytes()).to_hex(),
+                        merkle_root: fail_rep.final_sockets_merkle.to_hex(),
+                        replay_command: replay_cmd,
+                        violation_kind: violation_class(reason).to_string(),
+                        violation_message: reason.clone(),
+                        fault_count: fail_spec.faults.len(),
+                        fault_summary: fail_spec.faults.iter().map(|f| format!("{f:?}")).collect(),
+                        trace_tail: fail_rep.trace_entries[tail_start..]
+                            .iter()
+                            .map(TriageTraceRow::from_entry)
+                            .collect(),
+                        symbolized_frames: Vec::new(),
+                        truncated: false,
+                    };
+                    let bytes = bundle.write_to_file(tb_path)?;
+                    println!("  triage_bundle exported={} ({bytes}B)", tb_path.display());
+                }
                 if let Some(out_path) = shrink_out {
                     let orig_faults = fail_spec.faults.len();
-                    let (min_spec, evals) = shrink_manifest_faults(base_dir, fail_spec, reason)?;
+                    let (min_spec, evals) =
+                        shrink_manifest_faults(base_dir, fail_spec, reason, check_isolation)?;
                     save_shrunk_manifest(base_dir, &out_path, &min_spec)?;
                     println!(
                         "  shrunk faults: {} -> {} (evals={evals}) saved={}",
@@ -847,19 +1058,24 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                         out_path.display()
                     );
                 }
-                return Ok(ExitCode::from(1));
+                return Ok(to_exit_code(EXIT_VIOLATION));
             }
 
             if check_determinism {
                 let mut det_spec = spec.clone();
                 apply_fuzz_faults(&mut det_spec, fuzz_faults, fuzz_window_ms);
-                let (rep1, viol1) = check_manifest_violation(base_dir, &det_spec)?;
-                if !check_manifest_determinism(base_dir, &det_spec, &rep1, &viol1)? {
+                let (rep1, viol1) = check_manifest_violation(base_dir, &det_spec, check_isolation)?;
+                if !check_manifest_determinism(base_dir, &det_spec, check_isolation, &rep1, &viol1)?
+                {
                     eprintln!("NON-DETERMINISM DETECTED on cluster seed={}", det_spec.seed);
-                    return Ok(ExitCode::from(3));
+                    return Ok(to_exit_code(EXIT_NONDETERMINISM));
                 }
             }
-            Ok(ExitCode::SUCCESS)
+            if let Some(ref sarif_path) = sarif {
+                let bytes = export_sarif_2_1_0(sarif_path, &[])?;
+                println!("  sarif exported={} ({bytes}B)", sarif_path.display());
+            }
+            Ok(to_exit_code(EXIT_PASS))
         }
         Command::Wasip3 {
             component,
@@ -912,7 +1128,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     || r1.vfs_merkle_root != r2.vfs_merkle_root
                 {
                     eprintln!("NON-DETERMINISM DETECTED on wasip3 seed={seed}");
-                    return Ok(ExitCode::from(3));
+                    return Ok(to_exit_code(EXIT_NONDETERMINISM));
                 }
             }
 
@@ -932,9 +1148,9 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 &r1.vfs_merkle_root.to_hex()[..16],
             );
             if r1.exit_code != 0 {
-                return Ok(ExitCode::from(1));
+                return Ok(to_exit_code(EXIT_VIOLATION));
             }
-            Ok(ExitCode::SUCCESS)
+            Ok(to_exit_code(EXIT_PASS))
         }
 
         Command::Pathfinder {
@@ -994,9 +1210,9 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 );
             }
             if rep.total_failures > 0 {
-                Ok(ExitCode::from(1))
+                Ok(to_exit_code(EXIT_VIOLATION))
             } else {
-                Ok(ExitCode::SUCCESS)
+                Ok(to_exit_code(EXIT_PASS))
             }
         }
 
@@ -1083,6 +1299,46 @@ mod cli_unit_tests {
                 key: 7,
                 value: Some(serde_json::json!([101]))
             }]
+        );
+    }
+
+    #[test]
+    fn parse_detwasm_event_jsonl_supports_kv_and_elle_txns() {
+        let out = detwasm_runtime::wasi_p2::WasiP2RunOutcome {
+            node_id: NodeId(0),
+            exit_code: 0,
+            final_time: SimTimeNs::from_ms(50),
+            virtual_sleeps: 0,
+            fuel_consumed: 0,
+            stdout: concat!(
+                r#"DETWASM_EVENT {"kind":"kv_op","op":"put","key":1,"val":99,"invoke_ms":1,"return_ms":5}"#,
+                "\n",
+                r#"DETWASM_EVENT {"kind":"kv_op","op":"get","key":1,"val":99,"invoke_ms":6,"return_ms":10}"#,
+                "\n",
+                r#"DETWASM_EVENT {"kind":"txn","client":0,"invoke_ms":1,"return_ms":5,"status":"ok","ops":[{"op":"w","key":1,"value":10},{"op":"w","key":2,"value":20}]}"#,
+                "\n",
+                r#"DETWASM_EVENT {"kind":"txn","client":0,"invoke_ms":10,"return_ms":20,"status":"ok","ops":[{"op":"r","key":1,"value":10},{"op":"r","key":2,"value":20},{"op":"w","key":1,"value":11}]}"#,
+                "\n",
+                r#"DETWASM_EVENT {"kind":"txn","client":1,"invoke_ms":12,"return_ms":22,"status":"ok","ops":[{"op":"r","key":1,"value":10},{"op":"r","key":2,"value":20},{"op":"w","key":2,"value":21}]}"#,
+                "\n",
+            )
+            .as_bytes()
+            .to_vec(),
+            stderr: Vec::new(),
+            vfs_merkle_root: PageHash([0u8; 32]),
+            sockets_merkle_root: PageHash([0u8; 32]),
+        };
+        let hist = parse_kv_history_from_outcomes(std::slice::from_ref(&out));
+        assert_eq!(hist.len(), 2);
+        let txns = parse_elle_txns_from_outcomes(&[out]);
+        assert_eq!(txns.len(), 3);
+        let iso = check_elle_isolation(&txns);
+        assert!(
+            iso.anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::G2ItemWriteSkew { .. })),
+            "expected DETWASM_EVENT JSONL to detect G2-item write skew, got {:?}",
+            iso.anomalies
         );
     }
 }

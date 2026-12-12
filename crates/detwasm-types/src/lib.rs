@@ -39,6 +39,39 @@ impl Seed64 {
         DetRng::from_seed(key, a ^ (b.rotate_left(32)))
     }
 
+    /// Derives a length-prefixed, domain-separated [`DetRng`] (`v2`) using keyed BLAKE3.
+    ///
+    /// Length-prefixing `domain` and `indices` prevents concatenation ambiguity across
+    /// arbitrary domain tags and coordinate tuples.
+    pub fn derive_stream_v2(&self, domain: &[u8], indices: &[u64]) -> DetRng {
+        let seed_key = self.derive_root_key();
+        let mut hasher = blake3::Hasher::new_keyed(&seed_key);
+        hasher.update(b"detwasm-rng-v2:");
+        hasher.update(&(domain.len() as u32).to_le_bytes());
+        hasher.update(domain);
+        hasher.update(&(indices.len() as u32).to_le_bytes());
+        let mut stream_mix = 0u64;
+        for (i, &idx) in indices.iter().enumerate() {
+            hasher.update(&idx.to_le_bytes());
+            stream_mix ^= idx.rotate_left(((i * 17) & 63) as u32);
+        }
+        let key = *hasher.finalize().as_bytes();
+        DetRng::from_seed(key, stream_mix)
+    }
+
+    /// Derives a 256-bit root key suitable for [`OrthogonalPrf`] and keyed BLAKE3 hashing.
+    pub fn derive_root_key(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"detwasm-root-key-v2:");
+        hasher.update(&self.0.to_le_bytes());
+        *hasher.finalize().as_bytes()
+    }
+
+    /// Constructs a stateless [`OrthogonalPrf`] anchored to this root seed.
+    pub fn derive_orthogonal_prf(&self) -> OrthogonalPrf {
+        OrthogonalPrf::from_seed(*self)
+    }
+
     /// Derives the isolated PRNG stream for a specific `(node, incarnation)` pair.
     pub fn derive_node_rng(&self, node: NodeId, incarnation: IncarnationId) -> DetRng {
         self.derive_stream(b"node", u64::from(node.0), incarnation.0)
@@ -60,9 +93,128 @@ impl Seed64 {
     }
 }
 
+/// Coordinate tuple addressing a single stateless draw from [`OrthogonalPrf`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PrfCoord {
+    /// Domain tag separating independent subsystems (network, disk, faults, scheduler).
+    pub domain: u8,
+    /// Source node ID (or sentinel).
+    pub src: u32,
+    /// Destination node ID (or sentinel).
+    pub dst: u32,
+    /// Monotonic per-edge or per-step sequence number.
+    pub edge_seq: u64,
+    /// Sub-draw discriminator within the same `(domain, src, dst, edge_seq)`.
+    pub sub_id: u16,
+}
+
+impl PrfCoord {
+    /// Creates a new [`PrfCoord`].
+    #[inline]
+    pub const fn new(domain: u8, src: u32, dst: u32, edge_seq: u64, sub_id: u16) -> Self {
+        Self {
+            domain,
+            src,
+            dst,
+            edge_seq,
+            sub_id,
+        }
+    }
+}
+
+/// Stateless, coordinate-addressed pseudorandom function backed by keyed BLAKE3.
+///
+/// Unlike a shared stateful PRNG, drawing random values for `(domain, src, dst, edge_seq, sub_id)`
+/// never mutates state shared with other links or steps. Removing an unrelated fault during
+/// delta-debugging (`ProbDD` / `ddmin`) therefore never perturbs latency, jitter, or drop rolls
+/// on unrelated network edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrthogonalPrf {
+    key: [u8; 32],
+}
+
+impl OrthogonalPrf {
+    /// Creates an [`OrthogonalPrf`] keyed from `seed`.
+    pub fn from_seed(seed: Seed64) -> Self {
+        Self {
+            key: seed.derive_root_key(),
+        }
+    }
+
+    /// Evaluates a deterministic 64-bit pseudorandom word at `(domain, src, dst, edge_seq, sub_id)`.
+    #[inline]
+    pub fn draw_u64(&self, domain: u8, src: u32, dst: u32, edge_seq: u64, sub_id: u16) -> u64 {
+        let mut msg = [0u8; 19];
+        msg[0] = domain;
+        msg[1..5].copy_from_slice(&src.to_le_bytes());
+        msg[5..9].copy_from_slice(&dst.to_le_bytes());
+        msg[9..17].copy_from_slice(&edge_seq.to_le_bytes());
+        msg[17..19].copy_from_slice(&sub_id.to_le_bytes());
+        let hash = blake3::keyed_hash(&self.key, &msg);
+        let b = hash.as_bytes();
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    }
+
+    /// Evaluates an unbiased integer in `[min, max]` using Lemire's rejection method with
+    /// deterministic retry sub-indices so no global PRNG state is mutated.
+    pub fn gen_range_u64(&self, coord: PrfCoord, min: u64, max: u64) -> u64 {
+        if min >= max {
+            return min;
+        }
+        if min == 0 && max == u64::MAX {
+            return self.draw_u64(
+                coord.domain,
+                coord.src,
+                coord.dst,
+                coord.edge_seq,
+                coord.sub_id,
+            );
+        }
+        let span = (max - min) + 1;
+        let threshold = span.wrapping_neg() % span;
+        let mut attempt = 0u16;
+        loop {
+            let x = self.draw_u64(
+                coord.domain,
+                coord.src,
+                coord.dst,
+                coord.edge_seq,
+                coord.sub_id.wrapping_add(attempt),
+            );
+            let m = u128::from(x) * u128::from(span);
+            let lo = m as u64;
+            if lo >= threshold || attempt == u16::MAX {
+                return min + ((m >> 64) as u64);
+            }
+            attempt = attempt.wrapping_add(1);
+        }
+    }
+
+    /// Evaluates a Bernoulli trial with probability `ppm / 1_000_000` without modulo bias.
+    pub fn chance_ppm(&self, coord: PrfCoord, ppm: u32) -> bool {
+        if ppm == 0 {
+            return false;
+        }
+        if ppm >= 1_000_000 {
+            return true;
+        }
+        self.gen_range_u64(coord, 0, 999_999) < u64::from(ppm)
+    }
+}
+
 /// Dense, zero-based deterministic node identifier within a simulated cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct NodeId(pub u32);
+
+/// Reserved 32-bit node ID sentinels used in [`TraceEntryV2::node_id`].
+pub mod node_sentinel {
+    /// Cluster-wide event not tied to a single node.
+    pub const CLUSTER: u32 = 0xFFFF_FFFF;
+    /// Host/runtime orchestration event.
+    pub const HOST: u32 = 0xFFFF_FFFE;
+    /// Global fault-injector event.
+    pub const FAULT: u32 = 0xFFFF_FFFD;
+}
 
 /// Monotonic per-node restart incarnation used to fence stale in-flight timers and events.
 #[derive(
@@ -143,11 +295,11 @@ impl std::fmt::Debug for PageHash {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SnapshotId(pub u64);
 
-/// Fixed 80-byte, cache-aligned binary trace entry written to `.dettrace` ledgers.
+/// Legacy fixed 80-byte binary trace entry written to v0.3 `.dettrace` ledgers.
 ///
 /// Layout is `#[repr(C)]` and `Pod`/`Zeroable` so entries can be streamed to
 /// disk without allocation or serialization overhead and compared byte-for-byte
-/// across replay runs.
+/// across replay runs. Prefer [`TraceEntryV2`] for new v0.4+ ledgers.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct TraceEntry {
@@ -169,10 +321,145 @@ pub struct TraceEntry {
     pub state_merkle_root: [u8; 32],
 }
 
-// Compile-time ABI guard: `.dettrace` readers assume 80-byte fixed-stride records.
+// Compile-time ABI guard: v0.3 `.dettrace` readers assume 80-byte fixed-stride records.
 const _: () = assert!(std::mem::size_of::<TraceEntry>() == 80);
 
-/// Event kind discriminants stored in [`TraceEntry::event_kind`].
+/// Bitflags stored in [`TraceEntryV2::flags`].
+pub mod trace_flags {
+    /// Entry has an associated sidecar record in the payload/hash sidecar stream.
+    pub const HAS_SIDECAR: u16 = 1 << 0;
+    /// Trace ring hit its memory cap and truncated older entries.
+    pub const TRUNCATED: u16 = 1 << 1;
+    /// Event came from a `ReplayAnchored` fault tape.
+    pub const ANCHORED: u16 = 1 << 2;
+    /// Event was dropped due to stale incarnation fencing.
+    pub const STALE_DROPPED: u16 = 1 << 3;
+    /// Event represents an injected fault rather than normal guest execution.
+    pub const FAULT_INJECTED: u16 = 1 << 4;
+}
+
+/// Fixed 64-byte, single-cache-line, endian-independent binary trace entry (`v2`).
+///
+/// Every integer field is stored in canonical little-endian byte order so trace
+/// files are byte-for-byte identical across x86_64, AArch64, and big-endian hosts.
+/// Fits cleanly in a single 64-byte CPU cache line (`align(64)`), carries full
+/// 32-bit `node_id` and `parent_seq_id` (enabling Causal Cone Trace Slicing),
+/// and avoids storing a 32-byte Merkle root inline on every step.
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct TraceEntryV2 {
+    /// Strictly monotonic global simulation sequence (`>= 1`, little-endian).
+    pub seq_id_le: [u8; 8],
+    /// Causal happens-before parent sequence ID (`0` = root/timer, little-endian).
+    pub parent_seq_id_le: [u8; 8],
+    /// Logical simulation timestamp in nanoseconds (little-endian).
+    pub sim_time_ns_le: [u8; 8],
+    /// Target node incarnation ID (little-endian).
+    pub incarnation_id_le: [u8; 8],
+    /// Full 32-bit [`NodeId`] or [`node_sentinel`] value (little-endian).
+    pub node_id_le: [u8; 4],
+    /// Exact Wasmtime fuel consumed during this step (little-endian).
+    pub fuel_consumed_le: [u8; 4],
+    /// Discriminant from [`trace_kind`] (little-endian).
+    pub kind_le: [u8; 2],
+    /// Bitflags from [`trace_flags`] (little-endian).
+    pub flags_le: [u8; 2],
+    /// Byte length of external sidecar payload (`0` if inline, little-endian).
+    pub payload_len_le: [u8; 4],
+    /// Inline compact payload or 128-bit sidecar/state hash reference.
+    pub payload_or_hash: [u8; 16],
+}
+
+// Compile-time ABI guards: TraceEntryV2 must occupy exactly one 64-byte cache line.
+const _: () = assert!(std::mem::size_of::<TraceEntryV2>() == 64);
+const _: () = assert!(std::mem::align_of::<TraceEntryV2>() == 64);
+
+impl TraceEntryV2 {
+    /// Constructs a canonical little-endian [`TraceEntryV2`].
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub const fn new(
+        seq_id: u64,
+        parent_seq_id: u64,
+        sim_time_ns: u64,
+        incarnation_id: u64,
+        node_id: u32,
+        fuel_consumed: u32,
+        kind: u16,
+        flags: u16,
+        payload_len: u32,
+        payload_or_hash: [u8; 16],
+    ) -> Self {
+        Self {
+            seq_id_le: seq_id.to_le_bytes(),
+            parent_seq_id_le: parent_seq_id.to_le_bytes(),
+            sim_time_ns_le: sim_time_ns.to_le_bytes(),
+            incarnation_id_le: incarnation_id.to_le_bytes(),
+            node_id_le: node_id.to_le_bytes(),
+            fuel_consumed_le: fuel_consumed.to_le_bytes(),
+            kind_le: kind.to_le_bytes(),
+            flags_le: flags.to_le_bytes(),
+            payload_len_le: payload_len.to_le_bytes(),
+            payload_or_hash,
+        }
+    }
+
+    /// Returns the decoded `seq_id`.
+    #[inline]
+    pub const fn seq_id(&self) -> u64 {
+        u64::from_le_bytes(self.seq_id_le)
+    }
+
+    /// Returns the decoded causal `parent_seq_id`.
+    #[inline]
+    pub const fn parent_seq_id(&self) -> u64 {
+        u64::from_le_bytes(self.parent_seq_id_le)
+    }
+
+    /// Returns the decoded `sim_time_ns`.
+    #[inline]
+    pub const fn sim_time_ns(&self) -> u64 {
+        u64::from_le_bytes(self.sim_time_ns_le)
+    }
+
+    /// Returns the decoded `incarnation_id`.
+    #[inline]
+    pub const fn incarnation_id(&self) -> u64 {
+        u64::from_le_bytes(self.incarnation_id_le)
+    }
+
+    /// Returns the decoded 32-bit `node_id`.
+    #[inline]
+    pub const fn node_id(&self) -> u32 {
+        u32::from_le_bytes(self.node_id_le)
+    }
+
+    /// Returns the decoded `fuel_consumed`.
+    #[inline]
+    pub const fn fuel_consumed(&self) -> u32 {
+        u32::from_le_bytes(self.fuel_consumed_le)
+    }
+
+    /// Returns the decoded [`trace_kind`] discriminant.
+    #[inline]
+    pub const fn kind(&self) -> u16 {
+        u16::from_le_bytes(self.kind_le)
+    }
+
+    /// Returns the decoded [`trace_flags`] bitmask.
+    #[inline]
+    pub const fn flags(&self) -> u16 {
+        u16::from_le_bytes(self.flags_le)
+    }
+
+    /// Returns the decoded external sidecar byte length.
+    #[inline]
+    pub const fn payload_len(&self) -> u32 {
+        u32::from_le_bytes(self.payload_len_le)
+    }
+}
+
+/// Event kind discriminants stored in [`TraceEntry::event_kind`] and [`TraceEntryV2::kind_le`].
 pub mod trace_kind {
     /// Periodic actor timer tick.
     pub const TICK: u16 = 1;
@@ -192,10 +479,22 @@ pub mod trace_kind {
     pub const COMMIT: u16 = 8;
     /// Invariant or safety oracle violation detected.
     pub const VIOLATION: u16 = 9;
+    /// Message dropped due to target node crash or partition.
+    pub const MSG_DROPPED: u16 = 10;
+    /// Virtual filesystem write recorded.
+    pub const DISK_WRITE: u16 = 11;
+    /// Asynchronous durability barrier (`fsync` / `sync_dir`) committed.
+    pub const SYNC_COMMIT: u16 = 12;
+    /// Guest execution trapped during a step.
+    pub const GUEST_TRAP: u16 = 13;
+    /// Guest exhausted its per-step fuel quantum.
+    pub const FUEL_EXHAUSTED: u16 = 14;
+    /// Apollo-style `1202` memory-pressure priority-shedding bailout triggered.
+    pub const BAILOUT_1202: u16 = 15;
     /// Stale event fenced and dropped due to incarnation mismatch.
     pub const STALE_DROPPED: u16 = 0xFF;
 
-    /// Returns a stable human-readable label for a [`crate::TraceEntry::event_kind`] value.
+    /// Returns a stable human-readable label for an event kind code.
     pub fn name(kind: u16) -> &'static str {
         match kind {
             TICK => "Tick",
@@ -207,10 +506,26 @@ pub mod trace_kind {
             NODE_RESTART => "NodeRestart",
             COMMIT => "Commit",
             VIOLATION => "Violation",
+            MSG_DROPPED => "MsgDropped",
+            DISK_WRITE => "DiskWrite",
+            SYNC_COMMIT => "SyncCommit",
+            GUEST_TRAP => "GuestTrap",
+            FUEL_EXHAUSTED => "FuelExhausted",
+            BAILOUT_1202 => "Bailout1202",
             STALE_DROPPED => "StaleDropped",
             _ => "Unknown",
         }
     }
+}
+
+/// Range-sampling algorithm version for [`DetRng`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RngVersion {
+    /// Legacy v0.3 modulo reduction (`next_u64() % span`) retained for backward-compatible replay.
+    V1LegacyModulo,
+    /// Unbiased Lemire 128-bit multiply-high rejection sampling (default in v0.4+).
+    #[default]
+    V2LemireUnbiased,
 }
 
 /// Explicit serializable PRNG state for bit-exact snapshot and restore.
@@ -222,6 +537,9 @@ pub struct DetRngState {
     pub stream: u64,
     /// 128-bit ChaCha8 word position within the stream.
     pub word_pos: u128,
+    /// Range-sampling algorithm version (defaults to `V2LemireUnbiased`).
+    #[serde(default)]
+    pub version: RngVersion,
 }
 
 /// Deterministic, snapshot-safe PRNG backed by ChaCha8.
@@ -231,14 +549,30 @@ pub struct DetRngState {
 #[derive(Debug, Clone)]
 pub struct DetRng {
     inner: ChaCha8Rng,
+    version: RngVersion,
 }
 
 impl DetRng {
-    /// Creates a new generator from a 32-byte seed and 64-bit stream ID.
+    /// Creates a new generator (`V2LemireUnbiased`) from a 32-byte seed and 64-bit stream ID.
     pub fn from_seed(seed: [u8; 32], stream: u64) -> Self {
+        Self::from_seed_versioned(seed, stream, RngVersion::V2LemireUnbiased)
+    }
+
+    /// Creates a legacy v0.3 (`V1LegacyModulo`) generator for replaying v0.3 artifacts.
+    pub fn from_seed_v1(seed: [u8; 32], stream: u64) -> Self {
+        Self::from_seed_versioned(seed, stream, RngVersion::V1LegacyModulo)
+    }
+
+    /// Creates a generator with an explicit [`RngVersion`].
+    pub fn from_seed_versioned(seed: [u8; 32], stream: u64, version: RngVersion) -> Self {
         let mut inner = ChaCha8Rng::from_seed(seed);
         inner.set_stream(stream);
-        Self { inner }
+        Self { inner, version }
+    }
+
+    /// Returns the active [`RngVersion`] for this stream.
+    pub fn version(&self) -> RngVersion {
+        self.version
     }
 
     /// Captures the exact internal state so the stream can be rewound later.
@@ -247,6 +581,7 @@ impl DetRng {
             seed: self.inner.get_seed(),
             stream: self.inner.get_stream(),
             word_pos: self.inner.get_word_pos(),
+            version: self.version,
         }
     }
 
@@ -255,7 +590,10 @@ impl DetRng {
         let mut inner = ChaCha8Rng::from_seed(state.seed);
         inner.set_stream(state.stream);
         inner.set_word_pos(state.word_pos);
-        Self { inner }
+        Self {
+            inner,
+            version: state.version,
+        }
     }
 
     /// Draws the next 64-bit unsigned integer.
@@ -266,6 +604,22 @@ impl DetRng {
     /// Draws the next 32-bit unsigned integer.
     pub fn next_u32(&mut self) -> u32 {
         self.inner.next_u32()
+    }
+
+    /// Unbiased Lemire 128-bit multiply-high sampler over `[0, span)`.
+    #[inline]
+    fn lemire_below(&mut self, span: u64) -> u64 {
+        debug_assert!(span > 0);
+        let mut m = u128::from(self.next_u64()) * u128::from(span);
+        let mut lo = m as u64;
+        if lo < span {
+            let threshold = span.wrapping_neg() % span;
+            while lo < threshold {
+                m = u128::from(self.next_u64()) * u128::from(span);
+                lo = m as u64;
+            }
+        }
+        (m >> 64) as u64
     }
 
     /// Draws an integer in the inclusive range `[min, max]`.
@@ -279,7 +633,10 @@ impl DetRng {
             return self.next_u64();
         }
         let span = (max - min) + 1;
-        min + (self.next_u64() % span)
+        match self.version {
+            RngVersion::V1LegacyModulo => min + (self.next_u64() % span),
+            RngVersion::V2LemireUnbiased => min + self.lemire_below(span),
+        }
     }
 
     /// Returns `true` with probability `ppm / 1_000_000` (parts per million).
@@ -293,13 +650,47 @@ impl DetRng {
         if ppm >= 1_000_000 {
             return true;
         }
-        (self.next_u64() % 1_000_000) < u64::from(ppm)
+        let sample = match self.version {
+            RngVersion::V1LegacyModulo => self.next_u64() % 1_000_000,
+            RngVersion::V2LemireUnbiased => self.lemire_below(1_000_000),
+        };
+        sample < u64::from(ppm)
     }
 
     /// Fills `dest` with deterministic pseudorandom bytes.
     pub fn fill_bytes(&mut self, dest: &mut [u8]) {
         self.inner.fill_bytes(dest);
     }
+}
+
+/// Maps any IEEE-754 `f64` into an order-preserving `i64` for numeric guidance signals.
+///
+/// Preserves strict total order across `-Inf`, negative finite/subnormal values,
+/// `-0.0 == +0.0`, positive subnormal/finite values, and `+Inf`, while canonicalizing
+/// all `NaN` payloads to a single sentinel above `+Inf`.
+#[inline]
+pub fn f64_to_ordered_i64(x: f64) -> i64 {
+    let bits = if x.is_nan() {
+        0x7FF8_0000_0000_0000u64
+    } else if x == 0.0 {
+        0u64
+    } else {
+        x.to_bits()
+    };
+    let mask = (((bits as i64) >> 63) as u64) >> 1;
+    (bits ^ mask) as i64
+}
+
+/// Maps any IEEE-754 `f32` into an order-preserving `i64` via lossless promotion to `f64`.
+#[inline]
+pub fn f32_to_ordered_i64(x: f32) -> i64 {
+    f64_to_ordered_i64(f64::from(x))
+}
+
+/// Maps any `u64` monotonically into `i64` without clamping values above `i64::MAX`.
+#[inline]
+pub const fn u64_to_ordered_i64(v: u64) -> i64 {
+    (v ^ (1u64 << 63)) as i64
 }
 
 /// Canonical serializable Wasm scalar value.
@@ -638,5 +1029,120 @@ mod tests {
         );
         let io_err: DetError = std::io::Error::new(std::io::ErrorKind::NotFound, "missing").into();
         assert!(io_err.to_string().contains("io error"));
+    }
+
+    #[test]
+    fn trace_entry_v2_is_64_bytes_aligned_and_roundtrips_endian_independently() {
+        assert_eq!(std::mem::size_of::<TraceEntryV2>(), 64);
+        assert_eq!(std::mem::align_of::<TraceEntryV2>(), 64);
+        let entry = TraceEntryV2::new(
+            42,
+            41,
+            1_234_567_890,
+            7,
+            70_000, // exceeds u16::MAX — proves 32-bit node_id no longer truncates
+            999,
+            trace_kind::GUEST_TRAP,
+            trace_flags::HAS_SIDECAR | trace_flags::FAULT_INJECTED,
+            128,
+            [0xAB; 16],
+        );
+        let raw = bytemuck::bytes_of(&entry);
+        assert_eq!(raw.len(), 64);
+        let decoded: &TraceEntryV2 = bytemuck::from_bytes(raw);
+        assert_eq!(decoded.seq_id(), 42);
+        assert_eq!(decoded.parent_seq_id(), 41);
+        assert_eq!(decoded.sim_time_ns(), 1_234_567_890);
+        assert_eq!(decoded.incarnation_id(), 7);
+        assert_eq!(decoded.node_id(), 70_000);
+        assert_eq!(decoded.fuel_consumed(), 999);
+        assert_eq!(decoded.kind(), trace_kind::GUEST_TRAP);
+        assert_eq!(
+            decoded.flags(),
+            trace_flags::HAS_SIDECAR | trace_flags::FAULT_INJECTED
+        );
+        assert_eq!(decoded.payload_len(), 128);
+        assert_eq!(decoded.payload_or_hash, [0xAB; 16]);
+    }
+
+    #[test]
+    fn det_rng_v2_lemire_and_v1_compat_snapshot_restore() {
+        let key = [0x5Au8; 32];
+        let mut r_v2 = DetRng::from_seed(key, 3);
+        let mut r_v1 = DetRng::from_seed_v1(key, 3);
+        assert_eq!(r_v2.version(), RngVersion::V2LemireUnbiased);
+        assert_eq!(r_v1.version(), RngVersion::V1LegacyModulo);
+
+        for _ in 0..200 {
+            let v2 = r_v2.gen_range_u64(100, 117);
+            let v1 = r_v1.gen_range_u64(100, 117);
+            assert!((100..=117).contains(&v2));
+            assert!((100..=117).contains(&v1));
+        }
+        let snap = r_v2.snapshot();
+        let mut restored = DetRng::restore(&snap);
+        assert_eq!(restored.version(), RngVersion::V2LemireUnbiased);
+        for _ in 0..50 {
+            assert_eq!(r_v2.gen_range_u64(0, 999), restored.gen_range_u64(0, 999));
+        }
+    }
+
+    #[test]
+    fn derive_stream_v2_and_orthogonal_prf_are_domain_isolated() {
+        let seed = Seed64(0x1234_5678);
+        // Length-prefixing prevents ("ab", [1]) colliding with ("a", [b'b', ...]).
+        let mut s1 = seed.derive_stream_v2(b"ab", &[1, 2]);
+        let mut s2 = seed.derive_stream_v2(b"a", &[1, 2]);
+        let mut s3 = seed.derive_stream_v2(b"ab", &[1]);
+        assert_ne!(s1.next_u64(), s2.next_u64());
+        assert_ne!(s1.next_u64(), s3.next_u64());
+
+        let prf = seed.derive_orthogonal_prf();
+        let a = prf.draw_u64(1, 0, 1, 5, 0);
+        let b = prf.draw_u64(1, 0, 2, 5, 0);
+        assert_ne!(a, b);
+        // Drawing on link (0->2) never changes the value drawn on link (0->1).
+        assert_eq!(a, prf.draw_u64(1, 0, 1, 5, 0));
+    }
+
+    #[test]
+    fn f64_and_u64_to_ordered_i64_are_strictly_monotonic() {
+        let samples = [
+            f64::NEG_INFINITY,
+            -1e100,
+            -1.5,
+            -0.5,
+            -f64::MIN_POSITIVE,
+            -f64::from_bits(1),
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            0.25,
+            0.5,
+            0.75,
+            1.5,
+            1e100,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        assert_eq!(f64_to_ordered_i64(-0.0), f64_to_ordered_i64(0.0));
+        for w in samples.windows(2) {
+            let a = f64_to_ordered_i64(w[0]);
+            let b = f64_to_ordered_i64(w[1]);
+            if w[0] == 0.0 && w[1] == 0.0 {
+                assert_eq!(a, b);
+            } else {
+                assert!(
+                    a < b,
+                    "order violated for {:?} ({a}) vs {:?} ({b})",
+                    w[0],
+                    w[1]
+                );
+            }
+        }
+        assert!(u64_to_ordered_i64(0) < u64_to_ordered_i64(i64::MAX as u64));
+        assert!(u64_to_ordered_i64(i64::MAX as u64) < u64_to_ordered_i64((i64::MAX as u64) + 1));
+        assert!(u64_to_ordered_i64((i64::MAX as u64) + 1) < u64_to_ordered_i64(u64::MAX));
     }
 }

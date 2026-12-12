@@ -1,18 +1,26 @@
 #![deny(clippy::disallowed_types)]
-//! Trace, diagnostic, and regression-bisect CLI commands (`trace`, `diff`, `bisect`, `doctor`).
+//! Trace, diagnostic, scaffold, inspection, validation, completion, and bisect CLI commands.
 
+use std::path::Path;
 use std::process::ExitCode;
 
+use clap::CommandFactory;
+use detwasm_runtime::wasi_p2::WasiClusterManifest;
+use detwasm_runtime::{DetEngineOptions, WasmActorBlueprint};
 use detwasm_sim::{ChaosConfig, FaultTapeMode};
 use detwasm_types::{DetError, PageHash, Seed64, trace_kind};
+use detwasm_verify::ReproArtifact;
 use detwasm_verify::perfetto::export_perfetto_pftrace;
 use detwasm_verify::report::{HtmlReportInput, ReportStatus, export_html_report};
 use detwasm_verify::trace::{diff_traces, export_trace_json, read_dettrace};
 
-use crate::Command;
-use crate::actor::build_cluster;
+use crate::actor::build_cluster_from_blueprint;
+use crate::exit_codes::{EXIT_DIVERGENCE, EXIT_PASS, to_exit_code};
+use crate::triage::WasmSymbolizer;
+use crate::{Cli, Command, actor_memory_limit_bytes, hash_file_bytes};
 
-pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
+pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitCode, DetError> {
+    let max_memory_bytes = actor_memory_limit_bytes(mem_limit_mib);
     match cmd {
         Command::Trace {
             trace,
@@ -85,7 +93,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     &tf.header.wasm_blake3.to_hex()[..16]
                 );
             }
-            Ok(ExitCode::SUCCESS)
+            Ok(to_exit_code(EXIT_PASS))
         }
 
         Command::Diff { left, right } => {
@@ -99,7 +107,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                         a.header.seed.0,
                         b.header.seed.0
                     );
-                    Ok(ExitCode::SUCCESS)
+                    Ok(to_exit_code(EXIT_PASS))
                 }
                 Some(div) => {
                     println!(
@@ -113,7 +121,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                         div.right_seq,
                         div.right_time_ns,
                     );
-                    Ok(ExitCode::from(1))
+                    Ok(to_exit_code(EXIT_DIVERGENCE))
                 }
             }
         }
@@ -158,7 +166,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     println!("  rustup: unavailable (skipping Wasm/WASI target check)");
                 }
             }
-            Ok(ExitCode::SUCCESS)
+            Ok(to_exit_code(EXIT_PASS))
         }
 
         Command::Bisect {
@@ -175,24 +183,31 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             let bad_bytes = std::fs::read(&bad_wasm)?;
             let chaos = ChaosConfig::default();
 
-            let mut c_good = build_cluster(
-                &good_bytes,
+            let good_bp =
+                WasmActorBlueprint::compile(&good_bytes, &DetEngineOptions::default(), false)?;
+            let bad_bp =
+                WasmActorBlueprint::compile(&bad_bytes, &DetEngineOptions::default(), false)?;
+
+            let mut c_good = build_cluster_from_blueprint(
+                &good_bp,
                 Seed64(seed),
                 nodes,
                 bug_mode_good,
                 chaos.clone(),
                 FaultTapeMode::Record,
+                max_memory_bytes,
             )?;
             c_good.enable_trace_recording(true);
             let rep_good = c_good.run(steps, false)?;
 
-            let mut c_bad = build_cluster(
-                &bad_bytes,
+            let mut c_bad = build_cluster_from_blueprint(
+                &bad_bp,
                 Seed64(seed),
                 nodes,
                 bug_mode_bad,
                 chaos,
                 FaultTapeMode::Record,
+                max_memory_bytes,
             )?;
             c_bad.enable_trace_recording(true);
             let rep_bad = c_bad.run(steps, false)?;
@@ -242,14 +257,14 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     d.right_seq,
                     d.right_time_ns
                 );
-                // Re-run both builds until the exact step that emits trace index `d.index`.
-                let mut cg_exact = build_cluster(
-                    &good_bytes,
+                let mut cg_exact = build_cluster_from_blueprint(
+                    &good_bp,
                     Seed64(seed),
                     nodes,
                     bug_mode_good,
                     ChaosConfig::default(),
                     FaultTapeMode::Record,
+                    max_memory_bytes,
                 )?;
                 cg_exact.enable_trace_recording(true);
                 for _ in 0..steps {
@@ -257,13 +272,14 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                         break;
                     }
                 }
-                let mut cb_exact = build_cluster(
-                    &bad_bytes,
+                let mut cb_exact = build_cluster_from_blueprint(
+                    &bad_bp,
                     Seed64(seed),
                     nodes,
                     bug_mode_bad,
                     ChaosConfig::default(),
                     FaultTapeMode::Record,
+                    max_memory_bytes,
                 )?;
                 cb_exact.enable_trace_recording(true);
                 for _ in 0..steps {
@@ -302,7 +318,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                         }
                     }
                 }
-                Ok(ExitCode::from(1))
+                Ok(to_exit_code(EXIT_DIVERGENCE))
             } else {
                 println!(
                     "bisect IDENTICAL seed={} entries={} merkle={}",
@@ -310,9 +326,309 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     rep_good.trace_entries.len(),
                     &rep_good.cluster_merkle_root.to_hex()[..16]
                 );
-                Ok(ExitCode::SUCCESS)
+                Ok(to_exit_code(EXIT_PASS))
             }
         }
+
+        Command::Init { dir, force } => run_init(&dir, force),
+        Command::Inspect { path, json } => run_inspect(&path, json),
+        Command::Validate { manifest } => run_validate(&manifest),
+        Command::Completions { shell } => run_completions(&shell),
         _ => unreachable!(),
     }
+}
+
+fn run_init(dir: &Path, force: bool) -> Result<ExitCode, DetError> {
+    std::fs::create_dir_all(dir.join("src"))?;
+    let files: [(&str, &str); 3] = [
+        (
+            "Cargo.toml",
+            r#"[package]
+name = "detwasm-starter"
+version = "0.1.0"
+edition = "2024"
+"#,
+        ),
+        (
+            "src/main.rs",
+            r#"use std::env;
+
+fn main() {
+    let role = env::args().nth(1).unwrap_or_else(|| "node".to_string());
+    println!("DETWASM_EVENT {{\"kind\":\"kv_op\",\"op\":\"put\",\"key\":1,\"val\":42,\"invoke_ms\":1,\"return_ms\":5}}");
+    println!("DETWASM_EVENT {{\"kind\":\"kv_op\",\"op\":\"get\",\"key\":1,\"val\":42,\"invoke_ms\":6,\"return_ms\":10}}");
+    println!("starter role={role} ok");
+}
+"#,
+        ),
+        (
+            "cluster.json",
+            r#"{
+  "seed": 42,
+  "wasi_version": "p2",
+  "check_kv_linearizability": true,
+  "nodes": [
+    {
+      "id": 0,
+      "component": "target/wasm32-wasip2/release/detwasm-starter.wasm",
+      "args": ["primary"],
+      "fuel_budget": 50000000
+    }
+  ],
+  "faults": []
+}
+"#,
+        ),
+    ];
+
+    for (rel, content) in files {
+        let dest = dir.join(rel);
+        if dest.exists() && !force {
+            return Err(DetError::Simulation(format!(
+                "refusing to overwrite existing `{}` (pass --force to overwrite)",
+                dest.display()
+            )));
+        }
+        std::fs::write(&dest, content)?;
+    }
+
+    println!("initialized starter detwasm project in {}", dir.display());
+    println!("  next steps:");
+    println!("    cargo build --release --target wasm32-wasip2");
+    println!(
+        "    detwasm validate {}",
+        dir.join("cluster.json").display()
+    );
+    println!(
+        "    detwasm cluster {} --check-determinism",
+        dir.join("cluster.json").display()
+    );
+    Ok(to_exit_code(EXIT_PASS))
+}
+
+fn run_inspect(path: &Path, json: bool) -> Result<ExitCode, DetError> {
+    let bytes = std::fs::read(path)?;
+    let blake3_hex = hash_file_bytes(&bytes).to_hex();
+
+    if bytes.starts_with(b"\0asm") {
+        let sym = WasmSymbolizer::from_wasm(&bytes);
+        let is_component = bytes.len() >= 8 && bytes[4..8] != [1, 0, 0, 0];
+        if json {
+            let doc = serde_json::json!({
+                "kind": if is_component { "wasm_component" } else { "wasm_core_module" },
+                "path": path.display().to_string(),
+                "size_bytes": bytes.len(),
+                "blake3": blake3_hex,
+                "has_dwarf": sym.has_dwarf(),
+                "defined_functions": sym.defined_function_count(),
+                "named_functions": sym.named_function_count(),
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&doc)
+                    .map_err(|e| DetError::Simulation(format!("encode inspect json: {e}")))?
+            );
+        } else {
+            println!(
+                "inspect kind={} size={}B blake3={} has_dwarf={} defined_funcs={} named_funcs={}",
+                if is_component {
+                    "wasm_component"
+                } else {
+                    "wasm_core_module"
+                },
+                bytes.len(),
+                &blake3_hex[..16],
+                sym.has_dwarf(),
+                sym.defined_function_count(),
+                sym.named_function_count(),
+            );
+        }
+        return Ok(to_exit_code(EXIT_PASS));
+    }
+
+    if let Ok(tf) = read_dettrace(path) {
+        let violations = tf
+            .entries
+            .iter()
+            .filter(|e| e.event_kind == trace_kind::VIOLATION)
+            .count();
+        if json {
+            let doc = serde_json::json!({
+                "kind": "dettrace",
+                "path": path.display().to_string(),
+                "version": tf.header.version,
+                "seed": tf.header.seed.0,
+                "wasm_blake3": tf.header.wasm_blake3.to_hex(),
+                "entries": tf.entries.len(),
+                "violations": violations,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&doc)
+                    .map_err(|e| DetError::Simulation(format!("encode inspect json: {e}")))?
+            );
+        } else {
+            println!(
+                "inspect kind=dettrace version={} seed={} entries={} violations={} wasm_blake3={}",
+                tf.header.version,
+                tf.header.seed.0,
+                tf.entries.len(),
+                violations,
+                &tf.header.wasm_blake3.to_hex()[..16],
+            );
+        }
+        return Ok(to_exit_code(EXIT_PASS));
+    }
+
+    if let Ok(art) = ReproArtifact::load(path) {
+        if json {
+            let doc = serde_json::json!({
+                "kind": "detrepro",
+                "schema_version": art.schema_version,
+                "path": path.display().to_string(),
+                "wasm_path": art.wasm_path,
+                "wasm_blake3": art.wasm_blake3,
+                "seed": art.seed.0,
+                "num_nodes": art.num_nodes,
+                "bug_mode": art.bug_mode,
+                "max_steps": art.max_steps,
+                "faults": art.fault_tape.len(),
+                "original_faults": art.original_fault_count,
+                "branches": art.branch_chain.len(),
+                "violation_kind": art.violation.kind,
+                "violation_message": art.violation.message,
+                "merkle_root": art.merkle_root,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&doc)
+                    .map_err(|e| DetError::Simulation(format!("encode inspect json: {e}")))?
+            );
+        } else {
+            println!(
+                "inspect kind=detrepro schema=v{} seed={} nodes={} faults={}/{} branches={} violation=[{}] {}",
+                art.schema_version,
+                art.seed.0,
+                art.num_nodes,
+                art.fault_tape.len(),
+                art.original_fault_count,
+                art.branch_chain.len(),
+                art.violation.kind,
+                art.violation.message,
+            );
+        }
+        return Ok(to_exit_code(EXIT_PASS));
+    }
+
+    Err(DetError::Simulation(format!(
+        "unrecognized artifact `{}` (expected .wasm, .dettrace, or .detrepro)",
+        path.display()
+    )))
+}
+
+fn run_validate(manifest: &Path) -> Result<ExitCode, DetError> {
+    let raw = std::fs::read_to_string(manifest)?;
+    let spec: WasiClusterManifest = serde_json::from_str(&raw)
+        .map_err(|e| DetError::Simulation(format!("invalid cluster manifest: {e}")))?;
+    if spec.nodes.is_empty() {
+        return Err(DetError::Simulation(
+            "invalid cluster manifest: `nodes` must contain at least one node".to_string(),
+        ));
+    }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for node in &spec.nodes {
+        if !seen_ids.insert(node.id) {
+            return Err(DetError::Simulation(format!(
+                "invalid cluster manifest: duplicate node id {}",
+                node.id
+            )));
+        }
+        if node.component.trim().is_empty() {
+            return Err(DetError::Simulation(format!(
+                "invalid cluster manifest: node {} has empty component path",
+                node.id
+            )));
+        }
+    }
+    println!(
+        "VALID manifest={} seed={} wasi={:?} nodes={} faults={}",
+        manifest.display(),
+        spec.seed,
+        spec.wasi_version,
+        spec.nodes.len(),
+        spec.faults.len(),
+    );
+    Ok(to_exit_code(EXIT_PASS))
+}
+
+fn run_completions(shell: &str) -> Result<ExitCode, DetError> {
+    let cmd = Cli::command();
+    let subcommands: Vec<String> = cmd
+        .get_subcommands()
+        .map(|s| s.get_name().to_string())
+        .collect();
+    let sub_list = subcommands.join(" ");
+
+    match shell.to_ascii_lowercase().as_str() {
+        "bash" => {
+            println!(
+                r#"_detwasm_completions() {{
+    local cur="${{COMP_WORDS[COMP_CWORD]}}"
+    if [[ ${{COMP_CWORD}} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "{sub_list} --mem-limit-mib --help --version" -- "$cur") )
+    fi
+}}
+complete -F _detwasm_completions detwasm"#
+            );
+        }
+        "zsh" => {
+            println!(
+                r#"#compdef detwasm
+_detwasm() {{
+    local -a commands
+    commands=(
+{}
+    )
+    _describe 'command' commands
+}}
+compdef _detwasm detwasm"#,
+                subcommands
+                    .iter()
+                    .map(|s| format!("        '{s}:{s} subcommand'"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+        "fish" => {
+            for s in &subcommands {
+                println!(
+                    "complete -c detwasm -n '__fish_use_subcommand' -a '{s}' -d '{s} subcommand'"
+                );
+            }
+            println!(
+                "complete -c detwasm -l mem-limit-mib -d 'Global soft memory ceiling per actor in MiB'"
+            );
+        }
+        "powershell" => {
+            let quoted = subcommands
+                .iter()
+                .map(|s| format!("'{s}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                r#"Register-ArgumentCompleter -Native -CommandName detwasm -ScriptBlock {{
+    param($wordToComplete, $commandAst, $cursorPosition)
+    @({quoted}) | Where-Object {{ $_ -like "$wordToComplete*" }} | ForEach-Object {{
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }}
+}}"#
+            );
+        }
+        other => {
+            return Err(DetError::Simulation(format!(
+                "unsupported shell `{other}` (expected `bash`, `zsh`, `fish`, or `powershell`)"
+            )));
+        }
+    }
+    Ok(to_exit_code(EXIT_PASS))
 }

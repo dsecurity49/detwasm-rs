@@ -38,6 +38,22 @@ pub enum EventKind {
     },
 }
 
+impl EventKind {
+    /// Returns `true` if this event can meaningfully execute when its target node is in
+    /// `lifecycle` (e.g. `RestartNode` is only eligible while `Crashed`, `PartitionNode`
+    /// is always eligible, and actor callbacks require `Running`).
+    pub fn is_eligible(&self, lifecycle: NodeLifecycle) -> bool {
+        match self {
+            Self::RestartNode => lifecycle == NodeLifecycle::Crashed,
+            Self::PartitionNode { .. } => true,
+            Self::Tick
+            | Self::DeliverMsg(_)
+            | Self::ClientWrite { .. }
+            | Self::CrashNode { .. } => lifecycle == NodeLifecycle::Running,
+        }
+    }
+}
+
 /// Discrete event ordered strictly by `(deliver_at, seq_id)` in the min-heap.
 ///
 /// `target_incarnation` fences out stale packets and timers scheduled before a node crash.
@@ -101,6 +117,60 @@ pub enum SchedulerMode {
         /// Concurrent event reordering window in virtual milliseconds.
         window_ms: u64,
     },
+    /// Partial Order Sampling (POS, Yuan et al., OOPSLA '18).
+    ///
+    /// Assigns a persistent random priority to each pending event and reassigns fresh priorities
+    /// ONLY to remaining events that conflict with the dispatched event (same target node or
+    /// global topology/crash op), avoiding exponential chain bias on asymmetric races.
+    Pos {
+        /// Concurrent event reordering window in virtual milliseconds.
+        window_ms: u64,
+    },
+    /// TruSt / SAMC-inspired Dynamic Partial Order Reduction (DPOR).
+    ///
+    /// Maintains an $O(|E|)$ causal frontier and sleep set exploiting local-message and
+    /// crash-message independence across disjoint nodes to avoid redundant permutations.
+    Dpor {
+        /// Concurrent event reordering window in virtual milliseconds.
+        window_ms: u64,
+    },
+    /// Coyote-style Tabular Q-Learning Bandit Scheduler (Mukherjee et al., OOPSLA '20).
+    ///
+    /// Keys Q-values on a compact abstract state `(lifecycle_mask, edge_bucket, fault_phase)`
+    /// and rewards actions that discover new Wasm coverage edges or happens-before transitions.
+    Ql {
+        /// Concurrent event reordering window in virtual milliseconds.
+        window_ms: u64,
+    },
+}
+
+/// Returns `true` if two discrete events potentially conflict (non-commuting) in a distributed
+/// protocol execution (same target node, message causality, or cluster-wide topology/crash op).
+#[inline]
+pub fn events_conflict(a: &ScheduledEvent, b: &ScheduledEvent) -> bool {
+    if a.target == b.target {
+        return true;
+    }
+    if matches!(
+        a.kind,
+        EventKind::PartitionNode { .. } | EventKind::CrashNode { .. } | EventKind::RestartNode
+    ) || matches!(
+        b.kind,
+        EventKind::PartitionNode { .. } | EventKind::CrashNode { .. } | EventKind::RestartNode
+    ) {
+        return true;
+    }
+    if let EventKind::DeliverMsg(ref m) = a.kind
+        && m.src == b.target
+    {
+        return true;
+    }
+    if let EventKind::DeliverMsg(ref m) = b.kind
+        && m.src == a.target
+    {
+        return true;
+    }
+    false
 }
 
 /// Deterministic ASPLOS '25 Uniform Random Walk (URW) scheduler state (snapshotted for CoW rewind).
@@ -135,12 +205,11 @@ impl UrwState {
         }
         let mut per_node: BTreeMap<u32, usize> = BTreeMap::new();
         for (i, c) in candidates.iter().enumerate() {
-            let is_running = lifecycle
+            let lc = lifecycle
                 .get(c.target.0 as usize)
                 .copied()
-                .unwrap_or(NodeLifecycle::Running)
-                == NodeLifecycle::Running;
-            if is_running {
+                .unwrap_or(NodeLifecycle::Running);
+            if c.kind.is_eligible(lc) {
                 per_node.entry(c.target.0).or_insert(i);
             }
         }
@@ -192,7 +261,18 @@ pub(crate) struct PctcpState {
     chain_priorities: Vec<u32>,
     pub(crate) change_points: Vec<u64>,
     next_drop_idx: usize,
+    /// Consecutive steps each node had an eligible waiting event deferred in favor of another node.
+    /// Prevents indefinite starvation of low-priority chains while preserving PCTCP priority inversions.
+    #[serde(default)]
+    tick_ages: Vec<u32>,
+    /// Epoch-frozen causal frontier sequence watermark (events with `seq_id <= watermark` belong
+    /// to the active epoch and take precedence over newly re-armed ticks from the same node).
+    #[serde(default)]
+    pub(crate) epoch_watermark_seq: u64,
 }
+
+/// Number of deferred dispatches before a waiting node's effective priority rises by 1 level.
+const PCTCP_AGING_DIVISOR: u32 = 4;
 
 impl PctcpState {
     pub(crate) fn new(seed: Seed64, num_nodes: usize, depth: usize, horizon_steps: u64) -> Self {
@@ -211,7 +291,7 @@ impl PctcpState {
         let d = depth.max(1);
         let mut prios: Vec<u32> = (0..n).map(|i| (d + i) as u32).collect();
         for i in (1..prios.len()).rev() {
-            let j = (rng.next_u64() % ((i + 1) as u64)) as usize;
+            let j = rng.gen_range_u64(0, i as u64) as usize;
             prios.swap(i, j);
         }
         let mut change_points = Vec::with_capacity(d.saturating_sub(1));
@@ -230,6 +310,8 @@ impl PctcpState {
             chain_priorities: prios,
             change_points,
             next_drop_idx: 0,
+            tick_ages: vec![0; n],
+            epoch_watermark_seq: 0,
         }
     }
 
@@ -238,6 +320,45 @@ impl PctcpState {
             .get(node.0 as usize)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Priority boosted linearly by waiting age so no low-priority chain starves forever.
+    pub(crate) fn effective_priority(&self, node: NodeId) -> u32 {
+        let base = self.priority_of(node);
+        let age = self.tick_ages.get(node.0 as usize).copied().unwrap_or(0);
+        base.saturating_add(age / PCTCP_AGING_DIVISOR)
+    }
+
+    /// Increments wait age for every eligible candidate whose node was not chosen, and resets the
+    /// chosen node's wait age back to `0`.
+    pub(crate) fn note_dispatch(
+        &mut self,
+        chosen_node: NodeId,
+        deferred_candidates: &[ScheduledEvent],
+        lifecycle: &[NodeLifecycle],
+    ) {
+        let need_len = self.chain_priorities.len().max(lifecycle.len());
+        if self.tick_ages.len() < need_len {
+            self.tick_ages.resize(need_len, 0);
+        }
+        let mut seen = vec![false; self.tick_ages.len()];
+        for c in deferred_candidates {
+            let idx = c.target.0 as usize;
+            if idx >= self.tick_ages.len() || c.target == chosen_node || seen[idx] {
+                continue;
+            }
+            let lc = lifecycle
+                .get(idx)
+                .copied()
+                .unwrap_or(NodeLifecycle::Running);
+            if c.kind.is_eligible(lc) {
+                self.tick_ages[idx] = self.tick_ages[idx].saturating_add(1);
+                seen[idx] = true;
+            }
+        }
+        if let Some(slot) = self.tick_ages.get_mut(chosen_node.0 as usize) {
+            *slot = 0;
+        }
     }
 
     pub(crate) fn on_step(&mut self, step: u64, active_node: NodeId) {
@@ -250,5 +371,474 @@ impl PctcpState {
             }
             self.next_drop_idx += 1;
         }
+    }
+}
+
+/// Deterministic OOPSLA '18 Partial Order Sampling (POS) scheduler state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PosState {
+    /// Persistent random priority assigned to each pending event's `seq_id`.
+    priorities: BTreeMap<u64, u64>,
+    rng_state: DetRngState,
+}
+
+impl Default for PosState {
+    fn default() -> Self {
+        Self::new(Seed64(1))
+    }
+}
+
+impl PosState {
+    pub(crate) fn new(seed: Seed64) -> Self {
+        let rng = seed.derive_node_rng(NodeId(u32::MAX - 3), IncarnationId(0));
+        Self {
+            priorities: BTreeMap::new(),
+            rng_state: rng.snapshot(),
+        }
+    }
+
+    pub(crate) fn pick_index(
+        &mut self,
+        candidates: &[ScheduledEvent],
+        lifecycle: &[NodeLifecycle],
+    ) -> usize {
+        if candidates.len() <= 1 {
+            if let Some(c) = candidates.first() {
+                self.priorities.remove(&c.seq_id.0);
+            }
+            return 0;
+        }
+        let mut rng = DetRng::restore(&self.rng_state);
+        // Ensure every candidate in the active window has a persistent priority.
+        for c in candidates {
+            self.priorities
+                .entry(c.seq_id.0)
+                .or_insert_with(|| rng.next_u64());
+        }
+        let mut best_idx = 0usize;
+        let mut best_key = (
+            false,
+            0u64,
+            std::cmp::Reverse(SimTimeNs(u64::MAX)),
+            std::cmp::Reverse(SeqId(u64::MAX)),
+        );
+        for (i, c) in candidates.iter().enumerate() {
+            let lc = lifecycle
+                .get(c.target.0 as usize)
+                .copied()
+                .unwrap_or(NodeLifecycle::Running);
+            let prio = self.priorities.get(&c.seq_id.0).copied().unwrap_or(0);
+            let key = (
+                c.kind.is_eligible(lc),
+                prio,
+                std::cmp::Reverse(c.deliver_at),
+                std::cmp::Reverse(c.seq_id),
+            );
+            if i == 0 || key > best_key {
+                best_key = key;
+                best_idx = i;
+            }
+        }
+        let chosen = &candidates[best_idx];
+        self.priorities.remove(&chosen.seq_id.0);
+        // POS key invariant: reassign fresh priorities ONLY to remaining events conflicting with `chosen`.
+        for (i, c) in candidates.iter().enumerate() {
+            if i != best_idx && events_conflict(chosen, c) {
+                self.priorities.insert(c.seq_id.0, rng.next_u64());
+            }
+        }
+        // Bound map memory if events were dropped/pruned externally.
+        if self.priorities.len() > 4096 {
+            let live_seqs: std::collections::BTreeSet<u64> =
+                candidates.iter().map(|c| c.seq_id.0).collect();
+            self.priorities.retain(|k, _| live_seqs.contains(k));
+        }
+        self.rng_state = rng.snapshot();
+        best_idx
+    }
+}
+
+/// Deterministic TruSt / SAMC-inspired DPOR scheduler state with O(|E|) causal frontier and sleep set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DporState {
+    /// Per-node last dispatched event sequence ID (linear O(N) causal frontier).
+    last_node_seq: Vec<u64>,
+    /// Sleep set of `(target_node, event_kind_tag)` pairs deferred because an independent peer
+    /// event was already chosen in the current causal epoch.
+    sleep_set: std::collections::BTreeSet<(u32, u8)>,
+    rng_state: DetRngState,
+}
+
+impl Default for DporState {
+    fn default() -> Self {
+        Self::new(Seed64(1), 1)
+    }
+}
+
+impl DporState {
+    pub(crate) fn new(seed: Seed64, num_nodes: usize) -> Self {
+        let rng = seed.derive_node_rng(NodeId(u32::MAX - 4), IncarnationId(0));
+        Self {
+            last_node_seq: vec![0; num_nodes.max(1)],
+            sleep_set: std::collections::BTreeSet::new(),
+            rng_state: rng.snapshot(),
+        }
+    }
+
+    #[inline]
+    fn kind_tag(kind: &EventKind) -> u8 {
+        match kind {
+            EventKind::Tick => 0,
+            EventKind::DeliverMsg(_) => 1,
+            EventKind::ClientWrite { .. } => 2,
+            EventKind::CrashNode { .. } => 3,
+            EventKind::RestartNode => 4,
+            EventKind::PartitionNode { .. } => 5,
+        }
+    }
+
+    pub(crate) fn pick_index(
+        &mut self,
+        candidates: &[ScheduledEvent],
+        lifecycle: &[NodeLifecycle],
+    ) -> usize {
+        if candidates.len() <= 1 {
+            return 0;
+        }
+        let mut rng = DetRng::restore(&self.rng_state);
+        let mut awake_eligible = Vec::new();
+        let mut all_eligible = Vec::new();
+        for (i, c) in candidates.iter().enumerate() {
+            let lc = lifecycle
+                .get(c.target.0 as usize)
+                .copied()
+                .unwrap_or(NodeLifecycle::Running);
+            if c.kind.is_eligible(lc) {
+                all_eligible.push(i);
+                if !self
+                    .sleep_set
+                    .contains(&(c.target.0, Self::kind_tag(&c.kind)))
+                {
+                    awake_eligible.push(i);
+                }
+            }
+        }
+        let pool = if !awake_eligible.is_empty() {
+            &awake_eligible
+        } else {
+            self.sleep_set.clear();
+            &all_eligible
+        };
+        if pool.is_empty() {
+            self.rng_state = rng.snapshot();
+            return 0;
+        }
+        // Prefer events that conflict with at least one other pending candidate (exploring genuine
+        // races rather than permuting independent local ticks across disjoint nodes).
+        let mut conflicting = Vec::new();
+        for &idx in pool {
+            let ev = &candidates[idx];
+            if candidates
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != idx && events_conflict(ev, other))
+            {
+                conflicting.push(idx);
+            }
+        }
+        let chosen_idx = if !conflicting.is_empty() {
+            let pick = rng.gen_range_u64(0, (conflicting.len() - 1) as u64) as usize;
+            conflicting[pick]
+        } else {
+            // All awake events are mutually independent -> canonical lowest `(node_id, seq_id)`
+            // collapses all k! independent permutations into 1 canonical linearization!
+            *pool
+                .iter()
+                .min_by_key(|&&i| (candidates[i].target.0, candidates[i].seq_id))
+                .unwrap()
+        };
+
+        let chosen = &candidates[chosen_idx];
+        let tgt = chosen.target.0 as usize;
+        if tgt >= self.last_node_seq.len() {
+            self.last_node_seq.resize(tgt + 1, 0);
+        }
+        self.last_node_seq[tgt] = chosen.seq_id.0;
+
+        // Wake any slept event that conflicts with `chosen`; sleep independent siblings we skipped
+        // earlier in canonical order so we never re-explore symmetric interleavings.
+        self.sleep_set.retain(|&(node, _)| {
+            node != chosen.target.0
+                && !matches!(
+                    chosen.kind,
+                    EventKind::PartitionNode { .. } | EventKind::CrashNode { .. }
+                )
+        });
+        for &idx in pool {
+            if idx != chosen_idx && !events_conflict(chosen, &candidates[idx]) {
+                self.sleep_set.insert((
+                    candidates[idx].target.0,
+                    Self::kind_tag(&candidates[idx].kind),
+                ));
+            }
+        }
+        if self.sleep_set.len() > 256 {
+            self.sleep_set.clear();
+        }
+        self.rng_state = rng.snapshot();
+        chosen_idx
+    }
+}
+
+/// Deterministic Coyote-style Tabular Q-Learning Bandit scheduler state (OOPSLA '20).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct QlState {
+    /// Fixed-point Q-table (`q_value * 1000`) keyed by `(state_bucket, action_key)`.
+    /// Bounded to `MAX_Q_ENTRIES` so state space never explodes.
+    q_table: BTreeMap<(u64, u32), i64>,
+    last_state_action: Option<(u64, u32)>,
+    rng_state: DetRngState,
+}
+
+const MAX_QL_ENTRIES: usize = 8192;
+
+impl Default for QlState {
+    fn default() -> Self {
+        Self::new(Seed64(1))
+    }
+}
+
+impl QlState {
+    pub(crate) fn new(seed: Seed64) -> Self {
+        let rng = seed.derive_node_rng(NodeId(u32::MAX - 5), IncarnationId(0));
+        Self {
+            q_table: BTreeMap::new(),
+            last_state_action: None,
+            rng_state: rng.snapshot(),
+        }
+    }
+
+    #[inline]
+    fn abstract_state(lifecycle: &[NodeLifecycle], edge_count: usize, fault_count: usize) -> u64 {
+        let mut lc_mask = 0u64;
+        for (i, lc) in lifecycle.iter().take(32).enumerate() {
+            if *lc == NodeLifecycle::Running {
+                lc_mask |= 1u64 << i;
+            }
+        }
+        let edge_bucket = ((edge_count.min(65_535)) as u64) >> 4; // coarse 16-edge buckets
+        let fault_phase = (fault_count.min(15)) as u64;
+        (lc_mask << 20) | ((edge_bucket & 0xFFFF) << 4) | (fault_phase & 0xF)
+    }
+
+    #[inline]
+    fn action_key(ev: &ScheduledEvent) -> u32 {
+        let tag: u32 = match ev.kind {
+            EventKind::Tick => 0,
+            EventKind::DeliverMsg(_) => 1,
+            EventKind::ClientWrite { .. } => 2,
+            EventKind::CrashNode { .. } => 3,
+            EventKind::RestartNode => 4,
+            EventKind::PartitionNode { .. } => 5,
+        };
+        (ev.target.0 << 3) | tag
+    }
+
+    pub(crate) fn pick_index(
+        &mut self,
+        candidates: &[ScheduledEvent],
+        lifecycle: &[NodeLifecycle],
+        edge_count: usize,
+        fault_count: usize,
+    ) -> usize {
+        if candidates.len() <= 1 {
+            return 0;
+        }
+        let state = Self::abstract_state(lifecycle, edge_count, fault_count);
+        let mut rng = DetRng::restore(&self.rng_state);
+
+        let eligible: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                let lc = lifecycle
+                    .get(c.target.0 as usize)
+                    .copied()
+                    .unwrap_or(NodeLifecycle::Running);
+                c.kind.is_eligible(lc)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if eligible.is_empty() {
+            self.rng_state = rng.snapshot();
+            return 0;
+        }
+
+        // 20% epsilon exploration, 80% greedy Q-value exploitation.
+        let chosen_idx = if rng.chance_ppm(200_000) {
+            let pick = rng.gen_range_u64(0, (eligible.len() - 1) as u64) as usize;
+            eligible[pick]
+        } else {
+            let mut best = eligible[0];
+            let mut best_q = self
+                .q_table
+                .get(&(state, Self::action_key(&candidates[best])))
+                .copied()
+                .unwrap_or(0);
+            for &idx in &eligible[1..] {
+                let q = self
+                    .q_table
+                    .get(&(state, Self::action_key(&candidates[idx])))
+                    .copied()
+                    .unwrap_or(0);
+                if q > best_q {
+                    best_q = q;
+                    best = idx;
+                }
+            }
+            best
+        };
+
+        self.last_state_action = Some((state, Self::action_key(&candidates[chosen_idx])));
+        self.rng_state = rng.snapshot();
+        chosen_idx
+    }
+
+    /// Updates the Q-table for the previously dispatched `(state, action)` with integer `reward`
+    /// (e.g. `1000 * (new_edges + new_hb_pairs)`).
+    pub(crate) fn observe_reward(&mut self, reward_milli: i64) {
+        let Some(sa) = self.last_state_action.take() else {
+            return;
+        };
+        if self.q_table.len() >= MAX_QL_ENTRIES && !self.q_table.contains_key(&sa) {
+            return;
+        }
+        let entry = self.q_table.entry(sa).or_insert(0);
+        // Fixed-point EMA update (alpha = 0.25): Q <- Q + (reward - Q) / 4
+        *entry += (reward_milli - *entry) / 4;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies the OOPSLA '18 POS headline property: on an asymmetric race where a 12-step
+    /// chain on node 0 races against a single event on node 1, uniform random picks node 1
+    /// last with exponential probability `1 / 2^12 = 1 / 4096` (~0.024%), whereas POS keeps
+    /// node 1's priority frozen across node 0's local steps and hits the rare ordering with
+    /// polynomial probability `1 / (12 + 1) = 1 / 13` (~7.69%) — a `315x` theoretical speedup!
+    #[test]
+    fn pos_beats_uniform_random_by_at_least_100x_on_asymmetric_race() {
+        const CHAIN_LEN: usize = 12; // Uniform: 1/4096 (~0.49 hits in 2000); POS: 1/13 (~154 hits in 2000)
+        const TRIALS: u64 = 2_000;
+
+        let mut pos_hits = 0u64;
+        let mut uniform_hits = 0u64;
+
+        for trial in 0..TRIALS {
+            // --- POS trial ---
+            let mut pos = PosState::new(Seed64(10_000 + trial));
+            let lifecycle = [NodeLifecycle::Running, NodeLifecycle::Running];
+            let mut next_seq = 1u64;
+            let mut n0_done = 0usize;
+            let mut n1_done = false;
+            let mut pending = vec![
+                ScheduledEvent {
+                    deliver_at: SimTimeNs(10),
+                    seq_id: SeqId(next_seq),
+                    target: NodeId(0),
+                    target_incarnation: None,
+                    kind: EventKind::Tick,
+                },
+                ScheduledEvent {
+                    deliver_at: SimTimeNs(10),
+                    seq_id: SeqId(next_seq + 1),
+                    target: NodeId(1),
+                    target_incarnation: None,
+                    kind: EventKind::Tick,
+                },
+            ];
+            next_seq += 2;
+            while !pending.is_empty() {
+                let idx = pos.pick_index(&pending, &lifecycle);
+                let ev = pending.swap_remove(idx);
+                if ev.target == NodeId(0) {
+                    n0_done += 1;
+                    if n0_done < CHAIN_LEN {
+                        pending.push(ScheduledEvent {
+                            deliver_at: SimTimeNs(10),
+                            seq_id: SeqId(next_seq),
+                            target: NodeId(0),
+                            target_incarnation: None,
+                            kind: EventKind::Tick,
+                        });
+                        next_seq += 1;
+                    }
+                } else {
+                    if n0_done == CHAIN_LEN {
+                        pos_hits += 1;
+                    }
+                    n1_done = true;
+                }
+            }
+            assert!(n1_done);
+
+            // --- Uniform random trial ---
+            let mut rng = Seed64(20_000 + trial).derive_net_rng();
+            let mut u_n0 = 0usize;
+            let mut u_n1 = false;
+            while !u_n1 {
+                if u_n0 == CHAIN_LEN {
+                    uniform_hits += 1;
+                    u_n1 = true;
+                } else if rng.gen_range_u64(0, 1) == 0 {
+                    u_n0 += 1;
+                } else {
+                    u_n1 = true;
+                }
+            }
+        }
+
+        // Expected POS hits: ~154/2000 (7.69%); expected Uniform hits: ~0.49/2000 (0 or 1).
+        assert!(
+            pos_hits >= 100,
+            "POS hit rare asymmetric race only {pos_hits}/{TRIALS} times (expected ~154)"
+        );
+        assert!(
+            pos_hits >= uniform_hits.saturating_mul(100).max(100),
+            "POS ({pos_hits}) did not beat uniform random ({uniform_hits}) by >= 100x"
+        );
+    }
+
+    #[test]
+    fn dpor_collapses_independent_events_and_ql_learns_reward() {
+        let mut dpor = DporState::new(Seed64(7), 3);
+        let lc = [NodeLifecycle::Running; 3];
+        let cands = vec![
+            ScheduledEvent {
+                deliver_at: SimTimeNs(10),
+                seq_id: SeqId(10),
+                target: NodeId(2),
+                target_incarnation: None,
+                kind: EventKind::Tick,
+            },
+            ScheduledEvent {
+                deliver_at: SimTimeNs(10),
+                seq_id: SeqId(5),
+                target: NodeId(0),
+                target_incarnation: None,
+                kind: EventKind::Tick,
+            },
+        ];
+        // Independent events across disjoint nodes collapse canonically to lowest node_id (Node 0).
+        assert_eq!(dpor.pick_index(&cands, &lc), 1);
+
+        let mut ql = QlState::new(Seed64(9));
+        let idx = ql.pick_index(&cands, &lc, 10, 0);
+        let rewarded_action = QlState::action_key(&cands[idx]);
+        ql.observe_reward(4_000);
+        let state = QlState::abstract_state(&lc, 10, 0);
+        assert_eq!(ql.q_table.get(&(state, rewarded_action)), Some(&1_000));
     }
 }

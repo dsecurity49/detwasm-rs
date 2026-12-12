@@ -39,8 +39,18 @@ pub mod wasi_p3;
 
 use detwasm_types::DetError;
 
-pub use actor::{ActorHostState, WasmActorNode};
+pub use actor::{
+    ActorHostState, CMPLOG_PER_PC_CAP, CMPLOG_RING_CAPACITY, CmpLogEntry, CmpLogRing,
+    WasmActorBlueprint, WasmActorNode,
+};
 pub use engine::{DetEngineOptions, build_deterministic_engine};
+pub use instrument::{
+    CoverageInstrumentOptions, MAX_CMPLOG_SITES, instrument_edge_coverage_with_options,
+};
+pub use sockets::{
+    DetHttpRequest, DetHttpResponse, GreyFailureConfig, NodeNetNs, SwizzleClogConfig, TcpRfcState,
+};
+pub use vfs::PersistenceProfile;
 
 /// Execute a `WasiClusterManifest` on either the WASI 0.2 or WASI 0.3 cluster runner.
 pub fn run_wasi_manifest(

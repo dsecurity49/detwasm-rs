@@ -454,6 +454,7 @@ fn test_7_sansio_rust_state_machine_cow_swarm_and_ddmin_shrink() {
         .unwrap();
     let manifest = root.join("guests/sansio_kv_core/Cargo.toml");
     let status = std::process::Command::new("cargo")
+        .env_remove("CARGO_TARGET_DIR")
         .args([
             "build",
             "--manifest-path",

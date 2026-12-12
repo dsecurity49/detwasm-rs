@@ -3,7 +3,7 @@
 //! Deterministic Wasmtime engine configuration.
 
 use detwasm_types::DetError;
-use wasmtime::{Config, Engine, InstanceAllocationStrategy};
+use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
 
 use crate::memory::DetMemoryCreator;
 
@@ -18,6 +18,14 @@ pub struct DetEngineOptions {
     pub max_wasm_stack_bytes: usize,
     /// Whether Wasm relaxed-SIMD instructions are permitted (disabled by default for determinism).
     pub allow_relaxed_simd: bool,
+    /// Use Wasmtime's pre-allocated pooling instance allocator (`memory_init_cow(false)`).
+    ///
+    /// Note: Wasmtime's pooling allocator manages its own memory slots and cannot be combined
+    /// with `DetMemoryCreator` (`TrackedRegion` CoW snapshots). Keep `false` for `WasmActorNode`
+    /// CoW multiverse runs, and set `true` for high-throughput stateless/WASI cluster batches.
+    pub use_pooling_allocator: bool,
+    /// Maximum concurrent instances in the pooling allocator when `use_pooling_allocator` is `true`.
+    pub pooling_max_instances: u32,
 }
 
 impl Default for DetEngineOptions {
@@ -27,6 +35,8 @@ impl Default for DetEngineOptions {
             memory_guard_bytes: 64 * 1024,              // 64 KiB = lcm(4KiB, 16KiB, 64KiB)
             max_wasm_stack_bytes: 1024 * 1024,          // 1 MiB
             allow_relaxed_simd: false,
+            use_pooling_allocator: false,
+            pooling_max_instances: 64,
         }
     }
 }
@@ -39,9 +49,6 @@ pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, Det
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let guard_bytes = 0u64;
 
-    let mem_creator =
-        DetMemoryCreator::new(opts.memory_reservation_bytes as usize, guard_bytes as usize);
-
     let mut cfg = Config::new();
     cfg.cranelift_nan_canonicalization(true);
     cfg.wasm_relaxed_simd(opts.allow_relaxed_simd);
@@ -52,20 +59,65 @@ pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, Det
     cfg.wasm_gc(false);
     cfg.consume_fuel(true);
     cfg.epoch_interruption(false);
-    cfg.allocation_strategy(InstanceAllocationStrategy::OnDemand);
     cfg.memory_init_cow(false);
     cfg.memory_reservation(opts.memory_reservation_bytes);
     cfg.memory_reservation_for_growth(0);
     cfg.memory_may_move(false);
     cfg.memory_guard_size(guard_bytes);
-    // Portable TrackedRegion (Windows/non-Unix) allocates its full reservation as RW heap memory
-    // without PROT_NONE guard or unmapped tail pages, so Wasmtime must emit explicit bounds checks.
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    cfg.signals_based_traps(false);
-    cfg.with_host_memory(mem_creator);
+    if opts.use_pooling_allocator {
+        let slots = opts.pooling_max_instances.max(1);
+        let mut pool = PoolingAllocationConfig::default();
+        pool.total_core_instances(slots);
+        pool.total_memories(slots);
+        pool.total_tables(slots.saturating_mul(16));
+        pool.max_memory_size(opts.memory_reservation_bytes as usize);
+        cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+    } else {
+        let mem_creator =
+            DetMemoryCreator::new(opts.memory_reservation_bytes as usize, guard_bytes as usize);
+        cfg.allocation_strategy(InstanceAllocationStrategy::OnDemand);
+        // Portable TrackedRegion (Windows/non-Unix) allocates its full reservation as RW heap memory
+        // without PROT_NONE guard or unmapped tail pages, so Wasmtime must emit explicit bounds checks.
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        cfg.signals_based_traps(false);
+        cfg.with_host_memory(mem_creator);
+    }
     cfg.max_wasm_stack(opts.max_wasm_stack_bytes);
     #[cfg(target_os = "macos")]
     cfg.macos_use_mach_ports(false);
 
     Engine::new(&cfg).map_err(|e| DetError::Runtime(format!("Engine::new failed: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmtime::{Instance, Module, Store};
+
+    #[test]
+    fn pooling_allocator_engine_builds_and_runs_deterministically() {
+        let opts = DetEngineOptions {
+            memory_reservation_bytes: 4 * 1024 * 1024,
+            use_pooling_allocator: true,
+            pooling_max_instances: 8,
+            ..Default::default()
+        };
+        let engine = build_deterministic_engine(&opts).expect("pooling engine");
+        let wasm = wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "add") (param i32 i32) (result i32)
+                    (i32.add (local.get 0) (local.get 1)))
+            )"#,
+        )
+        .expect("parse wat");
+        let module = Module::new(&engine, &wasm).expect("compile");
+        let mut store = Store::new(&engine, ());
+        store.set_fuel(10_000).expect("set_fuel");
+        let inst = Instance::new(&mut store, &module, &[]).expect("instantiate");
+        let add = inst
+            .get_typed_func::<(i32, i32), i32>(&mut store, "add")
+            .expect("get_typed_func");
+        assert_eq!(add.call(&mut store, (19, 23)).expect("call"), 42);
+    }
 }

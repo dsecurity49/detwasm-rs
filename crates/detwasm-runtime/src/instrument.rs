@@ -212,6 +212,27 @@ pub const DETWASM_CMP_I32_IMPORT: &str = "__detwasm_cmp_i32";
 /// Name of the synthesized host import used by [`instrument_edge_coverage`] for 64-bit CmpLog probes.
 pub const DETWASM_CMP_I64_IMPORT: &str = "__detwasm_cmp_i64";
 
+/// Default maximum number of CmpLog comparison sites injected per module (bounds hot-loop overhead).
+pub const MAX_CMPLOG_SITES: u32 = 256;
+
+/// Configuration for [`instrument_edge_coverage_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverageInstrumentOptions {
+    /// Whether to inject stack-invariant CmpLog operand-distance probes.
+    pub enable_cmplog: bool,
+    /// Hard cap on the number of CmpLog comparison sites instrumented per module.
+    pub max_cmplog_sites: u32,
+}
+
+impl Default for CoverageInstrumentOptions {
+    fn default() -> Self {
+        Self {
+            enable_cmplog: true,
+            max_cmplog_sites: MAX_CMPLOG_SITES,
+        }
+    }
+}
+
 /// Output of [`instrument_edge_coverage`]: instrumented Wasm module + total edge/CmpLog sites injected.
 #[derive(Debug, Clone)]
 pub struct CoverageInstrumentResult {
@@ -235,6 +256,8 @@ struct CoverageReencoder {
     cur_def_func_idx: usize,
     next_edge_id: u32,
     next_cmp_site_id: u32,
+    enable_cmplog: bool,
+    max_cmplog_sites: u32,
     has_type_section: bool,
     has_import_section: bool,
 }
@@ -392,7 +415,9 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
                     | wasmparser::Operator::I64LeU
                     | wasmparser::Operator::I64GeU
             );
-            if is_i32_cmp {
+            let can_inject_cmp =
+                self.enable_cmplog && self.next_cmp_site_id < self.max_cmplog_sites;
+            if can_inject_cmp && is_i32_cmp {
                 let raw_id = self.next_cmp_site_id & 0x7FFF_FFFF;
                 self.next_cmp_site_id = self.next_cmp_site_id.saturating_add(1);
                 let encoded_id = if is_i32_unsigned {
@@ -408,7 +433,7 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
                 f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i32_a));
                 f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i32_b));
                 f.instruction(&wasm_encoder::Instruction::Call(self.cmp_i32_func_idx));
-            } else if matches!(op, wasmparser::Operator::I32Eqz) {
+            } else if can_inject_cmp && matches!(op, wasmparser::Operator::I32Eqz) {
                 let raw_id = self.next_cmp_site_id & 0x7FFF_FFFF;
                 self.next_cmp_site_id = self.next_cmp_site_id.saturating_add(1);
                 // Stack-invariant unary compare vs 0: [lhs] -> [lhs] (exactly 7 instructions)
@@ -419,7 +444,7 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
                 f.instruction(&wasm_encoder::Instruction::I32Const(0));
                 f.instruction(&wasm_encoder::Instruction::Nop);
                 f.instruction(&wasm_encoder::Instruction::Call(self.cmp_i32_func_idx));
-            } else if is_i64_cmp {
+            } else if can_inject_cmp && is_i64_cmp {
                 let raw_id = self.next_cmp_site_id & 0x7FFF_FFFF;
                 self.next_cmp_site_id = self.next_cmp_site_id.saturating_add(1);
                 let encoded_id = if is_i64_unsigned {
@@ -435,7 +460,7 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
                 f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i64_a));
                 f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i64_b));
                 f.instruction(&wasm_encoder::Instruction::Call(self.cmp_i64_func_idx));
-            } else if matches!(op, wasmparser::Operator::I64Eqz) {
+            } else if can_inject_cmp && matches!(op, wasmparser::Operator::I64Eqz) {
                 let raw_id = self.next_cmp_site_id & 0x7FFF_FFFF;
                 self.next_cmp_site_id = self.next_cmp_site_id.saturating_add(1);
                 // Stack-invariant unary compare vs 0: [lhs] -> [lhs] (exactly 7 instructions)
@@ -446,6 +471,24 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
                 f.instruction(&wasm_encoder::Instruction::I64Const(0));
                 f.instruction(&wasm_encoder::Instruction::Nop);
                 f.instruction(&wasm_encoder::Instruction::Call(self.cmp_i64_func_idx));
+            }
+
+            if let wasmparser::Operator::BrTable { ref targets } = op {
+                let num_arms = targets.len();
+                let base_edge = self.next_edge_id;
+                self.next_edge_id = self.next_edge_id.saturating_add(num_arms.saturating_add(1));
+                // Stack-invariant BrTable arm capture: [idx] -> [idx], hashing min_u(idx, num_arms)
+                // so every explicit jump-table arm and the default arm get distinct edge IDs.
+                f.instruction(&wasm_encoder::Instruction::LocalTee(tmp_i32_a));
+                f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i32_a));
+                f.instruction(&wasm_encoder::Instruction::I32Const(num_arms as i32));
+                f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i32_a));
+                f.instruction(&wasm_encoder::Instruction::I32Const(num_arms as i32));
+                f.instruction(&wasm_encoder::Instruction::I32LtU);
+                f.instruction(&wasm_encoder::Instruction::Select);
+                f.instruction(&wasm_encoder::Instruction::I32Const(base_edge as i32));
+                f.instruction(&wasm_encoder::Instruction::I32Add);
+                f.instruction(&wasm_encoder::Instruction::Call(self.cov_func_idx));
             }
 
             let inject_after = matches!(
@@ -470,14 +513,22 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
 }
 
 /// Zero-source-change load-time Wasm bytecode AFL++ edge-coverage + CmpLog branch-distance
-/// instrumentation pass.
+/// instrumentation pass using [`CoverageInstrumentOptions::default`].
 ///
 /// Injects deterministic `env::__detwasm_cov_hit(loc_id)` calls at every function entry, `if`,
 /// `else`, `loop`, and `br_if` fallthrough, plus stack-invariant `env::__detwasm_cmp_i32` /
-/// `env::__detwasm_cmp_i64` operand-distance probes before every integer comparison opcode.
+/// `env::__detwasm_cmp_i64` operand-distance probes up to [`MAX_CMPLOG_SITES`].
 /// Shifts all defined function indices cleanly across every Wasm section and validates the
 /// resulting module with `wasmparser::Validator`.
 pub fn instrument_edge_coverage(wasm_bytes: &[u8]) -> Result<CoverageInstrumentResult, DetError> {
+    instrument_edge_coverage_with_options(wasm_bytes, CoverageInstrumentOptions::default())
+}
+
+/// Zero-source-change load-time Wasm bytecode AFL++ edge-coverage + filtered CmpLog pass.
+pub fn instrument_edge_coverage_with_options(
+    wasm_bytes: &[u8],
+    opts: CoverageInstrumentOptions,
+) -> Result<CoverageInstrumentResult, DetError> {
     let base = export_mutable_globals(wasm_bytes)?;
 
     let mut orig_imported_funcs: u32 = 0;
@@ -536,6 +587,8 @@ pub fn instrument_edge_coverage(wasm_bytes: &[u8]) -> Result<CoverageInstrumentR
         cur_def_func_idx: 0,
         next_edge_id: 0,
         next_cmp_site_id: 0,
+        enable_cmplog: opts.enable_cmplog,
+        max_cmplog_sites: opts.max_cmplog_sites,
         has_type_section: false,
         has_import_section: false,
     };
@@ -740,5 +793,70 @@ mod tests {
                 "kv_raft.wasm should have >= 20 branch edges"
             );
         }
+    }
+
+    #[test]
+    fn br_table_instrumentation_assigns_distinct_edges_for_each_arm_and_default() {
+        let wat_src = r#"
+            (module
+                (func (export "dispatch") (param i32) (result i32)
+                    (block $b2
+                        (block $b1
+                            (block $b0
+                                (local.get 0)
+                                (br_table $b0 $b1 $b2)
+                            )
+                            (return (i32.const 10))
+                        )
+                        (return (i32.const 20))
+                    )
+                    (i32.const 30)
+                )
+            )
+        "#;
+        let raw = wat::parse_str(wat_src).expect("parse wat");
+        let res = instrument_edge_coverage(&raw).expect("instrument BrTable");
+        // entry (1) + 2 explicit br_table targets + 1 default arm = 4 distinct edges.
+        assert_eq!(res.total_edges, 4);
+    }
+
+    #[test]
+    fn filtered_cmplog_options_disable_or_cap_comparison_sites() {
+        let wat_src = r#"
+            (module
+                (func (export "cmp_many") (param i32 i64) (result i32)
+                    (drop (i32.eq (local.get 0) (i32.const 1)))
+                    (drop (i32.ne (local.get 0) (i32.const 2)))
+                    (drop (i32.lt_s (local.get 0) (i32.const 3)))
+                    (drop (i64.gt_u (local.get 1) (i64.const 4)))
+                    (i32.eqz (local.get 0))
+                )
+            )
+        "#;
+        let raw = wat::parse_str(wat_src).expect("parse wat");
+        let full = instrument_edge_coverage(&raw).expect("default");
+        assert_eq!(full.total_cmp_sites, 5);
+
+        let disabled = instrument_edge_coverage_with_options(
+            &raw,
+            CoverageInstrumentOptions {
+                enable_cmplog: false,
+                max_cmplog_sites: MAX_CMPLOG_SITES,
+            },
+        )
+        .expect("disabled");
+        assert_eq!(disabled.total_cmp_sites, 0);
+        assert_eq!(disabled.total_edges, full.total_edges);
+
+        let capped = instrument_edge_coverage_with_options(
+            &raw,
+            CoverageInstrumentOptions {
+                enable_cmplog: true,
+                max_cmplog_sites: 2,
+            },
+        )
+        .expect("capped");
+        assert_eq!(capped.total_cmp_sites, 2);
+        assert_eq!(capped.total_edges, full.total_edges);
     }
 }

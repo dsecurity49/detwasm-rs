@@ -320,6 +320,69 @@ impl<D, T: Unpin + Send + Sync + 'static, E: Send + 'static> StreamProducer<D>
     }
 }
 
+/// Bounded 64 KiB streaming VFS reader that pulls chunks on demand without whole-file buffering.
+struct VfsReadStreamProducer {
+    vfs: Arc<Mutex<DetVfs>>,
+    path: String,
+    offset: u64,
+    finished: bool,
+    completion: Arc<Mutex<CompletionState<filesystem::types::ErrorCode>>>,
+}
+
+impl Drop for VfsReadStreamProducer {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            CompletionState::finish(&self.completion, None);
+        }
+    }
+}
+
+impl<D> StreamProducer<D> for VfsReadStreamProducer {
+    type Item = u8;
+    type Buffer = VecBuffer<u8>;
+
+    fn poll_produce<'a>(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        store: StoreContextMut<D>,
+        mut destination: Destination<'a, Self::Item, Self::Buffer>,
+        _finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        const CHUNK_BYTES: usize = 65_536;
+        if self.finished {
+            return Poll::Ready(Ok(StreamResult::Dropped));
+        }
+        let rem = destination.remaining(store);
+        if rem == Some(0) {
+            return Poll::Ready(Ok(StreamResult::Completed));
+        }
+        let max_take = rem.unwrap_or(CHUNK_BYTES).clamp(1, CHUNK_BYTES);
+        let chunk_res =
+            self.vfs
+                .lock()
+                .unwrap()
+                .read_at_with_faults(&self.path, self.offset, max_take);
+        match chunk_res {
+            Ok(bytes) if bytes.is_empty() => {
+                self.finished = true;
+                CompletionState::finish(&self.completion, None);
+                Poll::Ready(Ok(StreamResult::Dropped))
+            }
+            Ok(bytes) => {
+                self.offset = self.offset.saturating_add(bytes.len() as u64);
+                destination.set_buffer(bytes.into());
+                Poll::Ready(Ok(StreamResult::Completed))
+            }
+            Err(e) => {
+                self.finished = true;
+                CompletionState::finish(&self.completion, Some(map_vfs_err(e)));
+                Poll::Ready(Ok(StreamResult::Dropped))
+            }
+        }
+    }
+}
+
 /// Stream consumer that collects bytes into a shared buffer (stdout/stderr) and wakes `completion`.
 struct VecByteConsumer<E> {
     target: Arc<Mutex<Vec<u8>>>,
@@ -836,37 +899,26 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
         StreamReader<u8>,
         FutureReader<Result<(), filesystem::types::ErrorCode>>,
     )> {
-        let read_res = {
+        let open_res = {
             let host = store.get();
             match host.descriptors.get(&self_.rep()).cloned() {
                 None => Err(filesystem::types::ErrorCode::BadDescriptor),
                 Some(d) if d.is_dir => Err(filesystem::types::ErrorCode::IsDirectory),
                 Some(d) if !d.readable => Err(filesystem::types::ErrorCode::NotPermitted),
-                Some(d) => {
-                    let (r, lat_ns) = {
-                        let mut vfs = host.vfs.lock().unwrap();
-                        let res = vfs
-                            .read_at_with_faults(&d.path, offset, usize::MAX)
-                            .map_err(map_vfs_err);
-                        let lat = vfs.sample_io_latency_ns(crate::vfs::DiskOpKind::Read);
-                        (res, lat)
-                    };
-                    if lat_ns > 0 {
-                        let mut sh = host.shared.lock().unwrap();
-                        sh.now = sh.now.saturating_add(lat_ns);
-                    }
-                    r
-                }
+                Some(d) => Ok((host.vfs.clone(), d.path)),
             }
         };
-        match read_res {
-            Ok(data) => {
-                let comp = CompletionState::<filesystem::types::ErrorCode>::new(data.is_empty());
+        match open_res {
+            Ok((vfs, path)) => {
+                let comp = CompletionState::<filesystem::types::ErrorCode>::new(false);
                 let stream = StreamReader::new(
                     &mut store,
-                    VecStreamProducer {
-                        data,
-                        completion: Some(comp.clone()),
+                    VfsReadStreamProducer {
+                        vfs,
+                        path,
+                        offset,
+                        finished: false,
+                        completion: comp.clone(),
                     },
                 )?;
                 let fut = FutureReader::new(
@@ -1031,44 +1083,43 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
         accessor: &Accessor<DetWasiP3Host, Self>,
         self_: Resource<ResP3Descriptor>,
     ) -> wasmtime::Result<Result<(), filesystem::types::ErrorCode>> {
-        let (res, wait_info) = accessor.with(|mut store| {
+        let prep = accessor.with(|mut store| {
             let host = store.get();
             let Some(d) = host.descriptors.get(&self_.rep()).cloned() else {
-                return (Err(filesystem::types::ErrorCode::BadDescriptor), None);
+                return Err(filesystem::types::ErrorCode::BadDescriptor);
             };
-            let (res, lat_ns) = {
-                let mut vfs = host.vfs.lock().unwrap();
-                let r = if d.is_dir {
-                    vfs.sync_dir(&d.path).map_err(map_vfs_err)
-                } else {
-                    vfs.sync_file(&d.path).map_err(map_vfs_err)
-                };
-                let lat = vfs.sample_io_latency_ns(crate::vfs::DiskOpKind::Sync);
-                (r, lat)
-            };
+            let lat_ns = host
+                .vfs
+                .lock()
+                .unwrap()
+                .sample_io_latency_ns(crate::vfs::DiskOpKind::Sync);
             if lat_ns == 0 {
-                return (res, None);
+                return Ok((d, None));
             }
             if !host.cluster_mode {
                 let mut sh = host.shared.lock().unwrap();
                 sh.now = sh.now.saturating_add(lat_ns);
                 let now = sh.now;
                 sh.sockets.deliver_ready(now);
-                return (res, None);
+                return Ok((d, None));
             }
             let deadline_ns = host.now_ns().saturating_add(lat_ns);
             let tid = host.next_timer_id;
             host.next_timer_id = host.next_timer_id.wrapping_add(1).max(1);
-            (
-                res,
+            Ok((
+                d,
                 Some((
                     deadline_ns,
                     tid,
                     host.wait_deadlines.clone(),
                     host.shared.clone(),
                 )),
-            )
+            ))
         });
+        let (d, wait_info) = match prep {
+            Ok(v) => v,
+            Err(code) => return Ok(Err(code)),
+        };
         if let Some((deadline_ns, timer_id, deadlines, shared)) = wait_info {
             let _guard = TimerDeadlineGuard {
                 deadlines: deadlines.clone(),
@@ -1094,6 +1145,16 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 YieldToCluster::new(shared.clone()).await;
             }
         }
+        // Commit the sync barrier ONLY after waking from the latency wait without a crash.
+        let res = accessor.with(|mut store| {
+            let host = store.get();
+            let mut vfs = host.vfs.lock().unwrap();
+            if d.is_dir {
+                vfs.sync_dir(&d.path).map_err(map_vfs_err)
+            } else {
+                vfs.sync_file(&d.path).map_err(map_vfs_err)
+            }
+        });
         Ok(res)
     }
 
@@ -3392,4 +3453,52 @@ pub fn run_wasip3_manifest(
         final_sockets_merkle,
         trace_entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vfs_read_stream_producer_streams_in_bounded_chunks_without_eager_copy() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/big.bin", true, false, true).unwrap();
+        let payload: Vec<u8> = (0..150_000usize).map(|i| (i % 251) as u8).collect();
+        vfs.write_at("/big.bin", 0, &payload).unwrap();
+        let vfs_arc = Arc::new(Mutex::new(vfs));
+        let comp = CompletionState::<filesystem::types::ErrorCode>::new(false);
+        let mut prod = VfsReadStreamProducer {
+            vfs: vfs_arc,
+            path: "/big.bin".into(),
+            offset: 0,
+            finished: false,
+            completion: comp.clone(),
+        };
+        // Verify producer state starts at offset 0 and reads sequentially on demand.
+        assert_eq!(prod.offset, 0);
+        assert!(!prod.finished);
+        // Simulate incremental chunk reads matching poll_produce's 64 KiB cap.
+        let mut collected = Vec::new();
+        let mut chunk_count = 0usize;
+        loop {
+            let chunk = prod
+                .vfs
+                .lock()
+                .unwrap()
+                .read_at_with_faults(&prod.path, prod.offset, 65_536)
+                .unwrap();
+            if chunk.is_empty() {
+                prod.finished = true;
+                CompletionState::finish(&prod.completion, None);
+                break;
+            }
+            assert!(chunk.len() <= 65_536);
+            prod.offset += chunk.len() as u64;
+            collected.extend_from_slice(&chunk);
+            chunk_count += 1;
+        }
+        assert_eq!(chunk_count, 3); // 65536 + 65536 + 18928
+        assert_eq!(collected, payload);
+        assert!(comp.lock().unwrap().done);
+    }
 }

@@ -63,6 +63,34 @@ pub trait DetHost {
 
     /// Emits a boolean conjunction guidance signal (`true_count` satisfied out of `total_count`).
     fn guide_bool(&mut self, _id: &str, _true_count: u32, _total_count: u32) {}
+
+    /// Emits a named [`AssertionDelta`] describing satisfied (`true_inc`) and unsatisfied
+    /// (`false_inc`) sub-conditions without positional parameter ambiguity.
+    fn guide_assertion_delta(&mut self, id: &str, delta: AssertionDelta) {
+        self.guide_bool(
+            id,
+            delta.true_inc,
+            delta.true_inc.saturating_add(delta.false_inc),
+        );
+    }
+}
+
+/// Named boolean assertion outcome delta preventing positional `(true, false)` inversion bugs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AssertionDelta {
+    /// Count of sub-conditions that evaluated to `true`.
+    pub true_inc: u32,
+    /// Count of sub-conditions that evaluated to `false`.
+    pub false_inc: u32,
+}
+
+/// Error returned by [`StateCell::try_with`] and [`StateCell::try_reset_and_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateError {
+    /// Re-entrant mutable borrow detected on the same [`StateCell`].
+    Reentrant,
+    /// A previous borrow panicked while holding exclusive access, leaving state poisoned.
+    Poisoned,
 }
 
 /// Pure, single-threaded Sans-I/O protocol state machine.
@@ -239,141 +267,140 @@ impl DetHost for WasmHost {
     }
 }
 
-/// Static state container used by [`export_det_state_machine!`].
+/// Lock-free 3-state atomic state container used by [`export_det_state_machine!`].
 ///
-/// Uses `std::sync::Mutex` on native `std`/`test` builds, `core::cell::RefCell` on single-threaded
-/// `wasm32` (without `atomics`), and an `AtomicBool` spinlock on non-`wasm32` `no_std` or
-/// `wasm32+atomics` targets so `Sync` is sound across all build configurations.
+/// Transitions strictly between `IDLE (0)`, `BORROWED (1)`, and `POISONED (2)` via
+/// atomic compare-and-swap so re-entrant borrows fail cleanly with [`StateError::Reentrant`]
+/// instead of deadlocking a `Mutex` or spinning forever on an `AtomicBool`.
 #[doc(hidden)]
-#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
-pub struct StateCell<T>(std::sync::Mutex<Option<T>>);
-
-/// Static state container used by [`export_det_state_machine!`] on single-threaded `wasm32`.
-#[doc(hidden)]
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-pub struct StateCell<T>(core::cell::RefCell<Option<T>>);
-
-// SAFETY: Single-threaded `wasm32` without `atomics` cannot execute concurrently across threads,
-// and `RefCell` dynamically prevents re-entrant `&mut T` aliasing.
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-unsafe impl<T> Sync for StateCell<T> {}
-
-/// Static state container used by [`export_det_state_machine!`] on `no_std` multi-thread-capable targets.
-#[doc(hidden)]
-#[cfg(not(any(
-    all(not(target_arch = "wasm32"), any(test, feature = "std")),
-    all(target_arch = "wasm32", not(target_feature = "atomics"))
-)))]
 pub struct StateCell<T> {
-    locked: core::sync::atomic::AtomicBool,
+    state: core::sync::atomic::AtomicU8,
     value: core::cell::UnsafeCell<Option<T>>,
 }
 
-// SAFETY: Access to `value` is serialized by `locked` with Acquire/Release ordering.
-#[cfg(not(any(
-    all(not(target_arch = "wasm32"), any(test, feature = "std")),
-    all(target_arch = "wasm32", not(target_feature = "atomics"))
-)))]
+// SAFETY: Exclusive mutable access to `value` is strictly enforced by the `IDLE -> BORROWED`
+// Acquire/Release CAS transition in `StateCell::try_access`.
 unsafe impl<T: Send> Sync for StateCell<T> {}
 
-#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
 impl<T: Default> StateCell<T> {
-    /// Creates an uninitialized cell that lazily instantiates `T::default()` on first access.
-    pub const fn new() -> Self {
-        Self(std::sync::Mutex::new(None))
-    }
+    const IDLE: u8 = 0;
+    const BORROWED: u8 = 1;
+    const POISONED: u8 = 2;
 
-    /// Borrows the inner state mutably for the duration of `f`.
-    #[inline]
-    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let state = guard.get_or_insert_with(T::default);
-        f(state)
-    }
-
-    /// Resets the inner state to `T::default()` and borrows it mutably for `f`.
-    #[inline]
-    pub fn reset_and_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let state = guard.insert(T::default());
-        f(state)
-    }
-}
-
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-impl<T: Default> StateCell<T> {
-    /// Creates an uninitialized cell that lazily instantiates `T::default()` on first access.
-    pub const fn new() -> Self {
-        Self(core::cell::RefCell::new(None))
-    }
-
-    /// Borrows the inner state mutably for the duration of `f`.
-    #[inline]
-    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        let mut guard = self.0.borrow_mut();
-        let state = guard.get_or_insert_with(T::default);
-        f(state)
-    }
-
-    /// Resets the inner state to `T::default()` and borrows it mutably for `f`.
-    #[inline]
-    pub fn reset_and_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        let mut guard = self.0.borrow_mut();
-        let state = guard.insert(T::default());
-        f(state)
-    }
-}
-
-#[cfg(not(any(
-    all(not(target_arch = "wasm32"), any(test, feature = "std")),
-    all(target_arch = "wasm32", not(target_feature = "atomics"))
-)))]
-impl<T: Default> StateCell<T> {
     /// Creates an uninitialized cell that lazily instantiates `T::default()` on first access.
     pub const fn new() -> Self {
         Self {
-            locked: core::sync::atomic::AtomicBool::new(false),
+            state: core::sync::atomic::AtomicU8::new(Self::IDLE),
             value: core::cell::UnsafeCell::new(None),
         }
     }
 
     #[inline]
-    fn with_slot<R>(&self, reset: bool, f: impl FnOnce(&mut T) -> R) -> R {
+    fn try_access<R>(&self, reset: bool, f: impl FnOnce(&mut T) -> R) -> Result<R, StateError> {
         use core::sync::atomic::Ordering;
-        struct UnlockGuard<'a>(&'a core::sync::atomic::AtomicBool);
-        impl Drop for UnlockGuard<'_> {
+
+        struct StateGuard<'a> {
+            state: &'a core::sync::atomic::AtomicU8,
+            armed: bool,
+        }
+
+        impl Drop for StateGuard<'_> {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
+                if self.armed {
+                    // Normal completion disarms the guard; reaching Drop while armed means unwind.
+                    self.state
+                        .store(StateCell::<()>::POISONED, Ordering::Release);
+                }
             }
         }
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        let _guard = UnlockGuard(&self.locked);
-        // SAFETY: `self.locked` guarantees exclusive mutable access until `_guard` drops.
+
+        let current = if reset {
+            // Re-initialization (`init`) is permitted to recover a poisoned cell, but never a live borrow.
+            match self.state.compare_exchange(
+                Self::IDLE,
+                Self::BORROWED,
+                Ordering::Acquire,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => Ok(()),
+                Err(Self::POISONED) => self
+                    .state
+                    .compare_exchange(
+                        Self::POISONED,
+                        Self::BORROWED,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
+                    .map(|_| ())
+                    .map_err(|_| StateError::Reentrant),
+                Err(_) => Err(StateError::Reentrant),
+            }
+        } else {
+            self.state
+                .compare_exchange(
+                    Self::IDLE,
+                    Self::BORROWED,
+                    Ordering::Acquire,
+                    Ordering::Acquire,
+                )
+                .map(|_| ())
+                .map_err(|prev| {
+                    if prev == Self::POISONED {
+                        StateError::Poisoned
+                    } else {
+                        StateError::Reentrant
+                    }
+                })
+        };
+        current?;
+
+        let mut guard = StateGuard {
+            state: &self.state,
+            armed: true,
+        };
+        // SAFETY: `self.state == BORROWED` guarantees exclusive mutable access until release.
         let slot = unsafe { &mut *self.value.get() };
-        let state = if reset {
+        let val = if reset {
             slot.insert(T::default())
         } else {
             slot.get_or_insert_with(T::default)
         };
-        f(state)
+        let out = f(val);
+        guard.armed = false;
+        self.state.store(Self::IDLE, Ordering::Release);
+        Ok(out)
     }
 
-    /// Borrows the inner state mutably for the duration of `f`.
+    /// Attempts to borrow the inner state mutably without deadlocking on re-entrancy.
+    #[inline]
+    pub fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Result<R, StateError> {
+        self.try_access(false, f)
+    }
+
+    /// Attempts to reset the inner state to `T::default()` and borrow it mutably.
+    #[inline]
+    pub fn try_reset_and_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Result<R, StateError> {
+        self.try_access(true, f)
+    }
+
+    /// Borrows the inner state mutably for the duration of `f`, panicking on re-entrancy or poison.
     #[inline]
     pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        self.with_slot(false, f)
+        match self.try_with(f) {
+            Ok(v) => v,
+            Err(StateError::Reentrant) => panic!("detwasm StateCell re-entrant mutable borrow"),
+            Err(StateError::Poisoned) => panic!("detwasm StateCell is poisoned"),
+        }
     }
 
     /// Resets the inner state to `T::default()` and borrows it mutably for `f`.
     #[inline]
     pub fn reset_and_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        self.with_slot(true, f)
+        match self.try_reset_and_with(f) {
+            Ok(v) => v,
+            Err(StateError::Reentrant) => panic!("detwasm StateCell re-entrant reset"),
+            Err(StateError::Poisoned) => panic!("detwasm StateCell is poisoned"),
+        }
     }
 }
 
@@ -458,11 +485,40 @@ macro_rules! buggify {
     };
 }
 
-/// Saturating conversion into `i64` for numeric guidance signals without altering the
+/// Maps any IEEE-754 `f64` into a strictly order-preserving `i64` for guidance signals.
+///
+/// Unlike `x as i64` (which collapses `(-1.0, 1.0)` to `0`), this preserves exact ordering
+/// across `-Inf`, subnormals, `-0.0 == +0.0`, fractional floats, and `+Inf`.
+#[inline]
+pub fn f64_to_ordered_i64(x: f64) -> i64 {
+    let bits = if x.is_nan() {
+        0x7FF8_0000_0000_0000u64
+    } else if x == 0.0 {
+        0u64
+    } else {
+        x.to_bits()
+    };
+    let mask = (((bits as i64) >> 63) as u64) >> 1;
+    (bits ^ mask) as i64
+}
+
+/// Maps any IEEE-754 `f32` into an order-preserving `i64`.
+#[inline]
+pub fn f32_to_ordered_i64(x: f32) -> i64 {
+    f64_to_ordered_i64(f64::from(x))
+}
+
+/// Maps any `u64` monotonically into `i64` across the full `[0, u64::MAX]` range.
+#[inline]
+pub const fn u64_to_ordered_i64(v: u64) -> i64 {
+    (v ^ (1u64 << 63)) as i64
+}
+
+/// Order-preserving conversion into `i64` for numeric guidance signals without altering the
 /// original typed comparison performed by [`always_lt!`], [`always_gt!`], etc.
 #[doc(hidden)]
 pub trait IntoGuidanceI64: Copy {
-    /// Converts `self` into an `i64` margin coordinate with saturation on overflow.
+    /// Converts `self` into an order-preserving `i64` margin coordinate.
     fn into_guidance_i64(self) -> i64;
 }
 
@@ -472,44 +528,47 @@ macro_rules! impl_into_guidance_i64_int {
             impl IntoGuidanceI64 for $ty {
                 #[inline]
                 fn into_guidance_i64(self) -> i64 {
-                    i64::try_from(self).unwrap_or_else(|_| {
-                        if self > 0 { i64::MAX } else { i64::MIN }
-                    })
+                    i64::from(self)
                 }
             }
         )+
     };
 }
 
-impl_into_guidance_i64_int!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+impl_into_guidance_i64_int!(i8, i16, i32, i64, u8, u16, u32);
+
+impl IntoGuidanceI64 for isize {
+    #[inline]
+    fn into_guidance_i64(self) -> i64 {
+        self as i64
+    }
+}
+
+impl IntoGuidanceI64 for u64 {
+    #[inline]
+    fn into_guidance_i64(self) -> i64 {
+        u64_to_ordered_i64(self)
+    }
+}
+
+impl IntoGuidanceI64 for usize {
+    #[inline]
+    fn into_guidance_i64(self) -> i64 {
+        u64_to_ordered_i64(self as u64)
+    }
+}
 
 impl IntoGuidanceI64 for f32 {
     #[inline]
     fn into_guidance_i64(self) -> i64 {
-        if self.is_nan() {
-            0
-        } else if self >= i64::MAX as f32 {
-            i64::MAX
-        } else if self <= i64::MIN as f32 {
-            i64::MIN
-        } else {
-            self as i64
-        }
+        f32_to_ordered_i64(self)
     }
 }
 
 impl IntoGuidanceI64 for f64 {
     #[inline]
     fn into_guidance_i64(self) -> i64 {
-        if self.is_nan() {
-            0
-        } else if self >= i64::MAX as f64 {
-            i64::MAX
-        } else if self <= i64::MIN as f64 {
-            i64::MIN
-        } else {
-            self as i64
-        }
+        f64_to_ordered_i64(self)
     }
 }
 
@@ -634,15 +693,23 @@ macro_rules! sometimes_all {
         let __host = &mut *($host);
         let __id: &str = $id;
         let mut __true_cnt: u32 = 0;
-        let mut __total_cnt: u32 = 0;
+        let mut __false_cnt: u32 = 0;
         $(
-            __total_cnt += 1;
             if $cond {
                 __true_cnt += 1;
+            } else {
+                __false_cnt += 1;
             }
         )+
-        $crate::DetHost::sometimes(__host, __id, __true_cnt == __total_cnt);
-        $crate::DetHost::guide_bool(__host, __id, __true_cnt, __total_cnt);
+        $crate::DetHost::sometimes(__host, __id, __false_cnt == 0);
+        $crate::DetHost::guide_assertion_delta(
+            __host,
+            __id,
+            $crate::AssertionDelta {
+                true_inc: __true_cnt,
+                false_inc: __false_cnt,
+            },
+        );
     }};
 }
 
@@ -653,16 +720,149 @@ macro_rules! always_some {
         let __host = &mut *($host);
         let __id: &str = $id;
         let mut __true_cnt: u32 = 0;
-        let mut __total_cnt: u32 = 0;
+        let mut __false_cnt: u32 = 0;
         $(
-            __total_cnt += 1;
             if $cond {
                 __true_cnt += 1;
+            } else {
+                __false_cnt += 1;
             }
         )+
         $crate::DetHost::always(__host, __id, __true_cnt > 0);
-        $crate::DetHost::guide_bool(__host, __id, __total_cnt.saturating_sub(__true_cnt), __total_cnt);
+        // Violation pressure increases as more clauses become false: pass false_inc as progress
+        // toward the all-false violation state via explicit named AssertionDelta fields.
+        $crate::DetHost::guide_assertion_delta(
+            __host,
+            __id,
+            $crate::AssertionDelta {
+                true_inc: __false_cnt,
+                false_inc: __true_cnt,
+            },
+        );
     }};
+}
+
+/// Zero-dependency deterministic ChaCha8 PRNG used by [`MockHost`].
+#[cfg(any(test, feature = "std"))]
+#[derive(Debug, Clone)]
+struct MiniChaCha8 {
+    key: [u32; 8],
+    nonce: [u32; 2],
+    counter: u64,
+    buf: [u32; 16],
+    buf_idx: usize,
+}
+
+#[cfg(any(test, feature = "std"))]
+impl MiniChaCha8 {
+    fn from_seed(seed: u64, stream: u64) -> Self {
+        let mut key = [0u32; 8];
+        let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
+        for slot in &mut key {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            *slot = z as u32;
+        }
+        Self {
+            key,
+            nonce: [stream as u32, (stream >> 32) as u32],
+            counter: 0,
+            buf: [0u32; 16],
+            buf_idx: 16,
+        }
+    }
+
+    #[inline]
+    fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+        s[a] = s[a].wrapping_add(s[b]);
+        s[d] ^= s[a];
+        s[d] = s[d].rotate_left(16);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] ^= s[c];
+        s[b] = s[b].rotate_left(12);
+        s[a] = s[a].wrapping_add(s[b]);
+        s[d] ^= s[a];
+        s[d] = s[d].rotate_left(8);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] ^= s[c];
+        s[b] = s[b].rotate_left(7);
+    }
+
+    fn refill(&mut self) {
+        let init = [
+            0x6170_7865,
+            0x3320_646E,
+            0x7962_2D32,
+            0x6B20_6574,
+            self.key[0],
+            self.key[1],
+            self.key[2],
+            self.key[3],
+            self.key[4],
+            self.key[5],
+            self.key[6],
+            self.key[7],
+            self.counter as u32,
+            (self.counter >> 32) as u32,
+            self.nonce[0],
+            self.nonce[1],
+        ];
+        let mut s = init;
+        for _ in 0..4 {
+            Self::quarter_round(&mut s, 0, 4, 8, 12);
+            Self::quarter_round(&mut s, 1, 5, 9, 13);
+            Self::quarter_round(&mut s, 2, 6, 10, 14);
+            Self::quarter_round(&mut s, 3, 7, 11, 15);
+            Self::quarter_round(&mut s, 0, 5, 10, 15);
+            Self::quarter_round(&mut s, 1, 6, 11, 12);
+            Self::quarter_round(&mut s, 2, 7, 8, 13);
+            Self::quarter_round(&mut s, 3, 4, 9, 14);
+        }
+        for i in 0..16 {
+            self.buf[i] = s[i].wrapping_add(init[i]);
+        }
+        self.counter = self.counter.wrapping_add(1);
+        self.buf_idx = 0;
+    }
+
+    #[inline]
+    fn next_u32(&mut self) -> u32 {
+        if self.buf_idx >= 16 {
+            self.refill();
+        }
+        let w = self.buf[self.buf_idx];
+        self.buf_idx += 1;
+        w
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let lo = u64::from(self.next_u32());
+        let hi = u64::from(self.next_u32());
+        lo | (hi << 32)
+    }
+
+    #[inline]
+    fn chance_ppm(&mut self, ppm: u32) -> bool {
+        if ppm == 0 {
+            return false;
+        }
+        if ppm >= 1_000_000 {
+            return true;
+        }
+        const SPAN: u64 = 1_000_000;
+        let threshold = SPAN.wrapping_neg() % SPAN;
+        let mut m = u128::from(self.next_u64()) * u128::from(SPAN);
+        let mut lo = m as u64;
+        while lo < threshold {
+            m = u128::from(self.next_u64()) * u128::from(SPAN);
+            lo = m as u64;
+        }
+        ((m >> 64) as u64) < u64::from(ppm)
+    }
 }
 
 /// In-memory deterministic [`DetHost`] for native `cargo test` unit testing of a
@@ -672,10 +872,10 @@ macro_rules! always_some {
 pub struct MockHost {
     /// Simulated logical clock in milliseconds returned by [`DetHost::now_ms`].
     pub now_ms: i64,
-    /// Internal xorshift64* PRNG state for guest `rand_u64()` (kept non-zero by [`MockHost::new`]).
-    pub rng_state: u64,
-    /// Isolated xorshift64* PRNG state for [`DetHost::buggify`] so fault rolls never perturb `rng_state`.
-    pub fault_rng_state: u64,
+    /// Guest ChaCha8 PRNG stream for `rand_u64()`.
+    guest_rng: MiniChaCha8,
+    /// Isolated ChaCha8 PRNG stream for [`DetHost::buggify`] so fault rolls never perturb `guest_rng`.
+    fault_rng: MiniChaCha8,
     /// Outbound messages captured as `(dst, msg_type, term, key, val)`.
     pub sent: std::vec::Vec<(i32, i32, i32, i32, i32)>,
     /// Logged commits captured as `(term, key, val)`.
@@ -696,14 +896,12 @@ pub struct MockHost {
 
 #[cfg(any(test, feature = "std"))]
 impl MockHost {
-    /// Creates a fresh `MockHost` starting at `t = 0 ms` with the given PRNG seed.
-    ///
-    /// A zero seed is clamped to `1` so xorshift64* never gets stuck at zero.
+    /// Creates a fresh `MockHost` starting at `t = 0 ms` with ChaCha8 PRNG streams derived from `seed`.
     pub fn new(seed: u64) -> Self {
         Self {
             now_ms: 0,
-            rng_state: seed.max(1),
-            fault_rng_state: (seed ^ 0x9E37_79B9_7F4A_7C15).max(1),
+            guest_rng: MiniChaCha8::from_seed(seed, 0),
+            fault_rng: MiniChaCha8::from_seed(seed, 1),
             sent: std::vec::Vec::new(),
             commits: std::vec::Vec::new(),
             always_failures: std::vec::Vec::new(),
@@ -730,13 +928,7 @@ impl DetHost for MockHost {
     }
 
     fn rand_u64(&mut self) -> u64 {
-        // Simple deterministic xorshift64* for lightweight native unit tests.
-        let mut x = self.rng_state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng_state = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        self.guest_rng.next_u64()
     }
 
     fn send(&mut self, dst: i32, msg_type: i32, term: i32, key: i32, val: i32) {
@@ -767,19 +959,10 @@ impl DetHost for MockHost {
     }
 
     fn buggify(&mut self, _id: &str, ppm: u32) -> bool {
-        if !self.buggify_enabled || ppm == 0 {
+        if !self.buggify_enabled {
             return false;
         }
-        if ppm >= 1_000_000 {
-            return true;
-        }
-        let mut x = self.fault_rng_state.max(1);
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.fault_rng_state = x;
-        let roll = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        (roll % 1_000_000) < u64::from(ppm)
+        self.fault_rng.chance_ppm(ppm)
     }
 
     fn guide_numeric(&mut self, id: &str, maximize: bool, left: i64, right: i64) {
@@ -1019,5 +1202,43 @@ mod tests {
         exported_abi_check::on_tick();
         exported_abi_check::init(2, 3, 0);
         assert_eq!(exported_abi_check::on_client_write(1, 2), 1);
+    }
+
+    #[test]
+    fn fractional_f64_guidance_preserves_ordering_instead_of_collapsing_to_zero() {
+        let mut h = MockHost::new(33);
+        always_lt!(&mut h, "frac_margin", 0.25_f64, 0.75_f64);
+        always_gt!(&mut h, "neg_frac_margin", 0.1_f64, -0.1_f64);
+        assert!(h.always_failures.is_empty());
+        assert_eq!(h.guidance_numeric.len(), 2);
+        assert!(
+            h.guidance_numeric[0].2 < h.guidance_numeric[0].3,
+            "0.25 must map strictly below 0.75"
+        );
+        assert!(
+            h.guidance_numeric[1].2 > h.guidance_numeric[1].3,
+            "0.1 must map strictly above -0.1"
+        );
+    }
+
+    #[test]
+    fn state_cell_detects_reentrancy_and_recovers_poison_on_reset() {
+        let cell: StateCell<EchoActor> = StateCell::new();
+        let reentrant = cell.with(|_| cell.try_with(|_| ()));
+        assert_eq!(reentrant, Err(StateError::Reentrant));
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cell.with(|_| panic!("boom"));
+        }));
+        assert!(res.is_err());
+        assert_eq!(cell.try_with(|_| ()), Err(StateError::Poisoned));
+
+        // Re-initializing via reset recovers cleanly from poisoned state.
+        let recovered = cell.try_reset_and_with(|a| {
+            a.init(4, 5, 0);
+            a.id
+        });
+        assert_eq!(recovered, Ok(4));
+        assert_eq!(cell.try_with(|a| a.id), Ok(4));
     }
 }

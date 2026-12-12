@@ -57,6 +57,70 @@ impl VirtIp {
             VirtIp::V6(s) => s == [0; 8],
         }
     }
+
+    /// Returns `true` if this address is IPv4 `127.x.x.x` or IPv6 `::1`.
+    pub fn is_loopback(self) -> bool {
+        match self {
+            VirtIp::V4(o) => o[0] == 127,
+            VirtIp::V6(s) => s == [0, 0, 0, 0, 0, 0, 0, 1],
+        }
+    }
+
+    /// Returns the deterministic unique cluster IPv4 address `10.0.<hi>.<lo>` for `node`.
+    pub fn node_cluster_ipv4(node: NodeId) -> Self {
+        let id = node.0.saturating_add(1);
+        VirtIp::V4([10, 0, ((id >> 8) & 0xFF) as u8, (id & 0xFF) as u8])
+    }
+}
+
+/// Per-node virtual network namespace descriptor (isolated loopback + unique `10.0.<hi>.<lo>` IP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeNetNs {
+    /// Owning cluster node identifier.
+    pub node: NodeId,
+    /// Unique routable cluster IPv4 address (`10.0.<hi>.<lo>`).
+    pub cluster_ip: VirtIp,
+    /// Node-private IPv4 loopback (`127.0.0.1`).
+    pub loopback_v4: VirtIp,
+    /// Node-private IPv6 loopback (`::1`).
+    pub loopback_v6: VirtIp,
+}
+
+impl NodeNetNs {
+    /// Constructs the canonical deterministic network namespace for `node`.
+    pub fn for_node(node: NodeId) -> Self {
+        Self {
+            node,
+            cluster_ip: VirtIp::node_cluster_ipv4(node),
+            loopback_v4: VirtIp::loopback(false),
+            loopback_v6: VirtIp::loopback(true),
+        }
+    }
+}
+
+/// RFC 9293 TCP connection state derived from [`TcpPhase`] and half-close flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TcpRfcState {
+    /// Socket is closed or unbound.
+    Closed,
+    /// Socket is actively listening for inbound SYNs.
+    Listen,
+    /// Outbound SYN sent; awaiting handshake completion.
+    SynSent,
+    /// Full-duplex established TCP connection.
+    Established,
+    /// Local write side closed (`FIN` sent); awaiting peer `FIN`.
+    FinWait1,
+    /// Local write side closed and peer acknowledged; awaiting peer `FIN`.
+    FinWait2,
+    /// Peer sent `FIN`; local write side still open.
+    CloseWait,
+    /// Both peers sent `FIN` concurrently.
+    Closing,
+    /// Peer sent `FIN` and local side closed; awaiting final drain.
+    LastAck,
+    /// Connection fully closed and eligible for active socket GC.
+    TimeWait,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -296,6 +360,220 @@ pub struct TcpPathologyConfig {
     pub rst_prob_ppm: u32,
 }
 
+/// FoundationDB-style SwizzleClog configuration cycling rolling asymmetric link clogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwizzleClogConfig {
+    /// Duration of each individual link clog in virtual nanoseconds.
+    pub clog_duration_ns: u64,
+    /// Maximum number of directed links clogged per swizzle wave.
+    pub max_clogged_links: usize,
+}
+
+impl Default for SwizzleClogConfig {
+    fn default() -> Self {
+        Self {
+            clog_duration_ns: 250_000_000, // 250ms
+            max_clogged_links: 2,
+        }
+    }
+}
+
+/// HotOS '17 grey-failure pathology configuration layered onto [`DetSocketHub`].
+///
+/// Models asymmetric one-way link stalls/drops, deterministic Pareto heavy-tail latency,
+/// slow-loris 1-byte TCP trickle links, and per-link token-bucket bandwidth congestion.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GreyFailureConfig {
+    /// Directed links `(src -> dst)` experiencing silent one-way drops/stalls while reverse stays healthy.
+    pub asymmetric_drop_links: BTreeSet<(NodeId, NodeId)>,
+    /// Directed links `(src -> dst)` throttled to slow-loris 1-byte TCP receive chunks.
+    pub slow_loris_links: BTreeSet<(NodeId, NodeId)>,
+    /// Pareto tail-latency scale parameter in nanoseconds (`0` disables Pareto tail).
+    pub pareto_scale_ns: u64,
+    /// Pareto shape parameter `alpha * 100` (e.g. `150` = alpha `1.5`, clamped to `>= 105`).
+    pub pareto_alpha_x100: u32,
+    /// Upper clamp for a single Pareto tail sample in nanoseconds.
+    pub pareto_max_ns: u64,
+    /// Optional per-directed-link token-bucket bandwidth limit in bytes/sec (`0` = unlimited).
+    pub bandwidth_bytes_per_sec: u64,
+    /// Token-bucket burst capacity in bytes (used when `bandwidth_bytes_per_sec > 0`).
+    pub burst_bytes: usize,
+}
+
+/// Deterministic token-bucket state per directed link `(src -> dst)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct TokenBucketState {
+    tokens: u64,
+    last_refill_ns: u64,
+}
+
+/// Deterministic HTTP/1.1 request (`wasi:http/0.2` outgoing/incoming-handler model) over `DetSocketHub` TCP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetHttpRequest {
+    /// HTTP method (e.g. `"GET"`, `"POST"`, `"PUT"`).
+    pub method: String,
+    /// Request path and query string (e.g. `"/v1/kv/alpha"`).
+    pub path: String,
+    /// Canonical lowercase header map.
+    pub headers: BTreeMap<String, String>,
+    /// Request body bytes.
+    pub body: Vec<u8>,
+}
+
+impl DetHttpRequest {
+    /// Encodes this request as wire-format HTTP/1.1 bytes with explicit `Content-Length`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128 + self.body.len());
+        out.extend_from_slice(format!("{} {} HTTP/1.1\r\n", self.method, self.path).as_bytes());
+        let mut has_cl = false;
+        for (k, v) in &self.headers {
+            if k.eq_ignore_ascii_case("content-length") {
+                has_cl = true;
+            }
+            out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+        }
+        if !has_cl {
+            out.extend_from_slice(format!("content-length: {}\r\n", self.body.len()).as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(&self.body);
+        out
+    }
+
+    /// Parses one complete HTTP/1.1 request from `buf`, returning `(request, bytes_consumed)`.
+    pub fn try_parse(buf: &[u8]) -> Result<Option<(Self, usize)>, SocketErr> {
+        let Some(hdr_end) = find_subslice(buf, b"\r\n\r\n") else {
+            return Ok(None);
+        };
+        let head = std::str::from_utf8(&buf[..hdr_end]).map_err(|_| SocketErr::InvalidArgument)?;
+        let mut lines = head.split("\r\n");
+        let req_line = lines.next().ok_or(SocketErr::InvalidArgument)?;
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().ok_or(SocketErr::InvalidArgument)?.to_string();
+        let path = parts.next().ok_or(SocketErr::InvalidArgument)?.to_string();
+        let mut headers = BTreeMap::new();
+        let mut content_len = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().to_string();
+                if key == "content-length" {
+                    content_len = val
+                        .parse::<usize>()
+                        .map_err(|_| SocketErr::InvalidArgument)?;
+                }
+                headers.insert(key, val);
+            }
+        }
+        let body_start = hdr_end + 4;
+        if buf.len() < body_start + content_len {
+            return Ok(None);
+        }
+        let body = buf[body_start..body_start + content_len].to_vec();
+        Ok(Some((
+            Self {
+                method,
+                path,
+                headers,
+                body,
+            },
+            body_start + content_len,
+        )))
+    }
+}
+
+/// Deterministic HTTP/1.1 response (`wasi:http/0.2` model) over `DetSocketHub` TCP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetHttpResponse {
+    /// Numeric HTTP status code (e.g. `200`, `404`, `503`).
+    pub status: u16,
+    /// Canonical lowercase header map.
+    pub headers: BTreeMap<String, String>,
+    /// Response body bytes.
+    pub body: Vec<u8>,
+}
+
+impl DetHttpResponse {
+    /// Encodes this response as wire-format HTTP/1.1 bytes with explicit `Content-Length`.
+    pub fn encode(&self) -> Vec<u8> {
+        let reason = match self.status {
+            200 => "OK",
+            201 => "Created",
+            400 => "Bad Request",
+            404 => "Not Found",
+            500 => "Internal Server Error",
+            503 => "Service Unavailable",
+            _ => "Status",
+        };
+        let mut out = Vec::with_capacity(128 + self.body.len());
+        out.extend_from_slice(format!("HTTP/1.1 {} {reason}\r\n", self.status).as_bytes());
+        let mut has_cl = false;
+        for (k, v) in &self.headers {
+            if k.eq_ignore_ascii_case("content-length") {
+                has_cl = true;
+            }
+            out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+        }
+        if !has_cl {
+            out.extend_from_slice(format!("content-length: {}\r\n", self.body.len()).as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(&self.body);
+        out
+    }
+
+    /// Parses one complete HTTP/1.1 response from `buf`, returning `(response, bytes_consumed)`.
+    pub fn try_parse(buf: &[u8]) -> Result<Option<(Self, usize)>, SocketErr> {
+        let Some(hdr_end) = find_subslice(buf, b"\r\n\r\n") else {
+            return Ok(None);
+        };
+        let head = std::str::from_utf8(&buf[..hdr_end]).map_err(|_| SocketErr::InvalidArgument)?;
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().ok_or(SocketErr::InvalidArgument)?;
+        let mut parts = status_line.split_whitespace();
+        let _proto = parts.next().ok_or(SocketErr::InvalidArgument)?;
+        let status: u16 = parts
+            .next()
+            .ok_or(SocketErr::InvalidArgument)?
+            .parse()
+            .map_err(|_| SocketErr::InvalidArgument)?;
+        let mut headers = BTreeMap::new();
+        let mut content_len = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().to_string();
+                if key == "content-length" {
+                    content_len = val
+                        .parse::<usize>()
+                        .map_err(|_| SocketErr::InvalidArgument)?;
+                }
+                headers.insert(key, val);
+            }
+        }
+        let body_start = hdr_end + 4;
+        if buf.len() < body_start + content_len {
+            return Ok(None);
+        }
+        let body = buf[body_start..body_start + content_len].to_vec();
+        Ok(Some((
+            Self {
+                status,
+                headers,
+                body,
+            },
+            body_start + content_len,
+        )))
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// Deep deterministic snapshot of all sockets, in-flight queues, partitions, and DNS records.
 pub struct DetSocketHubSnapshot {
@@ -306,6 +584,12 @@ pub struct DetSocketHubSnapshot {
     sockets: BTreeMap<SocketId, TcpSocketState>,
     listeners: BTreeMap<VirtAddr, SocketId>,
     bound_addrs: BTreeMap<VirtAddr, SocketId>,
+    #[serde(default)]
+    loopback_isolated: bool,
+    #[serde(default)]
+    local_listeners: BTreeMap<(NodeId, VirtAddr), SocketId>,
+    #[serde(default)]
+    local_bound_addrs: BTreeMap<(NodeId, VirtAddr), SocketId>,
     udp_sockets: BTreeMap<SocketId, UdpSocketState>,
     udp_bound: BTreeMap<VirtAddr, SocketId>,
     isolated_nodes: BTreeSet<NodeId>,
@@ -313,6 +597,10 @@ pub struct DetSocketHubSnapshot {
     dns_hosts: BTreeMap<String, Vec<VirtIp>>,
     udp_pathology: UdpPathologyConfig,
     tcp_pathology: TcpPathologyConfig,
+    #[serde(default)]
+    grey_failure: GreyFailureConfig,
+    #[serde(default)]
+    link_buckets: BTreeMap<(NodeId, NodeId), TokenBucketState>,
     clogged_links: BTreeMap<(NodeId, NodeId), SimTimeNs>,
     pathology_rng: DetRngState,
 }
@@ -331,6 +619,9 @@ pub struct DetSocketHub {
     sockets: BTreeMap<SocketId, TcpSocketState>,
     listeners: BTreeMap<VirtAddr, SocketId>,
     bound_addrs: BTreeMap<VirtAddr, SocketId>,
+    loopback_isolated: bool,
+    local_listeners: BTreeMap<(NodeId, VirtAddr), SocketId>,
+    local_bound_addrs: BTreeMap<(NodeId, VirtAddr), SocketId>,
     udp_sockets: BTreeMap<SocketId, UdpSocketState>,
     udp_bound: BTreeMap<VirtAddr, SocketId>,
     isolated_nodes: BTreeSet<NodeId>,
@@ -338,6 +629,8 @@ pub struct DetSocketHub {
     dns_hosts: BTreeMap<String, Vec<VirtIp>>,
     udp_pathology: UdpPathologyConfig,
     tcp_pathology: TcpPathologyConfig,
+    grey_failure: GreyFailureConfig,
+    link_buckets: BTreeMap<(NodeId, NodeId), TokenBucketState>,
     clogged_links: BTreeMap<(NodeId, NodeId), SimTimeNs>,
     pathology_rng: DetRng,
 }
@@ -359,6 +652,9 @@ impl DetSocketHub {
             sockets: BTreeMap::new(),
             listeners: BTreeMap::new(),
             bound_addrs: BTreeMap::new(),
+            loopback_isolated: false,
+            local_listeners: BTreeMap::new(),
+            local_bound_addrs: BTreeMap::new(),
             udp_sockets: BTreeMap::new(),
             udp_bound: BTreeMap::new(),
             isolated_nodes: BTreeSet::new(),
@@ -366,6 +662,8 @@ impl DetSocketHub {
             dns_hosts: BTreeMap::new(),
             udp_pathology: UdpPathologyConfig::default(),
             tcp_pathology: TcpPathologyConfig::default(),
+            grey_failure: GreyFailureConfig::default(),
+            link_buckets: BTreeMap::new(),
             clogged_links: BTreeMap::new(),
             pathology_rng: Seed64(1).derive_net_rng(),
         }
@@ -381,6 +679,9 @@ impl DetSocketHub {
             sockets: self.sockets.clone(),
             listeners: self.listeners.clone(),
             bound_addrs: self.bound_addrs.clone(),
+            loopback_isolated: self.loopback_isolated,
+            local_listeners: self.local_listeners.clone(),
+            local_bound_addrs: self.local_bound_addrs.clone(),
             udp_sockets: self.udp_sockets.clone(),
             udp_bound: self.udp_bound.clone(),
             isolated_nodes: self.isolated_nodes.clone(),
@@ -388,6 +689,8 @@ impl DetSocketHub {
             dns_hosts: self.dns_hosts.clone(),
             udp_pathology: self.udp_pathology.clone(),
             tcp_pathology: self.tcp_pathology.clone(),
+            grey_failure: self.grey_failure.clone(),
+            link_buckets: self.link_buckets.clone(),
             clogged_links: self.clogged_links.clone(),
             pathology_rng: self.pathology_rng.snapshot(),
         }
@@ -402,6 +705,9 @@ impl DetSocketHub {
         self.sockets = snap.sockets.clone();
         self.listeners = snap.listeners.clone();
         self.bound_addrs = snap.bound_addrs.clone();
+        self.loopback_isolated = snap.loopback_isolated;
+        self.local_listeners = snap.local_listeners.clone();
+        self.local_bound_addrs = snap.local_bound_addrs.clone();
         self.udp_sockets = snap.udp_sockets.clone();
         self.udp_bound = snap.udp_bound.clone();
         self.isolated_nodes = snap.isolated_nodes.clone();
@@ -409,6 +715,8 @@ impl DetSocketHub {
         self.dns_hosts = snap.dns_hosts.clone();
         self.udp_pathology = snap.udp_pathology.clone();
         self.tcp_pathology = snap.tcp_pathology.clone();
+        self.grey_failure = snap.grey_failure.clone();
+        self.link_buckets = snap.link_buckets.clone();
         self.clogged_links = snap.clogged_links.clone();
         self.pathology_rng = DetRng::restore(&snap.pathology_rng);
     }
@@ -601,11 +909,155 @@ impl DetSocketHub {
             h.update(&b.0.to_le_bytes());
             h.update(&until.0.to_le_bytes());
         }
+        h.update(&[u8::from(self.loopback_isolated)]);
+        h.update(&(self.local_listeners.len() as u64).to_le_bytes());
+        for ((node, addr), sid) in &self.local_listeners {
+            h.update(&node.0.to_le_bytes());
+            hash_addr(&mut h, addr);
+            h.update(&sid.0.to_le_bytes());
+        }
+        h.update(&(self.grey_failure.asymmetric_drop_links.len() as u64).to_le_bytes());
+        for (a, b) in &self.grey_failure.asymmetric_drop_links {
+            h.update(&a.0.to_le_bytes());
+            h.update(&b.0.to_le_bytes());
+        }
+        h.update(&(self.grey_failure.slow_loris_links.len() as u64).to_le_bytes());
+        for (a, b) in &self.grey_failure.slow_loris_links {
+            h.update(&a.0.to_le_bytes());
+            h.update(&b.0.to_le_bytes());
+        }
+        h.update(&self.grey_failure.pareto_scale_ns.to_le_bytes());
+        h.update(&self.grey_failure.pareto_alpha_x100.to_le_bytes());
+        h.update(&self.grey_failure.pareto_max_ns.to_le_bytes());
+        h.update(&self.grey_failure.bandwidth_bytes_per_sec.to_le_bytes());
+        h.update(&(self.grey_failure.burst_bytes as u64).to_le_bytes());
         let rng_snap = self.pathology_rng.snapshot();
         h.update(&rng_snap.seed);
         h.update(&rng_snap.word_pos.to_le_bytes());
         h.update(&rng_snap.stream.to_le_bytes());
         PageHash(*h.finalize().as_bytes())
+    }
+
+    /// Enables or disables per-node `NodeNetNs` loopback isolation (`127.0.0.1`/`::1` scoped per node).
+    pub fn set_loopback_isolated(&mut self, isolated: bool) {
+        self.loopback_isolated = isolated;
+    }
+
+    /// Registers a node's deterministic [`NodeNetNs`] (`10.0.<hi>.<lo>` cluster IP + `node-{id}` DNS).
+    pub fn register_node_netns(&mut self, node: NodeId) -> NodeNetNs {
+        let ns = NodeNetNs::for_node(node);
+        self.dns_hosts
+            .insert(format!("node-{}", node.0), vec![ns.cluster_ip]);
+        ns
+    }
+
+    /// Configures HotOS '17 grey-failure pathologies (asymmetric drops, Pareto tail, slow-loris, bandwidth).
+    pub fn set_grey_failure(&mut self, cfg: GreyFailureConfig) {
+        self.grey_failure = cfg;
+    }
+
+    /// Returns the active [`GreyFailureConfig`].
+    pub fn grey_failure(&self) -> &GreyFailureConfig {
+        &self.grey_failure
+    }
+
+    /// FoundationDB-style SwizzleClog wave: deterministically clogs up to `cfg.max_clogged_links`
+    /// directed cross-node links for `cfg.clog_duration_ns`, returning the newly clogged links.
+    pub fn swizzle_clog_step(
+        &mut self,
+        nodes: &[NodeId],
+        now: SimTimeNs,
+        cfg: &SwizzleClogConfig,
+    ) -> Vec<(NodeId, NodeId)> {
+        // Expire completed clogs first so waves cleanly rotate across links.
+        self.clogged_links.retain(|_, until| *until > now);
+        if nodes.len() < 2 || cfg.max_clogged_links == 0 || cfg.clog_duration_ns == 0 {
+            return Vec::new();
+        }
+        let mut pairs: Vec<(NodeId, NodeId)> = Vec::new();
+        for &a in nodes {
+            for &b in nodes {
+                if a != b {
+                    pairs.push((a, b));
+                }
+            }
+        }
+        let mut chosen = Vec::new();
+        let target = cfg.max_clogged_links.min(pairs.len());
+        let until = now.saturating_add(cfg.clog_duration_ns);
+        for _ in 0..target {
+            if pairs.is_empty() {
+                break;
+            }
+            let idx = (self.pathology_rng.next_u64() as usize) % pairs.len();
+            let (src, dst) = pairs.swap_remove(idx);
+            self.clog_link(src, dst, until);
+            chosen.push((src, dst));
+        }
+        chosen
+    }
+
+    /// Returns the RFC 9293 TCP connection state of `id`.
+    pub fn tcp_rfc_state(&self, id: SocketId) -> Option<TcpRfcState> {
+        let st = self.sockets.get(&id)?;
+        Some(match st.phase {
+            TcpPhase::Unbound | TcpPhase::Binding { .. } | TcpPhase::Bound { .. } => {
+                TcpRfcState::Closed
+            }
+            TcpPhase::ListenPending { .. } | TcpPhase::Listening { .. } => TcpRfcState::Listen,
+            TcpPhase::Connecting { .. } => TcpRfcState::SynSent,
+            TcpPhase::Connected { .. } => match (st.write_shutdown, st.peer_closed) {
+                (false, false) => TcpRfcState::Established,
+                (true, false) => {
+                    if st.in_flight.is_empty() {
+                        TcpRfcState::FinWait2
+                    } else {
+                        TcpRfcState::FinWait1
+                    }
+                }
+                (false, true) => TcpRfcState::CloseWait,
+                (true, true) => {
+                    if st.recv_buf.is_empty() && st.in_flight.is_empty() {
+                        TcpRfcState::LastAck
+                    } else {
+                        TcpRfcState::Closing
+                    }
+                }
+            },
+            TcpPhase::Closed => TcpRfcState::TimeWait,
+        })
+    }
+
+    /// Active socket GC: reclaims closed TCP sockets (whose peer is no longer connected to them)
+    /// and closed UDP sockets to keep long-running cluster simulations memory-bounded.
+    pub fn gc_closed_sockets(&mut self) -> usize {
+        let referenced_peers: BTreeSet<SocketId> = self
+            .sockets
+            .values()
+            .filter_map(|st| match st.phase {
+                TcpPhase::Connected { peer, .. } => Some(peer),
+                _ => None,
+            })
+            .collect();
+        let tcp_dead: Vec<SocketId> = self
+            .sockets
+            .iter()
+            .filter(|(id, st)| st.phase == TcpPhase::Closed && !referenced_peers.contains(id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &tcp_dead {
+            self.sockets.remove(id);
+        }
+        let udp_dead: Vec<SocketId> = self
+            .udp_sockets
+            .iter()
+            .filter(|(_, st)| st.phase == UdpPhase::Closed)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &udp_dead {
+            self.udp_sockets.remove(id);
+        }
+        tcp_dead.len() + udp_dead.len()
     }
 
     /// Configure per-socket TCP receive-buffer capacity for deterministic backpressure.
@@ -738,7 +1190,7 @@ impl DetSocketHub {
         }
     }
 
-    /// Returns `true` if traffic from `src` to `dst` is currently blackholed.
+    /// Returns `true` if traffic from `src` to `dst` is currently blackholed or asymmetrically dropped.
     pub fn is_link_blocked(&self, src: NodeId, dst: NodeId) -> bool {
         if src == dst {
             return false;
@@ -746,6 +1198,10 @@ impl DetSocketHub {
         self.isolated_nodes.contains(&src)
             || self.isolated_nodes.contains(&dst)
             || self.partitioned_links.contains(&(src, dst))
+            || self
+                .grey_failure
+                .asymmetric_drop_links
+                .contains(&(src, dst))
     }
 
     fn addr_conflicts(bound: &BTreeMap<VirtAddr, SocketId>, addr: VirtAddr) -> bool {
@@ -834,12 +1290,24 @@ impl DetSocketHub {
 
     /// Completes TCP bind, allocating an ephemeral port when `port == 0`.
     pub fn finish_bind(&mut self, id: SocketId) -> Result<VirtAddr, SocketErr> {
-        let req_addr = match self.sockets.get(&id).ok_or(SocketErr::NotFound)?.phase {
-            TcpPhase::Binding { local } => local,
-            _ => return Err(SocketErr::InvalidState),
+        let (owner, req_addr) = {
+            let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
+            match st.phase {
+                TcpPhase::Binding { local } => (st.owner, local),
+                _ => return Err(SocketErr::InvalidState),
+            }
         };
+        let scoped_loopback = self.loopback_isolated && req_addr.ip.is_loopback();
         let resolved = if req_addr.port == 0 {
             self.alloc_ephemeral_addr(req_addr.ip, false)?
+        } else if scoped_loopback {
+            if self.local_bound_addrs.contains_key(&(owner, req_addr)) {
+                if let Some(st) = self.sockets.get_mut(&id) {
+                    st.phase = TcpPhase::Unbound;
+                }
+                return Err(SocketErr::AddressInUse);
+            }
+            req_addr
         } else {
             if Self::addr_conflicts(&self.bound_addrs, req_addr) {
                 if let Some(st) = self.sockets.get_mut(&id) {
@@ -849,7 +1317,11 @@ impl DetSocketHub {
             }
             req_addr
         };
-        self.bound_addrs.insert(resolved, id);
+        if scoped_loopback {
+            self.local_bound_addrs.insert((owner, resolved), id);
+        } else {
+            self.bound_addrs.insert(resolved, id);
+        }
         if let Some(st) = self.sockets.get_mut(&id) {
             st.phase = TcpPhase::Bound { local: resolved };
         }
@@ -872,11 +1344,18 @@ impl DetSocketHub {
 
     /// Transitions a bound TCP socket into the `Listening` state.
     pub fn finish_listen(&mut self, id: SocketId) -> Result<(), SocketErr> {
-        let (local, backlog) = match self.sockets.get(&id).ok_or(SocketErr::NotFound)?.phase {
-            TcpPhase::ListenPending { local, backlog } => (local, backlog),
-            _ => return Err(SocketErr::InvalidState),
+        let (owner, local, backlog) = {
+            let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
+            match st.phase {
+                TcpPhase::ListenPending { local, backlog } => (st.owner, local, backlog),
+                _ => return Err(SocketErr::InvalidState),
+            }
         };
-        self.listeners.insert(local, id);
+        if self.loopback_isolated && local.ip.is_loopback() {
+            self.local_listeners.insert((owner, local), id);
+        } else {
+            self.listeners.insert(local, id);
+        }
         if let Some(st) = self.sockets.get_mut(&id) {
             st.phase = TcpPhase::Listening { local, backlog };
         }
@@ -885,17 +1364,26 @@ impl DetSocketHub {
 
     /// Begins the WASI two-phase TCP connect to `remote`.
     pub fn start_connect(&mut self, id: SocketId, remote: VirtAddr) -> Result<(), SocketErr> {
-        let (is_v6, phase) = {
+        let (owner, is_v6, phase) = {
             let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
             if remote.ip.is_v6() != st.is_v6 {
                 return Err(SocketErr::InvalidArgument);
             }
-            (st.is_v6, st.phase.clone())
+            (st.owner, st.is_v6, st.phase.clone())
         };
         let local = match phase {
             TcpPhase::Unbound => {
-                let addr = self.alloc_ephemeral_addr(VirtIp::loopback(is_v6), false)?;
-                self.bound_addrs.insert(addr, id);
+                let src_ip = if self.loopback_isolated && !remote.ip.is_loopback() && !is_v6 {
+                    VirtIp::node_cluster_ipv4(owner)
+                } else {
+                    VirtIp::loopback(is_v6)
+                };
+                let addr = self.alloc_ephemeral_addr(src_ip, false)?;
+                if self.loopback_isolated && addr.ip.is_loopback() {
+                    self.local_bound_addrs.insert((owner, addr), id);
+                } else {
+                    self.bound_addrs.insert(addr, id);
+                }
                 addr
             }
             TcpPhase::Bound { local } => local,
@@ -909,25 +1397,40 @@ impl DetSocketHub {
 
     /// Completes TCP connect, enforcing family match, listener backlog, and partitions.
     pub fn finish_connect(&mut self, id: SocketId) -> Result<(VirtAddr, VirtAddr), SocketErr> {
-        let (local, remote) = match self.sockets.get(&id).ok_or(SocketErr::NotFound)?.phase {
-            TcpPhase::Connecting { local, remote } => (local, remote),
-            _ => return Err(SocketErr::InvalidState),
+        let (client_owner, local, remote) = {
+            let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
+            match st.phase {
+                TcpPhase::Connecting { local, remote } => (st.owner, local, remote),
+                _ => return Err(SocketErr::InvalidState),
+            }
         };
         let wildcard = VirtAddr {
             ip: VirtIp::unspecified(remote.ip.is_v6()),
             port: remote.port,
         };
-        let Some(&listener_id) = self
-            .listeners
-            .get(&remote)
-            .or_else(|| self.listeners.get(&wildcard))
-        else {
+        let listener_opt = if self.loopback_isolated && remote.ip.is_loopback() {
+            self.local_listeners
+                .get(&(client_owner, remote))
+                .or_else(|| {
+                    self.listeners.get(&wildcard).filter(|&&lid| {
+                        self.sockets
+                            .get(&lid)
+                            .is_some_and(|lst| lst.owner == client_owner)
+                    })
+                })
+                .copied()
+        } else {
+            self.listeners
+                .get(&remote)
+                .or_else(|| self.listeners.get(&wildcard))
+                .copied()
+        };
+        let Some(listener_id) = listener_opt else {
             if let Some(st) = self.sockets.get_mut(&id) {
                 st.phase = TcpPhase::Bound { local };
             }
             return Err(SocketErr::ConnectionRefused);
         };
-        let client_owner = self.sockets.get(&id).ok_or(SocketErr::NotFound)?.owner;
         let listener_owner = self
             .sockets
             .get(&listener_id)
@@ -1082,12 +1585,51 @@ impl DetSocketHub {
             return Err(SocketErr::ConnectionReset);
         }
         let mut delay_ns = self.default_delay_ns;
+        let mut to_write = data.len().min(avail);
         if src_owner != dst_owner {
             if self.tcp_pathology.max_jitter_ns > 0 {
                 let jitter = self
                     .pathology_rng
                     .gen_range_u64(0, self.tcp_pathology.max_jitter_ns);
                 delay_ns = delay_ns.saturating_add(jitter);
+            }
+            // HotOS '17 Pareto heavy-tail latency: scale * (1 / U^(1/alpha) - 1), clamped.
+            if self.grey_failure.pareto_scale_ns > 0 && self.grey_failure.pareto_max_ns > 0 {
+                let u_bits = self.pathology_rng.next_u64() | 1;
+                let u = (u_bits as f64) / ((u64::MAX as f64) + 1.0);
+                let alpha = (self.grey_failure.pareto_alpha_x100.max(105) as f64) / 100.0;
+                let tail = ((self.grey_failure.pareto_scale_ns as f64)
+                    * (u.powf(-1.0 / alpha) - 1.0))
+                    .max(0.0)
+                    .min(self.grey_failure.pareto_max_ns as f64) as u64;
+                delay_ns = delay_ns.saturating_add(tail);
+            }
+            // Per-link token-bucket bandwidth congestion limiting.
+            if self.grey_failure.bandwidth_bytes_per_sec > 0 {
+                let burst = (self.grey_failure.burst_bytes as u64).max(1);
+                let bucket =
+                    self.link_buckets
+                        .entry((src_owner, dst_owner))
+                        .or_insert(TokenBucketState {
+                            tokens: burst,
+                            last_refill_ns: now.0,
+                        });
+                let elapsed_ns = now.0.saturating_sub(bucket.last_refill_ns);
+                if elapsed_ns > 0 {
+                    let added = (u128::from(elapsed_ns)
+                        * u128::from(self.grey_failure.bandwidth_bytes_per_sec)
+                        / 1_000_000_000u128) as u64;
+                    if added > 0 {
+                        bucket.tokens = bucket.tokens.saturating_add(added).min(burst);
+                        bucket.last_refill_ns = now.0;
+                    }
+                }
+                if bucket.tokens == 0 {
+                    return Err(SocketErr::WouldBlock);
+                }
+                let allowed = (bucket.tokens as usize).min(to_write).max(1);
+                bucket.tokens = bucket.tokens.saturating_sub(allowed as u64);
+                to_write = allowed;
             }
             if self.tcp_pathology.clog_prob_ppm > 0
                 && self.tcp_pathology.clog_duration_ns > 0
@@ -1108,7 +1650,6 @@ impl DetSocketHub {
             .sockets
             .get_mut(&peer)
             .ok_or(SocketErr::ConnectionReset)?;
-        let to_write = data.len().min(avail);
         // Strictly preserve TCP in-order byte-stream monotonicity: a later segment can
         // never overtake an earlier in-flight segment on the same TCP connection.
         if let Some((last_at, _)) = peer_st.in_flight.back()
@@ -1128,14 +1669,29 @@ impl DetSocketHub {
 
     /// Drains up to `max_len` bytes from a TCP socket's receive buffer (`Ok(vec![])` on EOF).
     pub fn recv(&mut self, id: SocketId, max_len: usize) -> Result<Vec<u8>, SocketErr> {
+        let slow_loris = {
+            let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
+            if let TcpPhase::Connected { peer, .. } = st.phase
+                && let Some(peer_st) = self.sockets.get(&peer)
+            {
+                self.grey_failure
+                    .slow_loris_links
+                    .contains(&(peer_st.owner, st.owner))
+            } else {
+                false
+            }
+        };
         let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
         if !matches!(st.phase, TcpPhase::Connected { .. }) {
             return Err(SocketErr::InvalidState);
         }
-        let capped_max = match self.tcp_pathology.max_read_chunk_bytes {
+        let mut capped_max = match self.tcp_pathology.max_read_chunk_bytes {
             Some(cap) if cap > 0 => max_len.min(cap),
             _ => max_len,
         };
+        if slow_loris {
+            capped_max = capped_max.min(1);
+        }
         if !st.recv_buf.is_empty() {
             let take = capped_max.min(st.recv_buf.len());
             let mut out = Vec::with_capacity(take);
@@ -1153,6 +1709,28 @@ impl DetSocketHub {
             return Ok(Vec::new()); // clean EOF only after all in-flight segments are delivered
         }
         Err(SocketErr::WouldBlock)
+    }
+
+    /// Encodes and sends a deterministic HTTP/1.1 request (`wasi:http/0.2` model) over connected TCP socket `id`.
+    pub fn send_http_request_at(
+        &mut self,
+        id: SocketId,
+        req: &DetHttpRequest,
+        now: SimTimeNs,
+    ) -> Result<usize, SocketErr> {
+        let bytes = req.encode();
+        self.send_at(id, &bytes, now)
+    }
+
+    /// Encodes and sends a deterministic HTTP/1.1 response (`wasi:http/0.2` model) over connected TCP socket `id`.
+    pub fn send_http_response_at(
+        &mut self,
+        id: SocketId,
+        resp: &DetHttpResponse,
+        now: SimTimeNs,
+    ) -> Result<usize, SocketErr> {
+        let bytes = resp.encode();
+        self.send_at(id, &bytes, now)
     }
 
     /// Half-closes the read and/or write direction of a TCP socket (sequencing FIN after in-flight bytes).
@@ -1185,6 +1763,7 @@ impl DetSocketHub {
         let Some(st) = self.sockets.get_mut(&id) else {
             return;
         };
+        let owner = st.owner;
         let old_phase = std::mem::replace(&mut st.phase, TcpPhase::Closed);
         let orphaned: Vec<SocketId> = st.accept_queue.drain(..).collect();
         match old_phase {
@@ -1194,13 +1773,22 @@ impl DetSocketHub {
                 if self.bound_addrs.get(&local) == Some(&id) {
                     self.bound_addrs.remove(&local);
                 }
+                if self.local_bound_addrs.get(&(owner, local)) == Some(&id) {
+                    self.local_bound_addrs.remove(&(owner, local));
+                }
             }
             TcpPhase::Listening { local, .. } => {
                 if self.listeners.get(&local) == Some(&id) {
                     self.listeners.remove(&local);
                 }
+                if self.local_listeners.get(&(owner, local)) == Some(&id) {
+                    self.local_listeners.remove(&(owner, local));
+                }
                 if self.bound_addrs.get(&local) == Some(&id) {
                     self.bound_addrs.remove(&local);
+                }
+                if self.local_bound_addrs.get(&(owner, local)) == Some(&id) {
+                    self.local_bound_addrs.remove(&(owner, local));
                 }
                 for srv_id in orphaned {
                     if let Some(srv) = self.sockets.get_mut(&srv_id) {
@@ -1216,6 +1804,9 @@ impl DetSocketHub {
             TcpPhase::Connected { local, peer, .. } => {
                 if self.bound_addrs.get(&local) == Some(&id) {
                     self.bound_addrs.remove(&local);
+                }
+                if self.local_bound_addrs.get(&(owner, local)) == Some(&id) {
+                    self.local_bound_addrs.remove(&(owner, local));
                 }
                 if let Some(peer_st) = self.sockets.get_mut(&peer) {
                     peer_st.peer_closed = true;
@@ -2394,5 +2985,138 @@ mod tests {
         let u2 = hub.create_udp(NodeId(0));
         hub.udp_start_bind(u2, uaddr).unwrap();
         assert_eq!(hub.udp_finish_bind(u2), Ok(uaddr));
+    }
+
+    #[test]
+    fn node_netns_isolates_loopback_and_routes_cluster_ips_with_rfc_gc() {
+        let mut hub = DetSocketHub::new();
+        hub.set_loopback_isolated(true);
+        let ns0 = hub.register_node_netns(NodeId(0));
+        let ns1 = hub.register_node_netns(NodeId(1));
+        assert_eq!(ns0.cluster_ip, VirtIp::V4([10, 0, 0, 1]));
+        assert_eq!(ns1.cluster_ip, VirtIp::V4([10, 0, 0, 2]));
+        assert_eq!(hub.resolve_dns("node-0").unwrap(), vec![ns0.cluster_ip]);
+
+        // Both nodes can simultaneously bind 127.0.0.1:8080 without AddressInUse!
+        let lo = VirtAddr::v4([127, 0, 0, 1], 8080);
+        let s0 = hub.create_tcp(NodeId(0));
+        hub.start_bind(s0, lo).unwrap();
+        hub.finish_bind(s0).unwrap();
+        hub.start_listen(s0, 4).unwrap();
+        hub.finish_listen(s0).unwrap();
+        assert_eq!(hub.tcp_rfc_state(s0), Some(TcpRfcState::Listen));
+
+        let s1 = hub.create_tcp(NodeId(1));
+        hub.start_bind(s1, lo).unwrap();
+        hub.finish_bind(s1).unwrap();
+        hub.start_listen(s1, 4).unwrap();
+        hub.finish_listen(s1).unwrap();
+
+        // Cross-node connect via 10.0.0.1 works cleanly!
+        let srv_cluster = hub.create_tcp(NodeId(0));
+        let caddr = VirtAddr {
+            ip: ns0.cluster_ip,
+            port: 9000,
+        };
+        hub.start_bind(srv_cluster, caddr).unwrap();
+        hub.finish_bind(srv_cluster).unwrap();
+        hub.start_listen(srv_cluster, 4).unwrap();
+        hub.finish_listen(srv_cluster).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect(cli, caddr).unwrap();
+        assert_eq!(hub.tcp_rfc_state(cli), Some(TcpRfcState::SynSent));
+        hub.finish_connect(cli).unwrap();
+        assert_eq!(hub.tcp_rfc_state(cli), Some(TcpRfcState::Established));
+        let acc = hub.accept(srv_cluster).unwrap();
+
+        // Half-close transitions RFC 9293 states cleanly and GC reclaims closed sockets.
+        hub.shutdown(cli, false, true).unwrap();
+        assert_eq!(hub.tcp_rfc_state(cli), Some(TcpRfcState::FinWait2));
+        assert_eq!(hub.tcp_rfc_state(acc), Some(TcpRfcState::CloseWait));
+        hub.close(cli);
+        hub.close(acc);
+        assert_eq!(hub.tcp_rfc_state(cli), Some(TcpRfcState::TimeWait));
+        assert_eq!(hub.gc_closed_sockets(), 2);
+        assert_eq!(hub.tcp_rfc_state(cli), None);
+    }
+
+    #[test]
+    fn swizzle_clog_grey_failure_and_http_over_tcp_are_deterministic() {
+        let mut hub = DetSocketHub::new();
+        hub.set_pathology_seed(Seed64(42));
+        let nodes = [NodeId(0), NodeId(1), NodeId(2)];
+        let clogged = hub.swizzle_clog_step(
+            &nodes,
+            SimTimeNs::from_ms(10),
+            &SwizzleClogConfig::default(),
+        );
+        assert_eq!(clogged.len(), 2);
+        assert!(hub.is_link_clogged(clogged[0].0, clogged[0].1, SimTimeNs::from_ms(100)));
+        assert!(!hub.is_link_clogged(clogged[0].0, clogged[0].1, SimTimeNs::from_ms(300)));
+
+        // Slow-loris + token-bucket + Pareto tail + HTTP/1.1 over TCP round-trip.
+        let mut hub2 = DetSocketHub::new();
+        let mut gf = GreyFailureConfig {
+            pareto_scale_ns: 1_000_000,
+            pareto_alpha_x100: 150,
+            pareto_max_ns: 50_000_000,
+            bandwidth_bytes_per_sec: 1_000_000,
+            burst_bytes: 4096,
+            ..Default::default()
+        };
+        gf.slow_loris_links.insert((NodeId(1), NodeId(0)));
+        hub2.set_grey_failure(gf);
+
+        let srv = hub2.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([10, 0, 0, 1], 8080);
+        hub2.start_bind(srv, addr).unwrap();
+        hub2.finish_bind(srv).unwrap();
+        hub2.start_listen(srv, 4).unwrap();
+        hub2.finish_listen(srv).unwrap();
+
+        let cli = hub2.create_tcp(NodeId(1));
+        hub2.start_connect(cli, addr).unwrap();
+        hub2.finish_connect(cli).unwrap();
+        let acc = hub2.accept(srv).unwrap();
+
+        let req = DetHttpRequest {
+            method: "POST".into(),
+            path: "/kv/alpha".into(),
+            headers: BTreeMap::from([("host".into(), "node-0".into())]),
+            body: b"hello-detwasm".to_vec(),
+        };
+        hub2.send_http_request_at(cli, &req, SimTimeNs::from_ms(0))
+            .unwrap();
+        assert!(hub2.deliver_ready(SimTimeNs::from_ms(100)));
+
+        // Slow-loris link forces 1-byte recv chunks until full HTTP request reassembles!
+        let mut raw = Vec::new();
+        while let Ok(chunk) = hub2.recv(acc, 64) {
+            assert_eq!(
+                chunk.len(),
+                1,
+                "slow-loris link must trickle 1 byte per recv"
+            );
+            raw.extend_from_slice(&chunk);
+        }
+        let (parsed_req, consumed) = DetHttpRequest::try_parse(&raw).unwrap().unwrap();
+        assert_eq!(consumed, raw.len());
+        assert_eq!(parsed_req.method, "POST");
+        assert_eq!(parsed_req.path, "/kv/alpha");
+        assert_eq!(parsed_req.body, b"hello-detwasm");
+
+        let resp = DetHttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: b"ok".to_vec(),
+        };
+        hub2.send_http_response_at(acc, &resp, SimTimeNs::from_ms(100))
+            .unwrap();
+        assert!(hub2.deliver_ready(SimTimeNs::from_ms(200)));
+        let resp_bytes = hub2.recv(cli, 512).unwrap();
+        let (parsed_resp, _) = DetHttpResponse::try_parse(&resp_bytes).unwrap().unwrap();
+        assert_eq!(parsed_resp.status, 200);
+        assert_eq!(parsed_resp.body, b"ok");
     }
 }

@@ -10,6 +10,7 @@ use detwasm_sim::{
     ChaosConfig, GuidanceSummary, InvariantViolation, ScheduledFault, SimCluster, SimNode,
     SometimesSummary, SwarmProfile,
 };
+use detwasm_snap::SpinBitstate;
 use detwasm_types::{DetError, PageHash, Seed64};
 
 use crate::BranchStep;
@@ -182,6 +183,73 @@ where
     })
 }
 
+/// Deterministic Entropic (Böhme et al., ESEC/FSE '20) species-abundance energy table.
+///
+/// Assigns higher selection energy to corpus recipes that exercise rare Wasm branch edges,
+/// rare happens-before causality pairs, novel Zobrist/Merkle states, or close CmpLog sites,
+/// while decaying energy smoothly as a recipe is repeatedly fuzzed.
+#[derive(Debug, Clone, Default)]
+pub struct EntropicCorpus {
+    feature_freq: BTreeMap<u64, u64>,
+    total_hits: u64,
+}
+
+impl EntropicCorpus {
+    /// Domain tag for Wasm bytecode branch edges.
+    pub const TAG_COV_EDGE: u64 = 1u64 << 60;
+    /// Domain tag for happens-before causality pairs.
+    pub const TAG_HB_EDGE: u64 = 2u64 << 60;
+    /// Domain tag for novel Zobrist/Merkle cluster states.
+    pub const TAG_STATE_HASH: u64 = 3u64 << 60;
+    /// Domain tag for guidance/CmpLog assertion sites.
+    pub const TAG_CMPLOG_SITE: u64 = 4u64 << 60;
+
+    /// Encodes a domain-tagged 64-bit feature identifier.
+    #[inline]
+    pub fn tag_feature(tag: u64, raw: u64) -> u64 {
+        tag | (raw & 0x0FFF_FFFF_FFFF_FFFF)
+    }
+
+    /// Records a batch of observed features in canonical order and returns how many were brand new.
+    pub fn observe_features(&mut self, features: &[u64]) -> usize {
+        let mut novel = 0usize;
+        for &f in features {
+            let entry = self.feature_freq.entry(f).or_insert(0);
+            if *entry == 0 {
+                novel += 1;
+            }
+            *entry = entry.saturating_add(1);
+            self.total_hits = self.total_hits.saturating_add(1);
+        }
+        novel
+    }
+
+    /// Computes fixed-point Entropic information energy (millibits) for a recipe's feature set.
+    ///
+    /// Using fixed-point `u64` millibits guarantees deterministic cross-platform tie-breaking.
+    pub fn energy_millibits(&self, features: &[u64], times_fuzzed: u64) -> u64 {
+        if features.is_empty() || self.total_hits == 0 {
+            return 1;
+        }
+        let total = self.total_hits as f64;
+        let mut info = 0.0_f64;
+        for &f in features {
+            let c = self.feature_freq.get(&f).copied().unwrap_or(1).max(1) as f64;
+            let p = (c / total).clamp(1e-12, 1.0);
+            // Shannon self-information weighted by inverse species abundance (1 / c).
+            info += (-p.log2()) / c;
+        }
+        let decay = 1.0 / (1.0 + (times_fuzzed as f64)).log2().max(1.0);
+        let scaled = (info * decay * 1000.0).clamp(1.0, (u64::MAX / 2) as f64);
+        scaled as u64
+    }
+
+    /// Returns total distinct species features discovered across the campaign.
+    pub fn distinct_features(&self) -> usize {
+        self.feature_freq.len()
+    }
+}
+
 /// A deterministic trace-prefix recipe stored in the bounded per-assertion champion pool.
 ///
 /// Works identically for both Core Actors and WASI 0.2/0.3 clusters without requiring
@@ -200,10 +268,16 @@ pub struct ChampionRecipe {
     pub prefix_step: u64,
     /// Prior branch steps executed before `prefix_step` (empty for fresh root seeds).
     pub branch_chain: Vec<BranchStep>,
+    /// Canonical species features observed by this recipe (for Entropic power scheduling).
+    pub features: Vec<u64>,
+    /// Number of times this recipe has been selected for trace-prefix branching.
+    pub times_fuzzed: u64,
+    /// Latest Entropic scheduling energy (fixed-point millibits).
+    pub entropic_energy_milli: u64,
 }
 
 /// Configuration for [`run_guided_swarm`] (VOPR Swarm Testing + Antithesis-style Numeric/Boolean
-/// Guidance + Bounded Per-Assertion Champion Pool with Quiescent Trace-Prefix Branching).
+/// Guidance + Entropic Power Scheduling + Bounded Per-Assertion Champion Pool).
 #[derive(Debug, Clone)]
 pub struct GuidedSwarmConfig {
     /// Starting 64-bit seed.
@@ -258,6 +332,10 @@ pub struct GuidedSwarmReport {
     pub total_hb_novelty: usize,
     /// Distinct Wasm bytecode branch edges reached across all runs (when coverage-instrumented).
     pub total_cov_edges: usize,
+    /// Distinct novel cluster states admitted by the Holzmann SPIN bitstate filter.
+    pub unique_states_bitstate: u64,
+    /// Total distinct Entropic species features tracked across all 4 signals.
+    pub entropic_features: usize,
     /// Final bounded champion pool snapshots (sorted canonically).
     pub champions: Vec<ChampionRecipe>,
 }
@@ -294,6 +372,7 @@ where
         root_profile: SwarmProfile,
         branch_chain: Vec<BranchStep>,
         was_branch: bool,
+        total_steps: u64,
         report: detwasm_sim::RunReport,
     }
 
@@ -302,6 +381,9 @@ where
     let k_cap = cfg.champions_per_assertion.max(1);
 
     let mut champions_by_id: BTreeMap<String, Vec<ChampionRecipe>> = BTreeMap::new();
+    let mut entropic = EntropicCorpus::default();
+    let mut state_bitstate = SpinBitstate::new(128 * 1024); // 128 KiB fast bitstate filter
+    let mut unique_states_bitstate = 0u64;
     let mut all_failures: Vec<SwarmFailure> = Vec::new();
     let mut merged_sometimes = SometimesSummary::default();
     let mut merged_guidance = GuidanceSummary::default();
@@ -313,19 +395,44 @@ where
     let mut cursor = 0u64;
     while cursor < cfg.total_runs {
         let end = (cursor + batch_size).min(cfg.total_runs);
-        let mut non_cmplog: Vec<ChampionRecipe> = Vec::new();
-        let mut cmplog_champs: Vec<ChampionRecipe> = Vec::new();
-        for (aid, v) in &champions_by_id {
-            if aid.starts_with("__cmplog") {
-                cmplog_champs.extend(v.iter().cloned());
-            } else {
-                non_cmplog.extend(v.iter().cloned());
+
+        // Recompute Entropic energy across all retained champions deterministically before batch dispatch.
+        let mut non_cmplog: Vec<(String, usize, ChampionRecipe)> = Vec::new();
+        let mut cmplog_champs: Vec<(String, usize, ChampionRecipe)> = Vec::new();
+        for (aid, pool) in &mut champions_by_id {
+            for (slot_idx, champ) in pool.iter_mut().enumerate() {
+                champ.entropic_energy_milli =
+                    entropic.energy_millibits(&champ.features, champ.times_fuzzed);
+                let item = (aid.clone(), slot_idx, champ.clone());
+                if aid.starts_with("__cmplog") {
+                    cmplog_champs.push(item);
+                } else {
+                    non_cmplog.push(item);
+                }
             }
         }
+        let sort_by_entropic =
+            |a: &(String, usize, ChampionRecipe), b: &(String, usize, ChampionRecipe)| {
+                b.2.entropic_energy_milli
+                    .cmp(&a.2.entropic_energy_milli)
+                    .then_with(|| b.2.score.cmp(&a.2.score))
+                    .then_with(|| a.0.cmp(&b.0))
+                    .then_with(|| a.2.base_seed.0.cmp(&b.2.base_seed.0))
+                    .then_with(|| a.2.prefix_step.cmp(&b.2.prefix_step))
+            };
+        non_cmplog.sort_by(sort_by_entropic);
+        cmplog_champs.sort_by(sort_by_entropic);
         let cmplog_cap = non_cmplog.len().max(k_cap);
         cmplog_champs.truncate(cmplog_cap);
         let mut flat_champions = non_cmplog;
         flat_champions.extend(cmplog_champs);
+        flat_champions.sort_by(sort_by_entropic);
+
+        // Deterministic weighted Entropic selection across the batch using cumulative energy.
+        let total_energy: u128 = flat_champions
+            .iter()
+            .map(|c| u128::from(c.2.entropic_energy_milli.max(1)))
+            .sum();
 
         let mut batch: Vec<WorkItem> = Vec::with_capacity((end - cursor) as usize);
         for run_idx in cursor..end {
@@ -333,13 +440,37 @@ where
             let profile = SwarmProfile::sample(seed, base_chaos);
             let do_branch = !flat_champions.is_empty() && (run_idx % 2 == 1);
             if do_branch {
-                let champ = flat_champions[((run_idx / 2) as usize) % flat_champions.len()].clone();
+                let target = if total_energy > 0 {
+                    let h = seed
+                        .0
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add(run_idx.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                    let mut pick = (u128::from(h)) % total_energy;
+                    let mut chosen = 0usize;
+                    for (idx, c) in flat_champions.iter().enumerate() {
+                        let e = u128::from(c.2.entropic_energy_milli.max(1));
+                        if pick < e {
+                            chosen = idx;
+                            break;
+                        }
+                        pick -= e;
+                    }
+                    chosen
+                } else {
+                    ((run_idx / 2) as usize) % flat_champions.len()
+                };
+                let (ref aid, slot_idx, ref champ) = flat_champions[target];
+                if let Some(pool) = champions_by_id.get_mut(aid)
+                    && let Some(entry) = pool.get_mut(slot_idx)
+                {
+                    entry.times_fuzzed = entry.times_fuzzed.saturating_add(1);
+                }
                 let branch_seed =
                     Seed64(seed.0.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
                 let suffix_profile = SwarmProfile::sample(branch_seed, base_chaos);
                 batch.push(WorkItem::Branch {
                     run_idx,
-                    champion: champ,
+                    champion: champ.clone(),
                     branch_seed,
                     suffix_profile,
                 });
@@ -353,6 +484,7 @@ where
         }
 
         let next_idx = AtomicU64::new(0);
+        let err_stop = AtomicBool::new(false);
         let outcomes: Mutex<Vec<BatchOutcome>> = Mutex::new(Vec::new());
         let first_err: Mutex<Option<DetError>> = Mutex::new(None);
         let batch_ref = &batch;
@@ -362,7 +494,7 @@ where
             for _ in 0..workers {
                 s.spawn(|| {
                     loop {
-                        if first_err.lock().unwrap().is_some() {
+                        if err_stop.load(Ordering::Acquire) {
                             break;
                         }
                         let pos = next_idx.fetch_add(1, Ordering::Relaxed) as usize;
@@ -384,6 +516,7 @@ where
                                         root_profile: profile.clone(),
                                         branch_chain: Vec::new(),
                                         was_branch: false,
+                                        total_steps: c.steps_executed,
                                         report: rep,
                                     })
                                 })
@@ -438,6 +571,7 @@ where
                                             root_profile: champion.prefix_profile.clone(),
                                             branch_chain: next_chain,
                                             was_branch: true,
+                                            total_steps: c.steps_executed,
                                             report: rep,
                                         })
                                     } else {
@@ -448,6 +582,7 @@ where
                                             root_profile: champion.prefix_profile.clone(),
                                             branch_chain: next_chain,
                                             was_branch: true,
+                                            total_steps: c.steps_executed,
                                             report: rep,
                                         })
                                     }
@@ -461,6 +596,7 @@ where
                                 if g.is_none() {
                                     *g = Some(e);
                                 }
+                                err_stop.store(true, Ordering::Release);
                                 break;
                             }
                         }
@@ -484,27 +620,81 @@ where
             }
             merged_sometimes.merge(&o.report.sometimes);
             merged_guidance.merge(&o.report.guidance);
+
+            // Build canonical 4-signal species feature vector for Entropic power scheduling.
+            let mut run_features: Vec<u64> = Vec::new();
+            for &edge in &o.report.cov_edges {
+                run_features.push(EntropicCorpus::tag_feature(
+                    EntropicCorpus::TAG_COV_EDGE,
+                    u64::from(edge),
+                ));
+            }
+            for &(a, b, c, d) in &o.report.hb_novelty {
+                let packed = (u64::from(a) << 48)
+                    | (u64::from(b) << 32)
+                    | (u64::from(c) << 16)
+                    | u64::from(d);
+                run_features.push(EntropicCorpus::tag_feature(
+                    EntropicCorpus::TAG_HB_EDGE,
+                    packed,
+                ));
+            }
+            let h_bytes = o.report.cluster_merkle_root.0;
+            let state_lo = u64::from_le_bytes(h_bytes[0..8].try_into().unwrap());
+            let state_hi = u64::from_le_bytes(h_bytes[8..16].try_into().unwrap());
+            let state_128 = u128::from(state_lo) | (u128::from(state_hi) << 64);
+            let is_novel_state = state_bitstate.insert_and_check(state_128);
+            if is_novel_state {
+                unique_states_bitstate = unique_states_bitstate.saturating_add(1);
+            }
+            run_features.push(EntropicCorpus::tag_feature(
+                EntropicCorpus::TAG_STATE_HASH,
+                state_lo ^ state_hi,
+            ));
+            for aid in o.report.guidance.best_by_id.keys() {
+                let h = blake3::hash(aid.as_bytes());
+                let raw = u64::from_le_bytes(h.as_bytes()[0..8].try_into().unwrap());
+                run_features.push(EntropicCorpus::tag_feature(
+                    EntropicCorpus::TAG_CMPLOG_SITE,
+                    raw,
+                ));
+            }
+            run_features.sort_unstable();
+            run_features.dedup();
+            let novel_features = entropic.observe_features(&run_features);
+            let run_energy = entropic.energy_millibits(&run_features, 0);
+
             merged_hb.extend(o.report.hb_novelty.iter().copied());
             let prev_cov = merged_cov.len();
             merged_cov.extend(o.report.cov_edges.iter().copied());
-            if merged_cov.len() > prev_cov {
+            if merged_cov.len() > prev_cov || (is_novel_state && novel_features > 0) {
                 let pool = champions_by_id
                     .entry("__wasm_cov_novelty".to_string())
                     .or_default();
                 pool.push(ChampionRecipe {
                     assertion_id: "__wasm_cov_novelty".to_string(),
-                    score: merged_cov.len() as i128,
+                    score: (merged_cov.len() as i128).saturating_add(novel_features as i128),
                     base_seed: o.root_seed,
                     prefix_profile: o.root_profile.clone(),
-                    prefix_step: (o.report.steps / 2).max(1),
+                    prefix_step: (o.total_steps / 2).max(1),
                     branch_chain: o.branch_chain.clone(),
+                    features: run_features.clone(),
+                    times_fuzzed: 0,
+                    entropic_energy_milli: run_energy,
                 });
                 pool.sort_by(|a, b| {
-                    b.score
-                        .cmp(&a.score)
+                    b.entropic_energy_milli
+                        .cmp(&a.entropic_energy_milli)
+                        .then_with(|| b.score.cmp(&a.score))
                         .then_with(|| a.base_seed.0.cmp(&b.base_seed.0))
+                        .then_with(|| a.prefix_step.cmp(&b.prefix_step))
+                        .then_with(|| a.branch_chain.len().cmp(&b.branch_chain.len()))
                 });
-                pool.dedup_by(|a, b| a.base_seed == b.base_seed && a.prefix_step == b.prefix_step);
+                pool.dedup_by(|a, b| {
+                    a.base_seed == b.base_seed
+                        && a.prefix_step == b.prefix_step
+                        && a.branch_chain == b.branch_chain
+                });
                 pool.truncate(k_cap);
             }
 
@@ -520,21 +710,30 @@ where
                     prefix_profile: o.root_profile.clone(),
                     prefix_step: best.step,
                     branch_chain: o.branch_chain.clone(),
+                    features: run_features.clone(),
+                    times_fuzzed: 0,
+                    entropic_energy_milli: run_energy,
                 });
                 pool.sort_by(|a, b| {
                     b.score
                         .cmp(&a.score)
+                        .then_with(|| b.entropic_energy_milli.cmp(&a.entropic_energy_milli))
                         .then_with(|| a.base_seed.0.cmp(&b.base_seed.0))
                         .then_with(|| a.prefix_step.cmp(&b.prefix_step))
+                        .then_with(|| a.branch_chain.len().cmp(&b.branch_chain.len()))
                 });
-                pool.dedup_by(|a, b| a.base_seed == b.base_seed && a.prefix_step == b.prefix_step);
+                pool.dedup_by(|a, b| {
+                    a.base_seed == b.base_seed
+                        && a.prefix_step == b.prefix_step
+                        && a.branch_chain == b.branch_chain
+                });
                 pool.truncate(k_cap);
             }
 
             if let Some(v) = o.report.violations.first() {
                 all_failures.push(SwarmFailure {
                     seed: o.root_seed,
-                    steps: o.report.steps,
+                    steps: o.total_steps,
                     violation: v.clone(),
                     recorded_faults: o.report.recorded_faults,
                     merkle_root: o.report.cluster_merkle_root,
@@ -565,6 +764,37 @@ where
         guidance: merged_guidance,
         total_hb_novelty: merged_hb.len(),
         total_cov_edges: merged_cov.len(),
+        unique_states_bitstate,
+        entropic_features: entropic.distinct_features(),
         champions,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entropic_corpus_prioritizes_rare_species_and_decays_saturated_seeds() {
+        let mut corpus = EntropicCorpus::default();
+        let common = EntropicCorpus::tag_feature(EntropicCorpus::TAG_COV_EDGE, 1);
+        let rare = EntropicCorpus::tag_feature(EntropicCorpus::TAG_COV_EDGE, 99);
+        for _ in 0..50 {
+            corpus.observe_features(&[common]);
+        }
+        assert_eq!(corpus.observe_features(&[rare]), 1);
+
+        let e_common = corpus.energy_millibits(&[common], 0);
+        let e_rare = corpus.energy_millibits(&[rare], 0);
+        assert!(
+            e_rare > e_common * 10,
+            "rare species must receive far higher Entropic energy: rare={e_rare}, common={e_common}"
+        );
+
+        let e_rare_fuzzed = corpus.energy_millibits(&[rare], 16);
+        assert!(
+            e_rare_fuzzed < e_rare,
+            "Entropic energy must decay as times_fuzzed increases"
+        );
+    }
 }

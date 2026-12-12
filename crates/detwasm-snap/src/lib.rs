@@ -11,17 +11,29 @@
 //! - [`SnapshotStore`] retains multi-node [`ClusterSnapshot`]s in a deterministic
 //!   `BTreeMap` with explicit reference-counted pruning.
 
+/// High-density `XorDelta4K`, SIMD page diffing, `CasSlabArena`, `SpinBitstate`, and `Revolve`.
+pub mod delta;
 /// Persistent 4 KiB canonical Merkle page tree.
 pub mod page_tree;
-/// `mprotect` + signal-handler dirty-page tracker for Wasm linear memory.
+/// 3-tier adaptive dirty-page tracker for Wasm linear memory.
 pub mod tracked_region;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub use delta::{
+    CasSlabArena, DEFAULT_SPIN_BITSTATE_BYTES, DeltaError, DeltaPageHeader, PageId, RevolveAction,
+    SLAB_CHUNK_BYTES, SLAB_CLASS_SIZES, SpinBitstate, XOR_DELTA_MAX_LEN, braid_recency_keep_steps,
+    revolve_beta, revolve_binomial_split, revolve_min_sweeps, revolve_reverse_schedule,
+    simd_page_is_zero_4k, simd_pages_equal_4k, xor_delta_apply_inplace, xor_delta_encode,
+    xor_delta_reconstruct,
+};
 use detwasm_types::{DetRngState, DetVal, IncarnationId, NodeId, PageHash, SimTimeNs, SnapshotId};
-pub use page_tree::{PageTree, SNAP_PAGE_SIZE};
-pub use tracked_region::{TrackedRegion, host_os_page_size, snapshot_backend_name};
+pub use page_tree::{PageTree, SNAP_PAGE_SIZE, zobrist_mix128};
+pub use tracked_region::{
+    DirtyBackendTier, TrackedRegion, host_os_page_size, probe_dirty_backend_tier,
+    recommended_tier_for_heap, snapshot_backend_name,
+};
 
 /// Serializable snapshot of a single Wasm `funcref` table (size + canonical function indices).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +175,8 @@ pub struct ClusterSnapshot<S> {
     pub sim_state: Arc<S>,
     /// Canonical BLAKE3 digest over `(now, nodes)`.
     pub cluster_hash: PageHash,
+    /// O(N)-computed 128-bit Zobrist XOR-hash combining all nodes' `PageTree::zobrist_hash`.
+    pub zobrist_hash: u128,
 }
 
 impl<S> ClusterSnapshot<S> {
@@ -177,17 +191,130 @@ impl<S> ClusterSnapshot<S> {
         }
         PageHash(*h.finalize().as_bytes())
     }
+
+    /// Computes a fast 128-bit Zobrist cluster state digest over `(now, nodes)`.
+    pub fn compute_cluster_zobrist(now: SimTimeNs, nodes: &[NodeSnapshot]) -> u128 {
+        let mut acc = u128::from(now.0).wrapping_mul(0x9E37_79B9_7F4A_7C15_D1B5_4A32_D192_ED03);
+        for n in nodes {
+            let node_mix = (u128::from(n.node_id.0) << 64) ^ u128::from(n.incarnation.0);
+            acc ^= n.memory.zobrist_hash.rotate_left((n.node_id.0 * 13) & 127)
+                ^ node_mix.wrapping_mul(0xD6E8_FEB8_6659_FD93_94D0_49BB_1331_11EB);
+        }
+        acc
+    }
+}
+
+/// Doom `z_zone.c`-inspired eviction priority tier for retained snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PurgeTag {
+    /// Never evicted automatically (root checkpoint, user-pinned states, failing witnesses).
+    Pinned,
+    /// Active multiverse beam frontier or Studio scrub cursor neighborhood.
+    Frontier,
+    /// Cold cached state evictable in O(1) while preserving its compact [`EliteRecipe`].
+    Cache,
+}
+
+/// Elite (1984) / Doom `.LMP`-inspired compact regeneration recipe retained after a
+/// [`PurgeTag::Cache`] snapshot is evicted under memory pressure (`<= 48` bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EliteRecipe {
+    /// Evicted snapshot identifier.
+    pub snapshot_id: SnapshotId,
+    /// Nearest surviving ancestor checkpoint (if any) from which deterministic replay can resume.
+    pub ancestor_id: Option<SnapshotId>,
+    /// Root simulation seed.
+    pub root_seed: u64,
+    /// Target simulation step to replay up to.
+    pub target_step: u64,
+    /// Deterministic hash of the branch choice chain leading to this snapshot.
+    pub branch_hash: u64,
 }
 
 struct SnapshotEntry<S> {
     snapshot: ClusterSnapshot<S>,
     refcount: u32,
+    tag: PurgeTag,
+    estimated_bytes: usize,
+    recipe: Option<EliteRecipe>,
 }
 
-/// Deterministic `BTreeMap`-backed CoW snapshot store with refcounted pruning.
+/// Queries the current process Resident Set Size (RSS) in bytes via `/proc/self/statm` on Linux.
+///
+/// Synchronous and reliable on both bare-metal Linux and gVisor Sentry containers.
+pub fn process_rss_bytes() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let resident_pages: usize = statm.split_whitespace().nth(1)?.parse().ok()?;
+        Some(resident_pages.saturating_mul(host_os_page_size()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Queries cgroup v2 or v1 memory utilization ratio (`0.0..=1.0+`) if a finite limit is configured.
+///
+/// Intended as a high-water circuit breaker (`> 0.82`) alongside [`process_rss_bytes`].
+pub fn cgroup_memory_ratio() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        // cgroup v2: /sys/fs/cgroup/memory.current and memory.max
+        if let (Ok(cur_s), Ok(max_s)) = (
+            std::fs::read_to_string("/sys/fs/cgroup/memory.current"),
+            std::fs::read_to_string("/sys/fs/cgroup/memory.max"),
+        ) {
+            let max_trim = max_s.trim();
+            if max_trim != "max"
+                && let (Ok(cur), Ok(max)) = (cur_s.trim().parse::<u64>(), max_trim.parse::<u64>())
+                && max > 0
+            {
+                return Some(cur as f64 / max as f64);
+            }
+        }
+        // cgroup v1 fallback
+        if let (Ok(cur_s), Ok(max_s)) = (
+            std::fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+            std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+        ) && let (Ok(cur), Ok(max)) = (cur_s.trim().parse::<u64>(), max_s.trim().parse::<u64>())
+            && max > 0
+            && max < (1u64 << 50)
+        {
+            return Some(cur as f64 / max as f64);
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn estimate_snapshot_bytes(nodes: &[NodeSnapshot]) -> usize {
+    // Base metadata overhead + non-zero 4 KiB pages + globals/tables estimate.
+    let mut total = 512usize;
+    for n in nodes {
+        total = total.saturating_add(
+            n.memory
+                .non_zero_page_count()
+                .saturating_mul(SNAP_PAGE_SIZE),
+        );
+        total = total.saturating_add(n.globals.len().saturating_mul(64));
+        total = total.saturating_add(n.tables.len().saturating_mul(128));
+    }
+    total
+}
+
+/// Deterministic `BTreeMap`-backed CoW snapshot store with refcounted pruning,
+/// Doom [`PurgeTag`] tiers, [`EliteRecipe`] eviction survival, and `BudgetDAG-GC`.
 pub struct SnapshotStore<S> {
     next_id: u64,
     entries: BTreeMap<SnapshotId, SnapshotEntry<S>>,
+    evicted_recipes: BTreeMap<SnapshotId, EliteRecipe>,
+    tracked_bytes: usize,
+    memory_budget_bytes: Option<usize>,
 }
 
 impl<S> Default for SnapshotStore<S> {
@@ -202,10 +329,31 @@ impl<S> SnapshotStore<S> {
         Self {
             next_id: 1,
             entries: BTreeMap::new(),
+            evicted_recipes: BTreeMap::new(),
+            tracked_bytes: 0,
+            memory_budget_bytes: None,
         }
     }
 
-    /// Inserts a new cluster snapshot with initial refcount `1` and returns its [`SnapshotId`].
+    /// Configures a soft/hard memory budget in bytes for `BudgetDAG-GC` eviction.
+    pub fn set_memory_budget_bytes(&mut self, budget: Option<usize>) {
+        self.memory_budget_bytes = budget;
+        if let Some(limit) = budget {
+            self.evict_to_budget(limit);
+        }
+    }
+
+    /// Returns the configured memory budget in bytes (if any).
+    pub fn memory_budget_bytes(&self) -> Option<usize> {
+        self.memory_budget_bytes
+    }
+
+    /// Returns total estimated tracked bytes across all currently live snapshots.
+    pub fn tracked_bytes(&self) -> usize {
+        self.tracked_bytes
+    }
+
+    /// Inserts a new cluster snapshot with initial refcount `1` and [`PurgeTag::Frontier`].
     pub fn insert(
         &mut self,
         parent: Option<SnapshotId>,
@@ -213,9 +361,33 @@ impl<S> SnapshotStore<S> {
         nodes: Vec<NodeSnapshot>,
         sim_state: S,
     ) -> SnapshotId {
+        self.insert_with_tag(parent, now, nodes, sim_state, PurgeTag::Frontier, None)
+    }
+
+    /// Inserts a cluster snapshot with an explicit Doom [`PurgeTag`] and optional [`EliteRecipe`].
+    ///
+    /// If a memory budget is configured and exceeded, automatically runs `BudgetDAG-GC` to
+    /// evict [`PurgeTag::Cache`] entries first (retaining their compact recipes).
+    pub fn insert_with_tag(
+        &mut self,
+        parent: Option<SnapshotId>,
+        now: SimTimeNs,
+        nodes: Vec<NodeSnapshot>,
+        sim_state: S,
+        tag: PurgeTag,
+        mut recipe: Option<EliteRecipe>,
+    ) -> SnapshotId {
         let id = SnapshotId(self.next_id);
         self.next_id += 1;
+        if let Some(r) = recipe.as_mut() {
+            r.snapshot_id = id;
+            if r.ancestor_id.is_none() {
+                r.ancestor_id = parent;
+            }
+        }
+        let estimated_bytes = estimate_snapshot_bytes(&nodes);
         let cluster_hash = ClusterSnapshot::<S>::compute_cluster_hash(now, &nodes);
+        let zobrist_hash = ClusterSnapshot::<S>::compute_cluster_zobrist(now, &nodes);
         let snap = ClusterSnapshot {
             id,
             parent,
@@ -223,20 +395,113 @@ impl<S> SnapshotStore<S> {
             nodes: Arc::new(nodes),
             sim_state: Arc::new(sim_state),
             cluster_hash,
+            zobrist_hash,
         };
+        self.tracked_bytes = self.tracked_bytes.saturating_add(estimated_bytes);
         self.entries.insert(
             id,
             SnapshotEntry {
                 snapshot: snap,
                 refcount: 1,
+                tag,
+                estimated_bytes,
+                recipe,
             },
         );
+        if let Some(limit) = self.memory_budget_bytes
+            && self.tracked_bytes > limit
+        {
+            self.evict_to_budget(limit);
+        }
         id
+    }
+
+    /// Updates the Doom [`PurgeTag`] for an existing snapshot.
+    pub fn set_purge_tag(&mut self, id: SnapshotId, tag: PurgeTag) -> bool {
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.tag = tag;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the [`PurgeTag`] of a live snapshot.
+    pub fn purge_tag(&self, id: SnapshotId) -> Option<PurgeTag> {
+        self.entries.get(&id).map(|e| e.tag)
     }
 
     /// Looks up a retained snapshot by ID.
     pub fn get(&self, id: SnapshotId) -> Option<&ClusterSnapshot<S>> {
         self.entries.get(&id).map(|e| &e.snapshot)
+    }
+
+    /// Looks up the surviving [`EliteRecipe`] for a live or evicted snapshot.
+    pub fn elite_recipe(&self, id: SnapshotId) -> Option<&EliteRecipe> {
+        if let Some(e) = self.entries.get(&id) {
+            return e.recipe.as_ref();
+        }
+        self.evicted_recipes.get(&id)
+    }
+
+    /// Number of evicted snapshots whose compact [`EliteRecipe`] is still indexed.
+    pub fn evicted_recipe_count(&self) -> usize {
+        self.evicted_recipes.len()
+    }
+
+    /// Evicts all [`PurgeTag::Cache`] snapshots (Apollo Tier-1 shed), keeping their [`EliteRecipe`]s.
+    /// Returns the number of evicted snapshots.
+    pub fn evict_cache_tier(&mut self) -> usize {
+        let victims: Vec<SnapshotId> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.tag == PurgeTag::Cache)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &victims {
+            self.evict_entry(*id);
+        }
+        victims.len()
+    }
+
+    /// Runs deterministic `BudgetDAG-GC` until `tracked_bytes <= target_bytes` or only
+    /// [`PurgeTag::Pinned`] entries remain.
+    ///
+    /// Evicts oldest [`PurgeTag::Cache`] snapshots first, then oldest [`PurgeTag::Frontier`]
+    /// snapshots if still over budget. Never evicts [`PurgeTag::Pinned`].
+    pub fn evict_to_budget(&mut self, target_bytes: usize) -> usize {
+        let mut evicted = 0usize;
+        for tier in [PurgeTag::Cache, PurgeTag::Frontier] {
+            if self.tracked_bytes <= target_bytes {
+                break;
+            }
+            let candidates: Vec<SnapshotId> = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.tag == tier)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in candidates {
+                if self.tracked_bytes <= target_bytes {
+                    break;
+                }
+                if self.evict_entry(id) {
+                    evicted += 1;
+                }
+            }
+        }
+        evicted
+    }
+
+    fn evict_entry(&mut self, id: SnapshotId) -> bool {
+        let Some(entry) = self.entries.remove(&id) else {
+            return false;
+        };
+        self.tracked_bytes = self.tracked_bytes.saturating_sub(entry.estimated_bytes);
+        if let Some(recipe) = entry.recipe {
+            self.evicted_recipes.insert(id, recipe);
+        }
+        true
     }
 
     /// Increments the reference count for `id`, returning `false` if not present.
@@ -263,7 +528,9 @@ impl<S> SnapshotStore<S> {
             return false;
         };
         if should_remove {
-            self.entries.remove(&id);
+            if let Some(entry) = self.entries.remove(&id) {
+                self.tracked_bytes = self.tracked_bytes.saturating_sub(entry.estimated_bytes);
+            }
             true
         } else {
             false
@@ -437,6 +704,7 @@ mod tests {
             seed: [0xAB; 32],
             stream: 7,
             word_pos: pos,
+            version: detwasm_types::RngVersion::V2LemireUnbiased,
         }
     }
 
@@ -646,5 +914,88 @@ mod tests {
         );
         assert!(diff.rng_diff);
         assert_eq!(diff.table_diffs.len(), 1);
+    }
+
+    #[test]
+    fn budget_dag_gc_20k_snapshots_evicts_cache_preserves_pinned_and_elite_recipes() {
+        let mut store: SnapshotStore<u64> = SnapshotStore::new();
+        // Tight 512 KiB budget across 20,000 snapshots!
+        store.set_memory_budget_bytes(Some(512 * 1024));
+
+        // Pin root snapshot #1.
+        let root_id = store.insert_with_tag(
+            None,
+            SimTimeNs(0),
+            vec![sample_node(0, 0, 0)],
+            0,
+            PurgeTag::Pinned,
+            Some(EliteRecipe {
+                snapshot_id: SnapshotId(0),
+                ancestor_id: None,
+                root_seed: 42,
+                target_step: 0,
+                branch_hash: 0,
+            }),
+        );
+
+        let mut p = [0u8; SNAP_PAGE_SIZE];
+        let mut last_id = root_id;
+        for step in 1..=20_000u64 {
+            p[0] = (step & 0xFF) as u8;
+            p[1] = ((step >> 8) & 0xFF) as u8;
+            let mem = PageTree::empty(SNAP_PAGE_SIZE)
+                .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(p)))]);
+            let mut node = sample_node(0, 0, step as i32);
+            node.memory = mem;
+            let id = store.insert_with_tag(
+                Some(root_id),
+                SimTimeNs(step * 1000),
+                vec![node],
+                step,
+                PurgeTag::Cache,
+                Some(EliteRecipe {
+                    snapshot_id: SnapshotId(0),
+                    ancestor_id: Some(root_id),
+                    root_seed: 42,
+                    target_step: step,
+                    branch_hash: step.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                }),
+            );
+            last_id = id;
+        }
+
+        // Memory budget strictly honored, root Pinned survived, and evicted recipes stay indexed!
+        assert!(
+            store.tracked_bytes() <= 512 * 1024,
+            "tracked_bytes {} exceeded 512 KiB budget",
+            store.tracked_bytes()
+        );
+        assert!(store.get(root_id).is_some(), "Pinned root must survive GC");
+        assert!(store.get(last_id).is_some(), "Most recent snapshot lives");
+        assert!(store.len() < 200, "live snapshots should be tightly capped");
+        assert!(store.evicted_recipe_count() > 19_000);
+        let old_recipe = store
+            .elite_recipe(SnapshotId(100))
+            .expect("evicted snapshot must keep its EliteRecipe");
+        assert_eq!(old_recipe.root_seed, 42);
+        assert_eq!(old_recipe.ancestor_id, Some(root_id));
+        assert!(std::mem::size_of::<EliteRecipe>() <= 64);
+    }
+
+    #[test]
+    fn dirty_backend_probe_and_simd_tier_region_work() {
+        let tier = probe_dirty_backend_tier();
+        assert!(!tier.as_str().is_empty());
+        let rec = recommended_tier_for_heap(1024 * 1024);
+        assert!(matches!(
+            rec,
+            DirtyBackendTier::PagemapScan | DirtyBackendTier::SimdPageDiff
+        ));
+        let ps = host_os_page_size();
+        let region =
+            TrackedRegion::new_with_tier(2 * ps, 4 * ps, 0, DirtyBackendTier::SimdPageDiff)
+                .unwrap();
+        assert_eq!(region.active_tier(), DirtyBackendTier::SimdPageDiff);
+        assert!(region.is_degraded_full_scan());
     }
 }

@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use detwasm_sim::{ChaosConfig, SchedulerMode, SimCluster, SimNode};
-use detwasm_snap::{NodeStateDiff, diff_node_snapshots};
+use detwasm_snap::{NodeStateDiff, SpinBitstate, diff_node_snapshots};
 use detwasm_types::{DetError, NodeId, PageHash, Seed64, SnapshotId, TraceEntry, trace_kind};
 use serde::{Deserialize, Serialize};
 
@@ -92,13 +92,15 @@ fn eval_checkpoint_prob<N: SimNode>(
             failures += 1;
             continue;
         }
+        // Paired Common Random Numbers (CRN): branch `b` uses the same future chaos seed across
+        // all checkpoints (independent of `ckpt_step` and `salt`), dramatically reducing estimator
+        // variance on ΔP(bug) between adjacent steps.
         let branch_seed = Seed64(
             cfg.failing_seed
                 .0
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(salt.wrapping_mul(1_000_003))
-                .wrapping_add(ckpt_step.wrapping_mul(7_919))
-                .wrapping_add(b as u64 + 1),
+                .wrapping_add((b as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                .wrapping_add(salt.wrapping_mul(0)),
         );
         cluster.fork_branch(branch_seed, cfg.chaos.clone());
         let steps_left = remaining_horizon.saturating_sub(ckpt_step);
@@ -287,6 +289,7 @@ where
     let mut hi_trace_len = captured[best_to_idx].3;
     let mut hi_prob = checkpoints[best_to_idx].failure_prob_pct;
 
+    let mut refine_snaps: Vec<SnapshotId> = Vec::new();
     let max_refine_iters =
         (hi_step.saturating_sub(lo_step).max(1).ilog2() as u64).saturating_add(2);
     let mut refine_iter = 0u64;
@@ -312,6 +315,7 @@ where
             break;
         }
         let (mid_snap, _) = cluster.snapshot(Some(lo_snap))?;
+        refine_snaps.push(mid_snap);
         let mid_hash = cluster
             .snapshots
             .get(mid_snap)
@@ -376,6 +380,12 @@ where
                 causal_memory_diffs.push(d);
             }
         }
+    }
+    for sid in refine_snaps.into_iter().rev() {
+        cluster.release_snapshot(sid);
+    }
+    for &(_, sid, _, _) in captured.iter().rev() {
+        cluster.release_snapshot(sid);
     }
 
     Ok(BlameReport {
@@ -546,6 +556,13 @@ pub fn export_blame_html_report(report: &BlameReport) -> String {
     )
 }
 
+/// Default hard cap on concurrently live frontier snapshots held by [`run_snapshot_tree_explorer`].
+pub const DEFAULT_MAX_LIVE_SNAPSHOTS: usize = 2_048;
+
+fn default_max_live_snapshots() -> usize {
+    DEFAULT_MAX_LIVE_SNAPSHOTS
+}
+
 /// Traversal strategy for [`run_snapshot_tree_explorer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExploreStrategy {
@@ -553,6 +570,11 @@ pub enum ExploreStrategy {
     Bfs,
     /// Depth-first search (reaches deep protocol states quickly with bounded frontier).
     Dfs,
+    /// Level-by-level Beam search retaining the top `width` highest-novelty states per depth.
+    Beam {
+        /// Maximum number of frontier states carried into the next depth level.
+        width: usize,
+    },
 }
 
 /// Explicit semantic protocol action explored at each frontier node in [`run_snapshot_tree_explorer`].
@@ -597,7 +619,7 @@ pub struct ExploreConfig {
     pub num_nodes: u32,
     /// Guest bug-mode flag.
     pub bug_mode: i32,
-    /// Traversal strategy (`Bfs` or `Dfs`).
+    /// Traversal strategy (`Bfs`, `Dfs`, or `Beam { width }`).
     pub strategy: ExploreStrategy,
     /// Maximum search depth (number of branching epochs).
     pub max_depth: usize,
@@ -607,6 +629,9 @@ pub struct ExploreConfig {
     pub stride_steps: u64,
     /// Hard cap on total states explored before stopping cleanly.
     pub max_states: usize,
+    /// Hard cap on concurrently live frontier snapshots (`default: 2,048`).
+    #[serde(default = "default_max_live_snapshots")]
+    pub max_live_snapshots: usize,
     /// Base chaos configuration.
     pub chaos: ChaosConfig,
 }
@@ -640,9 +665,13 @@ pub struct ExploreReport {
 
 fn build_semantic_actions(num_nodes: u32, branch_factor: usize) -> Vec<ExploreAction> {
     let mut actions = vec![ExploreAction::Normal];
-    if num_nodes > 0 {
-        actions.push(ExploreAction::PartitionNode(0));
-        actions.push(ExploreAction::CrashRestart(0));
+    // Round-robin partition faults across ALL nodes before adding crashes/cluster faults so
+    // small `branch_factor` budgets (e.g. 4) exercise multiple distinct nodes instead of only Node(0).
+    for n in 0..num_nodes {
+        actions.push(ExploreAction::PartitionNode(n));
+    }
+    for n in 0..num_nodes {
+        actions.push(ExploreAction::CrashRestart(n));
     }
     actions.extend([
         ExploreAction::DropBurst,
@@ -650,10 +679,6 @@ fn build_semantic_actions(num_nodes: u32, branch_factor: usize) -> Vec<ExploreAc
         ExploreAction::UrwSchedule,
         ExploreAction::PctcpSchedule,
     ]);
-    for n in 1..num_nodes {
-        actions.push(ExploreAction::PartitionNode(n));
-        actions.push(ExploreAction::CrashRestart(n));
-    }
     actions.truncate(branch_factor.max(1));
     actions
 }
@@ -684,6 +709,9 @@ where
 
     let mut visited: BTreeSet<PageHash> = BTreeSet::new();
     visited.insert(root_hash);
+    let mut bitstate = SpinBitstate::new(128 * 1024);
+    let root_128 = u128::from_le_bytes(root_hash.0[0..16].try_into().unwrap());
+    bitstate.insert_and_check(root_128);
 
     // Frontier entries: (snapshot_id, depth, branch_seed_path, action_labels)
     let mut frontier: VecDeque<(SnapshotId, usize, Vec<u64>, Vec<String>)> = VecDeque::new();
@@ -692,16 +720,195 @@ where
     let actions = build_semantic_actions(cfg.num_nodes, cfg.branch_factor);
     let stride = cfg.stride_steps.max(1);
     let max_states = cfg.max_states.max(1);
+    let max_live_snaps = cfg.max_live_snapshots.max(1);
 
     let mut states_explored = 0usize;
     let mut states_pruned = 0usize;
     let mut max_depth_reached = 0usize;
     let mut total_cow_restores = 0usize;
 
+    if let ExploreStrategy::Beam { width } = cfg.strategy {
+        struct BeamCandidate {
+            score: u64,
+            hash: PageHash,
+            snap_id: SnapshotId,
+            depth: usize,
+            path: Vec<u64>,
+            actions: Vec<String>,
+        }
+        let beam_width = width.max(1).min(max_live_snaps);
+        let mut current_level: Vec<(SnapshotId, usize, Vec<u64>, Vec<String>)> =
+            frontier.into_iter().collect();
+        let mut seen_cov_edges: BTreeSet<u32> = BTreeSet::new();
+
+        while !current_level.is_empty() && states_explored < max_states {
+            let mut next_candidates: Vec<BeamCandidate> = Vec::new();
+
+            for (snap_id, depth, path, action_path) in current_level.drain(..) {
+                if depth >= cfg.max_depth || states_explored >= max_states {
+                    cluster.release_snapshot(snap_id);
+                    continue;
+                }
+                for (b, action) in actions.iter().enumerate() {
+                    if states_explored >= max_states {
+                        break;
+                    }
+                    cluster.restore(snap_id)?;
+                    total_cow_restores += 1;
+
+                    let branch_seed_val = cfg
+                        .base_seed
+                        .0
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add(((depth + 1) as u64).wrapping_mul(1_000_003))
+                        .wrapping_add((states_explored as u64).wrapping_mul(97))
+                        .wrapping_add(b as u64 + 1);
+
+                    let mut edge_chaos = cfg.chaos.clone();
+                    match action {
+                        ExploreAction::Normal => {}
+                        ExploreAction::DropBurst => {
+                            edge_chaos.drop_prob_ppm = edge_chaos.drop_prob_ppm.max(250_000);
+                        }
+                        ExploreAction::PartitionNode(_)
+                        | ExploreAction::HealPartitions
+                        | ExploreAction::CrashRestart(_) => {}
+                        ExploreAction::UrwSchedule => {
+                            edge_chaos.scheduler = SchedulerMode::Urw { window_ms: 50 };
+                        }
+                        ExploreAction::PctcpSchedule => {
+                            edge_chaos.scheduler = SchedulerMode::Pctcp {
+                                depth: 3,
+                                window_ms: 50,
+                            };
+                        }
+                    }
+                    cluster.fork_branch(Seed64(branch_seed_val), edge_chaos);
+                    match action {
+                        ExploreAction::PartitionNode(n) => cluster.isolate_node_now(NodeId(*n)),
+                        ExploreAction::HealPartitions => cluster.heal_all_partitions_now(),
+                        ExploreAction::CrashRestart(n) => {
+                            cluster.schedule_crash_now(NodeId(*n), 25)
+                        }
+                        _ => {}
+                    }
+
+                    let mut violated = None;
+                    for _ in 0..stride {
+                        if !cluster.step_once()? {
+                            break;
+                        }
+                        if !cluster.violations().is_empty() {
+                            violated = Some(cluster.violations()[0].message.clone());
+                            break;
+                        }
+                    }
+                    states_explored += 1;
+                    let next_depth = depth + 1;
+                    if next_depth > max_depth_reached {
+                        max_depth_reached = next_depth;
+                    }
+
+                    let mut next_path = path.clone();
+                    next_path.push(branch_seed_val);
+                    let mut next_actions = action_path.clone();
+                    next_actions.push(action.label());
+
+                    if let Some(msg) = violated {
+                        for cand in next_candidates {
+                            cluster.release_snapshot(cand.snap_id);
+                        }
+                        cluster.release_snapshot(snap_id);
+                        return Ok(ExploreReport {
+                            strategy: cfg.strategy,
+                            states_explored,
+                            unique_states: visited.len(),
+                            states_pruned,
+                            max_depth_reached,
+                            total_cow_restores,
+                            counterexample_found: true,
+                            counterexample_depth: Some(next_depth),
+                            counterexample_branch_seeds: next_path,
+                            counterexample_actions: next_actions,
+                            violation_message: Some(msg),
+                        });
+                    }
+
+                    let (child_id, _) = cluster.snapshot(Some(snap_id))?;
+                    let child_hash = cluster
+                        .protocol_state_hash(child_id)
+                        .unwrap_or(PageHash([0u8; 32]));
+                    let child_128 = u128::from_le_bytes(child_hash.0[0..16].try_into().unwrap());
+                    let novel_bit = bitstate.insert_and_check(child_128);
+                    if visited.insert(child_hash) {
+                        if next_depth < cfg.max_depth {
+                            // Deterministic beam score: novel coverage edges + SPIN bitstate novelty + HB novelty.
+                            let mut new_edges = 0u64;
+                            for &e in &cluster.cov_edges {
+                                if seen_cov_edges.insert(e) {
+                                    new_edges += 1;
+                                }
+                            }
+                            let score = new_edges
+                                .saturating_mul(100)
+                                .saturating_add(u64::from(novel_bit) * 10)
+                                .saturating_add(cluster.hb_novelty.len() as u64)
+                                .saturating_add(1);
+                            next_candidates.push(BeamCandidate {
+                                score,
+                                hash: child_hash,
+                                snap_id: child_id,
+                                depth: next_depth,
+                                path: next_path,
+                                actions: next_actions,
+                            });
+                        } else {
+                            cluster.release_snapshot(child_id);
+                        }
+                    } else {
+                        states_pruned += 1;
+                        cluster.release_snapshot(child_id);
+                    }
+                }
+                cluster.release_snapshot(snap_id);
+            }
+
+            // Retain strictly the top `beam_width` states (sorted deterministically) and release the rest.
+            next_candidates
+                .sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.hash.0.cmp(&b.hash.0)));
+            for (rank, cand) in next_candidates.into_iter().enumerate() {
+                if rank < beam_width {
+                    current_level.push((cand.snap_id, cand.depth, cand.path, cand.actions));
+                } else {
+                    states_pruned += 1;
+                    cluster.release_snapshot(cand.snap_id);
+                }
+            }
+        }
+        for (sid, _, _, _) in current_level {
+            cluster.release_snapshot(sid);
+        }
+
+        return Ok(ExploreReport {
+            strategy: cfg.strategy,
+            states_explored,
+            unique_states: visited.len(),
+            states_pruned,
+            max_depth_reached,
+            total_cow_restores,
+            counterexample_found: false,
+            counterexample_depth: None,
+            counterexample_branch_seeds: Vec::new(),
+            counterexample_actions: Vec::new(),
+            violation_message: None,
+        });
+    }
+
     while states_explored < max_states {
         let next_item = match cfg.strategy {
             ExploreStrategy::Bfs => frontier.pop_front(),
             ExploreStrategy::Dfs => frontier.pop_back(),
+            ExploreStrategy::Beam { .. } => unreachable!(),
         };
         let Some((snap_id, depth, path, action_path)) = next_item else {
             break;
@@ -776,6 +983,10 @@ where
             next_actions.push(action.label());
 
             if let Some(msg) = violated {
+                for (fid, _, _, _) in frontier {
+                    cluster.release_snapshot(fid);
+                }
+                cluster.release_snapshot(snap_id);
                 return Ok(ExploreReport {
                     strategy: cfg.strategy,
                     states_explored,
@@ -795,10 +1006,15 @@ where
             let child_hash = cluster
                 .protocol_state_hash(child_id)
                 .unwrap_or(PageHash([0u8; 32]));
+            let child_128 = u128::from_le_bytes(child_hash.0[0..16].try_into().unwrap());
+            bitstate.insert_and_check(child_128);
             if visited.insert(child_hash) {
-                if next_depth < cfg.max_depth {
+                if next_depth < cfg.max_depth && frontier.len() < max_live_snaps {
                     frontier.push_back((child_id, next_depth, next_path, next_actions));
                 } else {
+                    if next_depth < cfg.max_depth {
+                        states_pruned += 1;
+                    }
                     cluster.release_snapshot(child_id);
                 }
             } else {
@@ -807,6 +1023,10 @@ where
             }
         }
         cluster.release_snapshot(snap_id);
+    }
+
+    for (fid, _, _, _) in frontier {
+        cluster.release_snapshot(fid);
     }
 
     Ok(ExploreReport {
@@ -985,6 +1205,7 @@ mod tests {
             branch_factor: 4,
             stride_steps: 4,
             max_states: 40,
+            max_live_snapshots: DEFAULT_MAX_LIVE_SNAPSHOTS,
             chaos,
         };
         let report = run_snapshot_tree_explorer(&cfg, |s, n| {
@@ -1025,6 +1246,7 @@ mod tests {
             branch_factor: 3,
             stride_steps: 5,
             max_states: 50,
+            max_live_snapshots: DEFAULT_MAX_LIVE_SNAPSHOTS,
             chaos,
         };
         let report = run_snapshot_tree_explorer(&cfg, |s, n| {
@@ -1041,8 +1263,8 @@ mod tests {
         })
         .unwrap();
         assert!(report.counterexample_found);
-        assert_eq!(report.counterexample_depth, Some(2));
-        assert_eq!(report.counterexample_actions.len(), 2);
+        assert_eq!(report.counterexample_depth, Some(1));
+        assert_eq!(report.counterexample_actions.len(), 1);
         assert!(report.violation_message.is_some());
     }
 
@@ -1089,5 +1311,52 @@ mod tests {
         let html = export_blame_html_report(&report);
         assert!(html.contains("<svg"));
         assert!(html.contains("Counterfactual Causality Report"));
+    }
+
+    #[test]
+    fn semantic_actions_round_robin_covers_multiple_nodes_for_small_branch_factor() {
+        let actions = build_semantic_actions(3, 4);
+        assert_eq!(actions.len(), 4);
+        assert!(actions.contains(&ExploreAction::PartitionNode(0)));
+        assert!(actions.contains(&ExploreAction::PartitionNode(1)));
+        assert!(actions.contains(&ExploreAction::PartitionNode(2)));
+    }
+
+    #[test]
+    fn explore_beam_search_bounds_frontier_and_finds_deep_counterexample() {
+        let chaos = ChaosConfig {
+            drop_prob_ppm: 0,
+            partition_prob_ppm: 0,
+            crash_prob_ppm: 0,
+            ..ChaosConfig::default()
+        };
+        let cfg = ExploreConfig {
+            base_seed: Seed64(19),
+            num_nodes: 2,
+            bug_mode: 1,
+            strategy: ExploreStrategy::Beam { width: 2 },
+            max_depth: 6,
+            branch_factor: 4,
+            stride_steps: 2,
+            max_states: 64,
+            max_live_snapshots: 4,
+            chaos,
+        };
+        let report = run_snapshot_tree_explorer(&cfg, |s, n| {
+            Ok((0..n)
+                .map(|i| {
+                    MockProtocolNode::new(
+                        NodeId(i),
+                        s.derive_node_rng(NodeId(i), IncarnationId(0)),
+                        None,
+                        Some(4),
+                    )
+                })
+                .collect())
+        })
+        .unwrap();
+        assert!(report.counterexample_found);
+        assert_eq!(report.strategy, ExploreStrategy::Beam { width: 2 });
+        assert!(report.max_depth_reached <= 6);
     }
 }

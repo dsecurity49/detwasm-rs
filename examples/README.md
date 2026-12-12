@@ -41,3 +41,13 @@ Compares guided seed exploration against plain unguided swarm search, compares p
 ```sh
 cargo run --locked -p detwasm-runtime --example guided_swarm_benchmark
 ```
+
+## 5. Grey Failures, Lying `fsync`, and Multi-Target OSS Harnesses
+
+**File:** `crates/detwasm-runtime/examples/v04_oss_targets_showcase.rs`
+
+Exercises an OpenRaft-style 3-node cluster under rolling link clogs (`SwizzleClogConfig`), slow-loris 1-byte TCP reads, Pareto tail latency, fair-recovery temporal liveness, and key-partitioned linearizability; tests a Turso/Limbo-style WAL under `ext4 data=ordered` zero-filled appends and lying `fsync` phantom writes; and validates the included TinyGo WASI 0.2 manifest (`guests/tinygo_wasip2_kv/`).
+
+```sh
+cargo run --locked -p detwasm-runtime --example v04_oss_targets_showcase
+```

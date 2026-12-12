@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use detwasm_sim::{FaultTapeMode, InvariantViolation, ScheduledFault, SimCluster, SimNode};
-use detwasm_types::{DetError, SnapshotId};
+use detwasm_types::{DetError, SnapshotId, TraceEntryV2};
 use serde::{Deserialize, Serialize};
 
 use crate::BranchStep;
@@ -93,6 +93,8 @@ pub struct ShrinkResult {
     pub steps_skipped_via_snap: u64,
     /// Violation reproduced by `minimal_faults`.
     pub reproduced_violation: InvariantViolation,
+    /// `true` when cold verification required [`FaultTapeMode::ReplayAnchored`] (virtual-time anchoring).
+    pub replay_anchored: bool,
 }
 
 /// Earliest simulation step at which `cand` can diverge from `base_tape`.
@@ -114,6 +116,57 @@ pub(crate) fn first_divergence_step(base_tape: &[ScheduledFault], cand: &[Schedu
     } else {
         cand[min_len].trigger_step
     }
+}
+
+/// Walks backward over [`TraceEntryV2::parent_seq_id`] causal links from `failure_seq_id`
+/// to extract the exact causal cone $C$ of ancestor sequence IDs.
+pub fn extract_causal_cone(trace: &[TraceEntryV2], failure_seq_id: u64) -> BTreeSet<u64> {
+    let mut parent_by_seq: BTreeMap<u64, u64> = BTreeMap::new();
+    for ev in trace {
+        parent_by_seq.insert(ev.seq_id(), ev.parent_seq_id());
+    }
+    let mut cone = BTreeSet::new();
+    let mut cur = failure_seq_id;
+    while cur != 0 && cone.insert(cur) {
+        match parent_by_seq.get(&cur).copied() {
+            Some(parent) if parent != 0 && parent != cur => cur = parent,
+            _ => break,
+        }
+    }
+    cone
+}
+
+/// Computes Adaptive-Prior ProbDD initial inclusion probabilities $\sigma_i \in (0, 1)$
+/// from total fault count $n$ and the causal-cone index set $C$.
+///
+/// - When $C$ is non-empty:
+///   - In-cone faults ($i \in C$): $\sigma_{\text{in}} = \min(0.25, 2.5 / |C|)$
+///   - Out-of-cone faults ($i \notin C$): $\sigma_{\text{out}} = \min(0.01, 0.5 / n)$
+/// - When $C$ is empty: uniform adaptive prior $\sigma_0 = \min(0.15, 2.0 / n)$.
+pub fn compute_adaptive_probdd_priors(
+    fault_count: usize,
+    causal_cone_indices: &BTreeSet<usize>,
+) -> Vec<f64> {
+    if fault_count == 0 {
+        return Vec::new();
+    }
+    let n = fault_count as f64;
+    if causal_cone_indices.is_empty() {
+        let p0 = (2.0 / n).clamp(1e-4, 0.15);
+        return vec![p0; fault_count];
+    }
+    let c = causal_cone_indices.len().max(1) as f64;
+    let sigma_in = (2.5 / c).clamp(1e-4, 0.25);
+    let sigma_out = (0.5 / n).clamp(1e-5, 0.01);
+    (0..fault_count)
+        .map(|i| {
+            if causal_cone_indices.contains(&i) {
+                sigma_in
+            } else {
+                sigma_out
+            }
+        })
+        .collect()
 }
 
 struct ShrinkEvalState {
@@ -232,6 +285,39 @@ where
     N: SimNode,
     F: Fn(FaultTapeMode) -> Result<SimCluster<N>, DetError>,
 {
+    shrink_fault_tape_with_causal_cone(
+        cluster_factory,
+        full_tape,
+        branch_chain,
+        None,
+        target_kind,
+        max_steps,
+        cfg,
+        algorithm,
+    )
+}
+
+/// Snapshot-accelerated Adaptive-Prior ProbDD shrinker with optional Causal Cone Trace Slicing.
+///
+/// When `causal_cone_fault_indices` is provided (e.g., extracted from [`extract_causal_cone`]),
+/// faults outside the causal cone receive $\sigma_{\text{out}} = \min(0.01, 0.5 / n)$ so ProbDD
+/// discards massive swaths of non-causal noise in 1–2 evaluations while focusing search on
+/// in-cone faults ($\sigma_{\text{in}} = \min(0.25, 2.5 / |C|)$).
+#[allow(clippy::too_many_arguments)]
+pub fn shrink_fault_tape_with_causal_cone<N, F>(
+    cluster_factory: F,
+    full_tape: &[ScheduledFault],
+    branch_chain: &[BranchStep],
+    causal_cone_fault_indices: Option<&BTreeSet<usize>>,
+    target_kind: &str,
+    max_steps: u64,
+    cfg: &ShrinkConfig,
+    algorithm: ShrinkAlgorithm,
+) -> Result<ShrinkResult, DetError>
+where
+    N: SimNode,
+    F: Fn(FaultTapeMode) -> Result<SimCluster<N>, DetError>,
+{
     let original_faults = full_tape.len();
 
     // Baseline run with periodic CoW snapshots to verify reproducibility and cache checkpoints.
@@ -271,12 +357,23 @@ where
 
     let target_sig = FailureSignature::from_violation(&best_violation);
 
-    // Phase 1: Prefix truncation (drop faults scheduled after failure step).
-    let mut current: Vec<ScheduledFault> = full_tape
-        .iter()
-        .filter(|f| f.trigger_step <= fail_step)
-        .cloned()
-        .collect();
+    // Phase 1: Prefix truncation (drop faults scheduled after failure step), preserving original index mapping.
+    let mut kept_orig_indices: Vec<usize> = Vec::new();
+    let mut current: Vec<ScheduledFault> = Vec::new();
+    for (orig_idx, f) in full_tape.iter().enumerate() {
+        if f.trigger_step <= fail_step {
+            kept_orig_indices.push(orig_idx);
+            current.push(f.clone());
+        }
+    }
+    let mapped_cone: BTreeSet<usize> = match causal_cone_fault_indices {
+        Some(orig_cone) => kept_orig_indices
+            .iter()
+            .enumerate()
+            .filter_map(|(new_i, orig_i)| orig_cone.contains(orig_i).then_some(new_i))
+            .collect(),
+        None => BTreeSet::new(),
+    };
 
     let mut state = ShrinkEvalState {
         evals: 0,
@@ -304,14 +401,17 @@ where
             snapshots_cached: checkpoints.len(),
             steps_skipped_via_snap: state.steps_skipped_via_snap,
             reproduced_violation: v,
+            replay_anchored: false,
         });
     }
 
-    // Phase 2: ProbDD (ESEC/FSE '21) or Zeller ddmin reduction loop.
+    // Track elements already proven essential (`p == 1.0`) so we don't re-test them redundantly.
+    let mut proven_essential: Vec<bool> = vec![false; current.len()];
+
+    // Phase 2: Adaptive-Prior Exact ProbDD (ESEC/FSE '21) or Zeller ddmin reduction loop.
     match algorithm {
         ShrinkAlgorithm::ProbDd => {
-            // Maintain per-fault inclusion probability p[i] in (0, 1].
-            let mut probs: Vec<f64> = vec![0.1; current.len()];
+            let mut probs: Vec<f64> = compute_adaptive_probdd_priors(current.len(), &mapped_cone);
             while !current.is_empty() && state.evals < cfg.max_evals {
                 let mut order: Vec<usize> =
                     (0..current.len()).filter(|&i| probs[i] < 1.0).collect();
@@ -333,6 +433,9 @@ where
                         best_k = k;
                         best_prod = prod;
                     }
+                    if prod < 1e-12 {
+                        break;
+                    }
                 }
 
                 let drop_set: BTreeSet<usize> = order[..best_k].iter().copied().collect();
@@ -353,20 +456,27 @@ where
                     &mut state,
                 )? {
                     let mut next_probs = Vec::with_capacity(cand.len());
+                    let mut next_ess = Vec::with_capacity(cand.len());
                     for (idx, p) in probs.iter().enumerate() {
                         if !drop_set.contains(&idx) {
                             next_probs.push(*p);
+                            next_ess.push(proven_essential[idx]);
                         }
                     }
                     current = cand;
                     probs = next_probs;
+                    proven_essential = next_ess;
                     best_violation = v;
                 } else if best_k == 1 {
                     probs[order[0]] = 1.0;
+                    proven_essential[order[0]] = true;
                 } else {
                     let denom = (1.0 - best_prod).max(1e-9);
                     for &idx in &order[..best_k] {
                         probs[idx] = (probs[idx] / denom).min(1.0);
+                        if probs[idx] >= 1.0 {
+                            proven_essential[idx] = true;
+                        }
                     }
                 }
             }
@@ -399,6 +509,7 @@ where
                         &mut state,
                     )? {
                         current = cand;
+                        proven_essential = vec![false; current.len()];
                         best_violation = v;
                         reduced = true;
                         break;
@@ -416,9 +527,13 @@ where
         }
     }
 
-    // Final 1-minimal single-element removal pass (handles len == 1 too).
+    // Final 1-minimal single-element removal pass (skipping elements already proven essential).
     let mut i = 0;
     while i < current.len() && state.evals < cfg.max_evals {
+        if proven_essential[i] {
+            i += 1;
+            continue;
+        }
         let mut cand = Vec::with_capacity(current.len() - 1);
         cand.extend_from_slice(&current[..i]);
         cand.extend_from_slice(&current[i + 1..]);
@@ -432,8 +547,10 @@ where
             &mut state,
         )? {
             current = cand;
+            proven_essential.remove(i);
             best_violation = v;
         } else {
+            proven_essential[i] = true;
             i += 1;
         }
     }
@@ -478,6 +595,7 @@ where
     // Final cold-replay verification from step 0 so the returned minimal tape is guaranteed
     // to reproduce cleanly without relying on baseline CoW snapshots.
     let mut cold_ok = false;
+    let mut replay_anchored = false;
     if let Ok(mut cold) = cluster_factory(FaultTapeMode::Replay(current.clone())) {
         let mut hit = None;
         let mut cold_branch_cursor = 0usize;
@@ -534,6 +652,7 @@ where
         if let Some(v) = hit {
             best_violation = v;
             cold_ok = true;
+            replay_anchored = true;
         }
     }
     if !cold_ok {
@@ -551,5 +670,196 @@ where
         snapshots_cached: checkpoints.len(),
         steps_skipped_via_snap: state.steps_skipped_via_snap,
         reproduced_violation: best_violation,
+        replay_anchored,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use detwasm_sim::{ChaosConfig, FaultOp, HostOutbox, NetMessage};
+    use detwasm_snap::{NodeSnapshot, PageTree};
+    use detwasm_types::{DetRng, DetVal, IncarnationId, NodeId, Seed64, SimTimeNs, StepOutcome};
+    use std::sync::Arc;
+
+    struct DualTriggerNode {
+        id: NodeId,
+        inc: IncarnationId,
+        rng: DetRng,
+    }
+
+    impl SimNode for DualTriggerNode {
+        fn node_id(&self) -> NodeId {
+            self.id
+        }
+        fn incarnation(&self) -> IncarnationId {
+            self.inc
+        }
+        fn is_quiescent(&self) -> bool {
+            true
+        }
+        fn call_init(&mut self, _num_nodes: u32, _bug_mode: i32) -> Result<StepOutcome, DetError> {
+            Ok(StepOutcome::Completed { consumed_fuel: 1 })
+        }
+        fn call_tick(
+            &mut self,
+            _now: SimTimeNs,
+            _fuel: u64,
+        ) -> Result<(StepOutcome, HostOutbox), DetError> {
+            let mut out = HostOutbox::default();
+            // Trigger bug iff Node(0) crashed at least once AND we reached inc >= 2 on Node(0).
+            if self.id == NodeId(0) && self.inc.0 >= 2 {
+                out.commits.push((20, 7, 1));
+                out.commits.push((10, 7, 2));
+            }
+            Ok((StepOutcome::Completed { consumed_fuel: 1 }, out))
+        }
+        fn call_msg(
+            &mut self,
+            _now: SimTimeNs,
+            _msg: &NetMessage,
+            _fuel: u64,
+        ) -> Result<(StepOutcome, HostOutbox), DetError> {
+            Ok((
+                StepOutcome::Completed { consumed_fuel: 1 },
+                HostOutbox::default(),
+            ))
+        }
+        fn call_client_write(
+            &mut self,
+            _now: SimTimeNs,
+            _key: i32,
+            _val: i32,
+            _fuel: u64,
+        ) -> Result<(StepOutcome, HostOutbox), DetError> {
+            Ok((
+                StepOutcome::Completed { consumed_fuel: 1 },
+                HostOutbox::default(),
+            ))
+        }
+        fn simulate_crash_and_restart(
+            &mut self,
+            next_inc: IncarnationId,
+            new_rng: DetRng,
+        ) -> Result<(), DetError> {
+            self.inc = next_inc;
+            self.rng = new_rng;
+            Ok(())
+        }
+        fn capture_snapshot(&mut self) -> Result<(NodeSnapshot, usize), DetError> {
+            let tree = PageTree::empty(4096);
+            let mut globals = BTreeMap::new();
+            globals.insert("inc".into(), DetVal::I64(self.inc.0 as i64));
+            let tables = BTreeMap::new();
+            let rng = self.rng.snapshot();
+            let state_hash =
+                NodeSnapshot::compute_hash(self.id, self.inc, &tree, &globals, &tables, &rng);
+            Ok((
+                NodeSnapshot {
+                    node_id: self.id,
+                    incarnation: self.inc,
+                    rng,
+                    memory: tree,
+                    globals: Arc::new(globals),
+                    tables: Arc::new(tables),
+                    fault_rng: None,
+                    state_hash,
+                },
+                0,
+            ))
+        }
+        fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError> {
+            self.inc = snap.incarnation;
+            self.rng = DetRng::restore(&snap.rng);
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn causal_cone_walks_parent_seq_id_and_adaptive_priors_outperform_ddmin_by_5x() {
+        // 1. Verify TraceEntryV2 backward causal cone extraction.
+        let mk = |seq: u64, parent: u64| {
+            TraceEntryV2::new(seq, parent, seq * 10, 0, 0, 1, 1, 0, 0, [0; 16])
+        };
+        let trace = vec![mk(1, 0), mk(2, 1), mk(3, 0), mk(4, 2), mk(5, 3), mk(6, 4)];
+        let cone = extract_causal_cone(&trace, 6);
+        assert_eq!(cone, BTreeSet::from([1, 2, 4, 6]));
+
+        // 2. Construct a 240-fault tape with 238 noise faults on Node(1) and 2 essential crashes on Node(0).
+        let mut tape = Vec::with_capacity(240);
+        let mut cone_indices = BTreeSet::new();
+        for i in 0..240usize {
+            let step = (i as u64) + 1;
+            let is_essential = i == 73 || i == 191;
+            if is_essential || i == 74 || i == 192 {
+                cone_indices.insert(i);
+            }
+            tape.push(ScheduledFault {
+                trigger_step: step,
+                deliver_at: SimTimeNs::from_ms(step),
+                target: if is_essential { NodeId(0) } else { NodeId(1) },
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 0,
+                },
+            });
+        }
+
+        let factory = |mode: FaultTapeMode| {
+            let seed = Seed64(42);
+            let nodes = vec![
+                DualTriggerNode {
+                    id: NodeId(0),
+                    inc: IncarnationId(0),
+                    rng: seed.derive_node_rng(NodeId(0), IncarnationId(0)),
+                },
+                DualTriggerNode {
+                    id: NodeId(1),
+                    inc: IncarnationId(0),
+                    rng: seed.derive_node_rng(NodeId(1), IncarnationId(0)),
+                },
+            ];
+            let chaos = ChaosConfig {
+                drop_prob_ppm: 0,
+                partition_prob_ppm: 0,
+                crash_prob_ppm: 0,
+                ..ChaosConfig::default()
+            };
+            SimCluster::with_fault_mode(seed, nodes, chaos, 1, mode)
+        };
+
+        let cfg = ShrinkConfig {
+            snap_interval: 16,
+            max_evals: 500,
+            step_slack: 16,
+        };
+        let probdd = shrink_fault_tape_with_causal_cone(
+            factory,
+            &tape,
+            &[],
+            Some(&cone_indices),
+            "STALE_LEADER_SPLIT_BRAIN",
+            320,
+            &cfg,
+            ShrinkAlgorithm::ProbDd,
+        )
+        .expect("probdd");
+        let ddmin = shrink_fault_tape_with_algorithm(
+            factory,
+            &tape,
+            "STALE_LEADER_SPLIT_BRAIN",
+            320,
+            &cfg,
+            ShrinkAlgorithm::Ddmin,
+        )
+        .expect("ddmin");
+
+        assert_eq!(probdd.minimal_faults.len(), 2);
+        assert_eq!(ddmin.minimal_faults.len(), 2);
+        assert!(
+            ddmin.evals >= probdd.evals * 5,
+            "Adaptive-Prior ProbDD must use >= 5x fewer evaluations than ddmin (probdd={}, ddmin={})",
+            probdd.evals,
+            ddmin.evals
+        );
+    }
 }

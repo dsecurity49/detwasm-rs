@@ -3,11 +3,10 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
 #[allow(clippy::disallowed_types)]
 use std::time::Instant;
 
-use detwasm_runtime::{DetEngineOptions, WasmActorNode, build_deterministic_engine};
+use detwasm_runtime::{DetEngineOptions, WasmActorBlueprint, WasmActorNode};
 use detwasm_sim::{ChaosConfig, FaultTapeMode, SimCluster};
 use detwasm_types::{DetError, IncarnationId, NodeId, Seed64, SimTimeNs, trace_kind};
 use detwasm_verify::multiverse::{
@@ -18,62 +17,42 @@ use detwasm_verify::perfetto::export_perfetto_pftrace;
 use detwasm_verify::report::{HtmlReportInput, ReportStatus, export_html_report};
 use detwasm_verify::trace::{export_trace_json, write_dettrace};
 use detwasm_verify::{
-    GuidedSwarmConfig, ReproArtifact, ShrinkAlgorithm, ShrinkConfig, SwarmConfig, run_guided_swarm,
-    run_swarm, shrink_fault_tape_with_branches,
+    GuidedSwarmConfig, REPRO_SCHEMA_VERSION, ReproArtifact, ShrinkAlgorithm, ShrinkConfig,
+    SwarmConfig, run_guided_swarm, run_swarm, shrink_fault_tape_with_branches,
 };
 
+use crate::exit_codes::{
+    EXIT_NONDETERMINISM, EXIT_PASS, EXIT_VACUOUS, EXIT_VIOLATION, to_exit_code,
+};
+use crate::triage::{
+    SarifFinding, SarifRuleId, TRIAGE_BUNDLE_SCHEMA_VERSION, TriageBundle, TriageTraceRow,
+    WasmSymbolizer, export_sarif_2_1_0,
+};
 use crate::{
-    Command, ProbeMemSlice, ProbeRange, bytes_to_hex, hash_file_bytes, parse_probe_mem_spec,
-    parse_probe_spec, parse_scheduler_mode,
+    Command, ProbeMemSlice, ProbeRange, actor_memory_limit_bytes, bytes_to_hex, hash_file_bytes,
+    parse_probe_mem_spec, parse_probe_spec, parse_scheduler_mode,
 };
 
-pub(crate) fn build_cluster(
-    wasm_bytes: &[u8],
+pub(crate) fn build_cluster_from_blueprint(
+    blueprint: &WasmActorBlueprint,
     seed: Seed64,
     num_nodes: u32,
     bug_mode: i32,
     chaos: ChaosConfig,
     fault_mode: FaultTapeMode,
+    max_memory_bytes: usize,
 ) -> Result<SimCluster<WasmActorNode>, DetError> {
-    build_cluster_opt_cov(
-        wasm_bytes, seed, num_nodes, bug_mode, chaos, fault_mode, false,
-    )
-    .map(|(c, _)| c)
-}
-
-fn build_cluster_opt_cov(
-    wasm_bytes: &[u8],
-    seed: Seed64,
-    num_nodes: u32,
-    bug_mode: i32,
-    chaos: ChaosConfig,
-    fault_mode: FaultTapeMode,
-    coverage: bool,
-) -> Result<(SimCluster<WasmActorNode>, u32), DetError> {
-    let engine = build_deterministic_engine(&DetEngineOptions::default())?;
-    let (module, total_edges) = if coverage {
-        WasmActorNode::compile_with_coverage(&engine, wasm_bytes)?
-    } else {
-        (WasmActorNode::compile_instrumented(&engine, wasm_bytes)?, 0)
-    };
     let mut nodes = Vec::with_capacity(num_nodes as usize);
     for i in 0..num_nodes {
         let nid = NodeId(i);
         let rng = seed.derive_node_rng(nid, IncarnationId(0));
-        nodes.push(WasmActorNode::new(
-            engine.clone(),
-            module.clone(),
-            nid,
-            IncarnationId(0),
-            rng,
-            16 * 1024 * 1024,
-        )?);
+        nodes.push(blueprint.instantiate_node(nid, IncarnationId(0), rng, max_memory_bytes)?);
     }
-    let cluster = SimCluster::with_fault_mode(seed, nodes, chaos, bug_mode, fault_mode)?;
-    Ok((cluster, total_edges))
+    SimCluster::with_fault_mode(seed, nodes, chaos, bug_mode, fault_mode)
 }
 
-pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
+pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitCode, DetError> {
+    let max_memory_bytes = actor_memory_limit_bytes(mem_limit_mib);
     match cmd {
         Command::Run {
             wasm,
@@ -92,36 +71,40 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 scheduler: parse_scheduler_mode(&scheduler, pctcp_depth)?,
                 ..ChaosConfig::default()
             };
+            let blueprint =
+                WasmActorBlueprint::compile(&wasm_bytes, &DetEngineOptions::default(), false)?;
 
             #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
-            let mut c1 = build_cluster(
-                &wasm_bytes,
+            let mut c1 = build_cluster_from_blueprint(
+                &blueprint,
                 Seed64(seed),
                 nodes,
                 bug_mode,
                 chaos.clone(),
                 FaultTapeMode::Record,
+                max_memory_bytes,
             )?;
             c1.enable_trace_recording(trace.is_some());
             let r1 = c1.run(steps, false)?;
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
             if check_determinism {
-                let mut c2 = build_cluster(
-                    &wasm_bytes,
+                let mut c2 = build_cluster_from_blueprint(
+                    &blueprint,
                     Seed64(seed),
                     nodes,
                     bug_mode,
                     chaos,
                     FaultTapeMode::Record,
+                    max_memory_bytes,
                 )?;
                 let r2 = c2.run(steps, false)?;
                 if r1.cluster_merkle_root != r2.cluster_merkle_root
                     || r1.trace_hash != r2.trace_hash
                 {
                     eprintln!("NON-DETERMINISM DETECTED on seed={seed}");
-                    return Ok(ExitCode::from(3));
+                    return Ok(to_exit_code(EXIT_NONDETERMINISM));
                 }
             }
 
@@ -144,9 +127,9 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             );
             if !r1.violations.is_empty() {
                 println!("  VIOLATION: {}", r1.violations[0].message);
-                return Ok(ExitCode::from(1));
+                return Ok(to_exit_code(EXIT_VIOLATION));
             }
-            Ok(ExitCode::SUCCESS)
+            Ok(to_exit_code(EXIT_PASS))
         }
 
         Command::Swarm {
@@ -165,6 +148,8 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             guided,
             champions_per_assertion,
             coverage,
+            sarif,
+            triage_bundle,
         } => {
             let wasm_bytes = std::fs::read(&wasm)?;
             let wasm_hash = hash_file_bytes(&wasm_bytes);
@@ -172,6 +157,11 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 scheduler: parse_scheduler_mode(&scheduler, pctcp_depth)?,
                 ..ChaosConfig::default()
             };
+            // Hoist Engine + Module + InstancePre ONCE across all swarm workers and seeds.
+            let blueprint =
+                WasmActorBlueprint::compile(&wasm_bytes, &DetEngineOptions::default(), coverage)?;
+            let tot_e = u64::from(blueprint.total_edges());
+
             let cfg = SwarmConfig {
                 base_seed,
                 total_seeds: seeds,
@@ -202,22 +192,18 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     stop_on_first,
                     required_sometimes: cfg.required_sometimes.clone(),
                 };
-                let total_cov_edges = AtomicU64::new(0);
                 let grep = run_guided_swarm(&gcfg, &chaos, |seed, chaos_override| {
-                    let (c, edges) = build_cluster_opt_cov(
-                        &wasm_bytes,
+                    build_cluster_from_blueprint(
+                        &blueprint,
                         seed,
                         nodes,
                         bug_mode,
                         chaos_override,
                         FaultTapeMode::Record,
-                        coverage,
-                    )?;
-                    total_cov_edges.store(u64::from(edges), Ordering::Relaxed);
-                    Ok(c)
+                        max_memory_bytes,
+                    )
                 })?;
                 let dt = t0.elapsed().as_secs_f64() * 1000.0;
-                let tot_e = total_cov_edges.load(Ordering::Relaxed);
                 let cov_str = if coverage && tot_e > 0 {
                     format!(
                         " cov_edges={}/{} ({:.1}%)",
@@ -242,22 +228,18 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 );
                 (grep.failures, grep.missing_sometimes)
             } else {
-                let total_cov_edges = AtomicU64::new(0);
                 let rep = run_swarm(&cfg, |seed| {
-                    let (c, edges) = build_cluster_opt_cov(
-                        &wasm_bytes,
+                    build_cluster_from_blueprint(
+                        &blueprint,
                         seed,
                         nodes,
                         bug_mode,
                         chaos.clone(),
                         FaultTapeMode::Record,
-                        coverage,
-                    )?;
-                    total_cov_edges.store(u64::from(edges), Ordering::Relaxed);
-                    Ok(c)
+                        max_memory_bytes,
+                    )
                 })?;
                 let dt = t0.elapsed().as_secs_f64() * 1000.0;
-                let tot_e = total_cov_edges.load(Ordering::Relaxed);
                 let cov_str = if coverage && tot_e > 0 {
                     format!(
                         " cov_edges={}/{} ({:.1}%)",
@@ -286,8 +268,9 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     "  FAIL seed={} steps={} violation=[{}] {}",
                     first.seed.0, first.steps, first.violation.kind, first.violation.message
                 );
-                if let Some(out_path) = out {
+                let replay_cmd = if let Some(ref out_path) = out {
                     let repro = ReproArtifact {
+                        schema_version: REPRO_SCHEMA_VERSION,
                         wasm_path: wasm.to_string_lossy().to_string(),
                         wasm_blake3: wasm_hash.to_hex(),
                         seed: first.seed,
@@ -301,10 +284,78 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                         merkle_root: first.merkle_root.to_hex(),
                         branch_chain: first.branch_chain.clone(),
                     };
-                    repro.save(&out_path)?;
+                    repro.save(out_path)?;
                     println!("  saved repro: {}", out_path.display());
+                    format!("detwasm replay {}", out_path.display())
+                } else {
+                    format!(
+                        "detwasm run {} --seed {} --nodes {} --bug-mode {} --steps {}",
+                        wasm.display(),
+                        first.seed.0,
+                        nodes,
+                        bug_mode,
+                        steps
+                    )
+                };
+
+                let rule_id =
+                    SarifRuleId::classify(&first.violation.kind, &first.violation.message);
+                if let Some(ref sarif_path) = sarif {
+                    let findings: Vec<SarifFinding> = failures
+                        .iter()
+                        .map(|f| SarifFinding {
+                            rule_id: SarifRuleId::classify(&f.violation.kind, &f.violation.message),
+                            message: format!("[{}] {}", f.violation.kind, f.violation.message),
+                            artifact_uri: wasm.to_string_lossy().to_string(),
+                            location: None,
+                            seed: f.seed.0,
+                            merkle_root: f.merkle_root.to_hex(),
+                            replay_command: replay_cmd.clone(),
+                        })
+                        .collect();
+                    let bytes = export_sarif_2_1_0(sarif_path, &findings)?;
+                    println!("  sarif exported={} ({bytes}B)", sarif_path.display());
                 }
-                return Ok(ExitCode::from(1));
+                if let Some(ref tb_path) = triage_bundle {
+                    let sym = WasmSymbolizer::from_wasm(&wasm_bytes);
+                    let frames: Vec<_> = sym
+                        .first_code_offset()
+                        .map(|off| sym.symbolize_offset(off))
+                        .into_iter()
+                        .collect();
+                    let fault_summary: Vec<String> = first
+                        .recorded_faults
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "step={} t={}ms node={} op={:?}",
+                                f.trigger_step,
+                                f.deliver_at.as_ms(),
+                                f.target.0,
+                                f.op
+                            )
+                        })
+                        .collect();
+                    let bundle = TriageBundle {
+                        schema_version: TRIAGE_BUNDLE_SCHEMA_VERSION,
+                        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                        rule_id: rule_id.as_str().to_string(),
+                        seed: first.seed.0,
+                        target_blake3: wasm_hash.to_hex(),
+                        merkle_root: first.merkle_root.to_hex(),
+                        replay_command: replay_cmd,
+                        violation_kind: first.violation.kind.clone(),
+                        violation_message: first.violation.message.clone(),
+                        fault_count: first.recorded_faults.len(),
+                        fault_summary,
+                        trace_tail: Vec::new(),
+                        symbolized_frames: frames,
+                        truncated: false,
+                    };
+                    let bytes = bundle.write_to_file(tb_path)?;
+                    println!("  triage_bundle exported={} ({bytes}B)", tb_path.display());
+                }
+                return Ok(to_exit_code(EXIT_VIOLATION));
             }
 
             if !missing_sometimes.is_empty() {
@@ -312,9 +363,34 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     "VACUOUS PROPERTY: unreached sometimes assertions: {:?}",
                     missing_sometimes
                 );
-                return Ok(ExitCode::from(2));
+                if let Some(ref sarif_path) = sarif {
+                    let finding = SarifFinding {
+                        rule_id: SarifRuleId::DETWASM006,
+                        message: format!(
+                            "Vacuous sometimes assertions (0 hits): {:?}",
+                            missing_sometimes
+                        ),
+                        artifact_uri: wasm.to_string_lossy().to_string(),
+                        location: None,
+                        seed: base_seed,
+                        merkle_root: String::new(),
+                        replay_command: format!(
+                            "detwasm swarm {} --base-seed {} --seeds {}",
+                            wasm.display(),
+                            base_seed,
+                            seeds
+                        ),
+                    };
+                    let bytes = export_sarif_2_1_0(sarif_path, &[finding])?;
+                    println!("  sarif exported={} ({bytes}B)", sarif_path.display());
+                }
+                return Ok(to_exit_code(EXIT_VACUOUS));
             }
-            Ok(ExitCode::SUCCESS)
+            if let Some(ref sarif_path) = sarif {
+                let bytes = export_sarif_2_1_0(sarif_path, &[])?;
+                println!("  sarif exported={} ({bytes}B)", sarif_path.display());
+            }
+            Ok(to_exit_code(EXIT_PASS))
         }
 
         Command::Replay {
@@ -324,6 +400,8 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             export_json,
             perfetto,
             html_report,
+            sarif,
+            triage_bundle,
             probes,
             probe_mem,
             probe_out,
@@ -354,17 +432,22 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 || export_json.is_some()
                 || perfetto.is_some()
                 || html_report.is_some()
+                || triage_bundle.is_some()
                 || !probe_ranges.is_empty();
+
+            let blueprint =
+                WasmActorBlueprint::compile(&wasm_bytes, &DetEngineOptions::default(), false)?;
 
             #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
-            let mut c = build_cluster(
-                &wasm_bytes,
+            let mut c = build_cluster_from_blueprint(
+                &blueprint,
                 art.seed,
                 art.num_nodes,
                 art.bug_mode,
                 art.chaos.clone(),
                 FaultTapeMode::Replay(art.fault_tape.clone()),
+                max_memory_bytes,
             )?;
             c.enable_trace_recording(need_trace);
 
@@ -479,6 +562,73 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 println!("  probe report written={}", po.display());
             }
 
+            if let Some(ref sarif_path) = sarif {
+                let findings: Vec<SarifFinding> = rep
+                    .violations
+                    .iter()
+                    .map(|v| SarifFinding {
+                        rule_id: SarifRuleId::classify(&v.kind, &v.message),
+                        message: format!("[{}] {}", v.kind, v.message),
+                        artifact_uri: wasm_path.to_string_lossy().to_string(),
+                        location: None,
+                        seed: art.seed.0,
+                        merkle_root: rep.cluster_merkle_root.to_hex(),
+                        replay_command: format!("detwasm replay {}", repro.display()),
+                    })
+                    .collect();
+                let bytes = export_sarif_2_1_0(sarif_path, &findings)?;
+                println!("  sarif exported={} ({bytes}B)", sarif_path.display());
+            }
+
+            if let Some(ref tb_path) = triage_bundle
+                && let Some(v) = rep.violations.first()
+            {
+                let sym = WasmSymbolizer::from_wasm(&wasm_bytes);
+                let frames: Vec<_> = sym
+                    .first_code_offset()
+                    .map(|off| sym.symbolize_offset(off))
+                    .into_iter()
+                    .collect();
+                let tail_start = rep.trace_entries.len().saturating_sub(128);
+                let trace_tail: Vec<TriageTraceRow> = rep.trace_entries[tail_start..]
+                    .iter()
+                    .map(TriageTraceRow::from_entry)
+                    .collect();
+                let fault_summary: Vec<String> = art
+                    .fault_tape
+                    .iter()
+                    .map(|f| {
+                        format!(
+                            "step={} t={}ms node={} op={:?}",
+                            f.trigger_step,
+                            f.deliver_at.as_ms(),
+                            f.target.0,
+                            f.op
+                        )
+                    })
+                    .collect();
+                let bundle = TriageBundle {
+                    schema_version: TRIAGE_BUNDLE_SCHEMA_VERSION,
+                    tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                    rule_id: SarifRuleId::classify(&v.kind, &v.message)
+                        .as_str()
+                        .to_string(),
+                    seed: art.seed.0,
+                    target_blake3: wasm_hash.to_hex(),
+                    merkle_root: rep.cluster_merkle_root.to_hex(),
+                    replay_command: format!("detwasm replay {}", repro.display()),
+                    violation_kind: v.kind.clone(),
+                    violation_message: v.message.clone(),
+                    fault_count: art.fault_tape.len(),
+                    fault_summary,
+                    trace_tail,
+                    symbolized_frames: frames,
+                    truncated: false,
+                };
+                let bytes = bundle.write_to_file(tb_path)?;
+                println!("  triage_bundle exported={} ({bytes}B)", tb_path.display());
+            }
+
             println!(
                 "replay seed={} faults={} steps={} violations={} elapsed={:.2}ms merkle={}",
                 art.seed.0,
@@ -490,9 +640,9 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             );
             if let Some(v) = rep.violations.first() {
                 println!("  REPRODUCED [{}]: {}", v.kind, v.message);
-                return Ok(ExitCode::from(1));
+                return Ok(to_exit_code(EXIT_VIOLATION));
             }
-            Ok(ExitCode::SUCCESS)
+            Ok(to_exit_code(EXIT_PASS))
         }
 
         Command::Shrink {
@@ -516,18 +666,21 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             let wasm_path = wasm.unwrap_or_else(|| PathBuf::from(&art.wasm_path));
             let wasm_bytes = std::fs::read(&wasm_path)?;
             art.verify_wasm_bytes(&wasm_bytes)?;
+            let blueprint =
+                WasmActorBlueprint::compile(&wasm_bytes, &DetEngineOptions::default(), false)?;
 
             #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
             let res = shrink_fault_tape_with_branches(
                 |mode| {
-                    build_cluster(
-                        &wasm_bytes,
+                    build_cluster_from_blueprint(
+                        &blueprint,
                         art.seed,
                         art.num_nodes,
                         art.bug_mode,
                         art.chaos.clone(),
                         mode,
+                        max_memory_bytes,
                     )
                 },
                 &art.fault_tape,
@@ -543,13 +696,14 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             )?;
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
-            let shrunk_merkle = build_cluster(
-                &wasm_bytes,
+            let shrunk_merkle = build_cluster_from_blueprint(
+                &blueprint,
                 art.seed,
                 art.num_nodes,
                 art.bug_mode,
                 art.chaos.clone(),
                 FaultTapeMode::Replay(res.minimal_faults.clone()),
+                max_memory_bytes,
             )
             .and_then(|mut c| {
                 if art.branch_chain.is_empty() {
@@ -575,6 +729,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             .unwrap_or_else(|_| art.merkle_root.clone());
 
             let min_art = ReproArtifact {
+                schema_version: REPRO_SCHEMA_VERSION,
                 fault_tape: res.minimal_faults.clone(),
                 violation: res.reproduced_violation.clone(),
                 merkle_root: shrunk_merkle,
@@ -591,7 +746,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 dt,
                 out.display()
             );
-            Ok(ExitCode::SUCCESS)
+            Ok(to_exit_code(EXIT_PASS))
         }
 
         Command::Blame {
@@ -611,8 +766,8 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 scheduler: parse_scheduler_mode(&scheduler, pctcp_depth)?,
                 ..ChaosConfig::default()
             };
-            let engine = build_deterministic_engine(&DetEngineOptions::default())?;
-            let module = WasmActorNode::compile_instrumented(&engine, &wasm_bytes)?;
+            let blueprint =
+                WasmActorBlueprint::compile(&wasm_bytes, &DetEngineOptions::default(), false)?;
             let cfg = BlameConfig {
                 failing_seed: Seed64(seed),
                 num_nodes: nodes,
@@ -627,13 +782,11 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 for i in 0..n {
                     let nid = NodeId(i);
                     let rng = s.derive_node_rng(nid, IncarnationId(0));
-                    v.push(WasmActorNode::new(
-                        engine.clone(),
-                        module.clone(),
+                    v.push(blueprint.instantiate_node(
                         nid,
                         IncarnationId(0),
                         rng,
-                        16 * 1024 * 1024,
+                        max_memory_bytes,
                     )?);
                 }
                 Ok(v)
@@ -642,7 +795,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 println!(
                     "BLAME seed={seed} baseline_failed=false (no invariant violation in {steps} steps)"
                 );
-                return Ok(ExitCode::SUCCESS);
+                return Ok(to_exit_code(EXIT_PASS));
             }
             println!(
                 "BLAME seed={seed} failure_step={} cow_restores={} causal_window=[{}..{}] delta_prob={:+.1}%",
@@ -691,8 +844,9 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 std::fs::write(&path, html)?;
                 println!("  wrote HTML blame report -> {}", path.display());
             }
-            Ok(ExitCode::from(1))
+            Ok(to_exit_code(EXIT_VIOLATION))
         }
+
         Command::Explore {
             wasm,
             seed,
@@ -707,12 +861,22 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             pctcp_depth,
         } => {
             let wasm_bytes = std::fs::read(&wasm)?;
-            let strat = match strategy.to_ascii_lowercase().as_str() {
+            let strat_lower = strategy.to_ascii_lowercase();
+            let strat = match strat_lower.as_str() {
                 "bfs" => ExploreStrategy::Bfs,
                 "dfs" => ExploreStrategy::Dfs,
+                "beam" => ExploreStrategy::Beam { width: 16 },
+                s if s.starts_with("beam:") => {
+                    let w: usize = s[5..].parse().map_err(|_| {
+                        DetError::Simulation(format!(
+                            "invalid --strategy `{strategy}` (expected `beam:<width>`)"
+                        ))
+                    })?;
+                    ExploreStrategy::Beam { width: w.max(1) }
+                }
                 other => {
                     return Err(DetError::Simulation(format!(
-                        "invalid --strategy `{other}` (expected `bfs` or `dfs`)"
+                        "invalid --strategy `{other}` (expected `bfs`, `dfs`, or `beam[:width]`)"
                     )));
                 }
             };
@@ -720,8 +884,8 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 scheduler: parse_scheduler_mode(&scheduler, pctcp_depth)?,
                 ..ChaosConfig::default()
             };
-            let engine = build_deterministic_engine(&DetEngineOptions::default())?;
-            let module = WasmActorNode::compile_instrumented(&engine, &wasm_bytes)?;
+            let blueprint =
+                WasmActorBlueprint::compile(&wasm_bytes, &DetEngineOptions::default(), false)?;
             let cfg = ExploreConfig {
                 base_seed: Seed64(seed),
                 num_nodes: nodes,
@@ -731,6 +895,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 branch_factor,
                 stride_steps,
                 max_states,
+                max_live_snapshots: detwasm_verify::DEFAULT_MAX_LIVE_SNAPSHOTS,
                 chaos,
             };
             let report = run_snapshot_tree_explorer(&cfg, |s, n| {
@@ -738,13 +903,11 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 for i in 0..n {
                     let nid = NodeId(i);
                     let rng = s.derive_node_rng(nid, IncarnationId(0));
-                    v.push(WasmActorNode::new(
-                        engine.clone(),
-                        module.clone(),
+                    v.push(blueprint.instantiate_node(
                         nid,
                         IncarnationId(0),
                         rng,
-                        16 * 1024 * 1024,
+                        max_memory_bytes,
                     )?);
                 }
                 Ok(v)
@@ -767,9 +930,9 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     report.counterexample_branch_seeds,
                     report.violation_message.as_deref().unwrap_or("")
                 );
-                Ok(ExitCode::from(1))
+                Ok(to_exit_code(EXIT_VIOLATION))
             } else {
-                Ok(ExitCode::SUCCESS)
+                Ok(to_exit_code(EXIT_PASS))
             }
         }
         _ => unreachable!(),

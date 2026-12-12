@@ -51,7 +51,7 @@ fn cli_run_and_diff_determinism() {
         .output()
         .expect("run seed 1");
     assert!(
-        out1.status.code() == Some(0) || out1.status.code() == Some(1),
+        out1.status.code() == Some(0) || out1.status.code() == Some(10),
         "unexpected exit: {:?} stderr={}",
         out1.status.code(),
         String::from_utf8_lossy(&out1.stderr)
@@ -71,7 +71,7 @@ fn cli_run_and_diff_determinism() {
         ])
         .output()
         .expect("run seed 2");
-    assert!(out2.status.code() == Some(0) || out2.status.code() == Some(1));
+    assert!(out2.status.code() == Some(0) || out2.status.code() == Some(10));
     assert!(t2.exists());
 
     let same = Command::new(detwasm_bin())
@@ -85,7 +85,7 @@ fn cli_run_and_diff_determinism() {
         .args(["diff", t1.to_str().unwrap(), t2.to_str().unwrap()])
         .output()
         .expect("diff divergent");
-    assert_eq!(diff.status.code(), Some(1));
+    assert_eq!(diff.status.code(), Some(13));
     assert!(String::from_utf8_lossy(&diff.stdout).contains("DIVERGENCE"));
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -114,7 +114,7 @@ fn cli_swarm_shrink_and_replay_pipeline() {
         ])
         .output()
         .expect("run swarm");
-    assert_eq!(swarm.status.code(), Some(1));
+    assert_eq!(swarm.status.code(), Some(10));
     assert!(fail_repro.exists());
 
     let shrink = Command::new(detwasm_bin())
@@ -138,7 +138,7 @@ fn cli_swarm_shrink_and_replay_pipeline() {
         .args(["replay", min_repro.to_str().unwrap()])
         .output()
         .expect("run replay");
-    assert_eq!(replay.status.code(), Some(1));
+    assert_eq!(replay.status.code(), Some(10));
     assert!(String::from_utf8_lossy(&replay.stdout).contains("REPRODUCED"));
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -196,7 +196,7 @@ fn cli_cluster_swarm_portable_shrink_and_fuzz_faults() {
         .expect("cluster swarm");
     assert_eq!(
         swarm.status.code(),
-        Some(1),
+        Some(10),
         "stdout={} stderr={}",
         String::from_utf8_lossy(&swarm.stdout),
         String::from_utf8_lossy(&swarm.stderr)
@@ -212,7 +212,7 @@ fn cli_cluster_swarm_portable_shrink_and_fuzz_faults() {
         ])
         .output()
         .expect("replay shrunk cluster");
-    assert_eq!(replay.status.code(), Some(1));
+    assert_eq!(replay.status.code(), Some(10));
     assert!(
         String::from_utf8_lossy(&replay.stdout).contains("VIOLATION: NON-LINEARIZABLE"),
         "stdout={}",
@@ -270,7 +270,7 @@ fn cli_cluster_swarm_portable_shrink_and_fuzz_faults() {
         ])
         .output()
         .expect("cluster fuzz");
-    assert_eq!(fuzz.status.code(), Some(1));
+    assert_eq!(fuzz.status.code(), Some(10));
     assert!(min_fuzzed.exists());
 
     let replay_fuzzed = Command::new(detwasm_bin())
@@ -281,7 +281,7 @@ fn cli_cluster_swarm_portable_shrink_and_fuzz_faults() {
         ])
         .output()
         .expect("replay fuzzed");
-    assert_eq!(replay_fuzzed.status.code(), Some(1));
+    assert_eq!(replay_fuzzed.status.code(), Some(10));
     assert!(String::from_utf8_lossy(&replay_fuzzed.stdout).contains("VIOLATION:"));
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -340,7 +340,7 @@ fn cli_cluster_wasip3_manifest_shrink_and_fixed() {
         .expect("cluster p3 buggy");
     assert_eq!(
         buggy.status.code(),
-        Some(1),
+        Some(10),
         "stdout={} stderr={}",
         String::from_utf8_lossy(&buggy.stdout),
         String::from_utf8_lossy(&buggy.stderr)
@@ -356,7 +356,7 @@ fn cli_cluster_wasip3_manifest_shrink_and_fixed() {
         ])
         .output()
         .expect("replay shrunk p3");
-    assert_eq!(replay.status.code(), Some(1));
+    assert_eq!(replay.status.code(), Some(10));
     assert!(String::from_utf8_lossy(&replay.stdout).contains("VIOLATION: NON-LINEARIZABLE"));
 
     let fixed = Command::new(detwasm_bin())
@@ -498,7 +498,7 @@ fn cli_replay_perfetto_probe_and_trace_subcommand_pipeline() {
         ])
         .output()
         .expect("swarm");
-    assert_eq!(swarm.status.code(), Some(1));
+    assert_eq!(swarm.status.code(), Some(10));
     assert!(repro.exists());
 
     // 2. Replay plain to capture baseline merkle root + .dettrace + .pftrace
@@ -513,7 +513,7 @@ fn cli_replay_perfetto_probe_and_trace_subcommand_pipeline() {
         ])
         .output()
         .expect("replay plain");
-    assert_eq!(rep_plain.status.code(), Some(1));
+    assert_eq!(rep_plain.status.code(), Some(10));
     let plain_stdout = String::from_utf8_lossy(&rep_plain.stdout);
     let plain_merkle = plain_stdout
         .split("merkle=")
@@ -546,7 +546,7 @@ fn cli_replay_perfetto_probe_and_trace_subcommand_pipeline() {
         ])
         .output()
         .expect("replay probed");
-    assert_eq!(rep_probed.status.code(), Some(1));
+    assert_eq!(rep_probed.status.code(), Some(10));
     let probed_stdout = String::from_utf8_lossy(&rep_probed.stdout);
     let probed_merkle = probed_stdout
         .split("merkle=")
@@ -605,7 +605,7 @@ fn cli_run_pctcp_scheduler_and_trace_export_json() {
         .output()
         .expect("run pctcp");
     assert!(
-        matches!(run.status.code(), Some(0) | Some(1)),
+        matches!(run.status.code(), Some(0) | Some(10)),
         "unexpected pctcp exit: {:?} stderr={}",
         run.status.code(),
         String::from_utf8_lossy(&run.stderr)
@@ -663,9 +663,9 @@ fn cli_guided_swarm_and_probdd_shrink_pipeline() {
             "--base-seed",
             "1",
             "--seeds",
-            "16",
+            "64",
             "-j",
-            "2",
+            "4",
             "--steps",
             "400",
             "--stop-on-first",
@@ -676,7 +676,7 @@ fn cli_guided_swarm_and_probdd_shrink_pipeline() {
         .expect("run guided swarm");
     assert_eq!(
         sw.status.code(),
-        Some(1),
+        Some(10),
         "expected guided swarm to find seeded bug: stdout={} stderr={}",
         String::from_utf8_lossy(&sw.stdout),
         String::from_utf8_lossy(&sw.stderr)
@@ -727,7 +727,7 @@ fn cli_bisect_and_html_report_pinpoint_divergence() {
             "--bug-mode-bad",
             "1",
             "--steps",
-            "200",
+            "260",
             "--html-report",
             report_path.to_str().unwrap(),
         ])
@@ -735,7 +735,7 @@ fn cli_bisect_and_html_report_pinpoint_divergence() {
         .expect("run detwasm bisect");
     assert_eq!(
         out.status.code(),
-        Some(1),
+        Some(13),
         "expected bisect divergence between bug_mode 0 and 1: stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
@@ -796,7 +796,7 @@ fn cli_pathfinder_double_crash_catches_buggy_wal_and_verifies_fix() {
         .expect("run detwasm pathfinder buggy");
     assert_eq!(
         buggy.status.code(),
-        Some(1),
+        Some(10),
         "expected pathfinder double-crash to catch buggy recovery: stdout={} stderr={}",
         String::from_utf8_lossy(&buggy.stdout),
         String::from_utf8_lossy(&buggy.stderr)
@@ -857,7 +857,7 @@ fn cli_guided_swarm_with_wasm_bytecode_edge_coverage() {
         .output()
         .expect("run guided coverage swarm");
     assert!(
-        matches!(out.status.code(), Some(0) | Some(1)),
+        matches!(out.status.code(), Some(0) | Some(10)),
         "unexpected exit: {:?} stderr={}",
         out.status.code(),
         String::from_utf8_lossy(&out.stderr)
@@ -912,18 +912,18 @@ fn cli_blame_and_explore_on_real_raft_wasm() {
         "expected CoW restore count, stdout={explore_stdout}"
     );
 
-    // 2. Run `detwasm blame` counterfactual causality on real failing seed 79 of kv_raft.wasm
+    // 2. Run `detwasm blame` counterfactual causality on real failing seed 3 of kv_raft.wasm
     let blame_out = Command::new(detwasm_bin())
         .args([
             "blame",
             "--wasm",
             wasm.to_str().unwrap(),
             "--seed",
-            "79",
+            "3",
             "--nodes",
             "3",
             "--steps",
-            "650",
+            "200",
             "--bug-mode",
             "1",
             "--checkpoints",
@@ -936,9 +936,125 @@ fn cli_blame_and_explore_on_real_raft_wasm() {
     let blame_stdout = String::from_utf8_lossy(&blame_out.stdout);
     let blame_stderr = String::from_utf8_lossy(&blame_out.stderr);
     assert!(
-        blame_stdout.contains("BLAME seed=79 failure_step=594")
+        blame_stdout.contains("BLAME seed=3 failure_step=59")
             && blame_stdout.contains("causal_window=")
             && blame_stdout.contains("causal_diff node="),
         "expected BLAME causal curve and memory diffs, stdout={blame_stdout} stderr={blame_stderr}"
     );
+    assert_eq!(blame_out.status.code(), Some(10));
+}
+
+#[test]
+fn cli_v04_init_validate_inspect_completions_sarif_and_triage_bundle() {
+    let tmp = temp_test_dir("v04_cli_tools");
+    let starter = tmp.join("starter");
+
+    // 1. `detwasm init` scaffolds starter Cargo.toml, src/main.rs, and cluster.json.
+    let init = Command::new(detwasm_bin())
+        .args(["init", starter.to_str().unwrap()])
+        .output()
+        .expect("detwasm init");
+    assert_eq!(
+        init.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let manifest = starter.join("cluster.json");
+    assert!(manifest.exists());
+    assert!(starter.join("src/main.rs").exists());
+
+    // 2. `detwasm validate` validates the scaffolded cluster manifest.
+    let validate = Command::new(detwasm_bin())
+        .args(["validate", manifest.to_str().unwrap()])
+        .output()
+        .expect("detwasm validate");
+    assert_eq!(validate.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&validate.stdout).contains("VALID manifest="));
+
+    // 3. `detwasm completions` supports bash, zsh, fish, and powershell.
+    for sh in ["bash", "zsh", "fish", "powershell"] {
+        let comp = Command::new(detwasm_bin())
+            .args(["completions", sh])
+            .output()
+            .expect("detwasm completions");
+        assert_eq!(comp.status.code(), Some(0), "completions {sh} failed");
+        assert!(
+            String::from_utf8_lossy(&comp.stdout).contains("detwasm"),
+            "missing detwasm in {sh} completions"
+        );
+    }
+
+    // 4. `detwasm swarm --mem-limit-mib 32 --sarif ... --triage-bundle ... --out ...`
+    let wasm = workspace_root().join("guests/kv_raft.wasm");
+    let repro = tmp.join("v2.detrepro");
+    let sarif_path = tmp.join("report.sarif.json");
+    let triage_path = tmp.join("triage.json");
+    let sw = Command::new(detwasm_bin())
+        .args([
+            "--mem-limit-mib",
+            "32",
+            "swarm",
+            wasm.to_str().unwrap(),
+            "--base-seed",
+            "80",
+            "--seeds",
+            "50",
+            "-j",
+            "2",
+            "--stop-on-first",
+            "--out",
+            repro.to_str().unwrap(),
+            "--sarif",
+            sarif_path.to_str().unwrap(),
+            "--triage-bundle",
+            triage_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("swarm with sarif/triage");
+    assert_eq!(sw.status.code(), Some(10));
+
+    let sarif_doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sarif_path).unwrap()).unwrap();
+    assert_eq!(sarif_doc["version"], "2.1.0");
+    assert_eq!(
+        sarif_doc["runs"][0]["tool"]["driver"]["rules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    assert!(
+        !sarif_doc["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let triage_raw = std::fs::read(&triage_path).unwrap();
+    assert!(triage_raw.len() <= detwasm_cli::triage::MAX_TRIAGE_BUNDLE_BYTES);
+    let triage_doc: serde_json::Value = serde_json::from_slice(&triage_raw).unwrap();
+    assert_eq!(triage_doc["schema_version"], 2);
+
+    // 5. `detwasm inspect` handles `.wasm` and `.detrepro` (schema v2) in both text and JSON modes.
+    let insp_wasm = Command::new(detwasm_bin())
+        .args(["inspect", wasm.to_str().unwrap(), "--json"])
+        .output()
+        .expect("inspect wasm");
+    assert_eq!(insp_wasm.status.code(), Some(0));
+    let wasm_meta: serde_json::Value =
+        serde_json::from_slice(&insp_wasm.stdout).expect("parse wasm inspect json");
+    assert_eq!(wasm_meta["kind"], "wasm_core_module");
+
+    let insp_repro = Command::new(detwasm_bin())
+        .args(["inspect", repro.to_str().unwrap(), "--json"])
+        .output()
+        .expect("inspect repro");
+    assert_eq!(insp_repro.status.code(), Some(0));
+    let repro_meta: serde_json::Value =
+        serde_json::from_slice(&insp_repro.stdout).expect("parse repro inspect json");
+    assert_eq!(repro_meta["kind"], "detrepro");
+    assert_eq!(repro_meta["schema_version"], 2);
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

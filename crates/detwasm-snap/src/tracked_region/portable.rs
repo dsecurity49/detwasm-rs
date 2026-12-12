@@ -8,7 +8,9 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::delta::{simd_page_is_zero_4k, simd_pages_equal_4k};
 use crate::page_tree::{PageTree, SNAP_PAGE_SIZE};
+use crate::tracked_region::DirtyBackendTier;
 
 /// Portable logical page size (4 KiB, matching [`SNAP_PAGE_SIZE`]).
 #[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
@@ -113,6 +115,31 @@ impl TrackedRegion {
         self.os_page_size
     }
 
+    /// Creates a portable [`TrackedRegion`] (always runs [`DirtyBackendTier::SimdPageDiff`]).
+    pub fn new_with_tier(
+        initial_len: usize,
+        reserved_capacity: usize,
+        guard_size: usize,
+        _tier: DirtyBackendTier,
+    ) -> io::Result<Arc<Self>> {
+        Self::new(initial_len, reserved_capacity, guard_size)
+    }
+
+    /// Returns [`DirtyBackendTier::SimdPageDiff`] on portable hosts.
+    pub fn active_tier(&self) -> DirtyBackendTier {
+        DirtyBackendTier::SimdPageDiff
+    }
+
+    /// Returns `true` because the portable backend always performs full-scan 4 KiB page diffing.
+    pub fn is_degraded_full_scan(&self) -> bool {
+        true
+    }
+
+    /// No-op on the portable backend (full-scan mode is already active).
+    pub fn enable_full_scan_mode(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Grows active linear memory without relocating [`Self::base_ptr`].
     pub fn grow_to(&self, new_len: usize) -> io::Result<()> {
         let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -193,9 +220,9 @@ impl TrackedRegion {
             // SAFETY: `byte_off + SNAP_PAGE_SIZE <= active_len <= reserved_capacity`.
             let live_slice: &[u8; SNAP_PAGE_SIZE] =
                 unsafe { &*(self.base_ptr().add(byte_off) as *const [u8; SNAP_PAGE_SIZE]) };
-            let is_zero = live_slice == &super::ZERO_PAGE;
+            let is_zero = simd_page_is_zero_4k(live_slice);
             let unchanged = match prev_tree.get_page(p4k) {
-                Some(prev) => prev == live_slice,
+                Some(prev) => simd_pages_equal_4k(prev, live_slice),
                 None => is_zero,
             };
             if !unchanged {
@@ -238,13 +265,13 @@ impl TrackedRegion {
                 let live_slice = &*(dst as *const [u8; SNAP_PAGE_SIZE]);
                 match target.get_page(p4k) {
                     Some(src) => {
-                        if live_slice != src {
+                        if !simd_pages_equal_4k(live_slice, src) {
                             std::ptr::copy_nonoverlapping(src.as_ptr(), dst, SNAP_PAGE_SIZE);
                             restored += 1;
                         }
                     }
                     None => {
-                        if live_slice != &super::ZERO_PAGE {
+                        if !simd_page_is_zero_4k(live_slice) {
                             std::ptr::write_bytes(dst, 0, SNAP_PAGE_SIZE);
                             restored += 1;
                         }

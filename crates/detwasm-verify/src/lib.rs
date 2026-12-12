@@ -34,17 +34,19 @@ use detwasm_sim::{ChaosConfig, InvariantViolation, ScheduledFault};
 use detwasm_types::{DetError, PageHash, Seed64};
 use serde::{Deserialize, Serialize};
 
+pub use multiverse::DEFAULT_MAX_LIVE_SNAPSHOTS;
 pub use shrink::{
-    FailureSignature, ShrinkAlgorithm, ShrinkConfig, ShrinkResult, shrink_fault_tape,
-    shrink_fault_tape_with_algorithm, shrink_fault_tape_with_branches,
+    FailureSignature, ShrinkAlgorithm, ShrinkConfig, ShrinkResult, compute_adaptive_probdd_priors,
+    extract_causal_cone, shrink_fault_tape, shrink_fault_tape_with_algorithm,
+    shrink_fault_tape_with_branches, shrink_fault_tape_with_causal_cone,
 };
 pub use swarm::{
-    ChampionRecipe, GuidedSwarmConfig, GuidedSwarmReport, SwarmConfig, SwarmFailure, SwarmReport,
-    run_guided_swarm, run_swarm,
+    ChampionRecipe, EntropicCorpus, GuidedSwarmConfig, GuidedSwarmReport, SwarmConfig,
+    SwarmFailure, SwarmReport, run_guided_swarm, run_swarm,
 };
 
 /// Single deterministic trace-prefix branch step (`fork_branch`) recorded during guided swarm exploration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchStep {
     /// Discrete cluster step at which [`detwasm_sim::SimCluster::fork_branch`] is applied.
     pub at_step: u64,
@@ -54,9 +56,19 @@ pub struct BranchStep {
     pub chaos: ChaosConfig,
 }
 
+/// Current schema version written to `.detrepro` artifacts.
+pub const REPRO_SCHEMA_VERSION: u32 = 2;
+
+fn default_repro_schema_v1() -> u32 {
+    1
+}
+
 /// Portable `.detrepro` artifact for reproducing or shrinking a failing seed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReproArtifact {
+    /// Artifact schema version (`1` for legacy v0.3 files, `2` for v0.4+).
+    #[serde(default = "default_repro_schema_v1")]
+    pub schema_version: u32,
     /// Original path to the guest Wasm binary.
     pub wasm_path: String,
     /// Hex-encoded BLAKE3 digest of the exact guest Wasm binary.
@@ -305,6 +317,7 @@ mod tests {
         let good_bytes = b"\0asm\x01\x00\x00\x00";
         let digest = PageHash(*blake3::hash(good_bytes).as_bytes()).to_hex();
         let art = ReproArtifact {
+            schema_version: REPRO_SCHEMA_VERSION,
             wasm_path: "guest.wasm".into(),
             wasm_blake3: digest,
             seed: Seed64(1),
@@ -326,10 +339,19 @@ mod tests {
         let path = std::env::temp_dir().join(format!("detwasm_repro_{}.json", std::process::id()));
         art.save(&path).unwrap();
         let loaded = ReproArtifact::load(&path).unwrap();
+        assert_eq!(loaded.schema_version, 2);
         assert_eq!(loaded.seed, Seed64(1));
         assert_eq!(loaded.fault_tape.len(), 1);
         assert!(loaded.verify_wasm_bytes(good_bytes).is_ok());
         assert!(loaded.verify_wasm_bytes(b"different-wasm").is_err());
+
+        // Legacy v1 JSON without `schema_version` must still deserialize cleanly with schema_version == 1.
+        let mut raw_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw_val.as_object_mut().unwrap().remove("schema_version");
+        let v1_loaded: ReproArtifact = serde_json::from_value(raw_val).unwrap();
+        assert_eq!(v1_loaded.schema_version, 1);
+
         let _ = std::fs::remove_file(&path);
     }
 

@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>DetWasm Studio — Time-Travel Debugger</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #131922;
+    --border: #243044;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #38bdf8;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    display: grid;
+    grid-template-rows: 48px 1fr 78px;
+    height: 100vh;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .brand { font-weight: 700; letter-spacing: 0.04em; color: var(--accent); }
+  .meta { display: flex; gap: 18px; color: var(--muted); }
+  .meta b { color: var(--text); }
+  main {
+    display: grid;
+    grid-template-columns: 1.25fr 1fr;
+    gap: 12px;
+    padding: 12px;
+    min-height: 0;
+  }
+  section {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  section h2 {
+    margin: 0;
+    padding: 10px 14px;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    border-bottom: 1px solid var(--border);
+  }
+  #topology { width: 100%; height: 100%; flex: 1; }
+  #events {
+    flex: 1;
+    overflow: auto;
+    padding: 8px 12px;
+    margin: 0;
+    list-style: none;
+  }
+  #events li {
+    padding: 4px 0;
+    border-bottom: 1px solid #1b2330;
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .viol { color: var(--err); font-weight: 700; }
+  .ok { color: var(--ok); }
+  footer {
+    border-top: 1px solid var(--border);
+    background: var(--panel);
+    padding: 10px 18px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  button {
+    background: #1b2432;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 6px 12px;
+    cursor: pointer;
+    font: inherit;
+  }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  input[type=range] { flex: 1; accent-color: var(--accent); }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">DETWASM STUDIO</div>
+    <div class="meta">
+      <span>STEP <b id="step">0</b>/<b id="maxStep">0</b></span>
+      <span>TIME <b id="timeMs">0.0ms</b></span>
+      <span>MERKLE <b id="merkle">-</b></span>
+      <span>SCRUB <b id="scrubUs">0us</b></span>
+      <span id="status" class="ok">CONNECTED</span>
+    </div>
+  </header>
+  <main>
+    <section>
+      <h2>Cluster Topology &amp; CoW State</h2>
+      <svg id="topology" viewBox="0 0 600 340"></svg>
+    </section>
+    <section>
+      <h2>Deterministic Event Ledger</h2>
+      <ul id="events"></ul>
+    </section>
+  </main>
+  <footer>
+    <button id="prevBtn">-1 Step</button>
+    <button id="playBtn">Play</button>
+    <button id="nextBtn">+1 Step</button>
+    <input id="scrubber" type="range" min="0" max="100" value="0" />
+    <span id="faults">Faults: 0 | Violations: 0</span>
+  </footer>
+<script type="module">
+  const params = new URLSearchParams(location.search);
+  const token = params.get("token") || "";
+  const $ = (id) => document.getElementById(id);
+  let playing = false;
+  let maxSteps = 100;
+  let currentStep = 0;
+
+  function renderFrame(frame) {
+    currentStep = frame.step;
+    maxSteps = Math.max(maxSteps, frame.max_steps || 100);
+    $("step").textContent = frame.step;
+    $("maxStep").textContent = maxSteps;
+    $("timeMs").textContent = (frame.sim_time_ns / 1e6).toFixed(2) + "ms";
+    $("merkle").textContent = (frame.merkle_root || "").slice(0, 16);
+    $("scrubUs").textContent = frame.scrub_latency_us + "us";
+    $("scrubber").max = maxSteps;
+    $("scrubber").value = frame.step;
+    $("faults").textContent = `Faults: ${frame.fault_count} | Violations: ${frame.violation_count} | Checkpoints: ${frame.checkpoints_cached}`;
+    $("status").textContent = frame.violation_count > 0 ? "VIOLATION" : "OK";
+    $("status").className = frame.violation_count > 0 ? "viol" : "ok";
+
+    const svg = $("topology");
+    const n = Math.max(1, frame.num_nodes || 3);
+    const cx = 300, cy = 170, r = 110;
+    let html = "";
+    for (let i = 0; i < n; i++) {
+      const a = (2 * Math.PI * i) / n - Math.PI / 2;
+      const x = cx + r * Math.cos(a), y = cy + r * Math.sin(a);
+      for (let j = i + 1; j < n; j++) {
+        const b = (2 * Math.PI * j) / n - Math.PI / 2;
+        const x2 = cx + r * Math.cos(b), y2 = cy + r * Math.sin(b);
+        html += `<line x1="${x}" y1="${y}" x2="${x2}" y2="${y2}" stroke="#243044" stroke-width="1.5"/>`;
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      const a = (2 * Math.PI * i) / n - Math.PI / 2;
+      const x = cx + r * Math.cos(a), y = cy + r * Math.sin(a);
+      const fill = frame.violation_count > 0 ? "#3b1720" : "#152232";
+      const stroke = frame.violation_count > 0 ? "#f87171" : "#38bdf8";
+      html += `<circle cx="${x}" cy="${y}" r="26" fill="${fill}" stroke="${stroke}" stroke-width="2"/>`;
+      html += `<text x="${x}" y="${y + 4}" text-anchor="middle" fill="#e6edf3" font-size="12">N${i}</text>`;
+    }
+    svg.innerHTML = html;
+
+    const list = $("events");
+    list.innerHTML = (frame.recent_events || []).map((ev) =>
+      `<li><span>#${ev.seq_id} N${ev.node_id} ${ev.kind}</span><span>${(ev.sim_time_ns / 1e6).toFixed(2)}ms</span></li>`
+    ).join("");
+  }
+
+  async function scrubTo(step) {
+    const res = await fetch(`/api/scrub?step=${step}&token=${encodeURIComponent(token)}`);
+    if (res.ok) renderFrame(await res.json());
+  }
+
+  $("scrubber").addEventListener("input", (e) => scrubTo(Number(e.target.value)));
+  $("prevBtn").addEventListener("click", () => scrubTo(Math.max(0, currentStep - 1)));
+  $("nextBtn").addEventListener("click", () => scrubTo(Math.min(maxSteps, currentStep + 1)));
+  $("playBtn").addEventListener("click", () => {
+    playing = !playing;
+    $("playBtn").textContent = playing ? "Pause" : "Play";
+  });
+
+  setInterval(() => {
+    if (playing && currentStep < maxSteps) scrubTo(currentStep + 1);
+  }, 67);
+
+  const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${wsProto}//${location.host}/ws?token=${encodeURIComponent(token)}`);
+  ws.onmessage = (ev) => renderFrame(JSON.parse(ev.data));
+  scrubTo(0);
+</script>
+</body>
+</html>
