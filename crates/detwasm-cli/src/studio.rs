@@ -674,13 +674,33 @@ fn write_http_response(
     content_type: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
-    write!(
-        stream,
+    use std::fmt::Write as _;
+    let mut header = String::with_capacity(160);
+    let _ = write!(
+        header,
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
-    )?;
-    stream.write_all(body)?;
-    stream.flush()
+    );
+    let mut frame = Vec::with_capacity(header.len() + body.len());
+    frame.extend_from_slice(header.as_bytes());
+    frame.extend_from_slice(body);
+    stream.write_all(&frame)?;
+    stream.flush()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(())
+}
+
+fn drain_unread_nonblocking(stream: &mut TcpStream) {
+    use std::io::Read as _;
+    let _ = stream.set_nonblocking(true);
+    let mut scratch = [0u8; 4096];
+    let mut drained = 0usize;
+    while drained < 64 * 1024 {
+        match stream.read(&mut scratch) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
+        }
+    }
 }
 
 enum BoundedLineResult {
@@ -773,6 +793,7 @@ fn handle_client(
                 "text/plain; charset=utf-8",
                 b"request line exceeds 4 KiB limit",
             );
+            drain_unread_nonblocking(&mut stream);
             return;
         }
         BoundedLineResult::Eof | BoundedLineResult::IoErr => return,
@@ -780,6 +801,7 @@ fn handle_client(
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         let _ = write_http_response(&mut stream, "400 Bad Request", "text/plain", b"bad request");
+        drain_unread_nonblocking(&mut stream);
         return;
     }
     let target = parts[1];
@@ -797,6 +819,7 @@ fn handle_client(
                     "text/plain; charset=utf-8",
                     b"headers exceed 16 KiB limit",
                 );
+                drain_unread_nonblocking(&mut stream);
                 return;
             }
             BoundedLineResult::Eof | BoundedLineResult::IoErr => break,
@@ -815,6 +838,7 @@ fn handle_client(
                 "text/plain; charset=utf-8",
                 b"too many or too large HTTP headers",
             );
+            drain_unread_nonblocking(&mut stream);
             return;
         }
         if let Some((k, v)) = line.split_once(':') {
@@ -1275,7 +1299,7 @@ mod tests {
 
         let send_req = |req: String| -> String {
             let mut s = TcpStream::connect(addr).unwrap();
-            s.write_all(req.as_bytes()).unwrap();
+            let _ = s.write_all(req.as_bytes());
             let mut resp = String::new();
             let _ = s.read_to_string(&mut resp);
             resp
