@@ -1,12 +1,12 @@
 # detwasm-rs
 
-**Test distributed systems reliably by running them in a deterministic WebAssembly sandbox.**
+**Test distributed and storage systems reliably in a deterministic WebAssembly sandbox.**
 
-Distributed bugs—like split-brain leaders, grey network slowdowns, lying `fsync` drives, or corrupted files after a sudden power loss—are hard to reproduce because real clocks, networks, and threads behave differently every run.
+Distributed bugs—like split-brain leaders, grey network slowdowns, dropped `fsync` writes, or corrupted files after a sudden power loss—are hard to reproduce because real clocks, networks, and thread schedulers change every run.
 
-`detwasm-rs` runs your multi-node WebAssembly services on a single thread from a fixed random seed. It controls time, randomness, networking, and disk I/O so you can inject crashes, partitions, grey failures, and disk faults—then replay any failing run bit-for-bit, shrink it down to the smallest sequence of faults, and export CI-ready SARIF and triage bundles.
+`detwasm-rs` runs multi-node WebAssembly programs and WASI services on a single thread from a fixed seed. It controls virtual time, randomness, networking, and disk I/O so you can inject crashes, partitions, slow links, and storage faults—then replay any failure bit-for-bit, shrink it down to the smallest fault sequence, and export CI reports.
 
-No virtual machines, kernel modules, or special hardware needed.
+No virtual machines, kernel modules, or root access required.
 
 ## Install
 
@@ -14,12 +14,12 @@ No virtual machines, kernel modules, or special hardware needed.
 
 ```sh
 cargo install detwasm-cli
-# Optional: enable the localhost time-travel Studio UI (`detwasm studio`)
+# Optional: include the localhost time-travel Studio UI (`detwasm studio`)
 cargo install detwasm-cli --features studio
 ```
 
 **Prebuilt binaries:**  
-Download ready-to-run binaries for Linux (`x86_64`, `aarch64`), macOS (Apple Silicon and Intel), or Windows (`x86_64`) from [GitHub Releases](https://github.com/dsecurity49/detwasm-rs/releases).
+Download binaries for Linux (`x86_64`, `aarch64`), macOS (Apple Silicon and Intel), or Windows (`x86_64`) from [GitHub Releases](https://github.com/dsecurity49/detwasm-rs/releases).
 
 **From source:**
 
@@ -29,7 +29,7 @@ cd detwasm-rs
 cargo build --release --locked -p detwasm-cli
 ```
 
-If you want to compile Rust programs to WebAssembly for testing, add the WASI targets you need:
+If you are compiling Rust guests to WebAssembly, install the targets you use:
 
 ```sh
 rustup target add wasm32-unknown-unknown wasm32-wasip1 wasm32-wasip2 wasm32-wasip3
@@ -37,16 +37,16 @@ rustup target add wasm32-unknown-unknown wasm32-wasip1 wasm32-wasip2 wasm32-wasi
 
 ## Quick Start
 
-### 1. Scaffold and validate a starter WASI cluster
+### 1. Scaffold and validate a cluster
 
 ```sh
 detwasm init my-cluster
 detwasm validate my-cluster/cluster.json
 ```
 
-### 2. Run a single WASI program deterministically
+### 2. Verify a single WASI program is deterministic
 
-Compile any standard Rust program to WASI and verify that two runs with the same seed produce identical output and state:
+Compile a standard Rust program to WASI and verify two runs with the same seed produce identical output and state:
 
 ```rust
 fn main() {
@@ -59,9 +59,9 @@ rustc --target wasm32-wasip2 hello.rs -o hello.wasm
 detwasm wasip2 hello.wasm --seed 42 --check-determinism
 ```
 
-### 3. Find and shrink a crash bug in a multi-node cluster
+### 3. Catch and shrink a multi-node crash bug
 
-This repo includes a sample key-value service that skips `fsync`, causing data loss on power failure. You can search across seeds in parallel, shrink the failing run to a minimal reproducer, and emit SARIF 2.1.0 + a compact `<= 32 KiB` triage bundle:
+This repo includes a sample key-value service that skips `fsync`, losing committed data on power loss. Sweep seeds in parallel, shrink the failing fault sequence, and export CI artifacts:
 
 ```sh
 rustc --edition=2021 --target=wasm32-wasip2 -O \
@@ -75,70 +75,58 @@ detwasm cluster guests/wasip2_kv_service/cluster_buggy.json \
 detwasm cluster min.json --check-determinism
 ```
 
-### 4. Explore, shrink, replay, and debug a protocol actor
+### 4. Fuzz, shrink, replay, and debug a protocol actor
 
 ```sh
-# Entropic coverage-guided swarm search saving a schema v2 .detrepro bundle
-detwasm swarm guests/kv_raft.wasm --guided --coverage --seeds 100 -j 4 \
+# Coverage-guided swarm search saving a reproducible .detrepro bundle
+detwasm swarm guests/kv_raft.wasm --guided --coverage --seeds 200 -j 4 \
   --stop-on-first --out fail.detrepro --sarif swarm.sarif.json --triage-bundle triage.json
 
-# Causal-cone Adaptive-Prior ProbDD shrinking
+# Shrink the fault sequence while preserving the failure
 detwasm shrink fail.detrepro -o min.detrepro
 
-# Inspect artifact metadata and DWARF / Wasm function symbols
+# Inspect bundle metadata and resolved DWARF / Wasm symbols
 detwasm inspect min.detrepro --json
 
-# Replay with an interactive HTML report and Perfetto timeline
+# Replay with an interactive HTML audit report and Perfetto timeline
 detwasm replay min.detrepro --html-report audit.html --perfetto trace.pftrace
 
-# Beam-search state-tree exploration with bounded frontier memory
+# Explore alternative schedules / fault branches from checkpoints
 detwasm explore --wasm guests/kv_raft.wasm --strategy beam:16 --max-depth 5
 
-# Optional interactive localhost time-travel debugger (built with `--features studio`)
-detwasm studio guests/kv_raft.wasm --workspace-root . --seed 3
+# Optional interactive time-travel debugger (requires `--features studio`)
+detwasm studio guests/kv_raft.wasm --workspace-root . --seed 145
 ```
 
-## Key Features (`v0.4.0`)
+## What It Simulates & Checks
 
-- **Deterministic time, clocks, and randomness:** Exact `i128` affine virtual clocks (no drift rounding errors), per-node skew and drift, isolated per-subsystem `ChaCha8` RNG streams, and a 64-way hierarchical radix timing wheel (`O(1)` schedule/pop).
-- **High-density snapshots and time travel:** 3-tier dirty-page tracking (`mprotect` / `userfaultfd` / portable chunk-diff) with AVX2/NEON/scalar 4 KiB SIMD page operations, Depth-1 XOR delta slabs, 128-bit Zobrist hashes, Holzmann `SpinBitstate` deduplication, and Griewank `Revolve` checkpoint scheduling.
-- **Realistic disk and network faults:**
-  - `StrictPosix`, `Ext4Ordered` (zero-filled un-fsynced appends), and `XfsReorder` crash profiles plus lying `fsync` (`phantom_write_prob_ppm`), torn 512-byte writes, `ENOSPC`, `fsync` `EIO`, silent bitrot, misdirected writes, and double-crash `pathfinder`.
-  - IPv4/IPv6 TCP, UDP, DNS, and deterministic HTTP/1.1 (`DetHttpRequest`/`DetHttpResponse`) with per-node loopback namespaces, FoundationDB `SwizzleClog` rolling clogs, and HotOS '17 grey failures (asymmetric drops, Pareto tail latency, slow-loris 1-byte trickles, and token-bucket throttling).
-- **Fast Wasmtime 50 runtime & bounded fuzzing:** Optional Wasmtime pooling allocator, hoisted `InstancePre` (eliminating per-seed/per-crash linker rebuilds), bounded 4,096-slot CmpLog operand ring, and Apollo `1202`-style memory survival ladder with a 256 KiB reserve parachute.
-- **Automated bug finding, checking, and CI triage:**
-  - Entropic information-theoretic swarm search, `POS`/`DPOR`/`QL`/`PCTCP`/`URW` schedulers, Beam state-tree exploration (`2,048` live snapshot cap), and causal-cone Adaptive-Prior `ProbDD` shrinking.
-  - Porcupine v2 key-partitioned linearizability checker, Elle v2 CSR transactional isolation checker (`G0`, `G1a`, `G1b`, `G1c`, `G-single`, `G2-item`, `GSIa`, `GSIb`, `GNonAdjacent`), and fair-recovery temporal liveness (`<>[] P`, `[]<> P`).
-  - DWARF & Wasm `name` symbolization, SARIF 2.1.0 (`DETWASM001`–`DETWASM007`), bounded `<= 32 KiB` schema v2 `TriageBundle`, strict semantic CI exit codes (`0`, `1`, `2`, `10`, `11`, `12`, `13`), shell completions, and opt-in `detwasm studio`.
+- **Deterministic execution:** Controls virtual clocks (including per-node skew and drift), seeded random streams, single-threaded event scheduling, and instruction fuel so any run replays identically across machines.
+- **Fault injection:** Injects node crashes and restarts, network partitions, rolling link clogs, asymmetric packet drops, jitter, bandwidth throttling, slow-loris reads, `ext4`/`xfs`-style crash reordering, lying `fsync`, torn sector writes, `ENOSPC`/`EIO`, silent bitrot, and crash-during-recovery cuts.
+- **Automated checking:** Combines coverage-guided multi-seed fuzzing, state-tree search, and adversarial event scheduling with safety, linearizability, transactional isolation, crash-consistency, and fair-recovery liveness checks.
+- **Shrinking & diagnostics:** Minimizes failing runs to short reproducers, pinpoints the step window where a bug becomes likely or where two builds diverge, and exports Perfetto traces, HTML reports, SARIF 2.1.0, compact triage bundles, or an opt-in Studio timeline UI.
 
-## Supported Targets & Languages
+## Supported Targets & Platforms
 
 | Target | CLI Commands | Typical Languages |
 | :--- | :--- | :--- |
 | **WASI Preview 1** (`wasm32-wasip1`) | `detwasm wasip1` | Go, Zig, C/C++ (`wasi-sdk`), TinyGo, Rust |
-| **WASI Preview 2** (`wasm32-wasip2`) | `detwasm wasip2`, `detwasm cluster`, `detwasm pathfinder` | Rust (`std::fs`, `std::net`, single-threaded `tokio`), TinyGo (`guests/tinygo_wasip2_kv`) |
+| **WASI Preview 2** (`wasm32-wasip2`) | `detwasm wasip2`, `detwasm cluster`, `detwasm pathfinder` | Rust (`std::fs`, `std::net`, single-threaded `tokio`), TinyGo |
 | **WASI 0.3** (`wasm32-wasip3`) | `detwasm wasip3`, `detwasm cluster --wasi p3` | Rust async WASI 0.3 components |
 | **Core Wasm Actor** (`wasm32-unknown-unknown`) | `detwasm run`, `swarm`, `shrink`, `replay`, `explore`, `blame`, `bisect`, `studio` | Protocol cores built with `detwasm-sansio` or raw Wasm exports |
 
-## Platforms
-
-- **Linux:** `x86_64` (GNU and static musl) and `aarch64`
-- **macOS:** Apple Silicon (`aarch64`) and Intel (`x86_64`, macOS 12+)
-- **Windows:** `x86_64`
+Runs on **Linux** (`x86_64`, `aarch64`), **macOS** (Apple Silicon and Intel, macOS 12+), and **Windows** (`x86_64`).
 
 ## Project Layout
 
-Only `detwasm-runtime` depends on `wasmtime`; all other crates stay independent of the Wasm engine and free of host `tokio`.
-
 | Crate | Purpose |
 | :--- | :--- |
-| `detwasm-cli` | The `detwasm` library + CLI (`init`, `inspect`, `validate`, `completions`, SARIF/DWARF/TriageBundle, opt-in `studio`) |
-| `detwasm-runtime` | Deterministic Wasmtime engine, hoisted `WasmActorBlueprint`, `DetVfs`, `DetSocketHub`, WASI 0.1/0.2/0.3 hosts, and test harness |
-| `detwasm-sim` | Single-threaded radix-wheel simulator, `SurvivalLadder`, `POS`/`DPOR`/`QL`/`PCTCP`/`URW` schedulers, and exact affine clocks |
-| `detwasm-snap` | 3-tier snapshot engine, SIMD 4 KiB page ops, `XorDelta4K` + `CasSlabArena`, `SpinBitstate`, `Revolve`, and Merkle page tree |
-| `detwasm-verify` | Entropic swarm, Beam explorer, Adaptive-Prior ProbDD shrinker, Porcupine v2, Elle v2, liveness, Perfetto, and HTML reports |
-| `detwasm-sansio` | Zero-dependency `#![no_std]` helper crate for writing testable protocol state machines |
-| `detwasm-types` | Shared deterministic IDs, clocks, seeded RNG, `TraceEntry`/`TraceEntryV2`, and error types |
+| `detwasm-cli` | CLI tool and library (`init`, `validate`, `inspect`, CI triage/SARIF export, opt-in `studio`) |
+| `detwasm-runtime` | Deterministic Wasmtime host, virtual disk/network, WASI 0.1/0.2/0.3 bindings, and test harness |
+| `detwasm-sim` | Single-threaded event simulator, clocks, schedulers, and memory pressure handling |
+| `detwasm-snap` | Cross-platform 4 KiB dirty-page snapshots, delta compression, and state hashing |
+| `detwasm-verify` | Swarm search, state exploration, fault shrinking, formal oracles, Perfetto, and HTML reports |
+| `detwasm-sansio` | Zero-dependency `#![no_std]` helper crate for deterministic guest state machines |
+| `detwasm-types` | Shared IDs, clocks, seeded RNG, trace events, and error types |
 
 ## Development
 
@@ -152,8 +140,8 @@ cargo test --locked --workspace
 ## More Docs
 
 - [`examples/README.md`](examples/README.md) — five runnable examples you can execute right away
-- [`COMPATIBILITY.md`](COMPATIBILITY.md) — platform and WASI feature support matrix
-- [`SPEC.md`](SPEC.md) — how determinism, snapshots, virtual I/O, traces, and exit codes work under the hood
+- [`COMPATIBILITY.md`](COMPATIBILITY.md) — platform, snapshot backend, and WASI feature support
+- [`SPEC.md`](SPEC.md) — architecture, determinism guarantees, virtual I/O, and CLI exit codes
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — setup, determinism rules, and PR checklist
 - [`CHANGELOG.md`](CHANGELOG.md) — release history
 

@@ -4,24 +4,17 @@ All notable changes to `detwasm-rs` are listed below.
 
 ## [0.4.0] - 2026-12-12
 
-### Core Engine, Snapshots & Performance
-- **High-Density Snapshot Engine (`detwasm-snap`):** Added 3-tier dirty tracking, AVX2/NEON/scalar 4 KiB SIMD page operations, Depth-1 `XorDelta4K` compression inside a 7-size-class `CasSlabArena`, incremental 128-bit `PageTree::zobrist_hash`, Holzmann `SpinBitstate` state deduplication, `BudgetDAG-GC` with `PurgeTag`/`EliteRecipe`, and Griewank `Revolve` checkpoint scheduling.
-- **Radix Timing Wheel & Survival Ladder (`detwasm-sim`):** Replaced heap bottlenecks with an 11-level 64-way `RadixTimingWheel` + `EventPool`, safe `SparseSetU32`, `WorkerScratch`, `NetFrameArena`, exact `i128` affine per-node clocks (`NodeClockConfig`/`NodeClockState`), Apollo `1202`-style `SurvivalLadder` with a 256 KiB `MemoryParachute`, `OrthogonalPrf`, `TraceEntryV2` (`parent_seq_id`), and `POS`/`DPOR`/`QL` schedulers alongside `PCTCP` epoch watermarks.
-- **Hoisted Runtime & Bounded CmpLog (`detwasm-runtime`):** Added `WasmActorBlueprint` hoisting `Engine` + `Module` + `InstancePre<ActorHostState>` across swarm seeds, exploration branches, blame checkpoints, and shrink evaluations; added optional Wasmtime pooling allocator support (`DetEngineOptions::use_pooling_allocator`); and added bounded load-time CmpLog (`MAX_CMPLOG_SITES = 256`, 4,096-slot ring, `CMPLOG_PER_PC_CAP = 64`).
+### Added & Improved
+- **Faster Simulation & Snapshots:** Hoisted actor compilation (`Engine` + `Module` + pre-linked instances) across swarm seeds, shrinking, blame, and exploration; added optional pooling allocator support; and upgraded 4 KiB snapshot storage with XOR delta compression, reference-counted cleanup, and checkpoint scheduling for fast timeline scrubbing.
+- **Deterministic Runtime Scaling:** Replaced simulator priority-queue bottlenecks with a pooled radix timing wheel, switched skewed/drifting node clocks to exact `i128` arithmetic, added graceful memory-pressure degradation with a pre-allocated emergency reserve, and added `POS`, `DPOR`, and `QL` schedulers alongside bounded load-time CmpLog instrumentation.
+- **Filesystem Crash Profiles & Network Grey Failures:** Added `strict`, `ext4`, and `xfs` persistence profiles plus probabilistic phantom `fsync` writes. Added per-node loopback isolation, closed-socket GC, rolling link clogs, asymmetric drops, heavy-tail Pareto latency, token-bucket bandwidth throttling, slow-loris 1-byte reads, and a deterministic HTTP/1.1 model.
+- **Stronger Oracles, Search & Shrinking:** Partitioned Porcupine linearizability checking by key with counterexample witnesses; upgraded Elle isolation checking to detect `GSIa`, `GSIb`, `GNonAdjacent`, and fractured-history warnings; added fair-recovery temporal liveness checking; and added entropy-guided swarm search, bounded beam exploration, and causal-cone fault shrinking.
+- **CLI, CI Triage & Opt-In Studio:** Added `init`, `inspect`, `validate`, `completions`, global `--mem-limit-mib`, schema v2 `.detrepro` and `<= 32 KiB` triage bundles, DWARF/Wasm symbolization, SARIF 2.1.0 output, strict semantic CI exit codes, the opt-in `detwasm studio` time-travel UI (`--features studio`), and TinyGo / OSS cluster reference harnesses.
 
-### Storage, Network & Oracle Upgrades
-- **Filesystem Crash Profiles & Lying `fsync` (`detwasm-runtime::vfs`):** Added `PersistenceProfile::{StrictPosix, Ext4Ordered, XfsReorder}` (modeling zero-filled un-fsynced append extents and out-of-order writeback) plus lying `fsync` phantom writes (`phantom_write_prob_ppm`).
-- **Grey Failures, SwizzleClog & Virtual HTTP (`detwasm-runtime::sockets`):** Added per-node loopback namespaces (`NodeNetNs`), TCP RFC state tracking with closed-socket GC, FoundationDB-style `SwizzleClogConfig`, HotOS '17 `GreyFailureConfig` (asymmetric drops, Pareto tail latency, slow-loris 1-byte TCP reads, token-bucket throttling), and `DetHttpRequest`/`DetHttpResponse`.
-- **Porcupine v2, Elle v2 & Fair-Recovery Liveness (`detwasm-verify::oracle`):** Upgraded linearizability checking with key-disjoint Union-Find partitioning, `PackedBitMask`, 128 MiB memo cap, and witnesses; upgraded Elle to an 8-byte CSR graph + iterative Tarjan SCC adding `GSIa`, `GSIb`, `GNonAdjacent`, and history warnings; and added `FairRecoveryLivenessOracle` (`EventuallyAlways` / `AlwaysEventually`).
-- **Entropic Swarm, Beam Search & Causal-Cone ProbDD (`detwasm-verify`):** Added 4-signal Entropic corpus energy with `SpinBitstate` novelty filtering, `ExploreStrategy::Beam { width }` with a hard `2,048` live-snapshot cap, and Adaptive-Prior `ProbDD` tracing causal cones over `parent_seq_id` (`>= 5x` fewer evaluations than `ddmin` on noisy fault tapes).
-
-### CLI, Triage, Studio & OSS Harnesses
-- **Library Split, Subcommands & Triage (`detwasm-cli`):** Exposed `detwasm_cli` library crate, added global `--mem-limit-mib`, added `init`, `inspect`, `validate`, and `completions` (`bash`/`zsh`/`fish`/`powershell`), upgraded `.detrepro` to schema v2 (backward-compatible with v1), added DWARF/Wasm `name` symbolization via `gimli`, added SARIF 2.1.0 export (`DETWASM001`–`DETWASM007`) and bounded `<= 32 KiB` schema v2 `TriageBundle`, and adopted strict semantic CI exit codes (`0`, `1`, `2`, `10`, `11`, `12`, `13`).
-- **Opt-In `detwasm studio` (`--features studio`):** Added a zero-Tokio localhost HTTP + RFC 6455 WebSocket time-travel debugger with 128-bit `?token=` authentication, `--workspace-root` path confinement, embedded single-file ES2022/SVG UI, and `< 20 ms` `Revolve`-cached timeline scrubbing.
-- **OSS Target Harnesses & CI:** Added `v04_oss_targets_showcase` (OpenRaft-style grey failure/liveness + Turso/Limbo-style WAL profiles) and a TinyGo `-target=wasip2` KV guest harness (`guests/tinygo_wasip2_kv/`), and consolidated macOS release builds onto a single `macos-latest` runner.
-
-### Bug Fixes
-- Resolved all 15 `v0.3.0` audit defects (`D-01`–`D-15`) across snapshot CoW handling, simulation queue/clock determinism, runtime VFS/socket edge cases, and verification oracles.
+### Fixed
+- Eliminated host memory feedback (`RSS`), non-deterministic floats, and unbounded sparse-table growth from deterministic simulation state and sampling.
+- Fixed snapshot cache refcounts, `grow_to` dirty-page tracking on `PagemapScan`, partial TCP writes under bandwidth limits, idle clock stalls during link clogs, instrumented DWARF frame remapping, Porcupine stack overflow on deep single-key histories, and causal-cone self-loops in `ProbDD`.
+- Consolidated macOS release builds onto `macos-latest`.
 
 ## [0.3.0] - 2026-12-10
 
