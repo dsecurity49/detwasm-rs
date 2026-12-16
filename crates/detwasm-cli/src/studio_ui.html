@@ -190,7 +190,15 @@
     svg.innerHTML = html;
 
     if (frame.frame_type === "delta") {
-      eventRows = eventRows.concat(frame.delta_events || []).slice(-32);
+      if (frame.step < currentStep) return;
+      const seen = new Set(eventRows.map((ev) => ev.seq_id));
+      for (const ev of (frame.delta_events || [])) {
+        if (!seen.has(ev.seq_id)) {
+          seen.add(ev.seq_id);
+          eventRows.push(ev);
+        }
+      }
+      eventRows = eventRows.slice(-32);
     } else {
       eventRows = (frame.delta_events || frame.recent_events || []).slice(-32);
     }

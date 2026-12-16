@@ -46,105 +46,31 @@ impl SymbolLocation {
     }
 }
 
-/// DWARF and Wasm `name` section symbolizer for core Wasm modules.
 #[derive(Debug, Clone, Default)]
-pub struct WasmSymbolizer {
-    /// Raw custom sections keyed by section name (`.debug_info`, `.debug_line`, etc.).
+struct ModuleSymInfo {
     debug_sections: BTreeMap<String, Vec<u8>>,
-    /// Function names parsed from the Wasm `name` custom section, keyed by function index.
     func_names: BTreeMap<u32, String>,
-    /// Defined function body byte ranges `(start_offset, end_offset, func_index)` relative to code section.
     code_ranges: Vec<(u64, u64, u32)>,
-    /// Number of imported functions (offsets defined function indices).
     imported_func_count: u32,
-    /// Starting byte offset of the Wasm code section in the module.
     code_section_base: u64,
+    code_section_end: u64,
+    defined_idx: u32,
 }
 
-impl WasmSymbolizer {
-    /// Parses DWARF debug custom sections, Wasm `name` custom section, and function ranges from `wasm_bytes`.
-    pub fn from_wasm(wasm_bytes: &[u8]) -> Self {
-        let mut sym = Self::default();
-        let mut defined_idx = 0u32;
-        for payload in Parser::new(0).parse_all(wasm_bytes) {
-            let Ok(payload) = payload else {
-                break;
-            };
-            match payload {
-                Payload::ImportSection(reader) => {
-                    for imp in reader.into_iter().flatten() {
-                        if matches!(imp.ty, wasmparser::TypeRef::Func(_)) {
-                            sym.imported_func_count = sym.imported_func_count.saturating_add(1);
-                        }
-                    }
-                }
-                Payload::CodeSectionStart { range, .. } => {
-                    sym.code_section_base = range.start as u64;
-                }
-                Payload::CodeSectionEntry(body) => {
-                    let r = body.range();
-                    let rel_start = (r.start as u64).saturating_sub(sym.code_section_base);
-                    let rel_end = (r.end as u64).saturating_sub(sym.code_section_base);
-                    let func_idx = sym.imported_func_count.saturating_add(defined_idx);
-                    sym.code_ranges.push((rel_start, rel_end, func_idx));
-                    defined_idx = defined_idx.saturating_add(1);
-                }
-                Payload::CustomSection(sec) => {
-                    let name = sec.name();
-                    if name.starts_with(".debug_") {
-                        sym.debug_sections
-                            .insert(name.to_string(), sec.data().to_vec());
-                    } else if name == "name" {
-                        let reader = NameSectionReader::new(wasmparser::BinaryReader::new(
-                            sec.data(),
-                            sec.data_offset(),
-                        ));
-                        for entry in reader.into_iter().flatten() {
-                            if let Name::Function(funcs) = entry {
-                                for naming in funcs.into_iter().flatten() {
-                                    sym.func_names.insert(naming.index, naming.name.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        sym
-    }
-
-    /// Returns `true` if DWARF `.debug_info` and `.debug_line` sections were present.
-    pub fn has_dwarf(&self) -> bool {
+impl ModuleSymInfo {
+    fn has_dwarf(&self) -> bool {
         self.debug_sections.contains_key(".debug_info")
             && self.debug_sections.contains_key(".debug_line")
     }
 
-    /// Returns the number of named functions discovered in the Wasm `name` section.
-    pub fn named_function_count(&self) -> usize {
-        self.func_names.len()
-    }
-
-    /// Returns the number of defined function bodies parsed from the Wasm code section.
-    pub fn defined_function_count(&self) -> usize {
-        self.code_ranges.len()
-    }
-
-    /// Returns the starting code-section offset of the first defined function, if any.
-    pub fn first_code_offset(&self) -> Option<u64> {
-        self.code_ranges.first().map(|(start, _, _)| *start)
-    }
-
-    /// Resolves a Wasm function index to its name from the `name` section or `wasm_func[idx]`.
-    pub fn symbolize_function(&self, func_index: u32) -> String {
+    fn symbolize_function(&self, func_index: u32) -> String {
         self.func_names
             .get(&func_index)
             .cloned()
             .unwrap_or_else(|| format!("wasm_func[{func_index}]"))
     }
 
-    /// Resolves a code-section-relative byte offset to a [`SymbolLocation`] via DWARF or fallback.
-    pub fn symbolize_offset(&self, code_offset: u64) -> SymbolLocation {
+    fn symbolize_offset(&self, code_offset: u64) -> SymbolLocation {
         let fallback_func = self
             .code_ranges
             .iter()
@@ -169,61 +95,6 @@ impl WasmSymbolizer {
             column: None,
             code_offset,
         }
-    }
-
-    /// Resolves a real captured [`WasmTrapFrame`] (module PC, function index, or name) into a
-    /// symbolized [`SymbolLocation`] via DWARF `.debug_line` and Wasm `name` metadata.
-    pub fn symbolize_trap_frame(&self, frame: &WasmTrapFrame) -> SymbolLocation {
-        if let Some(mod_off) = frame.module_offset
-            && mod_off >= self.code_section_base
-        {
-            let rel_off = mod_off - self.code_section_base;
-            let mut loc = self.symbolize_offset(rel_off);
-            if let Some(ref name) = frame.func_name
-                && (loc.function.starts_with("wasm_pc[") || loc.function.starts_with("wasm_func["))
-            {
-                loc.function = name.clone();
-            }
-            return loc;
-        }
-        if let Some(&(start, _, _)) = self
-            .code_ranges
-            .iter()
-            .find(|(_, _, idx)| *idx == frame.func_index)
-        {
-            let mut loc = self.symbolize_offset(start);
-            if let Some(ref name) = frame.func_name
-                && (loc.function.starts_with("wasm_pc[") || loc.function.starts_with("wasm_func["))
-            {
-                loc.function = name.clone();
-            }
-            return loc;
-        }
-        SymbolLocation {
-            function: frame
-                .func_name
-                .clone()
-                .unwrap_or_else(|| self.symbolize_function(frame.func_index)),
-            file: None,
-            line: None,
-            column: None,
-            code_offset: frame.module_offset.unwrap_or(0),
-        }
-    }
-
-    /// Symbolizes captured guest backtrace frames, falling back to the first defined Wasm
-    /// function offset only for pure protocol violations that have no guest trap/assertion frame.
-    pub fn symbolize_violation_frames(&self, frames: &[WasmTrapFrame]) -> Vec<SymbolLocation> {
-        if !frames.is_empty() {
-            return frames
-                .iter()
-                .map(|f| self.symbolize_trap_frame(f))
-                .collect();
-        }
-        self.first_code_offset()
-            .map(|off| self.symbolize_offset(off))
-            .into_iter()
-            .collect()
     }
 
     fn lookup_dwarf_line(&self, code_offset: u64) -> Option<(String, Option<u64>, Option<u64>)> {
@@ -285,6 +156,229 @@ impl WasmSymbolizer {
     }
 }
 
+/// DWARF and Wasm `name` section symbolizer for core Wasm modules and multi-module WASI components.
+#[derive(Debug, Clone, Default)]
+pub struct WasmSymbolizer {
+    /// Per-core-module symbol tables (1 entry for a core Wasm module, N for a WASI component).
+    modules: Vec<ModuleSymInfo>,
+    /// Index of the primary core module inside `modules` (prefers DWARF, then most defined functions).
+    primary_module: usize,
+    /// Starting byte offset of the primary module's Wasm code section.
+    code_section_base: u64,
+}
+
+impl WasmSymbolizer {
+    /// Parses DWARF debug custom sections, Wasm `name` custom section, and function ranges from `wasm_bytes`,
+    /// isolating each nested core module inside WASI components so indices and bases never collide.
+    pub fn from_wasm(wasm_bytes: &[u8]) -> Self {
+        let mut sym = Self::default();
+        let mut scope_stack: Vec<Option<usize>> = Vec::new();
+
+        for payload in Parser::new(0).parse_all(wasm_bytes) {
+            let Ok(payload) = payload else {
+                break;
+            };
+            match payload {
+                Payload::Version { encoding, .. } => {
+                    if encoding == wasmparser::Encoding::Module {
+                        let idx = sym.modules.len();
+                        sym.modules.push(ModuleSymInfo::default());
+                        scope_stack.push(Some(idx));
+                    } else {
+                        scope_stack.push(None);
+                    }
+                }
+                Payload::End(_) => {
+                    let _ = scope_stack.pop();
+                }
+                Payload::ImportSection(reader) => {
+                    if let Some(Some(mod_idx)) = scope_stack.last().copied() {
+                        let m = &mut sym.modules[mod_idx];
+                        for imp in reader.into_iter().flatten() {
+                            if matches!(imp.ty, wasmparser::TypeRef::Func(_)) {
+                                m.imported_func_count = m.imported_func_count.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                Payload::CodeSectionStart { range, .. } => {
+                    if let Some(Some(mod_idx)) = scope_stack.last().copied() {
+                        let m = &mut sym.modules[mod_idx];
+                        m.code_section_base = range.start as u64;
+                        m.code_section_end = range.end as u64;
+                    }
+                }
+                Payload::CodeSectionEntry(body) => {
+                    if let Some(Some(mod_idx)) = scope_stack.last().copied() {
+                        let m = &mut sym.modules[mod_idx];
+                        let r = body.range();
+                        let rel_start = (r.start as u64).saturating_sub(m.code_section_base);
+                        let rel_end = (r.end as u64).saturating_sub(m.code_section_base);
+                        let func_idx = m.imported_func_count.saturating_add(m.defined_idx);
+                        m.code_ranges.push((rel_start, rel_end, func_idx));
+                        m.defined_idx = m.defined_idx.saturating_add(1);
+                    }
+                }
+                Payload::CustomSection(sec) => {
+                    if let Some(Some(mod_idx)) = scope_stack.last().copied() {
+                        let m = &mut sym.modules[mod_idx];
+                        let name = sec.name();
+                        if name.starts_with(".debug_") {
+                            m.debug_sections
+                                .insert(name.to_string(), sec.data().to_vec());
+                        } else if name == "name" {
+                            let reader = NameSectionReader::new(wasmparser::BinaryReader::new(
+                                sec.data(),
+                                sec.data_offset(),
+                            ));
+                            for entry in reader.into_iter().flatten() {
+                                if let Name::Function(funcs) = entry {
+                                    for naming in funcs.into_iter().flatten() {
+                                        m.func_names.insert(naming.index, naming.name.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((best_idx, best)) = sym.modules.iter().enumerate().max_by_key(|(_, m)| {
+            (
+                u8::from(m.has_dwarf()),
+                m.code_ranges.len(),
+                m.func_names.len(),
+            )
+        }) {
+            sym.primary_module = best_idx;
+            sym.code_section_base = best.code_section_base;
+        }
+        sym
+    }
+
+    fn primary(&self) -> Option<&ModuleSymInfo> {
+        self.modules.get(self.primary_module)
+    }
+
+    /// Returns `true` if DWARF `.debug_info` and `.debug_line` sections were present in any module.
+    pub fn has_dwarf(&self) -> bool {
+        self.modules.iter().any(ModuleSymInfo::has_dwarf)
+    }
+
+    /// Returns the number of core Wasm modules indexed by this symbolizer (`1` for core modules, `>= 1` for components).
+    pub fn module_count(&self) -> usize {
+        self.modules.len()
+    }
+
+    /// Returns the total number of named functions discovered across Wasm `name` sections.
+    pub fn named_function_count(&self) -> usize {
+        self.modules.iter().map(|m| m.func_names.len()).sum()
+    }
+
+    /// Returns the total number of defined function bodies parsed across Wasm code sections.
+    pub fn defined_function_count(&self) -> usize {
+        self.modules.iter().map(|m| m.code_ranges.len()).sum()
+    }
+
+    /// Returns the starting code-section offset of the primary module's first defined function, if any.
+    pub fn first_code_offset(&self) -> Option<u64> {
+        self.primary()?
+            .code_ranges
+            .first()
+            .map(|(start, _, _)| *start)
+    }
+
+    /// Resolves a Wasm function index in the primary module to its name or `wasm_func[idx]`.
+    pub fn symbolize_function(&self, func_index: u32) -> String {
+        self.primary()
+            .map(|m| m.symbolize_function(func_index))
+            .unwrap_or_else(|| format!("wasm_func[{func_index}]"))
+    }
+
+    /// Resolves a code-section-relative byte offset in the primary module to a [`SymbolLocation`].
+    pub fn symbolize_offset(&self, code_offset: u64) -> SymbolLocation {
+        self.primary()
+            .map(|m| m.symbolize_offset(code_offset))
+            .unwrap_or_else(|| SymbolLocation {
+                function: format!("wasm_pc[0x{code_offset:x}]"),
+                file: None,
+                line: None,
+                column: None,
+                code_offset,
+            })
+    }
+
+    /// Resolves a real captured [`WasmTrapFrame`] (module PC, function index, or name) into a
+    /// symbolized [`SymbolLocation`] via DWARF `.debug_line` and Wasm `name` metadata.
+    pub fn symbolize_trap_frame(&self, frame: &WasmTrapFrame) -> SymbolLocation {
+        if let Some(mod_off) = frame.module_offset {
+            if let Some(m) = self
+                .modules
+                .iter()
+                .find(|m| mod_off >= m.code_section_base && mod_off < m.code_section_end)
+            {
+                let rel_off = mod_off - m.code_section_base;
+                let mut loc = m.symbolize_offset(rel_off);
+                if let Some(ref name) = frame.func_name
+                    && (loc.function.starts_with("wasm_pc[")
+                        || loc.function.starts_with("wasm_func["))
+                {
+                    loc.function = name.clone();
+                }
+                return loc;
+            }
+            if let Some(m) = self.primary()
+                && mod_off >= m.code_section_base
+            {
+                let rel_off = mod_off - m.code_section_base;
+                let mut loc = m.symbolize_offset(rel_off);
+                if let Some(ref name) = frame.func_name
+                    && (loc.function.starts_with("wasm_pc[")
+                        || loc.function.starts_with("wasm_func["))
+                {
+                    loc.function = name.clone();
+                }
+                return loc;
+            }
+        }
+        if let Some(m) = self.primary()
+            && let Some(&(start, _, _)) = m
+                .code_ranges
+                .iter()
+                .find(|(_, _, idx)| *idx == frame.func_index)
+        {
+            let mut loc = m.symbolize_offset(start);
+            if let Some(ref name) = frame.func_name
+                && (loc.function.starts_with("wasm_pc[") || loc.function.starts_with("wasm_func["))
+            {
+                loc.function = name.clone();
+            }
+            return loc;
+        }
+        SymbolLocation {
+            function: frame
+                .func_name
+                .clone()
+                .unwrap_or_else(|| self.symbolize_function(frame.func_index)),
+            file: None,
+            line: None,
+            column: None,
+            code_offset: frame.module_offset.unwrap_or(0),
+        }
+    }
+
+    /// Symbolizes captured guest backtrace frames, returning an empty vector when no guest trap or
+    /// assertion frames were captured (never misattributing protocol violations to function 0).
+    pub fn symbolize_violation_frames(&self, frames: &[WasmTrapFrame]) -> Vec<SymbolLocation> {
+        frames
+            .iter()
+            .map(|f| self.symbolize_trap_frame(f))
+            .collect()
+    }
+}
+
 /// Stable SARIF 2.1.0 rule identifiers (`DETWASM001`–`DETWASM007`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SarifRuleId {
@@ -302,11 +396,19 @@ pub enum SarifRuleId {
     DETWASM006,
     /// `DETWASM007` — Guest WebAssembly trap, deadlock, or non-zero exit.
     DETWASM007,
+    /// `DETWASM008` — Fair-recovery temporal liveness (`<>[] P`) violation.
+    DETWASM008,
+}
+
+fn has_ascii_token(haystack_upper: &str, token: &str) -> bool {
+    haystack_upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
 }
 
 impl SarifRuleId {
-    /// Returns all seven canonical rule IDs in ascending order.
-    pub const ALL: [Self; 7] = [
+    /// Returns all eight canonical rule IDs in ascending order.
+    pub const ALL: [Self; 8] = [
         Self::DETWASM001,
         Self::DETWASM002,
         Self::DETWASM003,
@@ -314,6 +416,7 @@ impl SarifRuleId {
         Self::DETWASM005,
         Self::DETWASM006,
         Self::DETWASM007,
+        Self::DETWASM008,
     ];
 
     /// Canonical SARIF string ID (e.g. `"DETWASM001"`).
@@ -326,6 +429,7 @@ impl SarifRuleId {
             Self::DETWASM005 => "DETWASM005",
             Self::DETWASM006 => "DETWASM006",
             Self::DETWASM007 => "DETWASM007",
+            Self::DETWASM008 => "DETWASM008",
         }
     }
 
@@ -339,6 +443,7 @@ impl SarifRuleId {
             Self::DETWASM005 => "NonDeterminismDetected",
             Self::DETWASM006 => "VacuousSometimesProperty",
             Self::DETWASM007 => "GuestTrapOrDeadlock",
+            Self::DETWASM008 => "LivenessViolation",
         }
     }
 
@@ -358,36 +463,100 @@ impl SarifRuleId {
             }
             Self::DETWASM006 => "Required sometimes assertion was never reached during simulation",
             Self::DETWASM007 => "Guest module trapped, deadlocked, or exited with a non-zero code",
+            Self::DETWASM008 => {
+                "Cluster failed to recover liveness within the post-fault healing tail"
+            }
         }
     }
 
-    /// Classifies a violation kind/message into the closest canonical SARIF rule ID.
+    /// Classifies a violation kind/message into the closest canonical SARIF rule ID using
+    /// structured kind matching first and token-boundary inspection to avoid substring false positives.
     pub fn classify(kind: &str, message: &str) -> Self {
-        let upper = format!("{kind} {message}").to_ascii_uppercase();
-        if upper.contains("NON-LINEARIZABLE") || upper.contains("LINEARIZABILITY") {
+        let kind_u = kind.trim().to_ascii_uppercase();
+        let msg_u = message.to_ascii_uppercase();
+
+        // 1. High-specificity structured `kind` prefixes take priority over free-form message text.
+        if kind_u.starts_with("LIVENESS_VIOLATION") || kind_u.starts_with("LIVENESS:") {
+            return Self::DETWASM008;
+        }
+        if kind_u.starts_with("NON-LINEARIZABLE") || kind_u.starts_with("LINEARIZABILITY") {
+            return Self::DETWASM002;
+        }
+        if kind_u.starts_with("ELLE_ISOLATION") {
+            return Self::DETWASM003;
+        }
+        if kind_u.starts_with("NON-DETERMINISM") || kind_u.starts_with("NONDETERMINISM") {
+            return Self::DETWASM005;
+        }
+        if kind_u.starts_with("VACUOUS") {
+            return Self::DETWASM006;
+        }
+        if kind_u.starts_with("GUEST TRAP")
+            || kind_u.starts_with("GUEST_TRAP")
+            || kind_u.starts_with("CLUSTER DEADLOCK")
+            || kind_u.starts_with("CLUSTER_DEADLOCK")
+            || kind_u.starts_with("NON_ZERO_EXIT")
+        {
+            return Self::DETWASM007;
+        }
+        if kind_u.starts_with("STALE_LEADER_SPLIT_BRAIN")
+            || kind_u.starts_with("SAME_TERM_SPLIT_BRAIN")
+            || kind_u.starts_with("UNREACHABLE_HIT")
+        {
+            return Self::DETWASM001;
+        }
+        if kind_u.starts_with("ALWAYS_VIOLATION") {
+            if kind_u.contains("DURABILITY")
+                || kind_u.contains("CRASH_CONSISTENCY")
+                || has_ascii_token(&msg_u, "PATHFINDER")
+                || has_ascii_token(&msg_u, "DURABILITY")
+            {
+                return Self::DETWASM004;
+            }
+            return Self::DETWASM001;
+        }
+
+        // 2. Fallback token-boundary classification for unstructured or combined messages.
+        let combined = format!("{kind_u} {msg_u}");
+        if combined.contains("LIVENESS_VIOLATION") {
+            Self::DETWASM008
+        } else if combined.contains("NON-LINEARIZABLE")
+            || has_ascii_token(&combined, "LINEARIZABILITY")
+        {
             Self::DETWASM002
-        } else if upper.contains("ELLE_ISOLATION")
-            || upper.contains("WRITE_SKEW")
-            || upper.contains("WRITESKEW")
-            || upper.contains("G0")
-            || upper.contains("G1")
-            || upper.contains("G2")
-            || upper.contains("GSI")
+        } else if combined.contains("ELLE_ISOLATION")
+            || combined.contains("WRITE_SKEW")
+            || combined.contains("WRITESKEW")
+            || combined.contains("G-SINGLE")
+            || combined.contains("G-NONADJACENT")
+            || has_ascii_token(&combined, "G0")
+            || has_ascii_token(&combined, "G1A")
+            || has_ascii_token(&combined, "G1B")
+            || has_ascii_token(&combined, "G1C")
+            || has_ascii_token(&combined, "G2")
+            || has_ascii_token(&combined, "GSI")
+            || has_ascii_token(&combined, "GSIA")
+            || has_ascii_token(&combined, "GSIB")
         {
             Self::DETWASM003
-        } else if upper.contains("DURABILITY")
-            || upper.contains("PATHFINDER")
-            || upper.contains("CRASH_CONSISTENCY")
-            || upper.contains("PHANTOM")
+        } else if has_ascii_token(&combined, "DURABILITY")
+            || has_ascii_token(&combined, "PATHFINDER")
+            || combined.contains("CRASH_CONSISTENCY")
+            || has_ascii_token(&combined, "PHANTOM")
         {
             Self::DETWASM004
-        } else if upper.contains("NON-DETERMINISM") || upper.contains("NONDETERMINISM") {
+        } else if combined.contains("NON-DETERMINISM")
+            || has_ascii_token(&combined, "NONDETERMINISM")
+        {
             Self::DETWASM005
-        } else if upper.contains("VACUOUS") || upper.contains("SOMETIMES") {
+        } else if has_ascii_token(&combined, "VACUOUS")
+            || combined.contains("MISSING SOMETIMES")
+            || combined.contains("SOMETIMES_MISSING")
+        {
             Self::DETWASM006
-        } else if upper.contains("TRAP")
-            || upper.contains("DEADLOCK")
-            || upper.contains("EXITED WITH CODE")
+        } else if has_ascii_token(&combined, "TRAP")
+            || has_ascii_token(&combined, "DEADLOCK")
+            || combined.contains("EXITED WITH CODE")
         {
             Self::DETWASM007
         } else {
@@ -399,7 +568,7 @@ impl SarifRuleId {
 /// Single diagnostic finding to include in a SARIF 2.1.0 report.
 #[derive(Debug, Clone)]
 pub struct SarifFinding {
-    /// Rule identifier (`DETWASM001`–`DETWASM007`).
+    /// Rule identifier (`DETWASM001`–`DETWASM008`).
     pub rule_id: SarifRuleId,
     /// Human-readable message describing the finding.
     pub message: String,
@@ -591,27 +760,28 @@ impl TriageBundle {
             json = encode(&bounded, false)?;
         }
 
-        // Finally truncate long message/command strings if still over 32 KiB.
-        if json.len() > MAX_TRIAGE_BUNDLE_BYTES {
-            bounded.violation_message.truncate(
-                bounded
-                    .violation_message
-                    .floor_char_boundary(bounded.violation_message.len().min(4096)),
-            );
-            bounded.replay_command.truncate(
-                bounded
-                    .replay_command
-                    .floor_char_boundary(bounded.replay_command.len().min(1024)),
-            );
-            json = encode(&bounded, false)?;
-        }
-
-        if json.len() > MAX_TRIAGE_BUNDLE_BYTES {
-            bounded.violation_message.truncate(
-                bounded
-                    .violation_message
-                    .floor_char_boundary(bounded.violation_message.len().min(512)),
-            );
+        // Finally iteratively halve the longest remaining string field until strictly `<= 32 KiB`,
+        // handling arbitrarily large `violation_kind`, `replay_command`, or JSON-escaped characters.
+        while json.len() > MAX_TRIAGE_BUNDLE_BYTES {
+            let fields: [&mut String; 7] = [
+                &mut bounded.violation_message,
+                &mut bounded.replay_command,
+                &mut bounded.violation_kind,
+                &mut bounded.merkle_root,
+                &mut bounded.target_blake3,
+                &mut bounded.rule_id,
+                &mut bounded.tool_version,
+            ];
+            let Some(longest) = fields
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .max_by_key(|s| s.len())
+            else {
+                break;
+            };
+            let target_len = longest.len() / 2;
+            let cut = longest.floor_char_boundary(target_len);
+            longest.truncate(cut);
             json = encode(&bounded, false)?;
         }
 
@@ -723,6 +893,22 @@ mod tests {
             SarifRuleId::classify("GUEST TRAP", "unreachable"),
             SarifRuleId::DETWASM007
         );
+        assert_eq!(
+            SarifRuleId::classify(
+                "LIVENESS_VIOLATION",
+                "healthy_elapsed=2500ms > bound=2000ms"
+            ),
+            SarifRuleId::DETWASM008
+        );
+        // Substring false-positive immunity: "bootstrap", "msg1", "g0_key", "sometimes" inside a
+        // split-brain violation must NEVER be misclassified as isolation/trap/vacuous.
+        assert_eq!(
+            SarifRuleId::classify(
+                "STALE_LEADER_SPLIT_BRAIN",
+                "bootstrap node msg1 wrote g0_key and sometimes diverged"
+            ),
+            SarifRuleId::DETWASM001
+        );
 
         let doc = build_sarif_2_1_0(&[SarifFinding {
             rule_id: SarifRuleId::DETWASM001,
@@ -746,7 +932,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            7
+            8
         );
         assert_eq!(doc["runs"][0]["results"][0]["ruleId"], "DETWASM001");
         assert_eq!(
@@ -802,10 +988,28 @@ mod tests {
         let parsed: TriageBundle = serde_json::from_str(&encoded).expect("valid JSON");
         assert_eq!(parsed.schema_version, TRIAGE_BUNDLE_SCHEMA_VERSION);
         assert!(parsed.truncated);
+
+        // Adversarial JSON-escaping + huge violation_kind / replay_command must also stay <= 32 KiB.
+        let adversarial = TriageBundle {
+            violation_kind: "\u{0000}".repeat(20_000),
+            replay_command: "\"".repeat(20_000),
+            violation_message: "\\".repeat(20_000),
+            ..bundle
+        };
+        let adv_json = adversarial
+            .to_bounded_json()
+            .expect("encode adversarial bounded bundle");
+        assert!(
+            adv_json.len() <= MAX_TRIAGE_BUNDLE_BYTES,
+            "adversarial triage bundle exceeded 32 KiB: {} bytes",
+            adv_json.len()
+        );
+        let _: TriageBundle = serde_json::from_str(&adv_json).expect("adversarial valid JSON");
     }
 
     #[test]
-    fn symbolize_violation_frames_prefers_real_captured_trap_frames() {
+    fn symbolize_violation_frames_prefers_real_captured_trap_frames_and_returns_empty_when_absent()
+    {
         let wasm = minimal_wasm_with_name_section();
         let sym = WasmSymbolizer::from_wasm(&wasm);
         let first_off = sym.first_code_offset().expect("code offset");
@@ -818,5 +1022,29 @@ mod tests {
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].function, "raft_commit_entry");
         assert_eq!(locs[0].code_offset, first_off);
+
+        // Empty frames (e.g. non-trap protocol violation) must NOT be misattributed to func 0.
+        assert!(sym.symbolize_violation_frames(&[]).is_empty());
+    }
+
+    #[test]
+    fn wasm_symbolizer_isolates_nested_core_modules_inside_wasi_component() {
+        let mod_a = minimal_wasm_with_name_section();
+        // Build a minimal valid Wasm component wrapping two nested core modules (`section id = 1`).
+        let mut comp = vec![
+            0x00, 0x61, 0x73, 0x6d, // magic
+            0x0d, 0x00, 0x01, 0x00, // component version 13, layer 1
+        ];
+        for m in [&mod_a, &mod_a] {
+            comp.push(0x01); // component core-module section
+            encode_leb_u32(m.len() as u32, &mut comp);
+            comp.extend_from_slice(m);
+        }
+        let sym = WasmSymbolizer::from_wasm(&comp);
+        assert_eq!(sym.module_count(), 2);
+        assert_eq!(sym.defined_function_count(), 2);
+        assert_eq!(sym.named_function_count(), 2);
+        // Each module retains its own isolated func index 0 (not shifted to 1 by the sibling module).
+        assert_eq!(sym.symbolize_function(0), "raft_commit_entry");
     }
 }

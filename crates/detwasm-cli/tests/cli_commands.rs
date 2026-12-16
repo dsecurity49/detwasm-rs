@@ -912,14 +912,14 @@ fn cli_blame_and_explore_on_real_raft_wasm() {
         "expected CoW restore count, stdout={explore_stdout}"
     );
 
-    // 2. Run `detwasm blame` counterfactual causality on real failing seed 3 of kv_raft.wasm
+    // 2. Run `detwasm blame` counterfactual causality on real failing seed 145 of kv_raft.wasm
     let blame_out = Command::new(detwasm_bin())
         .args([
             "blame",
             "--wasm",
             wasm.to_str().unwrap(),
             "--seed",
-            "3",
+            "145",
             "--nodes",
             "3",
             "--steps",
@@ -936,7 +936,7 @@ fn cli_blame_and_explore_on_real_raft_wasm() {
     let blame_stdout = String::from_utf8_lossy(&blame_out.stdout);
     let blame_stderr = String::from_utf8_lossy(&blame_out.stderr);
     assert!(
-        blame_stdout.contains("BLAME seed=3 failure_step=59")
+        blame_stdout.contains("BLAME seed=145 failure_step=98")
             && blame_stdout.contains("causal_window=")
             && blame_stdout.contains("causal_diff node="),
         "expected BLAME causal curve and memory diffs, stdout={blame_stdout} stderr={blame_stderr}"
@@ -964,13 +964,29 @@ fn cli_v04_init_validate_inspect_completions_sarif_and_triage_bundle() {
     assert!(manifest.exists());
     assert!(starter.join("src/main.rs").exists());
 
-    // 2. `detwasm validate` validates the scaffolded cluster manifest.
+    // 2. `detwasm validate` validates the scaffolded cluster manifest (which uses valid `fuel`),
+    //    and rejects manifests containing unknown/misspelled fields like `fuel_budget`.
     let validate = Command::new(detwasm_bin())
         .args(["validate", manifest.to_str().unwrap()])
         .output()
         .expect("detwasm validate");
     assert_eq!(validate.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&validate.stdout).contains("VALID manifest="));
+
+    let bad_manifest = tmp.join("bad_cluster.json");
+    let bad_text = std::fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("\"fuel\":", "\"fuel_budget\":");
+    std::fs::write(&bad_manifest, bad_text).unwrap();
+    let bad_validate = Command::new(detwasm_bin())
+        .args(["validate", bad_manifest.to_str().unwrap()])
+        .output()
+        .expect("detwasm validate bad manifest");
+    assert_ne!(
+        bad_validate.status.code(),
+        Some(0),
+        "unknown field `fuel_budget` must be rejected by detwasm validate"
+    );
 
     // 3. `detwasm completions` supports bash, zsh, fish, and powershell.
     for sh in ["bash", "zsh", "fish", "powershell"] {
@@ -1022,7 +1038,7 @@ fn cli_v04_init_validate_inspect_completions_sarif_and_triage_bundle() {
             .as_array()
             .unwrap()
             .len(),
-        7
+        8
     );
     assert!(
         !sarif_doc["runs"][0]["results"]

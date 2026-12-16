@@ -12,7 +12,10 @@ use detwasm_types::{DetError, PageHash, Seed64, trace_kind};
 use detwasm_verify::ReproArtifact;
 use detwasm_verify::perfetto::export_perfetto_pftrace;
 use detwasm_verify::report::{HtmlReportInput, ReportStatus, export_html_report};
-use detwasm_verify::trace::{diff_traces, export_trace_json, read_dettrace};
+use detwasm_verify::trace::{
+    DETTRACE_VERSION_V2, diff_traces, diff_traces_v2, export_trace_json, export_trace_v2_json,
+    read_dettrace,
+};
 
 use crate::actor::build_cluster_from_blueprint;
 use crate::exit_codes::{EXIT_DIVERGENCE, EXIT_PASS, to_exit_code};
@@ -41,7 +44,11 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 );
             }
             if let Some(ref jp) = export_json {
-                export_trace_json(jp, &tf.entries)?;
+                if tf.header.version == DETTRACE_VERSION_V2 {
+                    export_trace_v2_json(jp, &tf.entries_v2)?;
+                } else {
+                    export_trace_json(jp, &tf.entries)?;
+                }
                 println!(
                     "trace seed={} entries={} json={}",
                     tf.header.seed.0,
@@ -99,7 +106,14 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
         Command::Diff { left, right } => {
             let a = read_dettrace(&left)?;
             let b = read_dettrace(&right)?;
-            match diff_traces(&a.entries, &b.entries) {
+            let diff = if a.header.version == DETTRACE_VERSION_V2
+                && b.header.version == DETTRACE_VERSION_V2
+            {
+                diff_traces_v2(&a.entries_v2, &b.entries_v2)
+            } else {
+                diff_traces(&a.entries, &b.entries)
+            };
+            match diff {
                 None => {
                     println!(
                         "IDENTICAL: {} entries (left seed={}, right seed={})",
@@ -241,7 +255,13 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 println!("  html_report exported={} ({bytes}B)", hp.display());
             }
 
-            if let Some(d) = diff_traces(&rep_good.trace_entries, &rep_bad.trace_entries) {
+            let divergence =
+                if !rep_good.trace_entries_v2.is_empty() || !rep_bad.trace_entries_v2.is_empty() {
+                    diff_traces_v2(&rep_good.trace_entries_v2, &rep_bad.trace_entries_v2)
+                } else {
+                    diff_traces(&rep_good.trace_entries, &rep_bad.trace_entries)
+                };
+            if let Some(d) = divergence {
                 println!(
                     "bisect DIVERGED seed={} first_seq={} reason={}",
                     seed,
@@ -372,7 +392,7 @@ fn main() {
       "id": 0,
       "component": "target/wasm32-wasip2/release/detwasm-starter.wasm",
       "args": ["primary"],
-      "fuel_budget": 50000000
+      "fuel": 50000000
     }
   ],
   "faults": []
@@ -494,6 +514,7 @@ fn run_inspect(path: &Path, json: bool) -> Result<ExitCode, DetError> {
                 "max_steps": art.max_steps,
                 "faults": art.fault_tape.len(),
                 "original_faults": art.original_fault_count,
+                "replay_anchored": art.replay_anchored,
                 "branches": art.branch_chain.len(),
                 "violation_kind": art.violation.kind,
                 "violation_message": art.violation.message,
@@ -506,12 +527,13 @@ fn run_inspect(path: &Path, json: bool) -> Result<ExitCode, DetError> {
             );
         } else {
             println!(
-                "inspect kind=detrepro schema=v{} seed={} nodes={} faults={}/{} branches={} violation=[{}] {}",
+                "inspect kind=detrepro schema=v{} seed={} nodes={} faults={}/{} anchored={} branches={} violation=[{}] {}",
                 art.schema_version,
                 art.seed.0,
                 art.num_nodes,
                 art.fault_tape.len(),
                 art.original_fault_count,
+                art.replay_anchored,
                 art.branch_chain.len(),
                 art.violation.kind,
                 art.violation.message,

@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 #[allow(clippy::disallowed_types)]
 use std::time::{Duration, Instant};
@@ -39,6 +39,18 @@ pub const STUDIO_CHECKPOINT_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 
 /// Target WebSocket push cadence (`15 Hz` => ~66.6 ms per frame).
 pub const STUDIO_FRAME_INTERVAL_MS: u64 = 67;
+
+/// Hard ceiling on HTTP request-line length (`4 KiB`) to prevent unbounded memory DoS.
+pub const STUDIO_MAX_REQUEST_LINE_BYTES: usize = 4 * 1024;
+
+/// Hard ceiling on HTTP request header count.
+pub const STUDIO_MAX_HEADER_COUNT: usize = 64;
+
+/// Hard ceiling on cumulative HTTP request header bytes (`16 KiB`).
+pub const STUDIO_MAX_TOTAL_HEADER_BYTES: usize = 16 * 1024;
+
+/// Maximum concurrent HTTP/WebSocket client handler threads.
+pub const STUDIO_MAX_CONCURRENT_CLIENTS: usize = 64;
 
 /// Compact per-node CoW linear-memory and Wasm global diff summary for Studio inspection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +133,19 @@ pub struct StudioWsDelta {
     pub memory_diffs: Vec<StudioNodeMemDiff>,
 }
 
+/// Lightweight 1 Hz WebSocket heartbeat payload (avoids cloning full frames & memory diffs).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioWsHeartbeat {
+    /// Always `"heartbeat"`.
+    pub frame_type: String,
+    /// Per-connection monotonic heartbeat sequence number.
+    pub heartbeat_seq: u64,
+    /// Current simulation step.
+    pub step: u64,
+    /// Current virtual timestamp in nanoseconds.
+    pub sim_time_ns: u64,
+}
+
 impl StudioWsDelta {
     /// Builds an incremental `"delta"` or `"full"` WebSocket message from `frame` and the
     /// connection's previously transmitted `(prev_step, prev_seq_id)`.
@@ -132,11 +157,10 @@ impl StudioWsDelta {
     ) -> Self {
         let is_forward_delta = prev_step.is_some_and(|ps| frame.step > ps);
         let (frame_type, delta_events) = if is_forward_delta {
-            let cutoff = prev_seq_id.unwrap_or(0);
             let only_new: Vec<TriageTraceRow> = frame
                 .recent_events
                 .iter()
-                .filter(|ev| ev.seq_id > cutoff)
+                .filter(|ev| prev_seq_id.is_none_or(|cutoff| ev.seq_id > cutoff))
                 .cloned()
                 .collect();
             ("delta".to_string(), only_new)
@@ -163,25 +187,58 @@ impl StudioWsDelta {
     }
 }
 
-/// Generates a 128-bit lowercase hex session token from OS entropy (`/dev/urandom` on Unix).
+/// Fills `buf` from the operating system CSPRNG (`/dev/urandom` on Unix, `BCryptGenRandom` on Windows).
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(buf))
+            .is_ok()
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let Ok(len) = u32::try_from(buf.len()) else {
+            return false;
+        };
+        // SAFETY: `buf.as_mut_ptr()` is valid for `len` writable bytes; null algorithm handle
+        // with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` invokes the Windows kernel CSPRNG.
+        let status = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        status >= 0
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = buf;
+        false
+    }
+}
+
+/// Generates a 128-bit lowercase hex session token from OS CSPRNG entropy.
 pub fn generate_session_token() -> String {
+    static FALLBACK_NONCE: AtomicU64 = AtomicU64::new(1);
     let mut raw = [0u8; 16];
-    let filled = {
-        #[cfg(unix)]
-        {
-            use std::io::Read;
-            std::fs::File::open("/dev/urandom")
-                .and_then(|mut f| f.read_exact(&mut raw))
-                .is_ok()
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
-    };
-    if !filled {
+    if !fill_os_random(&mut raw) {
         let mut hasher = blake3::Hasher::new();
+        hasher.update(b"detwasm-studio-token-fallback:");
         hasher.update(&std::process::id().to_le_bytes());
+        hasher.update(&FALLBACK_NONCE.fetch_add(1, Ordering::Relaxed).to_le_bytes());
         let ptr_addr = (&raw as *const [u8; 16] as usize).to_le_bytes();
         hasher.update(&ptr_addr);
         #[allow(clippy::disallowed_types)]
@@ -421,14 +478,28 @@ impl StudioTimelineEngine {
         self.cluster.snapshots.len()
     }
 
+    fn touch_lru(&mut self, step: u64) {
+        if let Some(pos) = self.lru_order.iter().position(|&s| s == step) {
+            self.lru_order.remove(pos);
+            self.lru_order.push_back(step);
+        }
+    }
+
     fn cache_checkpoint(&mut self, step: u64) -> Result<(), DetError> {
         if self.checkpoints.contains_key(&step) {
+            self.touch_lru(step);
             return Ok(());
         }
+        let stride = self.checkpoint_stride.max(1);
         while self.checkpoints.len() >= self.max_checkpoints {
-            let keep_set: BTreeSet<u64> = braid_recency_keep_steps(step, self.max_checkpoints)
-                .into_iter()
-                .collect();
+            // Map Braid exponential-recency indices onto the actual checkpoint stride grid
+            // so kept milestones align with `step % checkpoint_stride == 0`.
+            let stride_idx = step / stride;
+            let keep_set: BTreeSet<u64> =
+                braid_recency_keep_steps(stride_idx, self.max_checkpoints)
+                    .into_iter()
+                    .map(|k| k.saturating_mul(stride))
+                    .collect();
             let evict_step = self
                 .lru_order
                 .iter()
@@ -488,14 +559,16 @@ impl StudioTimelineEngine {
         let clamped = target_step.min(self.max_steps);
 
         if clamped < self.cluster.steps_executed {
-            if let Some((&_ckpt_step, &sid)) = self.checkpoints.range(..=clamped).next_back() {
+            if let Some((&ckpt_step, &sid)) = self.checkpoints.range(..=clamped).next_back() {
                 self.cluster.restore(sid)?;
+                self.touch_lru(ckpt_step);
             }
         } else if clamped > self.cluster.steps_executed
             && let Some((&ckpt_step, &sid)) = self.checkpoints.range(..=clamped).next_back()
             && ckpt_step > self.cluster.steps_executed
         {
             self.cluster.restore(sid)?;
+            self.touch_lru(ckpt_step);
         }
 
         while self.cluster.steps_executed < clamped {
@@ -522,6 +595,7 @@ impl StudioTimelineEngine {
         // Reuse cached checkpoint snapshot when available; otherwise take a transient snapshot
         // to compute Merkle root + CoW memory diffs and release it immediately (zero leak).
         let (merkle, memory_diffs) = if let Some(&cached_sid) = self.checkpoints.get(&cur_step) {
+            self.touch_lru(cur_step);
             let h = self
                 .cluster
                 .snapshots
@@ -609,6 +683,74 @@ fn write_http_response(
     stream.flush()
 }
 
+enum BoundedLineResult {
+    Line(String),
+    Eof,
+    TooLong,
+    IoErr,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> BoundedLineResult {
+    let mut buf = Vec::with_capacity(max_bytes.min(256));
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(_) => return BoundedLineResult::IoErr,
+        };
+        if available.is_empty() {
+            if buf.is_empty() {
+                return BoundedLineResult::Eof;
+            }
+            return BoundedLineResult::Line(String::from_utf8_lossy(&buf).into_owned());
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return BoundedLineResult::TooLong;
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return BoundedLineResult::Line(String::from_utf8_lossy(&buf).into_owned());
+        }
+        let avail_len = available.len();
+        if buf.len().saturating_add(avail_len) > max_bytes {
+            reader.consume(avail_len);
+            return BoundedLineResult::TooLong;
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
+    }
+}
+
+struct ClientSlotGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ClientSlotGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_client_slot(
+    active: &Arc<AtomicUsize>,
+    max_clients: usize,
+) -> Option<ClientSlotGuard> {
+    let mut cur = active.load(Ordering::Acquire);
+    while cur < max_clients {
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                return Some(ClientSlotGuard {
+                    active: Arc::clone(active),
+                });
+            }
+            Err(observed) => cur = observed,
+        }
+    }
+    None
+}
+
 fn handle_client(
     mut stream: TcpStream,
     token: &str,
@@ -617,14 +759,24 @@ fn handle_client(
     shutdown: &Arc<AtomicBool>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let Ok(cloned) = stream.try_clone() else {
         return;
     };
-    let mut reader = BufReader::new(cloned);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
-        return;
-    }
+    let mut reader = BufReader::with_capacity(4096, cloned);
+    let request_line = match read_bounded_line(&mut reader, STUDIO_MAX_REQUEST_LINE_BYTES) {
+        BoundedLineResult::Line(line) => line,
+        BoundedLineResult::TooLong => {
+            let _ = write_http_response(
+                &mut stream,
+                "414 URI Too Long",
+                "text/plain; charset=utf-8",
+                b"request line exceeds 4 KiB limit",
+            );
+            return;
+        }
+        BoundedLineResult::Eof | BoundedLineResult::IoErr => return,
+    };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
         let _ = write_http_response(&mut stream, "400 Bad Request", "text/plain", b"bad request");
@@ -632,10 +784,38 @@ fn handle_client(
     }
     let target = parts[1];
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut total_header_bytes = 0usize;
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+        let remaining = STUDIO_MAX_TOTAL_HEADER_BYTES.saturating_sub(total_header_bytes);
+        let line = match read_bounded_line(&mut reader, remaining.max(2)) {
+            BoundedLineResult::Line(l) => l,
+            BoundedLineResult::TooLong => {
+                let _ = write_http_response(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    "text/plain; charset=utf-8",
+                    b"headers exceed 16 KiB limit",
+                );
+                return;
+            }
+            BoundedLineResult::Eof | BoundedLineResult::IoErr => break,
+        };
+        if line.trim().is_empty() {
             break;
+        }
+        total_header_bytes = total_header_bytes.saturating_add(line.len());
+        header_count = header_count.saturating_add(1);
+        if header_count > STUDIO_MAX_HEADER_COUNT
+            || total_header_bytes > STUDIO_MAX_TOTAL_HEADER_BYTES
+        {
+            let _ = write_http_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "text/plain; charset=utf-8",
+                b"too many or too large HTTP headers",
+            );
+            return;
         }
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
@@ -664,16 +844,20 @@ fn handle_client(
                 return;
             }
             let _ = stream.flush();
-            static WS_HEARTBEAT_COUNTER: AtomicU64 = AtomicU64::new(1);
+            let mut heartbeat_seq: u64 = 0;
             let mut last_sent_step: Option<u64> = None;
             let mut last_sent_seq_id: Option<u64> = None;
             let mut idle_ticks = 0u32;
-            while !shutdown.load(Ordering::Relaxed) {
+            while !shutdown.load(Ordering::Acquire) {
                 let frame = latest_frame.lock().unwrap().clone();
                 if last_sent_step != Some(frame.step) {
-                    let hb = WS_HEARTBEAT_COUNTER.fetch_add(1, Ordering::Relaxed);
-                    let delta =
-                        StudioWsDelta::from_frame(&frame, last_sent_step, last_sent_seq_id, hb);
+                    heartbeat_seq = heartbeat_seq.saturating_add(1);
+                    let delta = StudioWsDelta::from_frame(
+                        &frame,
+                        last_sent_step,
+                        last_sent_seq_id,
+                        heartbeat_seq,
+                    );
                     last_sent_step = Some(frame.step);
                     if let Some(last_ev) = frame.recent_events.last() {
                         last_sent_seq_id = Some(last_ev.seq_id);
@@ -687,14 +871,16 @@ fn handle_client(
                     }
                 } else {
                     idle_ticks = idle_ticks.saturating_add(1);
-                    // Emit periodic 1 Hz watchdog heartbeat frames while connected & idle.
+                    // Emit periodic 1 Hz lightweight watchdog heartbeat frames while idle.
                     if idle_ticks >= 15 {
                         idle_ticks = 0;
-                        let hb = WS_HEARTBEAT_COUNTER.fetch_add(1, Ordering::Relaxed);
-                        let mut ping =
-                            StudioWsDelta::from_frame(&frame, last_sent_step, last_sent_seq_id, hb);
-                        ping.frame_type = "heartbeat".to_string();
-                        ping.delta_events.clear();
+                        heartbeat_seq = heartbeat_seq.saturating_add(1);
+                        let ping = StudioWsHeartbeat {
+                            frame_type: "heartbeat".to_string(),
+                            heartbeat_seq,
+                            step: frame.step,
+                            sim_time_ns: frame.sim_time_ns,
+                        };
                         if let Ok(json) = serde_json::to_vec(&ping) {
                             let ws_bytes = encode_ws_text_frame(&json);
                             if stream.write_all(&ws_bytes).is_err() || stream.flush().is_err() {
@@ -833,15 +1019,30 @@ pub fn run_studio(cfg: StudioConfig) -> Result<ExitCode, DetError> {
     println!("  workspace_root: {}", cfg.workspace_root.display());
     println!("  target: {}", safe_wasm.display());
 
-    for conn in listener.incoming().flatten() {
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    for mut conn in listener.incoming().flatten() {
+        let Some(slot_guard) =
+            try_acquire_client_slot(&active_clients, STUDIO_MAX_CONCURRENT_CLIENTS)
+        else {
+            let _ = write_http_response(
+                &mut conn,
+                "503 Service Unavailable",
+                "text/plain; charset=utf-8",
+                b"studio connection limit reached",
+            );
+            continue;
+        };
         let tok = token.clone();
         let tx = worker_tx.clone();
         let lf = Arc::clone(&latest_frame);
         let sd = Arc::clone(&shutdown);
-        std::thread::spawn(move || handle_client(conn, &tok, &tx, &lf, &sd));
+        std::thread::spawn(move || {
+            let _guard = slot_guard;
+            handle_client(conn, &tok, &tx, &lf, &sd);
+        });
     }
 
-    shutdown.store(true, Ordering::Relaxed);
+    shutdown.store(true, Ordering::Release);
     let _ = worker_tx.send(WorkerCommand::Shutdown);
     let _ = worker_handle.join();
     Ok(to_exit_code(EXIT_PASS))
@@ -994,8 +1195,141 @@ mod tests {
         assert!(ok.contains("\"step\":50"));
 
         srv.join().unwrap();
-        shutdown.store(true, Ordering::Relaxed);
+        shutdown.store(true, Ordering::Release);
         let _ = tx.send(WorkerCommand::Shutdown);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn ws_delta_preserves_seq_id_zero_when_prev_seq_is_none() {
+        let frame = StudioFrame {
+            step: 1,
+            max_steps: 10,
+            num_nodes: 3,
+            sim_time_ns: 1_000,
+            merkle_root: "00".repeat(32),
+            fault_count: 0,
+            violation_count: 0,
+            violation_message: None,
+            checkpoints_cached: 1,
+            scrub_latency_us: 10,
+            recent_events: vec![
+                TriageTraceRow {
+                    seq_id: 0,
+                    sim_time_ns: 0,
+                    node_id: 0,
+                    kind: "Tick".to_string(),
+                },
+                TriageTraceRow {
+                    seq_id: 1,
+                    sim_time_ns: 1_000,
+                    node_id: 1,
+                    kind: "DeliverMsg".to_string(),
+                },
+            ],
+            memory_diffs: Vec::new(),
+        };
+        let delta = StudioWsDelta::from_frame(&frame, Some(0), None, 1);
+        assert_eq!(delta.frame_type, "delta");
+        assert_eq!(delta.delta_events.len(), 2);
+        assert_eq!(delta.delta_events[0].seq_id, 0);
+    }
+
+    #[test]
+    fn http_server_rejects_oversized_request_line_and_headers_and_caps_concurrency() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = generate_session_token();
+        let token2 = generate_session_token();
+        assert_ne!(token, token2, "OS CSPRNG session tokens must be distinct");
+
+        let dummy_frame = StudioFrame {
+            step: 0,
+            max_steps: 10,
+            num_nodes: 1,
+            sim_time_ns: 0,
+            merkle_root: String::new(),
+            fault_count: 0,
+            violation_count: 0,
+            violation_message: None,
+            checkpoints_cached: 1,
+            scrub_latency_us: 1,
+            recent_events: Vec::new(),
+            memory_diffs: Vec::new(),
+        };
+        let latest = Arc::new(Mutex::new(dummy_frame));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::channel::<WorkerCommand>();
+
+        let tok_srv = token.clone();
+        let latest_srv = Arc::clone(&latest);
+        let sd_srv = Arc::clone(&shutdown);
+        let tx_srv = tx.clone();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((conn, _)) = listener.accept() {
+                    handle_client(conn, &tok_srv, &tx_srv, &latest_srv, &sd_srv);
+                }
+            }
+        });
+
+        let send_req = |req: String| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        };
+
+        // 1. Oversized request line (> 4 KiB) -> 414 URI Too Long
+        let huge_path = "a".repeat(STUDIO_MAX_REQUEST_LINE_BYTES + 256);
+        let resp_414 = send_req(format!(
+            "GET /{huge_path}?token={token} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        ));
+        assert!(
+            resp_414.starts_with("HTTP/1.1 414"),
+            "expected 414, got: {resp_414}"
+        );
+
+        // 2. Oversized header block (> 16 KiB) -> 431 Request Header Fields Too Large
+        let mut huge_headers =
+            format!("GET /api/state?token={token} HTTP/1.1\r\nHost: localhost\r\n");
+        for i in 0..70 {
+            huge_headers.push_str(&format!("X-Flood-{i}: {}\r\n", "v".repeat(300)));
+        }
+        huge_headers.push_str("\r\n");
+        let resp_431 = send_req(huge_headers);
+        assert!(
+            resp_431.starts_with("HTTP/1.1 431"),
+            "expected 431, got: {resp_431}"
+        );
+        srv.join().unwrap();
+
+        // 3. Concurrency slot guard strictly enforces cap and releases on Drop.
+        let active = Arc::new(AtomicUsize::new(0));
+        let g1 = try_acquire_client_slot(&active, 2).expect("slot 1");
+        let g2 = try_acquire_client_slot(&active, 2).expect("slot 2");
+        assert!(
+            try_acquire_client_slot(&active, 2).is_none(),
+            "3rd slot must fail when cap is 2"
+        );
+        drop(g1);
+        let _g3 = try_acquire_client_slot(&active, 2).expect("slot freed after drop");
+        drop(g2);
+    }
+
+    #[test]
+    fn studio_lru_touch_on_hit_moves_checkpoint_to_mru_tail() {
+        let root = workspace_root();
+        let wasm_bytes = std::fs::read(root.join("guests/kv_raft.wasm")).expect("read kv_raft");
+        let mut engine =
+            StudioTimelineEngine::new(&wasm_bytes, Seed64(5), 3, 1, 100, 16 * 1024 * 1024)
+                .expect("init studio engine");
+        let _ = engine.scrub(80).expect("scrub 80");
+        assert!(engine.lru_order.len() >= 3);
+        let stride = engine.checkpoint_stride;
+        // Scrubbing back to `stride` touches it as MRU (tail of lru_order).
+        let _ = engine.scrub(stride).expect("scrub to first stride ckpt");
+        assert_eq!(engine.lru_order.back().copied(), Some(stride));
     }
 }

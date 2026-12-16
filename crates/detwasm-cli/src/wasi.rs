@@ -17,7 +17,7 @@ use detwasm_runtime::wasi_core::{
 };
 use detwasm_runtime::wasi_p1::run_wasip1_bytes;
 use detwasm_runtime::wasi_p2::{
-    DetWasiP2Config, WasiClusterManifest, run_wasip2_bytes, run_wasip2_pathfinder,
+    DetWasiP2Config, WasiClusterManifest, run_wasip2_bytes, run_wasip2_pathfinder_with_mem_limit,
 };
 use detwasm_runtime::wasi_p3::run_wasip3_bytes;
 use detwasm_types::{DetError, NodeId, PageHash, Seed64, SimTimeNs};
@@ -29,13 +29,12 @@ use detwasm_verify::oracle::{
 use detwasm_verify::perfetto::export_perfetto_pftrace;
 use detwasm_verify::report::{HtmlReportInput, ReportStatus, export_html_report};
 
-use crate::Command;
 use crate::exit_codes::{EXIT_NONDETERMINISM, EXIT_PASS, EXIT_VIOLATION, to_exit_code};
-use crate::hash_file_bytes;
 use crate::triage::{
     SarifFinding, SarifRuleId, TRIAGE_BUNDLE_SCHEMA_VERSION, TriageBundle, TriageTraceRow,
     export_sarif_2_1_0,
 };
+use crate::{Command, actor_memory_limit_bytes, hash_file_bytes, parse_directed_link};
 
 fn parse_kv_history_from_outcomes(
     outcomes: &[detwasm_runtime::wasi_p2::WasiP2RunOutcome],
@@ -404,7 +403,7 @@ fn evaluate_manifest_liveness(
         FairRecoveryLivenessConfig::from_ms(convergence_ms, healing_ms, true),
     );
 
-    let mut obs: Vec<(u64, bool, bool)> = Vec::new();
+    let mut by_time: BTreeMap<u64, Vec<(u32, bool, bool)>> = BTreeMap::new();
     for o in &report.outcomes {
         let text = String::from_utf8_lossy(&o.stdout);
         for line in text.lines() {
@@ -420,14 +419,20 @@ fn evaluate_manifest_liveness(
                     .get("fault_active")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                obs.push((t_ms.saturating_mul(1_000_000), ok, fault_active));
+                by_time
+                    .entry(t_ms.saturating_mul(1_000_000))
+                    .or_default()
+                    .push((o.node_id.0, ok, fault_active));
                 continue;
             }
             let parts: Vec<&str> = line.split_whitespace().collect();
             if let ["DETWASM_LIVENESS", ok_s, t_ms_s] = parts.as_slice()
                 && let (Ok(ok_n), Ok(t_ms)) = (ok_s.parse::<u8>(), t_ms_s.parse::<u64>())
             {
-                obs.push((t_ms.saturating_mul(1_000_000), ok_n != 0, false));
+                by_time
+                    .entry(t_ms.saturating_mul(1_000_000))
+                    .or_default()
+                    .push((o.node_id.0, ok_n != 0, false));
             }
         }
     }
@@ -439,29 +444,53 @@ fn evaluate_manifest_liveness(
         .max()
         .unwrap_or(0);
 
-    if obs.is_empty() {
-        // Synthesize observations from scheduled fault timestamps and clean node completion.
+    if by_time.is_empty() {
+        let all_healthy =
+            !report.outcomes.is_empty() && report.outcomes.iter().all(|o| o.exit_code == 0);
         let last_fault_ns = manifest
             .faults
             .iter()
             .map(detwasm_runtime::wasi_core::WasiClusterFault::at_ns)
             .max()
             .unwrap_or(0);
-        if last_fault_ns > 0 {
-            obs.push((last_fault_ns, false, true));
+        if !all_healthy && max_end_ns <= last_fault_ns {
+            return Some(format!(
+                "LIVENESS_VIOLATION: cluster failed before post-fault healing tail (non-zero node exit at t={}ms <= last_fault={}ms)",
+                max_end_ns / 1_000_000,
+                last_fault_ns / 1_000_000,
+            ));
         }
-        let all_healthy =
-            !report.outcomes.is_empty() && report.outcomes.iter().all(|o| o.exit_code == 0);
+        if last_fault_ns > 0 {
+            by_time
+                .entry(last_fault_ns)
+                .or_default()
+                .push((0, false, true));
+        }
         let recovery_start = last_fault_ns.saturating_add(1);
         if max_end_ns >= recovery_start {
-            obs.push((recovery_start, all_healthy, false));
-            obs.push((max_end_ns, all_healthy, false));
+            by_time
+                .entry(recovery_start)
+                .or_default()
+                .push((0, all_healthy, false));
+            by_time
+                .entry(max_end_ns)
+                .or_default()
+                .push((0, all_healthy, false));
         }
     }
 
-    obs.sort_by_key(|&(t, _, _)| t);
-    for (t_ns, ok, fault_active) in obs {
-        if let Some(v) = oracle.observe(SimTimeNs(t_ns), ok, fault_active) {
+    // Track per-node health and fault state so healthy node 0 never masks unhealthy node 1
+    // reporting at the same or interleaved virtual timestamps.
+    let mut node_ok: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut node_fault: BTreeMap<u32, bool> = BTreeMap::new();
+    for (t_ns, events) in by_time {
+        for (node_id, ok, fault_active) in events {
+            node_ok.insert(node_id, ok);
+            node_fault.insert(node_id, fault_active);
+        }
+        let cluster_ok = !node_ok.is_empty() && node_ok.values().all(|&ok| ok);
+        let cluster_fault = node_fault.values().any(|&f| f);
+        if let Some(v) = oracle.observe(SimTimeNs(t_ns), cluster_ok, cluster_fault) {
             return Some(format!(
                 "LIVENESS_VIOLATION: {} (healthy_elapsed={}ms > bound={}ms at t={}ms)",
                 v.property,
@@ -581,7 +610,111 @@ fn shrink_manifest_faults(
     Ok((out, evals))
 }
 
-pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
+#[allow(clippy::too_many_arguments)]
+fn format_cluster_replay_cmd(
+    manifest: &std::path::Path,
+    seed: u64,
+    mem_limit_mib: Option<u64>,
+    wasi: Option<&str>,
+    fuzz_faults: usize,
+    fuzz_window_ms: u64,
+    check_isolation: bool,
+    check_liveness: bool,
+    read_bitrot_ppm: Option<u32>,
+    write_misdirect_ppm: Option<u32>,
+    crash_corrupt_ppm: Option<u32>,
+    fsync_eio_ppm: Option<u32>,
+    persistence_profile: Option<&str>,
+    phantom_write_ppm: Option<u32>,
+    swizzle_clog_ms: Option<u64>,
+    grey_pareto_ms: Option<u64>,
+    grey_pareto_alpha_x100: Option<u32>,
+    grey_pareto_max_ms: Option<u64>,
+    grey_bandwidth_bps: Option<u64>,
+    grey_burst_bytes: Option<usize>,
+    grey_asymmetric_drop: &[String],
+    grey_slow_loris: &[String],
+    isolate_loopback: bool,
+    pooling_allocator: bool,
+    disk_fail_slow: bool,
+) -> String {
+    use std::fmt::Write as _;
+    let mut cmd = String::from("detwasm");
+    if let Some(mib) = mem_limit_mib {
+        let _ = write!(&mut cmd, " --mem-limit-mib {mib}");
+    }
+    let _ = write!(&mut cmd, " cluster {} --seed {seed}", manifest.display());
+    if let Some(w) = wasi {
+        let _ = write!(&mut cmd, " --wasi {w}");
+    }
+    if fuzz_faults > 0 {
+        let _ = write!(
+            &mut cmd,
+            " --fuzz-faults {fuzz_faults} --fuzz-window-ms {fuzz_window_ms}"
+        );
+    }
+    if check_isolation {
+        cmd.push_str(" --check-isolation");
+    }
+    if check_liveness {
+        cmd.push_str(" --check-liveness");
+    }
+    if let Some(ppm) = read_bitrot_ppm {
+        let _ = write!(&mut cmd, " --read-bitrot-ppm {ppm}");
+    }
+    if let Some(ppm) = write_misdirect_ppm {
+        let _ = write!(&mut cmd, " --write-misdirect-ppm {ppm}");
+    }
+    if let Some(ppm) = crash_corrupt_ppm {
+        let _ = write!(&mut cmd, " --crash-corrupt-ppm {ppm}");
+    }
+    if let Some(ppm) = fsync_eio_ppm {
+        let _ = write!(&mut cmd, " --fsync-eio-ppm {ppm}");
+    }
+    if let Some(prof) = persistence_profile {
+        let _ = write!(&mut cmd, " --persistence-profile {prof}");
+    }
+    if let Some(ppm) = phantom_write_ppm {
+        let _ = write!(&mut cmd, " --phantom-write-ppm {ppm}");
+    }
+    if let Some(ms) = swizzle_clog_ms {
+        let _ = write!(&mut cmd, " --swizzle-clog-ms {ms}");
+    }
+    if let Some(ms) = grey_pareto_ms {
+        let _ = write!(&mut cmd, " --grey-pareto-ms {ms}");
+    }
+    if let Some(a) = grey_pareto_alpha_x100 {
+        let _ = write!(&mut cmd, " --grey-pareto-alpha-x100 {a}");
+    }
+    if let Some(ms) = grey_pareto_max_ms {
+        let _ = write!(&mut cmd, " --grey-pareto-max-ms {ms}");
+    }
+    if let Some(bps) = grey_bandwidth_bps {
+        let _ = write!(&mut cmd, " --grey-bandwidth-bps {bps}");
+    }
+    if let Some(burst) = grey_burst_bytes {
+        let _ = write!(&mut cmd, " --grey-burst-bytes {burst}");
+    }
+    for link in grey_asymmetric_drop {
+        let _ = write!(&mut cmd, " --grey-asymmetric-drop {link}");
+    }
+    for link in grey_slow_loris {
+        let _ = write!(&mut cmd, " --grey-slow-loris {link}");
+    }
+    if isolate_loopback {
+        cmd.push_str(" --isolate-loopback");
+    }
+    if pooling_allocator {
+        cmd.push_str(" --pooling-allocator");
+    }
+    if disk_fail_slow {
+        cmd.push_str(" --disk-fail-slow");
+    }
+    cmd
+}
+
+pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitCode, DetError> {
+    let wasi_max_mem = mem_limit_mib.map(|m| actor_memory_limit_bytes(Some(m)));
     match cmd {
         Command::Wasip1 {
             module,
@@ -608,7 +741,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 };
                 parsed_env.push((k.to_string(), v.to_string()));
             }
-            let cfg = DetWasiConfig {
+            let mut cfg = DetWasiConfig {
                 seed: Seed64(seed),
                 node_id: NodeId(0),
                 args: full_args,
@@ -616,6 +749,9 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 fuel_budget: fuel,
                 ..DetWasiConfig::default()
             };
+            if let Some(limit) = wasi_max_mem {
+                cfg.max_memory_bytes = limit;
+            }
             let mut vfs1 = DetVfs::new();
             let out1 = run_wasip1_bytes(&wasm_bytes, cfg.clone(), &mut vfs1)?;
             println!(
@@ -678,13 +814,16 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 parsed_env.push((k.to_string(), v.to_string()));
             }
 
-            let cfg = DetWasiP2Config {
+            let mut cfg = DetWasiP2Config {
                 seed: Seed64(seed),
                 args: full_args,
                 env: parsed_env,
                 fuel_budget: fuel,
                 ..Default::default()
             };
+            if let Some(limit) = wasi_max_mem {
+                cfg.max_memory_bytes = limit;
+            }
 
             #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
@@ -750,6 +889,13 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
             phantom_write_ppm,
             swizzle_clog_ms,
             grey_pareto_ms,
+            grey_pareto_alpha_x100,
+            grey_pareto_max_ms,
+            grey_bandwidth_bps,
+            grey_burst_bytes,
+            grey_asymmetric_drop,
+            grey_slow_loris,
+            isolate_loopback,
             check_liveness,
             pooling_allocator,
             disk_fail_slow,
@@ -770,6 +916,11 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 .map_err(|e| DetError::Simulation(format!("parse cluster manifest: {e}")))?;
             if let Some(s) = seed {
                 spec.seed = s;
+            }
+            if let Some(limit) = wasi_max_mem {
+                let mut pool_cfg = spec.pool_config.unwrap_or_default();
+                pool_cfg.max_memory_bytes = limit;
+                spec.pool_config = Some(pool_cfg);
             }
             if let Some(ppm) = read_bitrot_ppm {
                 spec.disk_faults.read_bitrot_prob_ppm = ppm.min(1_000_000);
@@ -814,6 +965,33 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     spec.grey_failure.pareto_max_ns = scale_ns.saturating_mul(10);
                 }
             }
+            if let Some(alpha) = grey_pareto_alpha_x100 {
+                spec.grey_failure.pareto_alpha_x100 = alpha.max(105);
+            }
+            if let Some(max_ms) = grey_pareto_max_ms {
+                spec.grey_failure.pareto_max_ns = max_ms.max(1).saturating_mul(1_000_000);
+            }
+            if let Some(bps) = grey_bandwidth_bps {
+                spec.grey_failure.bandwidth_bytes_per_sec = bps;
+            }
+            if let Some(burst) = grey_burst_bytes {
+                spec.grey_failure.burst_bytes = burst;
+            }
+            for link in &grey_asymmetric_drop {
+                let (src, dst) = parse_directed_link(link, "--grey-asymmetric-drop")?;
+                spec.grey_failure
+                    .asymmetric_drop_links
+                    .insert((NodeId(src), NodeId(dst)));
+            }
+            for link in &grey_slow_loris {
+                let (src, dst) = parse_directed_link(link, "--grey-slow-loris")?;
+                spec.grey_failure
+                    .slow_loris_links
+                    .insert((NodeId(src), NodeId(dst)));
+            }
+            if isolate_loopback {
+                spec.isolate_loopback = true;
+            }
             if check_liveness {
                 spec.check_liveness = true;
             }
@@ -834,6 +1012,36 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     }
                 };
             }
+
+            let make_replay_cmd = |replay_seed: u64| -> String {
+                format_cluster_replay_cmd(
+                    &manifest,
+                    replay_seed,
+                    mem_limit_mib,
+                    wasi.as_deref(),
+                    fuzz_faults,
+                    fuzz_window_ms,
+                    check_isolation,
+                    check_liveness,
+                    read_bitrot_ppm,
+                    write_misdirect_ppm,
+                    crash_corrupt_ppm,
+                    fsync_eio_ppm,
+                    persistence_profile.as_deref(),
+                    phantom_write_ppm,
+                    swizzle_clog_ms,
+                    grey_pareto_ms,
+                    grey_pareto_alpha_x100,
+                    grey_pareto_max_ms,
+                    grey_bandwidth_bps,
+                    grey_burst_bytes,
+                    &grey_asymmetric_drop,
+                    &grey_slow_loris,
+                    isolate_loopback,
+                    pooling_allocator,
+                    disk_fail_slow,
+                )
+            };
 
             if seeds == 1 {
                 apply_fuzz_faults(&mut spec, fuzz_faults, fuzz_window_ms);
@@ -917,11 +1125,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                             seed: spec.seed,
                             status,
                             merkle_root: rep1.final_sockets_merkle.to_hex(),
-                            replay_cmd: Some(format!(
-                                "detwasm cluster {} --seed {}",
-                                manifest.display(),
-                                spec.seed
-                            )),
+                            replay_cmd: Some(make_replay_cmd(spec.seed)),
                             entries: rep1.trace_entries.clone(),
                             sometimes_counts: std::collections::BTreeMap::new(),
                             missing_sometimes: Vec::new(),
@@ -933,11 +1137,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
 
                 if let Some(reason) = viol1 {
                     println!("  VIOLATION: {reason}");
-                    let replay_cmd = format!(
-                        "detwasm cluster {} --seed {}",
-                        manifest.display(),
-                        spec.seed
-                    );
+                    let replay_cmd = make_replay_cmd(spec.seed);
                     let rule_id = SarifRuleId::classify(&reason, &reason);
                     if let Some(ref sarif_path) = sarif {
                         let bytes = export_sarif_2_1_0(
@@ -1104,11 +1304,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     &fail_rep.final_sockets_merkle.to_hex()[..16],
                     reason,
                 );
-                let replay_cmd = format!(
-                    "detwasm cluster {} --seed {}",
-                    manifest.display(),
-                    fail_spec.seed
-                );
+                let replay_cmd = make_replay_cmd(fail_spec.seed);
                 let rule_id = SarifRuleId::classify(reason, reason);
                 if let Some(ref elle_path) = export_elle {
                     let txns = parse_elle_txns_from_outcomes(&fail_rep.outcomes);
@@ -1147,18 +1343,19 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                     println!("  html_report exported={} ({bytes}B)", hp.display());
                 }
                 if let Some(ref sarif_path) = sarif {
-                    let bytes = export_sarif_2_1_0(
-                        sarif_path,
-                        &[SarifFinding {
-                            rule_id,
-                            message: reason.clone(),
+                    let findings: Vec<SarifFinding> = fail_list
+                        .iter()
+                        .map(|(_, f_spec, f_rep, f_reason)| SarifFinding {
+                            rule_id: SarifRuleId::classify(f_reason, f_reason),
+                            message: f_reason.clone(),
                             artifact_uri: manifest.to_string_lossy().to_string(),
                             location: None,
-                            seed: fail_spec.seed,
-                            merkle_root: fail_rep.final_sockets_merkle.to_hex(),
-                            replay_command: replay_cmd.clone(),
-                        }],
-                    )?;
+                            seed: f_spec.seed,
+                            merkle_root: f_rep.final_sockets_merkle.to_hex(),
+                            replay_command: make_replay_cmd(f_spec.seed),
+                        })
+                        .collect();
+                    let bytes = export_sarif_2_1_0(sarif_path, &findings)?;
                     println!("  sarif exported={} ({bytes}B)", sarif_path.display());
                 }
                 if let Some(ref tb_path) = triage_bundle {
@@ -1243,13 +1440,16 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 parsed_env.push((k.to_string(), v.to_string()));
             }
 
-            let cfg = DetWasiConfig {
+            let mut cfg = DetWasiConfig {
                 seed: Seed64(seed),
                 args: full_args,
                 env: parsed_env,
                 fuel_budget: fuel,
                 ..Default::default()
             };
+            if let Some(limit) = wasi_max_mem {
+                cfg.max_memory_bytes = limit;
+            }
 
             #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
@@ -1313,7 +1513,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
 
             #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
-            let rep = run_wasip2_pathfinder(
+            let rep = run_wasip2_pathfinder_with_mem_limit(
                 &wasm_bytes,
                 Seed64(seed),
                 w_args,
@@ -1321,6 +1521,7 @@ pub(crate) fn dispatch(cmd: Command) -> Result<ExitCode, DetError> {
                 max_cuts,
                 double_crash,
                 fuel,
+                wasi_max_mem.unwrap_or(64 * 1024 * 1024),
             )?;
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -1534,5 +1735,141 @@ mod cli_unit_tests {
         let err = evaluate_manifest_liveness(&manifest, &stuck)
             .expect("stuck recovery must trigger liveness violation");
         assert!(err.starts_with("LIVENESS_VIOLATION:"));
+    }
+
+    #[test]
+    fn evaluate_manifest_liveness_tracks_per_node_health_and_prefault_crashes() {
+        let manifest: WasiClusterManifest = serde_json::from_str(
+            r#"{
+                "seed": 9,
+                "check_liveness": true,
+                "liveness_healing_tail_ms": 500,
+                "nodes": [],
+                "faults": [{ "PartitionNode": { "at_ms": 1000, "node": 0, "isolated": true } }]
+            }"#,
+        )
+        .expect("parse manifest");
+
+        // Multi-node: node 0 reports ok=true at the exact same timestamps node 1 stays ok=false.
+        // Node 0 MUST NOT mask node 1's liveness failure.
+        let multi = detwasm_runtime::wasi_p2::WasiClusterReport {
+            outcomes: vec![
+                detwasm_runtime::wasi_p2::WasiP2RunOutcome {
+                    node_id: NodeId(0),
+                    exit_code: 0,
+                    final_time: SimTimeNs::from_ms(1_500),
+                    virtual_sleeps: 0,
+                    fuel_consumed: 0,
+                    stdout: concat!(
+                        "DETWASM_EVENT {\"kind\":\"liveness\",\"time_ms\":100,\"ok\":true,\"fault_active\":false}\n",
+                        "DETWASM_EVENT {\"kind\":\"liveness\",\"time_ms\":1000,\"ok\":true,\"fault_active\":false}\n",
+                    )
+                    .as_bytes()
+                    .to_vec(),
+                    stderr: Vec::new(),
+                    vfs_merkle_root: PageHash::ZERO,
+                    sockets_merkle_root: PageHash::ZERO,
+                },
+                detwasm_runtime::wasi_p2::WasiP2RunOutcome {
+                    node_id: NodeId(1),
+                    exit_code: 0,
+                    final_time: SimTimeNs::from_ms(1_500),
+                    virtual_sleeps: 0,
+                    fuel_consumed: 0,
+                    stdout: concat!(
+                        "DETWASM_EVENT {\"kind\":\"liveness\",\"time_ms\":100,\"ok\":false,\"fault_active\":false}\n",
+                        "DETWASM_EVENT {\"kind\":\"liveness\",\"time_ms\":1000,\"ok\":false,\"fault_active\":false}\n",
+                    )
+                    .as_bytes()
+                    .to_vec(),
+                    stderr: Vec::new(),
+                    vfs_merkle_root: PageHash::ZERO,
+                    sockets_merkle_root: PageHash::ZERO,
+                },
+            ],
+            final_sockets_merkle: PageHash::ZERO,
+            trace_entries: Vec::new(),
+        };
+        let multi_err = evaluate_manifest_liveness(&manifest, &multi)
+            .expect("node 1 unhealthy must not be masked by node 0 ok=true");
+        assert!(multi_err.starts_with("LIVENESS_VIOLATION:"));
+
+        // Pre-fault crash with non-zero exit code and no liveness markers must FAIL liveness.
+        let crashed_early = detwasm_runtime::wasi_p2::WasiClusterReport {
+            outcomes: vec![detwasm_runtime::wasi_p2::WasiP2RunOutcome {
+                node_id: NodeId(0),
+                exit_code: 1,
+                final_time: SimTimeNs::from_ms(200),
+                virtual_sleeps: 0,
+                fuel_consumed: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                vfs_merkle_root: PageHash::ZERO,
+                sockets_merkle_root: PageHash::ZERO,
+            }],
+            final_sockets_merkle: PageHash::ZERO,
+            trace_entries: Vec::new(),
+        };
+        let early_err = evaluate_manifest_liveness(&manifest, &crashed_early)
+            .expect("pre-fault non-zero exit must fail liveness");
+        assert!(early_err.starts_with("LIVENESS_VIOLATION:"));
+    }
+
+    #[test]
+    fn format_cluster_replay_cmd_preserves_all_active_flags() {
+        let cmd = format_cluster_replay_cmd(
+            std::path::Path::new("cluster.json"),
+            42,
+            Some(32),
+            Some("p3"),
+            5,
+            250,
+            true,
+            true,
+            Some(100),
+            Some(200),
+            Some(300),
+            Some(400),
+            Some("ext4"),
+            Some(500),
+            Some(50),
+            Some(10),
+            Some(180),
+            Some(90),
+            Some(65536),
+            Some(4096),
+            &["0:1".to_string()],
+            &["1:2".to_string()],
+            true,
+            true,
+            true,
+        );
+        for expected in [
+            "--mem-limit-mib 32",
+            "cluster cluster.json --seed 42",
+            "--wasi p3",
+            "--fuzz-faults 5 --fuzz-window-ms 250",
+            "--check-isolation",
+            "--check-liveness",
+            "--read-bitrot-ppm 100",
+            "--write-misdirect-ppm 200",
+            "--crash-corrupt-ppm 300",
+            "--fsync-eio-ppm 400",
+            "--persistence-profile ext4",
+            "--phantom-write-ppm 500",
+            "--swizzle-clog-ms 50",
+            "--grey-pareto-ms 10",
+            "--grey-pareto-alpha-x100 180",
+            "--grey-pareto-max-ms 90",
+            "--grey-bandwidth-bps 65536",
+            "--grey-burst-bytes 4096",
+            "--grey-asymmetric-drop 0:1",
+            "--grey-slow-loris 1:2",
+            "--isolate-loopback",
+            "--pooling-allocator",
+            "--disk-fail-slow",
+        ] {
+            assert!(cmd.contains(expected), "missing `{expected}` in `{cmd}`");
+        }
     }
 }

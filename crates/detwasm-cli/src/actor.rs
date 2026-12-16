@@ -15,7 +15,7 @@ use detwasm_verify::multiverse::{
 };
 use detwasm_verify::perfetto::export_perfetto_pftrace;
 use detwasm_verify::report::{HtmlReportInput, ReportStatus, export_html_report};
-use detwasm_verify::trace::{export_trace_json, write_dettrace};
+use detwasm_verify::trace::{export_trace_v2_json, write_dettrace_v2};
 use detwasm_verify::{
     GuidedSwarmConfig, REPRO_SCHEMA_VERSION, ReproArtifact, ShrinkAlgorithm, ShrinkConfig,
     SwarmConfig, run_guided_swarm, run_swarm, shrink_fault_tape_with_branches,
@@ -42,19 +42,49 @@ pub(crate) fn build_cluster_from_blueprint(
     fault_mode: FaultTapeMode,
     max_memory_bytes: usize,
 ) -> Result<SimCluster<WasmActorNode>, DetError> {
+    build_cluster_from_blueprint_with_rng_version(
+        blueprint,
+        seed,
+        num_nodes,
+        bug_mode,
+        chaos,
+        fault_mode,
+        max_memory_bytes,
+        detwasm_types::RngVersion::V2LemireUnbiased,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_cluster_from_blueprint_with_rng_version(
+    blueprint: &WasmActorBlueprint,
+    seed: Seed64,
+    num_nodes: u32,
+    bug_mode: i32,
+    chaos: ChaosConfig,
+    fault_mode: FaultTapeMode,
+    max_memory_bytes: usize,
+    rng_version: detwasm_types::RngVersion,
+) -> Result<SimCluster<WasmActorNode>, DetError> {
     let mut nodes = Vec::with_capacity(num_nodes as usize);
     for i in 0..num_nodes {
         let nid = NodeId(i);
-        let rng = seed.derive_node_rng(nid, IncarnationId(0));
+        let rng = seed.derive_node_rng_versioned(nid, IncarnationId(0), rng_version);
         nodes.push(blueprint.instantiate_node(nid, IncarnationId(0), rng, max_memory_bytes)?);
     }
-    let mut cluster = SimCluster::with_fault_mode(seed, nodes, chaos, bug_mode, fault_mode)?;
+    let mut cluster = SimCluster::with_fault_mode_and_rng_version(
+        seed,
+        nodes,
+        chaos,
+        bug_mode,
+        fault_mode,
+        rng_version,
+    )?;
     let budget_bytes = max_memory_bytes
         .saturating_mul((num_nodes as usize).max(1))
         .saturating_mul(2);
     cluster.set_memory_budget_bytes(Some(budget_bytes));
     cluster.set_memory_parachute(Some(detwasm_sim::survival::MemoryParachute::new(
-        64 * 1024,
+        detwasm_sim::survival::DEFAULT_PARACHUTE_RESERVE_BYTES,
         None,
     )));
     Ok(cluster)
@@ -118,7 +148,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             }
 
             if let Some(ref trace_path) = trace {
-                write_dettrace(trace_path, Seed64(seed), wasm_hash, &r1.trace_entries)?;
+                write_dettrace_v2(trace_path, Seed64(seed), wasm_hash, &r1.trace_entries_v2)?;
             }
 
             println!(
@@ -277,6 +307,24 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     "  FAIL seed={} steps={} violation=[{}] {}",
                     first.seed.0, first.steps, first.violation.kind, first.violation.message
                 );
+                let sched_suffix = if scheduler.eq_ignore_ascii_case("fifo") {
+                    String::new()
+                } else if scheduler.eq_ignore_ascii_case("pctcp") {
+                    format!(" --scheduler pctcp --pctcp-depth {pctcp_depth}")
+                } else {
+                    format!(" --scheduler {scheduler}")
+                };
+                let seed_replay_cmd = |seed_val: u64| -> String {
+                    format!(
+                        "detwasm run {} --seed {} --nodes {} --bug-mode {} --steps {}{}",
+                        wasm.display(),
+                        seed_val,
+                        nodes,
+                        bug_mode,
+                        steps,
+                        sched_suffix
+                    )
+                };
                 let replay_cmd = if let Some(ref out_path) = out {
                     let repro = ReproArtifact {
                         schema_version: REPRO_SCHEMA_VERSION,
@@ -289,6 +337,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                         chaos: first.chaos_used.clone().unwrap_or(chaos),
                         original_fault_count: first.recorded_faults.len(),
                         fault_tape: first.recorded_faults.clone(),
+                        replay_anchored: false,
                         violation: first.violation.clone(),
                         merkle_root: first.merkle_root.to_hex(),
                         branch_chain: first.branch_chain.clone(),
@@ -297,14 +346,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     println!("  saved repro: {}", out_path.display());
                     format!("detwasm replay {}", out_path.display())
                 } else {
-                    format!(
-                        "detwasm run {} --seed {} --nodes {} --bug-mode {} --steps {}",
-                        wasm.display(),
-                        first.seed.0,
-                        nodes,
-                        bug_mode,
-                        steps
-                    )
+                    seed_replay_cmd(first.seed.0)
                 };
 
                 let rule_id =
@@ -314,7 +356,8 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 if let Some(ref sarif_path) = sarif {
                     let findings: Vec<SarifFinding> = failures
                         .iter()
-                        .map(|f| SarifFinding {
+                        .enumerate()
+                        .map(|(idx, f)| SarifFinding {
                             rule_id: SarifRuleId::classify(&f.violation.kind, &f.violation.message),
                             message: format!("[{}] {}", f.violation.kind, f.violation.message),
                             artifact_uri: wasm.to_string_lossy().to_string(),
@@ -325,7 +368,11 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                             }),
                             seed: f.seed.0,
                             merkle_root: f.merkle_root.to_hex(),
-                            replay_command: replay_cmd.clone(),
+                            replay_command: if idx == 0 && out.is_some() {
+                                replay_cmd.clone()
+                            } else {
+                                seed_replay_cmd(f.seed.0)
+                            },
                         })
                         .collect();
                     let bytes = export_sarif_2_1_0(sarif_path, &findings)?;
@@ -453,14 +500,15 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
 
             #[allow(clippy::disallowed_types)]
             let t0 = Instant::now();
-            let mut c = build_cluster_from_blueprint(
+            let mut c = build_cluster_from_blueprint_with_rng_version(
                 &blueprint,
                 art.seed,
                 art.num_nodes,
                 art.bug_mode,
                 art.chaos.clone(),
-                FaultTapeMode::Replay(art.fault_tape.clone()),
+                art.fault_tape_mode(),
                 max_memory_bytes,
+                art.rng_version(),
             )?;
             c.enable_trace_recording(need_trace);
 
@@ -519,10 +567,10 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
             if let Some(ref tp) = trace {
-                write_dettrace(tp, art.seed, wasm_hash, &rep.trace_entries)?;
+                write_dettrace_v2(tp, art.seed, wasm_hash, &rep.trace_entries_v2)?;
             }
             if let Some(ref jp) = export_json {
-                export_trace_json(jp, &rep.trace_entries)?;
+                export_trace_v2_json(jp, &rep.trace_entries_v2)?;
             }
             if let Some(ref pf) = perfetto {
                 let (raw_b, zst_b) = export_perfetto_pftrace(pf, &rep.trace_entries)?;
@@ -690,7 +738,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             let t0 = Instant::now();
             let res = shrink_fault_tape_with_branches(
                 |mode| {
-                    build_cluster_from_blueprint(
+                    build_cluster_from_blueprint_with_rng_version(
                         &blueprint,
                         art.seed,
                         art.num_nodes,
@@ -698,6 +746,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                         art.chaos.clone(),
                         mode,
                         max_memory_bytes,
+                        art.rng_version(),
                     )
                 },
                 &art.fault_tape,
@@ -713,14 +762,20 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             )?;
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
-            let shrunk_merkle = build_cluster_from_blueprint(
+            let shrunk_tape_mode = if res.replay_anchored {
+                FaultTapeMode::ReplayAnchored(res.minimal_faults.clone())
+            } else {
+                FaultTapeMode::Replay(res.minimal_faults.clone())
+            };
+            let shrunk_merkle = build_cluster_from_blueprint_with_rng_version(
                 &blueprint,
                 art.seed,
                 art.num_nodes,
                 art.bug_mode,
                 art.chaos.clone(),
-                FaultTapeMode::Replay(res.minimal_faults.clone()),
+                shrunk_tape_mode,
                 max_memory_bytes,
+                art.rng_version(),
             )
             .and_then(|mut c| {
                 if art.branch_chain.is_empty() {
@@ -746,8 +801,9 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             .unwrap_or_else(|_| art.merkle_root.clone());
 
             let min_art = ReproArtifact {
-                schema_version: REPRO_SCHEMA_VERSION,
+                schema_version: art.schema_version,
                 fault_tape: res.minimal_faults.clone(),
+                replay_anchored: res.replay_anchored,
                 violation: res.reproduced_violation.clone(),
                 merkle_root: shrunk_merkle,
                 ..art

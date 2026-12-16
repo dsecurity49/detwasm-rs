@@ -7,13 +7,13 @@
       "id": 0,
       "component": "kv_node.wasm",
       "args": ["primary"],
-      "fuel_budget": 50000000
+      "fuel": 50000000
     },
     {
       "id": 1,
       "component": "kv_node.wasm",
       "args": ["replica"],
-      "fuel_budget": 50000000
+      "fuel": 50000000
     }
   ],
   "faults": []

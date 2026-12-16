@@ -322,6 +322,27 @@ pub enum Command {
         /// Enable HotOS '17 Pareto heavy-tail latency with the given scale parameter in ms.
         #[arg(long)]
         grey_pareto_ms: Option<u64>,
+        /// HotOS '17 Pareto shape parameter `alpha * 100` (e.g. `150` = 1.5, clamped `>= 105`).
+        #[arg(long)]
+        grey_pareto_alpha_x100: Option<u32>,
+        /// Upper clamp in ms for a single HotOS '17 Pareto heavy-tail latency sample.
+        #[arg(long)]
+        grey_pareto_max_ms: Option<u64>,
+        /// Per-directed-link token-bucket bandwidth limit in bytes/sec (`0` = unlimited).
+        #[arg(long)]
+        grey_bandwidth_bps: Option<u64>,
+        /// Token-bucket burst capacity in bytes (used with `--grey-bandwidth-bps`).
+        #[arg(long)]
+        grey_burst_bytes: Option<usize>,
+        /// Directed link `SRC:DST` experiencing silent one-way drops (repeatable).
+        #[arg(long = "grey-asymmetric-drop", value_name = "SRC:DST")]
+        grey_asymmetric_drop: Vec<String>,
+        /// Directed link `SRC:DST` throttled to slow-loris 1-byte TCP trickle reads (repeatable).
+        #[arg(long = "grey-slow-loris", value_name = "SRC:DST")]
+        grey_slow_loris: Vec<String>,
+        /// Isolate per-node loopback (`NodeNetNs`) and assign `10.0.<hi>.<lo>` cluster IPs.
+        #[arg(long)]
+        isolate_loopback: bool,
         /// Evaluate fair-recovery temporal liveness (`<>[] P`) across the post-fault healing tail.
         #[arg(long)]
         check_liveness: bool,
@@ -654,11 +675,59 @@ pub(crate) fn parse_scheduler_mode(name: &str, depth: usize) -> Result<Scheduler
     }
 }
 
+/// Parses a directed link specification `SRC:DST` or `SRC->DST` into `(src, dst)` node IDs.
+pub(crate) fn parse_directed_link(spec: &str, flag: &str) -> Result<(u32, u32), DetError> {
+    let parts = spec
+        .split_once("->")
+        .or_else(|| spec.split_once(':'))
+        .ok_or_else(|| {
+            DetError::Simulation(format!(
+                "invalid {flag} `{spec}` (expected SRC:DST or SRC->DST)"
+            ))
+        })?;
+    let src = parts.0.trim().parse::<u32>().map_err(|_| {
+        DetError::Simulation(format!(
+            "invalid {flag} source node `{}` in `{spec}`",
+            parts.0.trim()
+        ))
+    })?;
+    let dst = parts.1.trim().parse::<u32>().map_err(|_| {
+        DetError::Simulation(format!(
+            "invalid {flag} destination node `{}` in `{spec}`",
+            parts.1.trim()
+        ))
+    })?;
+    Ok((src, dst))
+}
+
 /// Converts an optional `--mem-limit-mib` value into a safe per-actor byte limit.
 pub(crate) fn actor_memory_limit_bytes(mem_limit_mib: Option<u64>) -> usize {
     const DEFAULT_MIB: u64 = 16;
     let mib = mem_limit_mib.unwrap_or(DEFAULT_MIB).clamp(1, 2048);
     (mib as usize).saturating_mul(1024 * 1024)
+}
+
+/// Classifies a CLI [`DetError`] into [`exit_codes::EXIT_USAGE`] (2) for invalid CLI flags/arguments
+/// or [`exit_codes::EXIT_ERROR`] (1) for runtime/I/O failures.
+pub fn exit_code_for_error(err: &DetError) -> u8 {
+    match err {
+        DetError::Simulation(msg) => {
+            let m = msg.trim_start();
+            let is_usage = m.starts_with("invalid --")
+                || m.starts_with("invalid node_id in --")
+                || m.starts_with("invalid offset in --")
+                || m.starts_with("invalid len in --")
+                || m.starts_with("unsupported shell ")
+                || m.starts_with("--seeds must be")
+                || m.starts_with("invalid cluster manifest:");
+            if is_usage {
+                exit_codes::EXIT_USAGE
+            } else {
+                exit_codes::EXIT_ERROR
+            }
+        }
+        _ => exit_codes::EXIT_ERROR,
+    }
 }
 
 /// Parses process arguments and runs the `detwasm` CLI, returning a strict semantic [`ExitCode`].
@@ -668,7 +737,7 @@ pub fn run_cli() -> ExitCode {
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
-            exit_codes::to_exit_code(exit_codes::EXIT_ERROR)
+            exit_codes::to_exit_code(exit_code_for_error(&err))
         }
     }
 }
@@ -687,7 +756,7 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
         | Command::Wasip2 { .. }
         | Command::Wasip3 { .. }
         | Command::Cluster { .. }
-        | Command::Pathfinder { .. } => wasi::dispatch(cli.cmd),
+        | Command::Pathfinder { .. } => wasi::dispatch(cli.cmd, mem_limit_mib),
         Command::Diff { .. }
         | Command::Trace { .. }
         | Command::Bisect { .. }
@@ -748,6 +817,43 @@ mod tests {
             }
         );
         assert!(parse_probe_mem_spec("1:64").is_err());
+    }
+
+    #[test]
+    fn parse_directed_link_accepts_colon_and_arrow() {
+        assert_eq!(
+            parse_directed_link("0:2", "--grey-asymmetric-drop").unwrap(),
+            (0, 2)
+        );
+        assert_eq!(
+            parse_directed_link("1->3", "--grey-slow-loris").unwrap(),
+            (1, 3)
+        );
+        let err = parse_directed_link("bad", "--grey-slow-loris").unwrap_err();
+        assert_eq!(exit_code_for_error(&err), exit_codes::EXIT_USAGE);
+    }
+
+    #[test]
+    fn exit_code_for_error_maps_usage_errors_to_exit_usage() {
+        assert_eq!(
+            exit_code_for_error(&parse_scheduler_mode("bogus", 3).unwrap_err()),
+            exit_codes::EXIT_USAGE
+        );
+        assert_eq!(
+            exit_code_for_error(&DetError::Simulation(
+                "unsupported shell `tcsh` (expected `bash`, `zsh`, `fish`, or `powershell`)"
+                    .to_string()
+            )),
+            exit_codes::EXIT_USAGE
+        );
+        assert_eq!(
+            exit_code_for_error(&DetError::Simulation("--seeds must be >= 1".to_string())),
+            exit_codes::EXIT_USAGE
+        );
+        assert_eq!(
+            exit_code_for_error(&DetError::Runtime("wasm trap".to_string())),
+            exit_codes::EXIT_ERROR
+        );
     }
 
     #[test]
