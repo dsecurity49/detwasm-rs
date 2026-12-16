@@ -399,11 +399,11 @@ impl LinearizabilityOracle {
         let per_entry_bytes = linearized.byte_len() + std::mem::size_of::<M::State>() + 64;
 
         let init_state = model.init();
-        let ok = Self::dfs(
+        let ok = Self::dfs_iterative(
             model,
             ops,
             &completed_indices,
-            &init_state,
+            init_state,
             &mut linearized,
             &mut visited,
             &mut order,
@@ -460,11 +460,11 @@ impl LinearizabilityOracle {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dfs<M: LinearizabilityModel>(
+    fn dfs_iterative<M: LinearizabilityModel>(
         model: &M,
         ops: &[HistoryOp<M::Input, M::Output>],
         completed_indices: &[usize],
-        state: &M::State,
+        init_state: M::State,
         linearized: &mut PackedBitMask,
         visited: &mut BTreeSet<(u128, PackedBitMask, M::State)>,
         order: &mut Vec<usize>,
@@ -475,78 +475,148 @@ impl LinearizabilityOracle {
         per_entry_bytes: usize,
         budget_exhausted: &mut bool,
     ) -> bool {
-        // Done when every completed operation has been linearized.
-        if completed_indices.iter().all(|&idx| linearized.get(idx)) {
+        if completed_indices.is_empty() {
             return true;
         }
-        if *budget_exhausted {
-            return false;
+
+        // Pre-sort operations once for O(1)-amortized `min_ret_ns` and candidate scanning.
+        let mut ops_by_invoke: Vec<usize> = (0..ops.len()).collect();
+        ops_by_invoke.sort_by_key(|&i| (ops[i].invoke_ns, ops[i].id));
+
+        let mut completed_by_ret: Vec<usize> = completed_indices.to_vec();
+        completed_by_ret.sort_by_key(|&i| (ops[i].return_ns.unwrap_or(SimTimeNs(u64::MAX)), i));
+
+        struct DfsFrame<S> {
+            entered_op_idx: Option<usize>,
+            inv_start: usize,
+            ret_start: usize,
+            /// Pending `(op_idx, next_state)` transitions in reverse order so `.pop()` visits
+            /// candidates in exact deterministic `(invoke_ns, id)` order.
+            pending: Vec<(usize, S)>,
         }
+
+        let build_pending = |state: &M::State,
+                             linearized: &PackedBitMask,
+                             mut inv_start: usize,
+                             mut ret_start: usize|
+         -> (usize, usize, Vec<(usize, M::State)>) {
+            while ret_start < completed_by_ret.len() && linearized.get(completed_by_ret[ret_start])
+            {
+                ret_start += 1;
+            }
+            let min_ret_ns = completed_by_ret
+                .get(ret_start)
+                .and_then(|&idx| ops[idx].return_ns)
+                .unwrap_or(SimTimeNs(u64::MAX));
+            while inv_start < ops_by_invoke.len() && linearized.get(ops_by_invoke[inv_start]) {
+                inv_start += 1;
+            }
+            let mut pending = Vec::new();
+            for &idx in &ops_by_invoke[inv_start..] {
+                if ops[idx].invoke_ns > min_ret_ns {
+                    break;
+                }
+                if linearized.get(idx) {
+                    continue;
+                }
+                let op = &ops[idx];
+                match op.output {
+                    Some(ref out) => {
+                        if let Some(ns) = model.step(state, &op.input, out) {
+                            pending.push((idx, ns));
+                        }
+                    }
+                    None => {
+                        for ns in model.step_inflight(state, &op.input) {
+                            pending.push((idx, ns));
+                        }
+                    }
+                }
+            }
+            pending.reverse();
+            (inv_start, ret_start, pending)
+        };
+
         if visited.len() >= max_states
             || visited.len().saturating_mul(per_entry_bytes) >= max_memo_bytes
         {
             *budget_exhausted = true;
             return false;
         }
-        let key = (linearized.digest128(), linearized.clone(), state.clone());
-        if !visited.insert(key) {
-            return false;
-        }
+        let root_key = (
+            linearized.digest128(),
+            linearized.clone(),
+            init_state.clone(),
+        );
+        visited.insert(root_key);
 
-        // Minimum return time among all remaining unlinearized completed operations:
-        // any valid next linearization point MUST have `invoke_ns <= min_ret_ns`.
-        let min_ret_ns = completed_indices
-            .iter()
-            .filter(|&&idx| !linearized.get(idx))
-            .filter_map(|&idx| ops[idx].return_ns)
-            .min()
-            .unwrap_or(SimTimeNs(u64::MAX));
+        let (root_inv, root_ret, root_pending) = build_pending(&init_state, linearized, 0, 0);
+        let mut stack: Vec<DfsFrame<M::State>> = vec![DfsFrame {
+            entered_op_idx: None,
+            inv_start: root_inv,
+            ret_start: root_ret,
+            pending: root_pending,
+        }];
+        let mut remaining_completed = completed_indices.len();
 
-        // Deterministic candidate ordering by (invoke_ns, id).
-        let mut candidates: Vec<usize> = (0..ops.len())
-            .filter(|&i| !linearized.get(i) && ops[i].invoke_ns <= min_ret_ns)
-            .collect();
-        candidates.sort_by_key(|&i| (ops[i].invoke_ns, ops[i].id));
+        while let Some(top) = stack.last_mut() {
+            if let Some((idx, next_state)) = top.pending.pop() {
+                let parent_inv = top.inv_start;
+                let parent_ret = top.ret_start;
 
-        for idx in candidates {
-            if *budget_exhausted {
-                return false;
-            }
-            let op = &ops[idx];
-            let next_states: Vec<M::State> = match op.output {
-                Some(ref out) => model.step(state, &op.input, out).into_iter().collect(),
-                None => model.step_inflight(state, &op.input),
-            };
-            for next_state in next_states {
-                if *budget_exhausted {
-                    return false;
-                }
                 linearized.set(idx);
-                order.push(op.id);
+                if ops[idx].return_ns.is_some() {
+                    remaining_completed -= 1;
+                }
+                order.push(ops[idx].id);
                 if order.len() > best_prefix.len() {
                     best_prefix.clear();
                     best_prefix.extend_from_slice(order);
                     *best_linearized = linearized.clone();
                 }
-                if Self::dfs(
-                    model,
-                    ops,
-                    completed_indices,
-                    &next_state,
-                    linearized,
-                    visited,
-                    order,
-                    best_prefix,
-                    best_linearized,
-                    max_states,
-                    max_memo_bytes,
-                    per_entry_bytes,
-                    budget_exhausted,
-                ) {
+
+                if remaining_completed == 0 {
                     return true;
                 }
-                order.pop();
-                linearized.clear(idx);
+
+                if visited.len() >= max_states
+                    || visited.len().saturating_mul(per_entry_bytes) >= max_memo_bytes
+                {
+                    *budget_exhausted = true;
+                    return false;
+                }
+
+                let key = (
+                    linearized.digest128(),
+                    linearized.clone(),
+                    next_state.clone(),
+                );
+                if !visited.insert(key) {
+                    order.pop();
+                    if ops[idx].return_ns.is_some() {
+                        remaining_completed += 1;
+                    }
+                    linearized.clear(idx);
+                    continue;
+                }
+
+                let (child_inv, child_ret, child_pending) =
+                    build_pending(&next_state, linearized, parent_inv, parent_ret);
+                stack.push(DfsFrame {
+                    entered_op_idx: Some(idx),
+                    inv_start: child_inv,
+                    ret_start: child_ret,
+                    pending: child_pending,
+                });
+            } else {
+                let finished = stack.pop().expect("non-empty DFS stack");
+                if let Some(idx) = finished.entered_op_idx {
+                    order.pop();
+                    if ops[idx].return_ns.is_some() {
+                        remaining_completed += 1;
+                    }
+                    linearized.clear(idx);
+                }
             }
         }
         false
@@ -1462,21 +1532,28 @@ impl CompactDsg {
     }
 }
 
+/// Maximum BFS start roots refined per SCC after at least one witness cycle has been found,
+/// preventing `O(N^2)` all-starts BFS blowup on massive cyclic SCCs while remaining exhaustive
+/// on all SCCs up to 256 vertices.
+const MAX_CYCLE_BFS_STARTS: usize = 256;
+
 /// Iterative CSR Tarjan SCC detector in `O(V + E)` time and `O(V)` memory with zero recursion.
 ///
-/// Returns `Some(scc_nodes)` for the first non-trivial strongly connected component (size >= 2
-/// or self-loop) restricted to `node_limit` and `allowed_mask`, or `None` when acyclic.
-fn find_nontrivial_scc_csr(
+/// Returns ALL non-trivial strongly connected components (size `>= 2` or containing a self-loop)
+/// restricted to `node_limit` and `allowed_mask` in deterministic order.
+fn find_all_nontrivial_sccs_csr(
     dsg: &CompactDsg,
     node_limit: usize,
     allowed_mask: u8,
-) -> Option<Vec<usize>> {
+) -> Vec<Vec<usize>> {
     let mut index = vec![0u32; node_limit];
     let mut lowlink = vec![0u32; node_limit];
     let mut on_stack = vec![false; node_limit];
+    let mut has_self_loop = vec![false; node_limit];
     let mut tarjan_stack: Vec<u32> = Vec::new();
     let mut call_stack: Vec<(u32, u32)> = Vec::new();
     let mut next_idx: u32 = 1;
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
 
     for start in 0..node_limit {
         if index[start] != 0 {
@@ -1503,7 +1580,8 @@ fn find_nontrivial_scc_csr(
                     continue;
                 }
                 if v == u {
-                    return Some(vec![u]);
+                    has_self_loop[u] = true;
+                    continue;
                 }
                 if index[v] == 0 {
                     index[v] = next_idx;
@@ -1526,8 +1604,9 @@ fn find_nontrivial_scc_csr(
                             break;
                         }
                     }
-                    if scc.len() >= 2 {
-                        return Some(scc);
+                    if scc.len() >= 2 || (scc.len() == 1 && has_self_loop[scc[0]]) {
+                        scc.sort_unstable();
+                        sccs.push(scc);
                     }
                 }
                 call_stack.pop();
@@ -1538,11 +1617,11 @@ fn find_nontrivial_scc_csr(
             }
         }
     }
-    None
+    sccs
 }
 
-/// Finds a shortest directed cycle inside `scc_nodes` on `dsg` restricted to `allowed_mask`,
-/// returning `(cycle_nodes, rw_count, union_edge_mask)`.
+/// Finds a shortest simple elementary cycle inside `scc_nodes` on `dsg` restricted to
+/// `allowed_mask`, returning `(cycle_nodes, rw_count, union_edge_mask)`.
 fn find_shortest_cycle_in_scc(
     dsg: &CompactDsg,
     node_limit: usize,
@@ -1559,9 +1638,17 @@ fn find_shortest_cycle_in_scc(
     let mut parent: Vec<(u32, u8)> = vec![(0, 0); node_limit];
     let mut stamp = 0u32;
     let mut best: Option<(Vec<usize>, usize, u8)> = None;
-    let mut queue = std::collections::VecDeque::new();
+    let mut queue: std::collections::VecDeque<(usize, usize)> = std::collections::VecDeque::new();
 
-    for &start in scc_nodes {
+    for (starts_checked, &start) in scc_nodes.iter().enumerate() {
+        if best.is_some() && starts_checked >= MAX_CYCLE_BFS_STARTS {
+            break;
+        }
+        let best_len = best.as_ref().map_or(usize::MAX, |(b, _, _)| b.len());
+        if best_len <= 3 {
+            break;
+        }
+
         stamp = stamp.wrapping_add(1);
         if stamp == 0 {
             visited_stamp.fill(0);
@@ -1586,10 +1673,14 @@ fn find_shortest_cycle_in_scc(
             if visited_stamp[next] != stamp {
                 visited_stamp[next] = stamp;
                 parent[next] = (start as u32, chosen);
-                queue.push_back(next);
+                queue.push_back((next, 1));
             }
         }
-        'bfs: while let Some(u) = queue.pop_front() {
+        'bfs: while let Some((u, dist)) = queue.pop_front() {
+            // Returning to `start` from `u` creates a cycle of `dist + 2` entries (`[start, .., u, start]`).
+            if dist + 2 >= best_len {
+                break 'bfs;
+            }
             for edge in dsg.neighbors(u) {
                 let masked = edge.kind_mask & allowed_mask;
                 if masked == 0 {
@@ -1623,10 +1714,10 @@ fn find_shortest_cycle_in_scc(
                     }
                     break 'bfs;
                 }
-                if visited_stamp[v] != stamp {
+                if dist + 3 < best_len && visited_stamp[v] != stamp {
                     visited_stamp[v] = stamp;
                     parent[v] = (u as u32, chosen);
-                    queue.push_back(v);
+                    queue.push_back((v, dist + 1));
                 }
             }
         }
@@ -1647,29 +1738,54 @@ fn pick_preferred_kind(mask: u8) -> u8 {
     }
 }
 
-/// Finds a shortest cycle in `scc_nodes` containing at most `max_rw` anti-dependency edges,
-/// returning `(cycle, rw_count, union_edge_mask)`.
-fn find_cycle_with_max_rw_in_scc(
+/// Finds a shortest simple elementary cycle in `scc_nodes` containing exactly one `rw`
+/// anti-dependency edge and remaining edges in `allowed_mask & !EDGE_RW`, returning
+/// `(cycle, 1, union_edge_mask)`.
+///
+/// Starting from each `rw`-incident vertex `start --rw--> next` and running a single-state BFS
+/// over non-`rw` edges guarantees every returned cycle is strictly simple (elementary) with zero
+/// repeated interior vertices and avoids `O(N^2)` blowup via depth-pruned bounded starts.
+fn find_single_rw_cycle_in_scc(
     dsg: &CompactDsg,
     node_limit: usize,
     scc_nodes: &[usize],
     allowed_mask: u8,
-    max_rw: usize,
 ) -> Option<(Vec<usize>, usize, u8)> {
+    if (allowed_mask & EDGE_RW) == 0 {
+        return None;
+    }
+    let non_rw_mask = allowed_mask & !EDGE_RW;
     let mut in_scc = vec![false; node_limit];
     for &u in scc_nodes {
         if u < node_limit {
             in_scc[u] = true;
         }
     }
-    let cols = max_rw + 1;
-    let mut visited_stamp = vec![0u32; node_limit * cols];
-    let mut parent: Vec<(u32, u8, u8)> = vec![(0, 0, 0); node_limit * cols];
+    let mut visited_stamp = vec![0u32; node_limit];
+    let mut parent: Vec<(u32, u8)> = vec![(0, 0); node_limit];
     let mut stamp = 0u32;
     let mut best: Option<(Vec<usize>, usize, u8)> = None;
-    let mut queue = std::collections::VecDeque::new();
+    let mut queue: std::collections::VecDeque<(usize, usize)> = std::collections::VecDeque::new();
+    let mut rw_starts_checked = 0usize;
 
     for &start in scc_nodes {
+        let has_out_rw = dsg.neighbors(start).iter().any(|e| {
+            (e.kind_mask & EDGE_RW) != 0
+                && (e.target as usize) < node_limit
+                && in_scc[e.target as usize]
+        });
+        if !has_out_rw {
+            continue;
+        }
+        if best.is_some() && rw_starts_checked >= MAX_CYCLE_BFS_STARTS {
+            break;
+        }
+        let best_len = best.as_ref().map_or(usize::MAX, |(b, _, _)| b.len());
+        if best_len <= 3 {
+            break;
+        }
+        rw_starts_checked += 1;
+
         stamp = stamp.wrapping_add(1);
         if stamp == 0 {
             visited_stamp.fill(0);
@@ -1677,38 +1793,35 @@ fn find_cycle_with_max_rw_in_scc(
         }
         queue.clear();
 
+        // First hop MUST be `rw` (`start --rw--> next`).
         for edge in dsg.neighbors(start) {
-            let masked = edge.kind_mask & allowed_mask;
-            if masked == 0 {
+            if (edge.kind_mask & EDGE_RW) == 0 {
                 continue;
             }
             let next = edge.target as usize;
             if next >= node_limit || !in_scc[next] {
                 continue;
             }
-            // Try both non-rw (if present) and rw (if present) transitions.
-            for kind in [EDGE_WW, EDGE_WR, EDGE_RT, EDGE_RW] {
-                if (masked & kind) == 0 {
-                    continue;
-                }
-                let rw = usize::from(kind == EDGE_RW);
-                if rw > max_rw {
-                    continue;
-                }
-                if next == start {
-                    return Some((vec![start, start], rw, kind));
-                }
-                let slot = next * cols + rw;
-                if visited_stamp[slot] != stamp {
-                    visited_stamp[slot] = stamp;
-                    parent[slot] = (start as u32, 0, kind);
-                    queue.push_back((next, rw));
-                }
+            if next == start {
+                return Some((vec![start, start], 1, EDGE_RW));
+            }
+            if visited_stamp[next] != stamp {
+                visited_stamp[next] = stamp;
+                parent[next] = (start as u32, EDGE_RW);
+                queue.push_back((next, 1));
             }
         }
-        'bfs: while let Some((u, u_rw)) = queue.pop_front() {
+
+        // Return path uses ONLY non-`rw` edges (`ww`/`wr`/`rt`), visited at most once => elementary!
+        if non_rw_mask == 0 {
+            continue;
+        }
+        'bfs: while let Some((u, dist)) = queue.pop_front() {
+            if dist + 2 >= best_len {
+                break 'bfs;
+            }
             for edge in dsg.neighbors(u) {
-                let masked = edge.kind_mask & allowed_mask;
+                let masked = edge.kind_mask & non_rw_mask;
                 if masked == 0 {
                     continue;
                 }
@@ -1716,41 +1829,30 @@ fn find_cycle_with_max_rw_in_scc(
                 if v >= node_limit || !in_scc[v] {
                     continue;
                 }
-                for kind in [EDGE_WW, EDGE_WR, EDGE_RT, EDGE_RW] {
-                    if (masked & kind) == 0 {
-                        continue;
+                let chosen = pick_preferred_kind(masked);
+                if v == start {
+                    let mut path = vec![start];
+                    let mut union_mask = chosen;
+                    let mut rev = Vec::new();
+                    let mut cur = u;
+                    while cur != start {
+                        rev.push(cur);
+                        let (p, pk) = parent[cur];
+                        union_mask |= pk;
+                        cur = p as usize;
                     }
-                    let next_rw = u_rw + usize::from(kind == EDGE_RW);
-                    if next_rw > max_rw {
-                        continue;
+                    rev.reverse();
+                    path.extend(rev);
+                    path.push(start);
+                    if best.as_ref().is_none_or(|(b, _, _)| path.len() < b.len()) {
+                        best = Some((path, 1, union_mask));
                     }
-                    if v == start {
-                        let mut path = vec![start];
-                        let mut union_mask = kind;
-                        let mut rev = Vec::new();
-                        let mut cur = u;
-                        let mut cur_rw = u_rw;
-                        while cur != start {
-                            rev.push(cur);
-                            let (p, prw, pk) = parent[cur * cols + cur_rw];
-                            union_mask |= pk;
-                            cur = p as usize;
-                            cur_rw = prw as usize;
-                        }
-                        rev.reverse();
-                        path.extend(rev);
-                        path.push(start);
-                        if best.as_ref().is_none_or(|(b, _, _)| path.len() < b.len()) {
-                            best = Some((path, next_rw, union_mask));
-                        }
-                        break 'bfs;
-                    }
-                    let slot = v * cols + next_rw;
-                    if visited_stamp[slot] != stamp {
-                        visited_stamp[slot] = stamp;
-                        parent[slot] = (u as u32, u_rw as u8, kind);
-                        queue.push_back((v, next_rw));
-                    }
+                    break 'bfs;
+                }
+                if dist + 3 < best_len && visited_stamp[v] != stamp {
+                    visited_stamp[v] = stamp;
+                    parent[v] = (u as u32, chosen);
+                    queue.push_back((v, dist + 1));
                 }
             }
         }
@@ -1758,11 +1860,32 @@ fn find_cycle_with_max_rw_in_scc(
     best
 }
 
+/// Checks whether vertex `needle` already appears on the current BFS ancestor chain ending at
+/// `(cur, cur_st)` so multi-state BFS never constructs non-simple figure-8 walks.
+fn vertex_on_2state_path(
+    parent: &[(u32, u8)],
+    start: usize,
+    mut cur: usize,
+    mut cur_st: usize,
+    needle: usize,
+) -> bool {
+    while !(cur == start && cur_st == 0) {
+        if cur == needle {
+            return true;
+        }
+        let (p, pst) = parent[cur * 2 + cur_st];
+        cur = p as usize;
+        cur_st = pst as usize;
+    }
+    false
+}
+
 /// Detects an Adya/PolySI **G-nonadjacent** (Long Fork) Snapshot Isolation violation inside
-/// `scc_nodes`: a directed cycle in `{ww, wr, rw}` where no two `rw` edges are consecutive.
+/// `scc_nodes`: a simple elementary directed cycle in `{ww, wr, rw}` where no two `rw` edges
+/// are consecutive.
 ///
-/// Solved via exact 2-state BFS `(node, last_was_rw)` starting from every `(start, true)` state
-/// reached by an incoming `rw` edge (`u --rw--> start`), forbidding `rw -> rw` transitions.
+/// Solved via 2-state simple-path BFS `(node, last_was_rw)` starting from every `rw`-incident
+/// vertex with depth pruning and ancestor simplicity checks so figure-8 walks are rejected.
 fn find_nonadjacent_rw_cycle_in_scc(
     dsg: &CompactDsg,
     node_limit: usize,
@@ -1779,7 +1902,9 @@ fn find_nonadjacent_rw_cycle_in_scc(
     let mut parent: Vec<(u32, u8)> = vec![(0, 0); node_limit * 2];
     let mut stamp = 0u32;
     let mut best: Option<Vec<usize>> = None;
-    let mut queue = std::collections::VecDeque::new();
+    let mut queue: std::collections::VecDeque<(usize, usize, usize)> =
+        std::collections::VecDeque::new();
+    let mut rw_starts_checked = 0usize;
 
     for &start in scc_nodes {
         // Only start from nodes that have an outgoing `rw` edge in the SCC.
@@ -1791,6 +1916,15 @@ fn find_nonadjacent_rw_cycle_in_scc(
         if !has_out_rw {
             continue;
         }
+        if best.is_some() && rw_starts_checked >= MAX_CYCLE_BFS_STARTS {
+            break;
+        }
+        let best_len = best.as_ref().map_or(usize::MAX, Vec::len);
+        if best_len <= 4 {
+            break;
+        }
+        rw_starts_checked += 1;
+
         stamp = stamp.wrapping_add(1);
         if stamp == 0 {
             visited_stamp.fill(0);
@@ -1812,11 +1946,14 @@ fn find_nonadjacent_rw_cycle_in_scc(
             if visited_stamp[slot] != stamp {
                 visited_stamp[slot] = stamp;
                 parent[slot] = (start as u32, 0);
-                queue.push_back((next, 1usize));
+                queue.push_back((next, 1usize, 1usize));
             }
         }
 
-        'bfs: while let Some((u, last_rw)) = queue.pop_front() {
+        'bfs: while let Some((u, last_rw, dist)) = queue.pop_front() {
+            if dist + 2 >= best_len {
+                break 'bfs;
+            }
             for edge in dsg.neighbors(u) {
                 let v = edge.target as usize;
                 if v >= node_limit || !in_scc[v] {
@@ -1844,19 +1981,29 @@ fn find_nonadjacent_rw_cycle_in_scc(
                         break 'bfs;
                     }
                     let slot = v * 2;
-                    if visited_stamp[slot] != stamp {
+                    let alt_slot = v * 2 + 1;
+                    if dist + 3 < best_len
+                        && visited_stamp[slot] != stamp
+                        && (visited_stamp[alt_slot] != stamp
+                            || !vertex_on_2state_path(&parent, start, u, last_rw, v))
+                    {
                         visited_stamp[slot] = stamp;
                         parent[slot] = (u as u32, last_rw as u8);
-                        queue.push_back((v, 0));
+                        queue.push_back((v, 0, dist + 1));
                     }
                 }
                 // Allowed to take an `rw` edge ONLY if `last_rw == 0` -> lands in `(v, 1)`.
                 if last_rw == 0 && (edge.kind_mask & EDGE_RW) != 0 && v != start {
                     let slot = v * 2 + 1;
-                    if visited_stamp[slot] != stamp {
+                    let alt_slot = v * 2;
+                    if dist + 3 < best_len
+                        && visited_stamp[slot] != stamp
+                        && (visited_stamp[alt_slot] != stamp
+                            || !vertex_on_2state_path(&parent, start, u, last_rw, v))
+                    {
                         visited_stamp[slot] = stamp;
                         parent[slot] = (u as u32, 0);
-                        queue.push_back((v, 1));
+                        queue.push_back((v, 1, dist + 1));
                     }
                 }
             }
@@ -2110,18 +2257,19 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
         }
     }
 
-    // Detect fractured / incompatible list-append histories for the same key.
+    // Detect fractured / incompatible list-append histories for the same key in O(total_elements)
+    // time: every valid snapshot of an append-only list must agree at each prefix index.
     for lists in key_append_lists.values() {
-        for i in 0..lists.len() {
-            for j in (i + 1)..lists.len() {
-                let a = &lists[i];
-                let b = &lists[j];
-                for (&wa, &wb) in a.iter().zip(b.iter()) {
-                    if wa != wb {
-                        raw_edges.push((wa as u32, wb as u32, EDGE_WW));
-                        raw_edges.push((wb as u32, wa as u32, EDGE_WW));
-                        break;
-                    }
+        let mut expected_at_pos: Vec<usize> = Vec::new();
+        for seq in lists {
+            for (pos, &w) in seq.iter().enumerate() {
+                if pos == expected_at_pos.len() {
+                    expected_at_pos.push(w);
+                } else if expected_at_pos[pos] != w {
+                    let other = expected_at_pos[pos];
+                    raw_edges.push((other as u32, w as u32, EDGE_WW));
+                    raw_edges.push((w as u32, other as u32, EDGE_WW));
+                    break;
                 }
             }
         }
@@ -2193,29 +2341,31 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
                 match value {
                     Some(v) if v.is_array() => {
                         let arr = v.as_array().unwrap();
-                        let last_obs = arr.iter().rev().find_map(|e| {
-                            let cv = CanonVal::from_json(e);
-                            if ambiguous_vals.contains(&(*key, cv.clone())) {
-                                return None;
+                        if arr.is_empty() {
+                            // Genuine empty-list read: precedes all committed appends on `key`.
+                            if let Some(writers) = key_all_writers.get(key) {
+                                for &w_ti in writers {
+                                    if effective_ok[w_ti] && w_ti != ti {
+                                        raw_edges.push((ti as u32, w_ti as u32, EDGE_RW));
+                                    }
+                                }
                             }
-                            val_writers.get(&(*key, cv)).and_then(|es| {
-                                es.iter().find(|&&(w, _, _)| effective_ok[w]).map(|x| x.0)
-                            })
-                        });
-                        if let Some(last_w) = last_obs {
-                            if let Some(next_map) = key_append_next.get(key)
+                        } else if let Some(last_elem) = arr.last() {
+                            // Non-empty list read: only emit `rw` when the final element uniquely
+                            // identifies a committed writer; never fall back to empty-list `rw`
+                            // edges or skip backward past an ambiguous final element.
+                            let cv = CanonVal::from_json(last_elem);
+                            if !ambiguous_vals.contains(&(*key, cv.clone()))
+                                && let Some(entries) = val_writers.get(&(*key, cv))
+                                && let Some(&(last_w, _, _)) =
+                                    entries.iter().find(|&&(w, _, _)| effective_ok[w])
+                                && let Some(next_map) = key_append_next.get(key)
                                 && let Some(nexts) = next_map.get(&last_w)
                             {
                                 for &next_w in nexts {
                                     if next_w != ti {
                                         raw_edges.push((ti as u32, next_w as u32, EDGE_RW));
                                     }
-                                }
-                            }
-                        } else if let Some(writers) = key_all_writers.get(key) {
-                            for &w_ti in writers {
-                                if effective_ok[w_ti] && w_ti != ti {
-                                    raw_edges.push((ti as u32, w_ti as u32, EDGE_RW));
                                 }
                             }
                         }
@@ -2292,50 +2442,71 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
         cycle
     };
 
-    if let Some(scc) = find_nontrivial_scc_csr(&dsg, n, EDGE_WW)
-        && let Some((cycle, _, _)) = find_shortest_cycle_in_scc(&dsg, n, &scc, EDGE_WW)
-    {
-        anomalies.push(IsolationAnomaly::G0DirtyWrite { cycle });
-    } else if let Some(scc) = find_nontrivial_scc_csr(&dsg, n, EDGE_WW | EDGE_WR)
-        && let Some((cycle, _, _)) = find_shortest_cycle_in_scc(&dsg, n, &scc, EDGE_WW | EDGE_WR)
-    {
-        anomalies.push(IsolationAnomaly::G1cCircularInfoFlow { cycle });
-    } else if let Some(scc) = find_nontrivial_scc_csr(&dsg, n, EDGE_WW | EDGE_WR | EDGE_RW) {
-        if let Some((cycle, _, union_mask)) =
-            find_cycle_with_max_rw_in_scc(&dsg, n, &scc, EDGE_WW | EDGE_WR | EDGE_RW, 1)
-        {
-            if (union_mask & EDGE_WR) != 0 {
-                anomalies.push(IsolationAnomaly::GSIbMissedVersion {
-                    cycle: cycle.clone(),
-                });
-                anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
-            } else if (union_mask & EDGE_WW) != 0 {
-                anomalies.push(IsolationAnomaly::GSIaInterference {
-                    cycle: cycle.clone(),
-                });
-                anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
-            } else {
-                anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
+    let ww_sccs = find_all_nontrivial_sccs_csr(&dsg, n, EDGE_WW);
+    if !ww_sccs.is_empty() {
+        for scc in &ww_sccs {
+            if let Some((cycle, _, _)) = find_shortest_cycle_in_scc(&dsg, n, scc, EDGE_WW) {
+                anomalies.push(IsolationAnomaly::G0DirtyWrite { cycle });
             }
-        } else if let Some(cycle) = find_nonadjacent_rw_cycle_in_scc(&dsg, n, &scc) {
-            anomalies.push(IsolationAnomaly::GNonAdjacent { cycle });
-        } else if let Some((cycle, _, _)) =
-            find_shortest_cycle_in_scc(&dsg, n, &scc, EDGE_WW | EDGE_WR | EDGE_RW)
-        {
-            anomalies.push(IsolationAnomaly::G2ItemWriteSkew { cycle });
         }
-    } else if let Some(scc) =
-        find_nontrivial_scc_csr(&dsg, total_nodes, EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT)
-        && let Some((cycle, _, _)) = find_shortest_cycle_in_scc(
-            &dsg,
-            total_nodes,
-            &scc,
-            EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT,
-        )
-    {
-        anomalies.push(IsolationAnomaly::StrictSerializability {
-            cycle: strip_spine(cycle),
-        });
+    } else {
+        let g1c_sccs = find_all_nontrivial_sccs_csr(&dsg, n, EDGE_WW | EDGE_WR);
+        if !g1c_sccs.is_empty() {
+            for scc in &g1c_sccs {
+                if let Some((cycle, _, _)) =
+                    find_shortest_cycle_in_scc(&dsg, n, scc, EDGE_WW | EDGE_WR)
+                {
+                    anomalies.push(IsolationAnomaly::G1cCircularInfoFlow { cycle });
+                }
+            }
+        } else {
+            let ser_sccs = find_all_nontrivial_sccs_csr(&dsg, n, EDGE_WW | EDGE_WR | EDGE_RW);
+            if !ser_sccs.is_empty() {
+                for scc in &ser_sccs {
+                    if let Some((cycle, _, union_mask)) =
+                        find_single_rw_cycle_in_scc(&dsg, n, scc, EDGE_WW | EDGE_WR | EDGE_RW)
+                    {
+                        if (union_mask & EDGE_WR) != 0 {
+                            anomalies.push(IsolationAnomaly::GSIbMissedVersion {
+                                cycle: cycle.clone(),
+                            });
+                            anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
+                        } else if (union_mask & EDGE_WW) != 0 {
+                            anomalies.push(IsolationAnomaly::GSIaInterference {
+                                cycle: cycle.clone(),
+                            });
+                            anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
+                        } else {
+                            anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
+                        }
+                    } else if let Some(cycle) = find_nonadjacent_rw_cycle_in_scc(&dsg, n, scc) {
+                        anomalies.push(IsolationAnomaly::GNonAdjacent { cycle });
+                    } else if let Some((cycle, _, _)) =
+                        find_shortest_cycle_in_scc(&dsg, n, scc, EDGE_WW | EDGE_WR | EDGE_RW)
+                    {
+                        anomalies.push(IsolationAnomaly::G2ItemWriteSkew { cycle });
+                    }
+                }
+            } else {
+                let sser_sccs = find_all_nontrivial_sccs_csr(
+                    &dsg,
+                    total_nodes,
+                    EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT,
+                );
+                for scc in &sser_sccs {
+                    if let Some((cycle, _, _)) = find_shortest_cycle_in_scc(
+                        &dsg,
+                        total_nodes,
+                        scc,
+                        EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT,
+                    ) {
+                        anomalies.push(IsolationAnomaly::StrictSerializability {
+                            cycle: strip_spine(cycle),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     ElleIsolationReport {
@@ -3437,8 +3608,8 @@ mod tests {
             }
             let dense_dsg = CompactDsg::from_raw_edges(n, dense_raw);
             let dense_cyclic =
-                find_nontrivial_scc_csr(&dense_dsg, n, EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT)
-                    .is_some();
+                !find_all_nontrivial_sccs_csr(&dense_dsg, n, EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT)
+                    .is_empty();
             assert_eq!(
                 !rep.is_strictly_serializable(),
                 dense_cyclic,
@@ -3566,5 +3737,214 @@ mod tests {
             .finalize(SimTimeNs::from_ms(500))
             .expect("stalled tail must violate AlwaysEventually");
         assert_eq!(v_fin.property, "commits_advance");
+    }
+
+    #[test]
+    fn porcupine_iterative_dfs_handles_deep_3000_op_single_key_history_without_stack_overflow() {
+        let mut ops = Vec::with_capacity(3_000);
+        for i in 0..1_500usize {
+            let t0 = (i as u64) * 10;
+            ops.push(HistoryOp {
+                id: i * 2,
+                client: 1,
+                invoke_ns: SimTimeNs(t0),
+                return_ns: Some(SimTimeNs(t0 + 2)),
+                input: KvInput::Put {
+                    key: 1,
+                    val: i as i32,
+                },
+                output: Some(KvOutput::Ack),
+            });
+            ops.push(HistoryOp {
+                id: i * 2 + 1,
+                client: 2,
+                invoke_ns: SimTimeNs(t0 + 3),
+                return_ns: Some(SimTimeNs(t0 + 5)),
+                input: KvInput::Get { key: 1 },
+                output: Some(KvOutput::Value(Some(i as i32))),
+            });
+        }
+        let res = LinearizabilityOracle::check(&KvRegisterModel, &ops, 50_000);
+        match res {
+            LinearizabilityResult::Linearizable { order } => assert_eq!(order.len(), 3_000),
+            other => {
+                panic!("expected 3000-op linearizable history without overflow, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn elle_does_not_emit_bogus_rw_edges_on_ambiguous_non_empty_list_reads() {
+        // T0 and T1 both append the same non-unique value `7` to key 1 (so `7` is ambiguous).
+        // T2 reads `[7]` (non-empty!) and later writes key 2; T0 reads key 2 = None.
+        // Previously, T2's ambiguous `[7]` fell through into the empty-list branch and emitted
+        // bogus `T2 -rw-> T0`, falsely creating a cycle with `T0 -rw-> T2`!
+        let txns = vec![
+            ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(5)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Append {
+                        key: 1,
+                        value: serde_json::json!(7),
+                    },
+                    ElleMicroOp::Read {
+                        key: 2,
+                        value: None,
+                    },
+                ],
+            },
+            ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(2),
+                return_ns: Some(SimTimeNs(6)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Append {
+                    key: 1,
+                    value: serde_json::json!(7),
+                }],
+            },
+            ElleTxnOp {
+                client: 2,
+                invoke_ns: SimTimeNs(7),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Read {
+                        key: 1,
+                        value: Some(serde_json::json!([7])),
+                    },
+                    ElleMicroOp::Write {
+                        key: 2,
+                        value: serde_json::json!(100),
+                    },
+                ],
+            },
+        ];
+        let rep = check_elle_isolation(&txns);
+        assert!(
+            rep.is_strictly_serializable(),
+            "ambiguous non-empty list read must NOT synthesize bogus empty-list rw edges: {:?}",
+            rep.anomalies
+        );
+    }
+
+    #[test]
+    fn elle_inspects_all_sccs_and_does_not_mask_severe_anomaly_behind_write_skew() {
+        // SCC #1 (keys 1, 2): pure G2-item Write Skew between T0 and T1.
+        // SCC #2 (keys 10, 11): G-SIb / G-single read skew between T2 (writes 10=1, 11=1) and T3
+        // (reads 10=[1], reads 11=[]).
+        let txns = vec![
+            ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Read {
+                        key: 1,
+                        value: None,
+                    },
+                    ElleMicroOp::Write {
+                        key: 2,
+                        value: serde_json::json!(1),
+                    },
+                ],
+            },
+            ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Read {
+                        key: 2,
+                        value: None,
+                    },
+                    ElleMicroOp::Write {
+                        key: 1,
+                        value: serde_json::json!(2),
+                    },
+                ],
+            },
+            ElleTxnOp {
+                client: 2,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Append {
+                        key: 10,
+                        value: serde_json::json!(1),
+                    },
+                    ElleMicroOp::Append {
+                        key: 11,
+                        value: serde_json::json!(2),
+                    },
+                ],
+            },
+            ElleTxnOp {
+                client: 3,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Read {
+                        key: 10,
+                        value: Some(serde_json::json!([1])),
+                    },
+                    ElleMicroOp::Read {
+                        key: 11,
+                        value: Some(serde_json::json!([])),
+                    },
+                ],
+            },
+        ];
+        let rep = check_elle_isolation(&txns);
+        assert!(
+            rep.anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::G2ItemWriteSkew { .. })),
+            "must report G2-item from SCC #1: {:?}",
+            rep.anomalies
+        );
+        assert!(
+            rep.anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::GSIbMissedVersion { .. })),
+            "must ALSO report G-SIb from SCC #2 instead of stopping at first SCC: {:?}",
+            rep.anomalies
+        );
+    }
+
+    #[test]
+    fn elle_nonadjacent_cycle_finder_rejects_figure_eight_non_simple_walks() {
+        // Construct a graph with a figure-8 walk `0 -rw-> 1 -ww-> 2 -rw-> 1 -ww-> 0` where vertex 1
+        // is visited twice in different states, PLUS a genuine simple non-adjacent cycle
+        // `0 -rw-> 3 -ww-> 4 -rw-> 5 -ww-> 0`. Returned cycle must be strictly simple!
+        let edges = vec![
+            (0, 1, EDGE_RW),
+            (1, 2, EDGE_WW),
+            (2, 1, EDGE_RW),
+            (1, 0, EDGE_WW),
+            (0, 3, EDGE_RW),
+            (3, 4, EDGE_WW),
+            (4, 5, EDGE_RW),
+            (5, 0, EDGE_WW),
+        ];
+        let dsg = CompactDsg::from_raw_edges(6, edges);
+        let scc = vec![0, 1, 2, 3, 4, 5];
+        let cycle =
+            find_nonadjacent_rw_cycle_in_scc(&dsg, 6, &scc).expect("must find simple cycle");
+        assert_eq!(cycle.first(), cycle.last());
+        let interior = &cycle[..cycle.len() - 1];
+        let unique: BTreeSet<usize> = interior.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            interior.len(),
+            "cycle must be simple (no repeated vertices), got {cycle:?}"
+        );
     }
 }

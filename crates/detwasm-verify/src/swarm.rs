@@ -204,10 +204,18 @@ impl EntropicCorpus {
     /// Domain tag for guidance/CmpLog assertion sites.
     pub const TAG_CMPLOG_SITE: u64 = 4u64 << 60;
 
-    /// Encodes a domain-tagged 64-bit feature identifier.
+    /// Encodes a domain-tagged 64-bit feature identifier without truncating high payload bits.
+    ///
+    /// Avalanches all 64 bits of `raw` via SplitMix64 before packing into the 60-bit payload slot
+    /// so differences in the top 4 bits (such as high-order `hb_novelty` tuples or 64-bit digests)
+    /// are preserved across all payload bits.
     #[inline]
     pub fn tag_feature(tag: u64, raw: u64) -> u64 {
-        tag | (raw & 0x0FFF_FFFF_FFFF_FFFF)
+        let mut z = raw.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (tag & 0xF000_0000_0000_0000) | (z & 0x0FFF_FFFF_FFFF_FFFF)
     }
 
     /// Records a batch of observed features in canonical order and returns how many were brand new.
@@ -224,30 +232,60 @@ impl EntropicCorpus {
         novel
     }
 
-    /// Computes fixed-point Entropic information energy (millibits) for a recipe's feature set.
+    /// Computes fixed-point Entropic information energy (millibits) for a recipe's feature set
+    /// using pure-integer Q32.32 fixed-point logarithms (zero `f64`/`libm`).
     ///
-    /// Using fixed-point `u64` millibits guarantees deterministic cross-platform tie-breaking.
+    /// Pure integer arithmetic guarantees bit-identical cross-platform scheduling and tie-breaking.
     pub fn energy_millibits(&self, features: &[u64], times_fuzzed: u64) -> u64 {
         if features.is_empty() || self.total_hits == 0 {
             return 1;
         }
-        let total = self.total_hits as f64;
-        let mut info = 0.0_f64;
+        let log2_total_q32 = log2_q32(self.total_hits);
+        let mut info_q32: u128 = 0;
         for &f in features {
-            let c = self.feature_freq.get(&f).copied().unwrap_or(1).max(1) as f64;
-            let p = (c / total).clamp(1e-12, 1.0);
-            // Shannon self-information weighted by inverse species abundance (1 / c).
-            info += (-p.log2()) / c;
+            let c = self.feature_freq.get(&f).copied().unwrap_or(1).max(1);
+            // Shannon self-information: -log2(c / total) = log2(total) - log2(c), weighted by 1 / c.
+            let self_info_q32 = log2_total_q32.saturating_sub(log2_q32(c));
+            info_q32 = info_q32.saturating_add(u128::from(self_info_q32) / u128::from(c));
         }
-        let decay = 1.0 / (1.0 + (times_fuzzed as f64)).log2().max(1.0);
-        let scaled = (info * decay * 1000.0).clamp(1.0, (u64::MAX / 2) as f64);
-        scaled as u64
+        // Decay factor: 1 / max(1.0, log2(1 + times_fuzzed)).
+        let denom_q32 = log2_q32(times_fuzzed.saturating_add(1)).max(1u64 << 32);
+        let scaled = info_q32
+            .saturating_mul(1000)
+            .checked_div(u128::from(denom_q32))
+            .unwrap_or(1);
+        scaled.clamp(1, u128::from(u64::MAX / 2)) as u64
     }
 
     /// Returns total distinct species features discovered across the campaign.
     pub fn distinct_features(&self) -> usize {
         self.feature_freq.len()
     }
+}
+
+/// Pure-integer Q32.32 fixed-point `log2(x)` for `x >= 1` (zero floating-point / `libm`).
+#[inline]
+fn log2_q32(x: u64) -> u64 {
+    if x <= 1 {
+        return 0;
+    }
+    let int_part = u64::from(63 - x.leading_zeros());
+    // Normalize mantissa into Q62: 1.0 == (1u128 << 62), y in [1.0, 2.0).
+    let mut y: u128 = if int_part <= 62 {
+        u128::from(x) << (62 - int_part)
+    } else {
+        u128::from(x) >> (int_part - 62)
+    };
+    let mut frac: u64 = 0;
+    for bit in (0..32u32).rev() {
+        // y < 2^63 => y * y < 2^126 < u128::MAX (overflow-free).
+        y = (y * y) >> 62;
+        if y >= (1u128 << 63) {
+            frac |= 1u64 << bit;
+            y >>= 1;
+        }
+    }
+    (int_part << 32) | frac
 }
 
 /// A deterministic trace-prefix recipe stored in the bounded per-assertion champion pool.
@@ -795,6 +833,28 @@ mod tests {
         assert!(
             e_rare_fuzzed < e_rare,
             "Entropic energy must decay as times_fuzzed increases"
+        );
+    }
+
+    #[test]
+    fn entropic_tag_feature_preserves_high_4_bits_and_log2_q32_is_exact_on_powers_of_two() {
+        // Two HB tuples differing ONLY in the top 4 bits of `a` must produce distinct tagged features.
+        let low = EntropicCorpus::tag_feature(EntropicCorpus::TAG_HB_EDGE, 0x0001_0002_0003_0004);
+        let high = EntropicCorpus::tag_feature(EntropicCorpus::TAG_HB_EDGE, 0xF001_0002_0003_0004);
+        assert_ne!(low, high);
+        assert_eq!(low & 0xF000_0000_0000_0000, EntropicCorpus::TAG_HB_EDGE);
+        assert_eq!(high & 0xF000_0000_0000_0000, EntropicCorpus::TAG_HB_EDGE);
+
+        assert_eq!(log2_q32(1), 0);
+        assert_eq!(log2_q32(2), 1u64 << 32);
+        assert_eq!(log2_q32(8), 3u64 << 32);
+        assert_eq!(log2_q32(1u64 << 63), 63u64 << 32);
+        // log2(3) ~= 1.5849625007 -> Q32.32 ~= 0x1_95C0_1A39 (within 2 ULPs).
+        let l3 = log2_q32(3);
+        let expected_l3 = (1.584_962_500_721_156_3_f64 * ((1u64 << 32) as f64)) as u64;
+        assert!(
+            l3.abs_diff(expected_l3) <= 2,
+            "l3={l3:#x}, expected={expected_l3:#x}"
         );
     }
 }

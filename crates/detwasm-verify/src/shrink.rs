@@ -120,19 +120,62 @@ pub(crate) fn first_divergence_step(base_tape: &[ScheduledFault], cand: &[Schedu
     }
 }
 
-/// Walks backward over [`TraceEntryV2::parent_seq_id`] causal links from `failure_seq_id`
-/// to extract the exact causal cone $C$ of ancestor sequence IDs.
+/// Walks backward over [`TraceEntryV2::parent_seq_id`] causal links (plus local same-node
+/// predecessors at cross-node message receives) from `failure_seq_id` to extract the exact
+/// causal cone $C$ of ancestor sequence IDs.
 pub fn extract_causal_cone(trace: &[TraceEntryV2], failure_seq_id: u64) -> BTreeSet<u64> {
     let mut parent_by_seq: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut node_by_seq: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut last_seq_by_node: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut local_prev_by_seq: BTreeMap<u64, u64> = BTreeMap::new();
+
     for ev in trace {
-        parent_by_seq.insert(ev.seq_id(), ev.parent_seq_id());
+        let seq = ev.seq_id();
+        let parent = ev.parent_seq_id();
+        let node = ev.node_id();
+        // Never allow a self-loop sub-event with a duplicate seq_id to clobber a valid parent.
+        if parent != seq {
+            parent_by_seq.insert(seq, parent);
+        } else {
+            parent_by_seq.entry(seq).or_insert(parent);
+        }
+        node_by_seq.entry(seq).or_insert(node);
+        if node < detwasm_types::node_sentinel::HOST {
+            if let Some(&prev) = last_seq_by_node.get(&node)
+                && prev != seq
+            {
+                local_prev_by_seq.entry(seq).or_insert(prev);
+            }
+            last_seq_by_node.insert(node, seq);
+        }
     }
+
     let mut cone = BTreeSet::new();
-    let mut cur = failure_seq_id;
-    while cur != 0 && cone.insert(cur) {
-        match parent_by_seq.get(&cur).copied() {
-            Some(parent) if parent != 0 && parent != cur => cur = parent,
-            _ => break,
+    let mut stack = Vec::new();
+    if failure_seq_id != 0 {
+        stack.push(failure_seq_id);
+    }
+    while let Some(cur) = stack.pop() {
+        if cur == 0 || !cone.insert(cur) {
+            continue;
+        }
+        if let Some(parent) = parent_by_seq.get(&cur).copied()
+            && parent != 0
+            && parent != cur
+        {
+            stack.push(parent);
+            // At a cross-node causal edge (e.g. MessageDeliver whose parent_seq_id points to the
+            // remote sender), also walk the receiver's local program-order predecessor so faults
+            // injected on the receiving node prior to delivery remain inside the causal cone.
+            if let (Some(&cur_node), Some(&parent_node)) =
+                (node_by_seq.get(&cur), node_by_seq.get(&parent))
+                && cur_node != parent_node
+                && let Some(&local_prev) = local_prev_by_seq.get(&cur)
+                && local_prev != 0
+                && local_prev != cur
+            {
+                stack.push(local_prev);
+            }
         }
     }
     cone
@@ -327,10 +370,15 @@ where
     let auto_extract_cone = causal_cone_fault_indices.is_none()
         && !full_tape.is_empty()
         && algorithm == ShrinkAlgorithm::ProbDd;
+    let mut baseline_trace_v2: Vec<TraceEntryV2> = Vec::new();
     if auto_extract_cone {
         cluster.enable_trace_recording(true);
     }
     let mut checkpoints: BTreeMap<u64, SnapshotId> = BTreeMap::new();
+    if auto_extract_cone {
+        baseline_trace_v2.append(&mut cluster.trace_entries_v2);
+        cluster.trace_entries.clear();
+    }
     let (s0, _) = cluster.snapshot(None)?;
     checkpoints.insert(0, s0);
 
@@ -339,6 +387,12 @@ where
     let mut branch_cursor = 0usize;
     for step in 0..max_steps {
         if cfg.snap_interval > 0 && step > 0 && step % cfg.snap_interval == 0 {
+            if auto_extract_cone {
+                // Drain recorded trace entries into the local baseline buffer before snapshotting
+                // so cached CoW checkpoints never clone growing trace vectors.
+                baseline_trace_v2.append(&mut cluster.trace_entries_v2);
+                cluster.trace_entries.clear();
+            }
             let (sid, _) = cluster.snapshot(None)?;
             checkpoints.insert(step, sid);
         }
@@ -355,6 +409,11 @@ where
             fail_step = step + 1;
             break;
         }
+    }
+    if auto_extract_cone {
+        baseline_trace_v2.append(&mut cluster.trace_entries_v2);
+        cluster.trace_entries.clear();
+        cluster.enable_trace_recording(false);
     }
 
     let mut best_violation = baseline_violation.ok_or_else(|| {
@@ -381,9 +440,22 @@ where
             .filter_map(|(new_i, orig_i)| orig_cone.contains(orig_i).then_some(new_i))
             .collect(),
         None if auto_extract_cone => {
-            let seq_cone = extract_causal_cone(&cluster.trace_entries_v2, best_violation.seq_id.0);
+            let failure_seq = if baseline_trace_v2
+                .iter()
+                .any(|ev| ev.seq_id() == best_violation.seq_id.0)
+            {
+                best_violation.seq_id.0
+            } else {
+                baseline_trace_v2
+                    .iter()
+                    .rev()
+                    .find(|ev| matches!(ev.kind(), trace_kind::VIOLATION | trace_kind::GUEST_TRAP))
+                    .map(|ev| ev.seq_id())
+                    .unwrap_or(best_violation.seq_id.0)
+            };
+            let seq_cone = extract_causal_cone(&baseline_trace_v2, failure_seq);
             let mut in_cone_faults: BTreeSet<(u64, u32, u16)> = BTreeSet::new();
-            for ev in &cluster.trace_entries_v2 {
+            for ev in &baseline_trace_v2 {
                 if seq_cone.contains(&ev.seq_id())
                     && matches!(
                         ev.kind(),
@@ -395,7 +467,6 @@ where
                     in_cone_faults.insert((ev.sim_time_ns(), ev.node_id(), ev.kind()));
                 }
             }
-            cluster.enable_trace_recording(false);
             current
                 .iter()
                 .enumerate()
@@ -900,5 +971,212 @@ mod tests {
             probdd.evals,
             ddmin.evals
         );
+    }
+
+    #[test]
+    fn extract_causal_cone_resists_self_loops_and_follows_cross_node_causality() {
+        // Duplicate self-loop entry on seq 4 must NOT clobber its real parent (seq 2),
+        // and cross-node receive on Node(1) must pull in BOTH Node(0)'s send and Node(1)'s prior fault.
+        let ev = |seq: u64, parent: u64, node: u32, kind: u16| {
+            TraceEntryV2::new(seq, parent, seq * 10, 0, node, 1, kind, 0, 0, [0; 16])
+        };
+        let trace = vec![
+            ev(1, 0, 0, trace_kind::NODE_CRASH),
+            ev(2, 1, 0, trace_kind::TICK),
+            ev(3, 0, 1, trace_kind::PARTITION_ON),
+            ev(4, 2, 1, trace_kind::DELIVER_MSG), // cross-node parent=2 (node 0), local prev=3 (node 1)
+            ev(4, 4, 1, trace_kind::VIOLATION),   // adversarial self-loop duplicate
+            ev(5, 0, 2, trace_kind::NODE_CRASH),  // unrelated node 2 noise
+            ev(6, 4, 1, trace_kind::VIOLATION),
+        ];
+        let cone = extract_causal_cone(&trace, 6);
+        assert!(cone.contains(&6));
+        assert!(cone.contains(&4));
+        assert!(cone.contains(&2));
+        assert!(cone.contains(&1));
+        assert!(cone.contains(&3));
+        assert!(
+            !cone.contains(&5),
+            "unrelated node 2 event must stay outside cone"
+        );
+    }
+
+    struct CrossNodeCausalNode {
+        id: NodeId,
+        inc: IncarnationId,
+        rng: DetRng,
+        sent_after_crash: bool,
+    }
+
+    impl SimNode for CrossNodeCausalNode {
+        fn node_id(&self) -> NodeId {
+            self.id
+        }
+        fn incarnation(&self) -> IncarnationId {
+            self.inc
+        }
+        fn is_quiescent(&self) -> bool {
+            true
+        }
+        fn call_init(&mut self, _num_nodes: u32, _bug_mode: i32) -> Result<StepOutcome, DetError> {
+            Ok(StepOutcome::Completed { consumed_fuel: 1 })
+        }
+        fn call_tick(
+            &mut self,
+            _now: SimTimeNs,
+            _fuel: u64,
+        ) -> Result<(StepOutcome, HostOutbox), DetError> {
+            let mut out = HostOutbox::default();
+            // After Node(0) crashes at least once, send a triggering message to Node(1).
+            if self.id == NodeId(0) && self.inc.0 >= 1 && !self.sent_after_crash {
+                self.sent_after_crash = true;
+                out.sent_msgs.push(NetMessage {
+                    src: NodeId(0),
+                    dst: NodeId(1),
+                    msg_type: 99,
+                    term: 1,
+                    key: 7,
+                    val: 1,
+                });
+            }
+            Ok((StepOutcome::Completed { consumed_fuel: 1 }, out))
+        }
+        fn call_msg(
+            &mut self,
+            _now: SimTimeNs,
+            msg: &NetMessage,
+            _fuel: u64,
+        ) -> Result<(StepOutcome, HostOutbox), DetError> {
+            let mut out = HostOutbox::default();
+            if self.id == NodeId(1) && msg.msg_type == 99 {
+                out.commits.push((20, 7, 1));
+                out.commits.push((10, 7, 2));
+            }
+            Ok((StepOutcome::Completed { consumed_fuel: 1 }, out))
+        }
+        fn call_client_write(
+            &mut self,
+            _now: SimTimeNs,
+            _key: i32,
+            _val: i32,
+            _fuel: u64,
+        ) -> Result<(StepOutcome, HostOutbox), DetError> {
+            Ok((
+                StepOutcome::Completed { consumed_fuel: 1 },
+                HostOutbox::default(),
+            ))
+        }
+        fn simulate_crash_and_restart(
+            &mut self,
+            next_inc: IncarnationId,
+            new_rng: DetRng,
+        ) -> Result<(), DetError> {
+            self.inc = next_inc;
+            self.rng = new_rng;
+            self.sent_after_crash = false;
+            Ok(())
+        }
+        fn capture_snapshot(&mut self) -> Result<(NodeSnapshot, usize), DetError> {
+            let tree = PageTree::empty(4096);
+            let mut globals = BTreeMap::new();
+            globals.insert("inc".into(), DetVal::I64(self.inc.0 as i64));
+            globals.insert("sent".into(), DetVal::I32(i32::from(self.sent_after_crash)));
+            let tables = BTreeMap::new();
+            let rng = self.rng.snapshot();
+            let state_hash =
+                NodeSnapshot::compute_hash(self.id, self.inc, &tree, &globals, &tables, &rng);
+            Ok((
+                NodeSnapshot {
+                    node_id: self.id,
+                    incarnation: self.inc,
+                    rng,
+                    memory: tree,
+                    globals: Arc::new(globals),
+                    tables: Arc::new(tables),
+                    fault_rng: None,
+                    state_hash,
+                },
+                0,
+            ))
+        }
+        fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError> {
+            self.inc = snap.incarnation;
+            self.rng = DetRng::restore(&snap.rng);
+            self.sent_after_crash = matches!(snap.globals.get("sent"), Some(DetVal::I32(1)));
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn auto_extract_cone_end_to_end_traces_cross_node_violation_and_shrinks() {
+        let mut tape = Vec::new();
+        for i in 1..=20u64 {
+            let target = if i == 6 { NodeId(0) } else { NodeId(2) };
+            tape.push(ScheduledFault {
+                trigger_step: i,
+                deliver_at: SimTimeNs::from_ms(i * 10),
+                target,
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 0,
+                },
+            });
+        }
+
+        let factory = |mode: FaultTapeMode| {
+            let seed = Seed64(77);
+            let nodes = (0..3u32)
+                .map(|i| CrossNodeCausalNode {
+                    id: NodeId(i),
+                    inc: IncarnationId(0),
+                    rng: seed.derive_node_rng(NodeId(i), IncarnationId(0)),
+                    sent_after_crash: false,
+                })
+                .collect();
+            let chaos = ChaosConfig {
+                drop_prob_ppm: 0,
+                partition_prob_ppm: 0,
+                crash_prob_ppm: 0,
+                ..ChaosConfig::default()
+            };
+            SimCluster::with_fault_mode(seed, nodes, chaos, 1, mode)
+        };
+
+        // First verify directly that SimCluster's TraceEntryV2 cone for the cross-node violation
+        // has >1 elements and reaches back to Node(0)'s crash fault.
+        let mut probe = factory(FaultTapeMode::Replay(tape.clone())).unwrap();
+        probe.enable_trace_recording(true);
+        let mut v_seq = 0u64;
+        for _ in 0..80 {
+            if !probe.step_once().unwrap() {
+                break;
+            }
+            if let Some(v) = probe.violations.first() {
+                v_seq = v.seq_id.0;
+                break;
+            }
+        }
+        assert!(v_seq > 0);
+        let cone = extract_causal_cone(&probe.trace_entries_v2, v_seq);
+        assert!(
+            cone.len() > 2,
+            "causal cone must not collapse to 1 element, got {cone:?}"
+        );
+        let hit_node0_crash = probe.trace_entries_v2.iter().any(|ev| {
+            cone.contains(&ev.seq_id()) && ev.node_id() == 0 && ev.kind() == trace_kind::NODE_CRASH
+        });
+        assert!(
+            hit_node0_crash,
+            "cross-node causal cone must include Node(0)'s crash causing Node(1)'s violation"
+        );
+
+        // Now run automatic ProbDD shrinking (causal_cone_fault_indices == None -> auto_extract_cone).
+        let cfg = ShrinkConfig {
+            snap_interval: 4,
+            max_evals: 200,
+            step_slack: 20,
+        };
+        let res = shrink_fault_tape(factory, &tape, "STALE_LEADER_SPLIT_BRAIN", 100, &cfg).unwrap();
+        assert_eq!(res.minimal_faults.len(), 1);
+        assert_eq!(res.minimal_faults[0].target, NodeId(0));
     }
 }

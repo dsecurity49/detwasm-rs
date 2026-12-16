@@ -94,6 +94,9 @@ pub struct ReproArtifact {
     /// Optional multi-stage guided-swarm prefix branch chain required to replay branched failures.
     #[serde(default)]
     pub branch_chain: Vec<BranchStep>,
+    /// `true` when reproducing this fault tape requires [`detwasm_sim::FaultTapeMode::ReplayAnchored`].
+    #[serde(default)]
+    pub replay_anchored: bool,
 }
 
 impl ReproArtifact {
@@ -108,6 +111,26 @@ impl ReproArtifact {
     pub fn load(path: &Path) -> Result<Self, DetError> {
         let f = File::open(path)?;
         serde_json::from_reader(f).map_err(|e| DetError::Simulation(format!("load repro: {e}")))
+    }
+
+    /// Returns the deterministic [`detwasm_types::RngVersion`] corresponding to this artifact's
+    /// `schema_version` (`V1LegacyModulo` for v0.3 schema v1; `V2LemireUnbiased` for v0.4+ schema v2).
+    pub fn rng_version(&self) -> detwasm_types::RngVersion {
+        if self.schema_version <= 1 {
+            detwasm_types::RngVersion::V1LegacyModulo
+        } else {
+            detwasm_types::RngVersion::V2LemireUnbiased
+        }
+    }
+
+    /// Builds the exact [`detwasm_sim::FaultTapeMode`] required to replay this artifact
+    /// (`ReplayAnchored` when `replay_anchored` is `true`, otherwise `Replay`).
+    pub fn fault_tape_mode(&self) -> detwasm_sim::FaultTapeMode {
+        if self.replay_anchored {
+            detwasm_sim::FaultTapeMode::ReplayAnchored(self.fault_tape.clone())
+        } else {
+            detwasm_sim::FaultTapeMode::Replay(self.fault_tape.clone())
+        }
     }
 
     /// Verifies that `wasm_bytes` matches the recorded `wasm_blake3` digest before replay or shrink.
@@ -338,6 +361,7 @@ mod tests {
             },
             merkle_root: PageHash::ZERO.to_hex(),
             branch_chain: Vec::new(),
+            replay_anchored: true,
         };
         let path = std::env::temp_dir().join(format!("detwasm_repro_{}.json", std::process::id()));
         art.save(&path).unwrap();
@@ -345,15 +369,26 @@ mod tests {
         assert_eq!(loaded.schema_version, 2);
         assert_eq!(loaded.seed, Seed64(1));
         assert_eq!(loaded.fault_tape.len(), 1);
+        assert!(loaded.replay_anchored);
+        assert!(matches!(
+            loaded.fault_tape_mode(),
+            detwasm_sim::FaultTapeMode::ReplayAnchored(_)
+        ));
         assert!(loaded.verify_wasm_bytes(good_bytes).is_ok());
         assert!(loaded.verify_wasm_bytes(b"different-wasm").is_err());
 
-        // Legacy v1 JSON without `schema_version` must still deserialize cleanly with schema_version == 1.
+        // Legacy v1 JSON without `schema_version` or `replay_anchored` must deserialize cleanly.
         let mut raw_val: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         raw_val.as_object_mut().unwrap().remove("schema_version");
+        raw_val.as_object_mut().unwrap().remove("replay_anchored");
         let v1_loaded: ReproArtifact = serde_json::from_value(raw_val).unwrap();
         assert_eq!(v1_loaded.schema_version, 1);
+        assert!(!v1_loaded.replay_anchored);
+        assert!(matches!(
+            v1_loaded.fault_tape_mode(),
+            detwasm_sim::FaultTapeMode::Replay(_)
+        ));
 
         let _ = std::fs::remove_file(&path);
     }

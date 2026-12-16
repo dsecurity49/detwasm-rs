@@ -76,6 +76,34 @@ pub struct BlameReport {
     pub total_cow_restores: usize,
 }
 
+/// Computes which interior checkpoint index to evict under Braid exponential recency when
+/// checkpoints are captured every `initial_stride` steps.
+///
+/// Maps `step` into stride-index space (`step / initial_stride`) before calling
+/// [`braid_recency_keep_steps`] so the kept exponential schedule aligns with actual captured
+/// checkpoints instead of degenerating into FIFO eviction when `initial_stride > 1`.
+fn braid_evict_index<T>(
+    captured: &[(u64, T, PageHash, usize)],
+    current_step: u64,
+    initial_stride: u64,
+    num_ckpts: usize,
+) -> Option<usize> {
+    if captured.len() <= 2 {
+        return None;
+    }
+    let stride = initial_stride.max(1);
+    let stride_idx = current_step / stride;
+    let keep_steps: BTreeSet<u64> = braid_recency_keep_steps(stride_idx, num_ckpts)
+        .into_iter()
+        .map(|k| k.saturating_mul(stride))
+        .collect();
+    // Prefer evicting an interior checkpoint outside the Braid recency schedule; fall back to
+    // the oldest interior checkpoint (index 1) only if every interior slot is in `keep_steps`.
+    (1..captured.len() - 1)
+        .find(|&pos| !keep_steps.contains(&captured[pos].0))
+        .or(Some(1))
+}
+
 fn eval_checkpoint_prob<N: SimNode>(
     cluster: &mut SimCluster<N>,
     cfg: &BlameConfig,
@@ -185,18 +213,13 @@ where
                 .unwrap_or(PageHash([0u8; 32]));
             captured.push((step, sid, h, cluster.trace_entries.len()));
             parent = Some(sid);
-            // Enforce strict `num_ckpts` RAM slot ceiling via Braid exponential recency eviction.
-            if captured.len() > num_ckpts {
-                let keep_steps: BTreeSet<u64> = braid_recency_keep_steps(step, num_ckpts)
-                    .into_iter()
-                    .collect();
-                if let Some(evict_pos) = (1..captured.len() - 1)
-                    .find(|&pos| !keep_steps.contains(&captured[pos].0))
-                    .or_else(|| (captured.len() > 2).then_some(1))
-                {
-                    let (_, evict_sid, _, _) = captured.remove(evict_pos);
-                    cluster.release_snapshot(evict_sid);
-                }
+            // Enforce strict `num_ckpts` RAM slot ceiling via stride-aligned Braid exponential recency eviction.
+            if captured.len() > num_ckpts
+                && let Some(evict_pos) =
+                    braid_evict_index(&captured, step, initial_stride, num_ckpts)
+            {
+                let (_, evict_sid, _, _) = captured.remove(evict_pos);
+                cluster.release_snapshot(evict_sid);
             }
         }
     }
@@ -700,7 +723,7 @@ pub struct ExploreReport {
     pub violation_message: Option<String>,
 }
 
-fn build_semantic_actions(num_nodes: u32, branch_factor: usize) -> Vec<ExploreAction> {
+fn build_full_semantic_actions(num_nodes: u32) -> Vec<ExploreAction> {
     let mut actions = vec![ExploreAction::Normal];
     // Round-robin partition faults across ALL nodes before adding crashes/cluster faults so
     // small `branch_factor` budgets (e.g. 4) exercise multiple distinct nodes instead of only Node(0).
@@ -716,8 +739,39 @@ fn build_semantic_actions(num_nodes: u32, branch_factor: usize) -> Vec<ExploreAc
         ExploreAction::UrwSchedule,
         ExploreAction::PctcpSchedule,
     ]);
-    actions.truncate(branch_factor.max(1));
     actions
+}
+
+fn select_semantic_actions(
+    full_actions: &[ExploreAction],
+    branch_factor: usize,
+    expansion_idx: usize,
+) -> Vec<ExploreAction> {
+    let limit = branch_factor.max(1);
+    if full_actions.len() <= limit {
+        return full_actions.to_vec();
+    }
+    if limit == 1 {
+        return vec![full_actions[expansion_idx % full_actions.len()].clone()];
+    }
+    // Always preserve `Normal` in slot 0 and deterministically rotate the remaining fault/scheduler
+    // window across frontier expansions so tail actions (crashes, heals, schedulers, high node IDs)
+    // are systematically covered instead of permanently truncated away.
+    let fault_pool = &full_actions[1..];
+    let fault_slots = limit - 1;
+    let offset = (expansion_idx.saturating_mul(fault_slots)) % fault_pool.len();
+    let mut selected = Vec::with_capacity(limit);
+    selected.push(full_actions[0].clone());
+    for i in 0..fault_slots {
+        selected.push(fault_pool[(offset + i) % fault_pool.len()].clone());
+    }
+    selected
+}
+
+#[cfg(test)]
+fn build_semantic_actions(num_nodes: u32, branch_factor: usize) -> Vec<ExploreAction> {
+    let full = build_full_semantic_actions(num_nodes);
+    select_semantic_actions(&full, branch_factor, 0)
 }
 
 /// Runs explicit-state BFS/DFS model checking directly over compiled Wasm binaries using 4 KiB
@@ -754,7 +808,7 @@ where
     let mut frontier: VecDeque<(SnapshotId, usize, Vec<u64>, Vec<String>)> = VecDeque::new();
     frontier.push_back((root_id, 0, Vec::new(), Vec::new()));
 
-    let actions = build_semantic_actions(cfg.num_nodes, cfg.branch_factor);
+    let full_actions = build_full_semantic_actions(cfg.num_nodes);
     let stride = cfg.stride_steps.max(1);
     let max_states = cfg.max_states.max(1);
     let max_live_snaps = cfg.max_live_snapshots.max(1);
@@ -763,6 +817,7 @@ where
     let mut states_pruned = 0usize;
     let mut max_depth_reached = 0usize;
     let mut total_cow_restores = 0usize;
+    let mut expansion_idx = 0usize;
 
     if let ExploreStrategy::Beam { width } = cfg.strategy {
         struct BeamCandidate {
@@ -773,20 +828,27 @@ where
             path: Vec<u64>,
             actions: Vec<String>,
         }
-        let beam_width = width.max(1).min(max_live_snaps);
-        let mut current_level: Vec<(SnapshotId, usize, Vec<u64>, Vec<String>)> =
-            frontier.into_iter().collect();
+        // Strictly enforce `live_snapshots <= max_live_snaps` at every instant:
+        // while expanding each parent, `candidate_cap = max_live_snaps - (active_parents + 1)`
+        // grows as parents are released so live snapshots (`active_parents + next_candidates + 1`)
+        // never exceed `max_live_snaps` while still supporting up to `max_live_snaps - 2` beam width.
+        let beam_width = width.max(1).min(max_live_snaps.saturating_sub(2).max(1));
+        let mut current_level: VecDeque<(SnapshotId, usize, Vec<u64>, Vec<String>)> = frontier;
         let mut seen_cov_edges: BTreeSet<u32> = BTreeSet::new();
 
         while !current_level.is_empty() && states_explored < max_states {
             let mut next_candidates: Vec<BeamCandidate> = Vec::new();
 
-            for (snap_id, depth, path, action_path) in current_level.drain(..) {
+            while let Some((snap_id, depth, path, action_path)) = current_level.pop_front() {
                 if depth >= cfg.max_depth || states_explored >= max_states {
                     cluster.release_snapshot(snap_id);
                     continue;
                 }
-                for (b, action) in actions.iter().enumerate() {
+                let node_actions =
+                    select_semantic_actions(&full_actions, cfg.branch_factor, expansion_idx);
+                expansion_idx = expansion_idx.saturating_add(1);
+
+                for (b, action) in node_actions.iter().enumerate() {
                     if states_explored >= max_states {
                         break;
                     }
@@ -855,6 +917,9 @@ where
                         for cand in next_candidates {
                             cluster.release_snapshot(cand.snap_id);
                         }
+                        for (rem_sid, _, _, _) in current_level {
+                            cluster.release_snapshot(rem_sid);
+                        }
                         cluster.release_snapshot(snap_id);
                         return Ok(ExploreReport {
                             strategy: cfg.strategy,
@@ -871,6 +936,12 @@ where
                         });
                     }
 
+                    // Ensure room for the transient child snapshot without exceeding `max_live_snaps`.
+                    let active_parents = current_level.len() + 1;
+                    let candidate_cap = max_live_snaps
+                        .saturating_sub(active_parents + 1)
+                        .min(beam_width);
+
                     let (child_id, _) = cluster.snapshot(Some(snap_id))?;
                     let child_hash = cluster
                         .protocol_state_hash(child_id)
@@ -878,7 +949,7 @@ where
                     let child_128 = u128::from_le_bytes(child_hash.0[0..16].try_into().unwrap());
                     let novel_bit = bitstate.insert_and_check(child_128);
                     if visited.insert(child_hash) {
-                        if next_depth < cfg.max_depth {
+                        if next_depth < cfg.max_depth && candidate_cap > 0 {
                             // Deterministic beam score: novel coverage edges + SPIN bitstate novelty + HB novelty.
                             let mut new_edges = 0u64;
                             for &e in &cluster.cov_edges {
@@ -891,15 +962,48 @@ where
                                 .saturating_add(u64::from(novel_bit) * 10)
                                 .saturating_add(cluster.hb_novelty.len() as u64)
                                 .saturating_add(1);
-                            next_candidates.push(BeamCandidate {
+                            let cand = BeamCandidate {
                                 score,
                                 hash: child_hash,
                                 snap_id: child_id,
                                 depth: next_depth,
                                 path: next_path,
                                 actions: next_actions,
-                            });
+                            };
+                            if next_candidates.len() < candidate_cap {
+                                next_candidates.push(cand);
+                            } else {
+                                // Online top-K replacement: immediately release the worst snapshot
+                                // so `next_candidates.len()` never spikes above `candidate_cap`.
+                                let worst_idx = next_candidates
+                                    .iter()
+                                    .enumerate()
+                                    .min_by(|(_, a), (_, b)| {
+                                        a.score.cmp(&b.score).then_with(|| b.hash.0.cmp(&a.hash.0))
+                                    })
+                                    .map(|(idx, _)| idx);
+                                if let Some(widx) = worst_idx {
+                                    let is_better = (cand.score > next_candidates[widx].score)
+                                        || (cand.score == next_candidates[widx].score
+                                            && cand.hash.0 < next_candidates[widx].hash.0);
+                                    if is_better {
+                                        let evicted =
+                                            std::mem::replace(&mut next_candidates[widx], cand);
+                                        cluster.release_snapshot(evicted.snap_id);
+                                        states_pruned += 1;
+                                    } else {
+                                        cluster.release_snapshot(cand.snap_id);
+                                        states_pruned += 1;
+                                    }
+                                } else {
+                                    cluster.release_snapshot(cand.snap_id);
+                                    states_pruned += 1;
+                                }
+                            }
                         } else {
+                            if next_depth < cfg.max_depth {
+                                states_pruned += 1;
+                            }
                             cluster.release_snapshot(child_id);
                         }
                     } else {
@@ -910,16 +1014,11 @@ where
                 cluster.release_snapshot(snap_id);
             }
 
-            // Retain strictly the top `beam_width` states (sorted deterministically) and release the rest.
+            // Order surviving beam candidates deterministically for the next level.
             next_candidates
                 .sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.hash.0.cmp(&b.hash.0)));
-            for (rank, cand) in next_candidates.into_iter().enumerate() {
-                if rank < beam_width {
-                    current_level.push((cand.snap_id, cand.depth, cand.path, cand.actions));
-                } else {
-                    states_pruned += 1;
-                    cluster.release_snapshot(cand.snap_id);
-                }
+            for cand in next_candidates {
+                current_level.push_back((cand.snap_id, cand.depth, cand.path, cand.actions));
             }
         }
         for (sid, _, _, _) in current_level {
@@ -955,7 +1054,10 @@ where
             continue;
         }
 
-        for (b, action) in actions.iter().enumerate() {
+        let node_actions = select_semantic_actions(&full_actions, cfg.branch_factor, expansion_idx);
+        expansion_idx = expansion_idx.saturating_add(1);
+
+        for (b, action) in node_actions.iter().enumerate() {
             if states_explored >= max_states {
                 break;
             }
@@ -1046,7 +1148,9 @@ where
             let child_128 = u128::from_le_bytes(child_hash.0[0..16].try_into().unwrap());
             bitstate.insert_and_check(child_128);
             if visited.insert(child_hash) {
-                if next_depth < cfg.max_depth && frontier.len() < max_live_snaps {
+                // Account for `snap_id` + `child_id` currently held alongside `frontier`.
+                let max_frontier_len = max_live_snaps.saturating_sub(2);
+                if next_depth < cfg.max_depth && frontier.len() < max_frontier_len {
                     frontier.push_back((child_id, next_depth, next_path, next_actions));
                 } else {
                     if next_depth < cfg.max_depth {
@@ -1395,5 +1499,81 @@ mod tests {
         assert!(report.counterexample_found);
         assert_eq!(report.strategy, ExploreStrategy::Beam { width: 2 });
         assert!(report.max_depth_reached <= 6);
+    }
+
+    #[test]
+    fn braid_eviction_aligns_with_initial_stride_instead_of_degenerating_to_fifo() {
+        // Captured checkpoints at stride=10: [0, 20, 30, 40, 50, 60] with budget=5.
+        // braid_recency_keep_steps(6, 5) keeps stride indices {0, 2, 4, 5, 6} => steps {0, 20, 40, 50, 60},
+        // so step 30 (index 2) — NOT step 20 (index 1, FIFO) — must be evicted!
+        let captured: Vec<(u64, u32, PageHash, usize)> = [0u64, 20, 30, 40, 50, 60]
+            .into_iter()
+            .enumerate()
+            .map(|(i, st)| (st, i as u32, PageHash::ZERO, 0))
+            .collect();
+        let evict_pos = braid_evict_index(&captured, 60, 10, 5).expect("must evict");
+        assert_eq!(
+            captured[evict_pos].0, 30,
+            "stride-aligned Braid eviction must evict step 30 rather than FIFO step 20"
+        );
+    }
+
+    #[test]
+    fn semantic_action_rotation_covers_all_fault_and_scheduler_kinds() {
+        let full = build_full_semantic_actions(4);
+        let mut seen = Vec::new();
+        for exp in 0..8 {
+            for act in select_semantic_actions(&full, 4, exp) {
+                if !seen.contains(&act) {
+                    seen.push(act);
+                }
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            full.len(),
+            "rotating selection must cover every semantic action across expansions"
+        );
+        assert!(seen.contains(&ExploreAction::CrashRestart(3)));
+        assert!(seen.contains(&ExploreAction::HealPartitions));
+        assert!(seen.contains(&ExploreAction::PctcpSchedule));
+    }
+
+    #[test]
+    fn explore_beam_respects_max_live_snapshots_under_large_branching() {
+        let chaos = ChaosConfig {
+            drop_prob_ppm: 0,
+            partition_prob_ppm: 0,
+            crash_prob_ppm: 0,
+            ..ChaosConfig::default()
+        };
+        let cfg = ExploreConfig {
+            base_seed: Seed64(23),
+            num_nodes: 3,
+            bug_mode: 0,
+            strategy: ExploreStrategy::Beam { width: 8 },
+            max_depth: 4,
+            branch_factor: 6,
+            stride_steps: 2,
+            max_states: 80,
+            max_live_snapshots: 5,
+            chaos,
+        };
+        let report = run_snapshot_tree_explorer(&cfg, |s, n| {
+            Ok((0..n)
+                .map(|i| {
+                    MockProtocolNode::new(
+                        NodeId(i),
+                        s.derive_node_rng(NodeId(i), IncarnationId(0)),
+                        None,
+                        None,
+                    )
+                })
+                .collect())
+        })
+        .unwrap();
+        assert!(!report.counterexample_found);
+        assert!(report.states_explored > 0);
+        assert!(report.states_pruned > 0);
     }
 }

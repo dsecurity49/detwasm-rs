@@ -12,13 +12,17 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
-use detwasm_types::{DetError, PageHash, Seed64, TraceEntry, trace_kind};
+use detwasm_types::{DetError, PageHash, Seed64, TraceEntry, TraceEntryV2, trace_kind};
 use serde::{Deserialize, Serialize};
 
 /// 8-byte file magic prefix for `.dettrace` binary ledgers.
 pub const DETTRACE_MAGIC: &[u8; 8] = b"DETWASM1";
-/// Current `.dettrace` binary format version.
-pub const DETTRACE_VERSION: u32 = 1;
+/// Legacy v0.3 `.dettrace` binary format version (80-byte [`TraceEntry`] records).
+pub const DETTRACE_VERSION_V1: u32 = 1;
+/// Current v0.4+ `.dettrace` binary format version (64-byte [`TraceEntryV2`] records).
+pub const DETTRACE_VERSION_V2: u32 = 2;
+/// Legacy alias for [`DETTRACE_VERSION_V1`] retained for backward compatibility.
+pub const DETTRACE_VERSION: u32 = DETTRACE_VERSION_V1;
 /// Fixed byte size of the `.dettrace` file header.
 pub const DETTRACE_HEADER_LEN: usize = 128;
 /// Hard safety cap on trace entries accepted by [`read_dettrace`] to prevent OOM on corrupt files.
@@ -33,13 +37,13 @@ pub const MAX_SIDECAR_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 /// Decoded 128-byte header of a `.dettrace` binary ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetTraceHeader {
-    /// Format version (must equal [`DETTRACE_VERSION`]).
+    /// Format version ([`DETTRACE_VERSION_V1`] or [`DETTRACE_VERSION_V2`]).
     pub version: u32,
     /// Root simulation seed that produced this trace.
     pub seed: Seed64,
     /// BLAKE3 digest of the guest Wasm binary under test.
     pub wasm_blake3: PageHash,
-    /// Total number of 80-byte [`TraceEntry`] records following the header.
+    /// Total number of trace records following the header.
     pub entry_count: u64,
 }
 
@@ -48,8 +52,10 @@ pub struct DetTraceHeader {
 pub struct DetTraceFile {
     /// Decoded file header.
     pub header: DetTraceHeader,
-    /// Ordered sequence of 80-byte trace records.
+    /// Ordered sequence of 80-byte legacy trace records (native for v1; projected for v2).
     pub entries: Vec<TraceEntry>,
+    /// Ordered sequence of 64-byte `v2` trace records (native for v2; lifted for v1).
+    pub entries_v2: Vec<TraceEntryV2>,
 }
 
 /// Exact first point of divergence between two `.dettrace` event streams.
@@ -73,7 +79,7 @@ pub struct TraceDivergence {
     pub reason: String,
 }
 
-/// Writes a `.dettrace` binary ledger with its 128-byte header and packed 80-byte records.
+/// Writes a legacy v1 `.dettrace` binary ledger with its 128-byte header and packed 80-byte records.
 pub fn write_dettrace(
     path: &Path,
     seed: Seed64,
@@ -83,7 +89,7 @@ pub fn write_dettrace(
     let mut w = BufWriter::new(File::create(path)?);
     let mut header = [0u8; DETTRACE_HEADER_LEN];
     header[0..8].copy_from_slice(DETTRACE_MAGIC);
-    header[8..12].copy_from_slice(&DETTRACE_VERSION.to_le_bytes());
+    header[8..12].copy_from_slice(&DETTRACE_VERSION_V1.to_le_bytes());
     header[12..20].copy_from_slice(&seed.0.to_le_bytes());
     header[20..52].copy_from_slice(&wasm_blake3.0);
     header[52..60].copy_from_slice(&(entries.len() as u64).to_le_bytes());
@@ -94,10 +100,32 @@ pub fn write_dettrace(
     Ok(())
 }
 
-/// Reads and strictly validates a `.dettrace` binary ledger from disk.
+/// Writes a canonical v2 `.dettrace` binary ledger with its 128-byte header and packed 64-byte
+/// little-endian [`TraceEntryV2`] records (`parent_seq_id`, 32-bit `node_id`, fuel, and flags).
+pub fn write_dettrace_v2(
+    path: &Path,
+    seed: Seed64,
+    wasm_blake3: PageHash,
+    entries: &[TraceEntryV2],
+) -> Result<(), DetError> {
+    let mut w = BufWriter::new(File::create(path)?);
+    let mut header = [0u8; DETTRACE_HEADER_LEN];
+    header[0..8].copy_from_slice(DETTRACE_MAGIC);
+    header[8..12].copy_from_slice(&DETTRACE_VERSION_V2.to_le_bytes());
+    header[12..20].copy_from_slice(&seed.0.to_le_bytes());
+    header[20..52].copy_from_slice(&wasm_blake3.0);
+    header[52..60].copy_from_slice(&(entries.len() as u64).to_le_bytes());
+    w.write_all(&header)?;
+    let raw: &[u8] = bytemuck::cast_slice(entries);
+    w.write_all(raw)?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Reads and strictly validates a v1 (80-byte) or v2 (64-byte) `.dettrace` binary ledger from disk.
 ///
 /// Rejects invalid magic/version, truncated headers, excessive entry counts, and any
-/// mismatch between `entry_count * 80 + 128` and the on-disk file length.
+/// mismatch between `entry_count * record_size + 128` and the on-disk file length.
 pub fn read_dettrace(path: &Path) -> Result<DetTraceFile, DetError> {
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
@@ -111,11 +139,15 @@ pub fn read_dettrace(path: &Path) -> Result<DetTraceFile, DetError> {
         return Err(DetError::Simulation("invalid .dettrace magic".into()));
     }
     let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
-    if version != DETTRACE_VERSION {
-        return Err(DetError::Simulation(format!(
-            "unsupported .dettrace version {version}"
-        )));
-    }
+    let record_size = match version {
+        DETTRACE_VERSION_V1 => std::mem::size_of::<TraceEntry>(),
+        DETTRACE_VERSION_V2 => std::mem::size_of::<TraceEntryV2>(),
+        _ => {
+            return Err(DetError::Simulation(format!(
+                "unsupported .dettrace version {version}"
+            )));
+        }
+    };
     let seed = Seed64(u64::from_le_bytes(header[12..20].try_into().unwrap()));
     let mut wasm_hash = [0u8; 32];
     wasm_hash.copy_from_slice(&header[20..52]);
@@ -128,7 +160,7 @@ pub fn read_dettrace(path: &Path) -> Result<DetTraceFile, DetError> {
         )));
     }
     let payload_bytes = entry_count
-        .checked_mul(std::mem::size_of::<TraceEntry>())
+        .checked_mul(record_size)
         .ok_or_else(|| DetError::Simulation(".dettrace byte length overflow".into()))?;
     let expected_len = (DETTRACE_HEADER_LEN as u64)
         .checked_add(payload_bytes as u64)
@@ -139,9 +171,37 @@ pub fn read_dettrace(path: &Path) -> Result<DetTraceFile, DetError> {
         )));
     }
 
-    // Allocate aligned `TraceEntry` backing directly so `bytemuck::cast_slice_mut` is sound.
-    let mut entries = vec![bytemuck::Zeroable::zeroed(); entry_count];
-    r.read_exact(bytemuck::cast_slice_mut(&mut entries))?;
+    let (entries, entries_v2) = if version == DETTRACE_VERSION_V1 {
+        // Allocate aligned `TraceEntry` backing directly so `bytemuck::cast_slice_mut` is sound.
+        let mut entries: Vec<TraceEntry> = vec![bytemuck::Zeroable::zeroed(); entry_count];
+        r.read_exact(bytemuck::cast_slice_mut(&mut entries))?;
+        let entries_v2 = entries
+            .iter()
+            .map(|e| {
+                TraceEntryV2::new(
+                    e.seq_id,
+                    0,
+                    e.sim_time_ns,
+                    0,
+                    u32::from(e.node_id),
+                    0,
+                    e.event_kind,
+                    e.flags as u16,
+                    e.payload_ref as u32,
+                    e.payload_hash,
+                )
+            })
+            .collect();
+        (entries, entries_v2)
+    } else {
+        let mut entries_v2: Vec<TraceEntryV2> = vec![bytemuck::Zeroable::zeroed(); entry_count];
+        r.read_exact(bytemuck::cast_slice_mut(&mut entries_v2))?;
+        let entries = entries_v2
+            .iter()
+            .map(|e| e.to_legacy_v1([0u8; 32]))
+            .collect();
+        (entries, entries_v2)
+    };
 
     Ok(DetTraceFile {
         header: DetTraceHeader {
@@ -151,6 +211,7 @@ pub fn read_dettrace(path: &Path) -> Result<DetTraceFile, DetError> {
             entry_count: entry_count as u64,
         },
         entries,
+        entries_v2,
     })
 }
 
@@ -207,6 +268,65 @@ pub fn diff_traces(a: &[TraceEntry], b: &[TraceEntry]) -> Option<TraceDivergence
     None
 }
 
+/// Finds the exact first [`TraceEntryV2`] index where two v2 `.dettrace` streams diverge.
+///
+/// Returns `None` if both slices are byte-identical in length and content.
+pub fn diff_traces_v2(a: &[TraceEntryV2], b: &[TraceEntryV2]) -> Option<TraceDivergence> {
+    let min_len = a.len().min(b.len());
+    for i in 0..min_len {
+        if a[i] != b[i] {
+            let reason = if a[i].kind() != b[i].kind() {
+                "event_kind mismatch"
+            } else if a[i].node_id() != b[i].node_id() {
+                "node_id mismatch"
+            } else if a[i].incarnation_id() != b[i].incarnation_id() {
+                "incarnation_id mismatch"
+            } else if a[i].parent_seq_id() != b[i].parent_seq_id() {
+                "parent_seq_id mismatch"
+            } else if a[i].sim_time_ns() != b[i].sim_time_ns() {
+                "sim_time_ns mismatch"
+            } else if a[i].fuel_consumed() != b[i].fuel_consumed() {
+                "fuel_consumed mismatch"
+            } else if a[i].flags() != b[i].flags() {
+                "flags mismatch"
+            } else if a[i].payload_len() != b[i].payload_len() {
+                "payload_len mismatch"
+            } else if a[i].payload_or_hash != b[i].payload_or_hash {
+                "payload_hash mismatch"
+            } else {
+                "seq_id mismatch"
+            };
+            return Some(TraceDivergence {
+                index: i,
+                left_seq: Some(a[i].seq_id()),
+                right_seq: Some(b[i].seq_id()),
+                left_kind: Some(trace_kind::name(a[i].kind()).to_string()),
+                right_kind: Some(trace_kind::name(b[i].kind()).to_string()),
+                left_time_ns: Some(a[i].sim_time_ns()),
+                right_time_ns: Some(b[i].sim_time_ns()),
+                reason: reason.to_string(),
+            });
+        }
+    }
+    if a.len() != b.len() {
+        return Some(TraceDivergence {
+            index: min_len,
+            left_seq: a.get(min_len).map(TraceEntryV2::seq_id),
+            right_seq: b.get(min_len).map(TraceEntryV2::seq_id),
+            left_kind: a
+                .get(min_len)
+                .map(|e| trace_kind::name(e.kind()).to_string()),
+            right_kind: b
+                .get(min_len)
+                .map(|e| trace_kind::name(e.kind()).to_string()),
+            left_time_ns: a.get(min_len).map(TraceEntryV2::sim_time_ns),
+            right_time_ns: b.get(min_len).map(TraceEntryV2::sim_time_ns),
+            reason: format!("trace length mismatch ({} vs {})", a.len(), b.len()),
+        });
+    }
+    None
+}
+
 #[derive(Serialize)]
 struct JsonTraceRow<'a> {
     index: usize,
@@ -217,7 +337,22 @@ struct JsonTraceRow<'a> {
     payload_hash_hex: String,
 }
 
-/// Exports a `.dettrace` entry slice as pretty-printed JSON for external inspection.
+#[derive(Serialize)]
+struct JsonTraceV2Row<'a> {
+    index: usize,
+    sim_time_ms: u64,
+    seq_id: u64,
+    parent_seq_id: u64,
+    incarnation_id: u64,
+    node_id: u32,
+    fuel_consumed: u32,
+    event_kind: &'a str,
+    flags: u16,
+    payload_len: u32,
+    payload_hash_hex: String,
+}
+
+/// Exports a legacy v1 `.dettrace` entry slice as pretty-printed JSON for external inspection.
 pub fn export_trace_json(path: &Path, entries: &[TraceEntry]) -> Result<(), DetError> {
     let rows: Vec<JsonTraceRow<'_>> = entries
         .iter()
@@ -241,6 +376,39 @@ pub fn export_trace_json(path: &Path, entries: &[TraceEntry]) -> Result<(), DetE
     let f = File::create(path)?;
     serde_json::to_writer_pretty(f, &rows)
         .map_err(|e| DetError::Simulation(format!("json export: {e}")))?;
+    Ok(())
+}
+
+/// Exports a v2 [`TraceEntryV2`] slice as pretty-printed JSON including `parent_seq_id`,
+/// `incarnation_id`, full 32-bit `node_id`, `fuel_consumed`, and `flags`.
+pub fn export_trace_v2_json(path: &Path, entries: &[TraceEntryV2]) -> Result<(), DetError> {
+    let rows: Vec<JsonTraceV2Row<'_>> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, e)| {
+            let mut hex = String::with_capacity(32);
+            for b in e.payload_or_hash {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            JsonTraceV2Row {
+                index,
+                sim_time_ms: e.sim_time_ns() / 1_000_000,
+                seq_id: e.seq_id(),
+                parent_seq_id: e.parent_seq_id(),
+                incarnation_id: e.incarnation_id(),
+                node_id: e.node_id(),
+                fuel_consumed: e.fuel_consumed(),
+                event_kind: trace_kind::name(e.kind()),
+                flags: e.flags(),
+                payload_len: e.payload_len(),
+                payload_hash_hex: hex,
+            }
+        })
+        .collect();
+    let f = File::create(path)?;
+    serde_json::to_writer_pretty(f, &rows)
+        .map_err(|e| DetError::Simulation(format!("json v2 export: {e}")))?;
     Ok(())
 }
 
@@ -576,5 +744,93 @@ mod tests {
         std::fs::write(&bad_trail, with_trail).unwrap();
         assert!(read_dettrace(&bad_trail).is_err());
         let _ = std::fs::remove_file(&bad_trail);
+    }
+
+    #[test]
+    fn dettrace_v2_write_read_diff_and_json_roundtrip() {
+        let dir = std::env::temp_dir();
+        let trace_path = dir.join(format!("detwasm_v2_rt_{}.dettrace", std::process::id()));
+        let json_path = dir.join(format!("detwasm_v2_rt_{}.json", std::process::id()));
+
+        let v2_entries = vec![
+            TraceEntryV2::new(
+                1,
+                0,
+                10_000_000,
+                0,
+                0,
+                420,
+                trace_kind::TICK,
+                detwasm_types::trace_flags::ANCHORED,
+                0,
+                [0x11; 16],
+            ),
+            TraceEntryV2::new(
+                2,
+                1,
+                25_000_000,
+                3,
+                70_000,
+                888,
+                trace_kind::DISK_WRITE,
+                detwasm_types::trace_flags::HAS_SIDECAR,
+                64,
+                [0x22; 16],
+            ),
+            TraceEntryV2::new(
+                3,
+                2,
+                30_000_000,
+                3,
+                detwasm_types::node_sentinel::CLUSTER,
+                0,
+                trace_kind::SYNC_COMMIT,
+                detwasm_types::trace_flags::FAULT_INJECTED,
+                0,
+                [0x33; 16],
+            ),
+        ];
+        let wasm_hash = PageHash([0xCC; 32]);
+        write_dettrace_v2(&trace_path, Seed64(9001), wasm_hash, &v2_entries).unwrap();
+        assert_eq!(
+            std::fs::metadata(&trace_path).unwrap().len(),
+            (DETTRACE_HEADER_LEN + 3 * 64) as u64
+        );
+
+        let loaded = read_dettrace(&trace_path).unwrap();
+        assert_eq!(loaded.header.version, DETTRACE_VERSION_V2);
+        assert_eq!(loaded.header.seed, Seed64(9001));
+        assert_eq!(loaded.header.entry_count, 3);
+        assert_eq!(loaded.entries_v2, v2_entries);
+        assert_eq!(loaded.entries.len(), 3);
+        assert_eq!(loaded.entries[2].node_id, u16::MAX);
+
+        assert!(diff_traces_v2(&loaded.entries_v2, &v2_entries).is_none());
+        let mut alt = v2_entries.clone();
+        alt[1].fuel_consumed_le = 999u32.to_le_bytes();
+        let div = diff_traces_v2(&loaded.entries_v2, &alt).unwrap();
+        assert_eq!(div.index, 1);
+        assert_eq!(div.reason, "fuel_consumed mismatch");
+
+        export_trace_v2_json(&json_path, &loaded.entries_v2).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr[1]["node_id"], 70_000);
+        assert_eq!(arr[1]["fuel_consumed"], 888);
+        assert_eq!(arr[1]["parent_seq_id"], 1);
+        assert_eq!(arr[2]["event_kind"], "SyncCommit");
+
+        let _ = std::fs::remove_file(&trace_path);
+        let _ = std::fs::remove_file(&json_path);
+    }
+
+    #[test]
+    fn legacy_v03_det_rng_state_json_without_version_defaults_to_v1_legacy_modulo() {
+        let legacy_json = r#"{"seed":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32],"stream":7,"word_pos":42}"#;
+        let state: detwasm_types::DetRngState = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(state.version, detwasm_types::RngVersion::V1LegacyModulo);
+        let rng = detwasm_types::DetRng::restore(&state);
+        assert_eq!(rng.version(), detwasm_types::RngVersion::V1LegacyModulo);
     }
 }
