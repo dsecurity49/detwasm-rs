@@ -903,7 +903,15 @@ impl DetSocketHub {
         h.update(&self.tcp_pathology.max_jitter_ns.to_le_bytes());
         h.update(&self.tcp_pathology.clog_prob_ppm.to_le_bytes());
         h.update(&self.tcp_pathology.clog_duration_ns.to_le_bytes());
-        h.update(&(self.tcp_pathology.max_read_chunk_bytes.unwrap_or(0) as u64).to_le_bytes());
+        match self.tcp_pathology.max_read_chunk_bytes {
+            Some(cap) => {
+                h.update(&[1]);
+                h.update(&(cap as u64).to_le_bytes());
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
         h.update(&self.tcp_pathology.rst_prob_ppm.to_le_bytes());
         h.update(&(self.clogged_links.len() as u64).to_le_bytes());
         for ((a, b), until) in &self.clogged_links {
@@ -914,6 +922,12 @@ impl DetSocketHub {
         h.update(&[u8::from(self.loopback_isolated)]);
         h.update(&(self.local_listeners.len() as u64).to_le_bytes());
         for ((node, addr), sid) in &self.local_listeners {
+            h.update(&node.0.to_le_bytes());
+            hash_addr(&mut h, addr);
+            h.update(&sid.0.to_le_bytes());
+        }
+        h.update(&(self.local_bound_addrs.len() as u64).to_le_bytes());
+        for ((node, addr), sid) in &self.local_bound_addrs {
             h.update(&node.0.to_le_bytes());
             hash_addr(&mut h, addr);
             h.update(&sid.0.to_le_bytes());
@@ -933,10 +947,22 @@ impl DetSocketHub {
         h.update(&self.grey_failure.pareto_max_ns.to_le_bytes());
         h.update(&self.grey_failure.bandwidth_bytes_per_sec.to_le_bytes());
         h.update(&(self.grey_failure.burst_bytes as u64).to_le_bytes());
+        h.update(&(self.link_buckets.len() as u64).to_le_bytes());
+        for ((a, b), tb) in &self.link_buckets {
+            h.update(&a.0.to_le_bytes());
+            h.update(&b.0.to_le_bytes());
+            h.update(&tb.tokens.to_le_bytes());
+            h.update(&tb.last_refill_ns.to_le_bytes());
+        }
         let rng_snap = self.pathology_rng.snapshot();
         h.update(&rng_snap.seed);
         h.update(&rng_snap.word_pos.to_le_bytes());
         h.update(&rng_snap.stream.to_le_bytes());
+        let rng_ver: u8 = match rng_snap.version {
+            detwasm_types::RngVersion::V1LegacyModulo => 1,
+            detwasm_types::RngVersion::V2LemireUnbiased => 2,
+        };
+        h.update(&[rng_ver]);
         PageHash(*h.finalize().as_bytes())
     }
 
@@ -1150,6 +1176,44 @@ impl DetSocketHub {
             }
         }
         delivered_any
+    }
+
+    /// Expires any clogged links whose `until <= now`, returning the healed `(src, dst)` pairs.
+    pub fn expire_clogs(&mut self, now: SimTimeNs) -> Vec<(NodeId, NodeId)> {
+        let expired: Vec<(NodeId, NodeId)> = self
+            .clogged_links
+            .iter()
+            .filter(|&(_, &until)| until <= now)
+            .map(|(&link, _)| link)
+            .collect();
+        for link in &expired {
+            self.clogged_links.remove(link);
+        }
+        expired
+    }
+
+    /// Returns the earliest timestamp `> now` at which an active link clog expires.
+    pub fn next_clog_expiry_ns(&self, now: SimTimeNs) -> Option<u64> {
+        self.clogged_links
+            .values()
+            .filter(|&&until| until > now)
+            .map(|until| until.0)
+            .min()
+    }
+
+    /// Returns the earliest timestamp `> now` at which any depleted link token bucket refills
+    /// at least 1 byte of bandwidth capacity.
+    pub fn next_bandwidth_refill_ns(&self, now: SimTimeNs) -> Option<u64> {
+        let bps = self.grey_failure.bandwidth_bytes_per_sec;
+        if bps == 0 {
+            return None;
+        }
+        let ns_per_byte = 1_000_000_000u64.div_ceil(bps).max(1);
+        self.link_buckets
+            .values()
+            .filter(|tb| tb.tokens == 0)
+            .map(|tb| tb.last_refill_ns.saturating_add(ns_per_byte).max(now.0 + 1))
+            .min()
     }
 
     /// Earliest deliverable pending in-flight TCP segment timestamp across all unblocked sockets,
@@ -1500,6 +1564,12 @@ impl DetSocketHub {
     /// Returns remaining writable byte capacity on connected TCP socket `id`
     /// (`Ok(0)` when the link is blocked or the peer receive buffer is full).
     pub fn tcp_send_avail(&self, id: SocketId) -> Result<usize, SocketErr> {
+        self.tcp_send_avail_at(id, SimTimeNs::ZERO)
+    }
+
+    /// Returns remaining writable byte capacity on connected TCP socket `id` at virtual time `now`,
+    /// accounting for peer receive buffer occupancy, blocked/clogged links, and token-bucket bandwidth.
+    pub fn tcp_send_avail_at(&self, id: SocketId, now: SimTimeNs) -> Result<usize, SocketErr> {
         let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
         let peer = match st.phase {
             TcpPhase::Connected { peer, .. } => peer,
@@ -1523,7 +1593,26 @@ impl DetSocketHub {
         let cap = (peer_st.options.recv_buf_size as usize)
             .min(self.max_recv_buf_bytes)
             .max(1);
-        Ok(cap.saturating_sub(peer_st.recv_buf.len() + inflight_bytes))
+        let mut avail = cap.saturating_sub(peer_st.recv_buf.len() + inflight_bytes);
+        if st.owner != peer_st.owner && self.grey_failure.bandwidth_bytes_per_sec > 0 {
+            let burst = (self.grey_failure.burst_bytes as u64).max(1);
+            let tokens = match self.link_buckets.get(&(st.owner, peer_st.owner)) {
+                None => burst,
+                Some(tb) => {
+                    let elapsed_ns = now.0.saturating_sub(tb.last_refill_ns);
+                    let added = if elapsed_ns > 0 {
+                        (u128::from(elapsed_ns)
+                            * u128::from(self.grey_failure.bandwidth_bytes_per_sec)
+                            / 1_000_000_000u128) as u64
+                    } else {
+                        0
+                    };
+                    tb.tokens.saturating_add(added).min(burst)
+                }
+            };
+            avail = avail.min(tokens as usize);
+        }
+        Ok(avail)
     }
 
     /// Enqueues `data` on a connected TCP stream at `t = 0`.
@@ -1595,15 +1684,15 @@ impl DetSocketHub {
                     .gen_range_u64(0, self.tcp_pathology.max_jitter_ns);
                 delay_ns = delay_ns.saturating_add(jitter);
             }
-            // HotOS '17 Pareto heavy-tail latency: scale * (1 / U^(1/alpha) - 1), clamped.
+            // HotOS '17 Pareto heavy-tail latency: bit-exact fixed-point integer math (zero libm).
             if self.grey_failure.pareto_scale_ns > 0 && self.grey_failure.pareto_max_ns > 0 {
                 let u_bits = self.pathology_rng.next_u64() | 1;
-                let u = (u_bits as f64) / ((u64::MAX as f64) + 1.0);
-                let alpha = (self.grey_failure.pareto_alpha_x100.max(105) as f64) / 100.0;
-                let tail = ((self.grey_failure.pareto_scale_ns as f64)
-                    * (u.powf(-1.0 / alpha) - 1.0))
-                    .max(0.0)
-                    .min(self.grey_failure.pareto_max_ns as f64) as u64;
+                let tail = sample_pareto_tail_ns(
+                    u_bits,
+                    self.grey_failure.pareto_scale_ns,
+                    self.grey_failure.pareto_alpha_x100,
+                    self.grey_failure.pareto_max_ns,
+                );
                 delay_ns = delay_ns.saturating_add(tail);
             }
             // Per-link token-bucket bandwidth congestion limiting.
@@ -2384,6 +2473,54 @@ impl DetSocketHub {
     }
 }
 
+/// Pure-integer fixed-point Pareto heavy-tail latency sampler (`scale * (u^(-1/alpha) - 1)`),
+/// clamped to `max_ns`. Uses zero `f64`/`libm` transcendental calls so results are bit-exact
+/// across Linux, macOS, and Windows (x86_64 and aarch64).
+fn sample_pareto_tail_ns(u_bits: u64, scale_ns: u64, alpha_x100: u32, max_ns: u64) -> u64 {
+    if scale_ns == 0 || max_ns == 0 {
+        return 0;
+    }
+    let x = u_bits.max(1);
+    // Exact fixed-point log2(x) in Q32.32: k = floor(log2(x)) in [0, 63].
+    let k = 63 - x.leading_zeros();
+    let mut m: u128 = u128::from(x) << (63 - k);
+    let mut frac: u64 = 0;
+    for bit in (0..32u32).rev() {
+        m = (m * m) >> 63;
+        if m >= (1u128 << 64) {
+            frac |= 1u64 << bit;
+            m >>= 1;
+        }
+    }
+    let log2_x_q32: u64 = (u64::from(k) << 32) | frac;
+    // -log2(u) where u = x / 2^64 => 64 - log2(x) in Q32.32.
+    let neg_log2_u_q32: u64 = (64u64 << 32).saturating_sub(log2_x_q32);
+    let alpha = u128::from(alpha_x100.max(105));
+    let exp_q32: u128 = (u128::from(neg_log2_u_q32) * 100u128) / alpha;
+    let exp_int = (exp_q32 >> 32) as u32;
+    if exp_int >= 63 {
+        return max_ns;
+    }
+    // Compute 2^f in Q32.32 for f in [0, 1) via ln(2)*f power series in Q40 fixed-point:
+    // exp(y) = sum_{n=0..8} y^n / n!, where y = f * ln(2) < 0.6932.
+    const LN2_Q40: u128 = 762_123_384_786; // round(ln(2) * 2^40)
+    const ONE_Q40: u128 = 1u128 << 40;
+    let f_q32 = exp_q32 & 0xFFFF_FFFF;
+    let y_q40 = (f_q32 * LN2_Q40) >> 32;
+    let mut term = ONE_Q40;
+    let mut sum = ONE_Q40;
+    for n in 1u128..=8u128 {
+        term = (term * y_q40) >> 40;
+        term /= n;
+        sum += term;
+    }
+    let exp2_frac_q32 = sum >> 8; // Q40 -> Q32 (value in [1.0, 2.0))
+    let pow_q32 = exp2_frac_q32.checked_shl(exp_int).unwrap_or(u128::MAX);
+    let factor_q32 = pow_q32.saturating_sub(1u128 << 32);
+    let raw_ns = factor_q32.saturating_mul(u128::from(scale_ns)) >> 32;
+    raw_ns.min(u128::from(max_ns)) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3120,5 +3257,57 @@ mod tests {
         let (parsed_resp, _) = DetHttpResponse::try_parse(&resp_bytes).unwrap().unwrap();
         assert_eq!(parsed_resp.status, 200);
         assert_eq!(parsed_resp.body, b"ok");
+    }
+
+    #[test]
+    fn pareto_integer_sampler_is_monotonic_bounded_and_cross_platform_exact() {
+        let small_u = sample_pareto_tail_ns(1u64 << 20, 1_000_000, 150, 50_000_000);
+        let mid_u = sample_pareto_tail_ns(1u64 << 62, 1_000_000, 150, 50_000_000);
+        let high_u = sample_pareto_tail_ns(u64::MAX, 1_000_000, 150, 50_000_000);
+        assert_eq!(small_u, 50_000_000, "small u must hit clamp");
+        assert!(mid_u > 0 && mid_u < 50_000_000, "mid u={mid_u}");
+        assert!(
+            high_u <= mid_u && high_u < 1_000,
+            "u~1 tail must be ~0, got {high_u}"
+        );
+        // Monotonic non-increasing in u_bits
+        let mut prev = u64::MAX;
+        for shift in 1..=63u32 {
+            let v = sample_pareto_tail_ns(1u64 << shift, 1_000_000, 150, 50_000_000);
+            assert!(v <= prev, "Pareto tail must be monotonic non-increasing");
+            prev = v;
+        }
+    }
+
+    #[test]
+    fn tcp_send_avail_at_respects_bandwidth_bucket_and_merkle_root_hashes_buckets() {
+        let mut hub = DetSocketHub::new();
+        hub.set_grey_failure(GreyFailureConfig {
+            bandwidth_bytes_per_sec: 1_000,
+            burst_bytes: 100,
+            ..Default::default()
+        });
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([10, 0, 0, 1], 9001);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect(cli, addr).unwrap();
+        hub.finish_connect(cli).unwrap();
+        let _acc = hub.accept(srv).unwrap();
+
+        assert_eq!(hub.tcp_send_avail_at(cli, SimTimeNs::ZERO).unwrap(), 100);
+        let m0 = hub.merkle_root();
+        assert_eq!(hub.send_at(cli, &[7u8; 100], SimTimeNs::ZERO).unwrap(), 100);
+        assert_eq!(hub.tcp_send_avail_at(cli, SimTimeNs::ZERO).unwrap(), 0);
+        assert_ne!(hub.merkle_root(), m0);
+        assert!(hub.next_bandwidth_refill_ns(SimTimeNs::ZERO).is_some());
+        // After 50ms at 1000 B/s, 50 bytes refill cleanly.
+        assert_eq!(
+            hub.tcp_send_avail_at(cli, SimTimeNs::from_ms(50)).unwrap(),
+            50
+        );
     }
 }

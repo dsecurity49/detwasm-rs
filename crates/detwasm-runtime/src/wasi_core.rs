@@ -91,7 +91,7 @@ impl ClusterShared {
         self.trace_events.push(TraceEntry {
             sim_time_ns: self.now.0,
             seq_id,
-            node_id: node_id.0 as u16,
+            node_id: detwasm_types::node_sentinel::to_legacy_u16(node_id.0),
             event_kind,
             flags,
             payload_ref: 0,
@@ -227,17 +227,44 @@ pub struct WasiRunOutcome {
 /// Backwards-compatible alias for WASI Preview 2 callers.
 pub type WasiP2RunOutcome = WasiRunOutcome;
 
+/// Configurable sizing limits for Wasmtime's pre-allocated pooling allocator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WasiPoolConfig {
+    /// Maximum concurrent component instances (also scales core instances, memories, tables, stacks).
+    pub max_instances: u32,
+    /// Maximum linear memory bytes per pooled instance.
+    pub max_memory_bytes: usize,
+}
+
+impl Default for WasiPoolConfig {
+    fn default() -> Self {
+        Self {
+            max_instances: 32,
+            max_memory_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
 /// Builds a deterministic `wasmtime::Engine` configured for Component Model WASI guests.
 ///
 /// Seals NaN canonicalization, fuel metering, stack size, async stack zeroing, and disables
 /// relaxed SIMD and macOS Mach ports so execution is bit-exact across hosts.
 pub fn build_wasi_component_engine() -> Result<Engine, DetError> {
-    build_wasi_component_engine_with_options(false)
+    build_wasi_component_engine_with_pool_config(false, WasiPoolConfig::default())
 }
 
 /// Builds a deterministic Component Model WASI engine with optional pre-allocated pooling allocator.
 pub fn build_wasi_component_engine_with_options(
     use_pooling_allocator: bool,
+) -> Result<Engine, DetError> {
+    build_wasi_component_engine_with_pool_config(use_pooling_allocator, WasiPoolConfig::default())
+}
+
+/// Builds a deterministic Component Model WASI engine with explicit [`WasiPoolConfig`] sizing.
+pub fn build_wasi_component_engine_with_pool_config(
+    use_pooling_allocator: bool,
+    pool_cfg: WasiPoolConfig,
 ) -> Result<Engine, DetError> {
     let mut cfg = Config::new();
     cfg.wasm_component_model(true);
@@ -253,13 +280,15 @@ pub fn build_wasi_component_engine_with_options(
     cfg.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
     cfg.macos_use_mach_ports(false);
     if use_pooling_allocator {
+        let max_inst = pool_cfg.max_instances.max(1);
+        let max_mem = pool_cfg.max_memory_bytes.max(65_536);
         let mut pool = PoolingAllocationConfig::default();
-        pool.total_component_instances(32);
-        pool.total_core_instances(64);
-        pool.total_memories(64);
-        pool.total_tables(128);
-        pool.total_stacks(32);
-        pool.max_memory_size(64 * 1024 * 1024);
+        pool.total_component_instances(max_inst);
+        pool.total_core_instances(max_inst.saturating_mul(2));
+        pool.total_memories(max_inst.saturating_mul(2));
+        pool.total_tables(max_inst.saturating_mul(4));
+        pool.total_stacks(max_inst);
+        pool.max_memory_size(max_mem);
         pool.linear_memory_keep_resident(0);
         pool.table_keep_resident(0);
         cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
@@ -374,6 +403,7 @@ fn default_fuel() -> u64 {
 
 /// Declarative per-node specification inside a [`WasiClusterManifest`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WasiNodeSpec {
     /// Zero-based node ID.
     pub id: u32,
@@ -409,6 +439,7 @@ pub enum WasiVersion {
 
 /// Declarative multi-node WASI cluster test manifest (`cluster.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WasiClusterManifest {
     /// Root simulation seed.
     pub seed: u64,
@@ -457,6 +488,12 @@ pub struct WasiClusterManifest {
     /// Use Wasmtime's pre-allocated pooling allocator for high-throughput WASI component runs.
     #[serde(default)]
     pub use_pooling_allocator: bool,
+    /// Optional explicit sizing for Wasmtime's pooling allocator (overrides 32-instance / 64 MiB defaults).
+    #[serde(default)]
+    pub pool_config: Option<WasiPoolConfig>,
+    /// When `true`, enable per-node virtual `NodeNetNs` loopback isolation and `10.0.<hi>.<lo>` cluster IPs.
+    #[serde(default)]
+    pub isolate_loopback: bool,
     /// Cluster node definitions.
     pub nodes: Vec<WasiNodeSpec>,
     /// Explicit scheduled faults.
@@ -500,7 +537,13 @@ pub fn build_wasi_cluster_trace(
                 } else {
                     trace_kind::PARTITION_OFF
                 };
-                raw.push((t, node.0 as u16, kind, u32::from(*isolated), [0u8; 32]));
+                raw.push((
+                    t,
+                    detwasm_types::node_sentinel::to_legacy_u16(node.0),
+                    kind,
+                    u32::from(*isolated),
+                    [0u8; 32],
+                ));
             }
             WasiClusterFault::LinkPartition {
                 src,
@@ -513,16 +556,23 @@ pub fn build_wasi_cluster_trace(
                 } else {
                     trace_kind::PARTITION_OFF
                 };
-                raw.push((t, src.0 as u16, kind, dst.0, [0u8; 32]));
+                raw.push((
+                    t,
+                    detwasm_types::node_sentinel::to_legacy_u16(src.0),
+                    kind,
+                    dst.0,
+                    [0u8; 32],
+                ));
             }
             WasiClusterFault::PowerLossCrash {
                 node, restart_args, ..
             } => {
-                raw.push((t, node.0 as u16, trace_kind::NODE_CRASH, 0, [0u8; 32]));
+                let n16 = detwasm_types::node_sentinel::to_legacy_u16(node.0);
+                raw.push((t, n16, trace_kind::NODE_CRASH, 0, [0u8; 32]));
                 if restart_args.is_some() {
                     raw.push((
                         t.saturating_add(1),
-                        node.0 as u16,
+                        n16,
                         trace_kind::NODE_RESTART,
                         1,
                         [0u8; 32],
@@ -534,7 +584,7 @@ pub fn build_wasi_cluster_trace(
             } => {
                 raw.push((
                     t,
-                    node.0 as u16,
+                    detwasm_types::node_sentinel::to_legacy_u16(node.0),
                     trace_kind::TICK,
                     max_bytes.unwrap_or(0) as u32,
                     [0u8; 32],
@@ -543,14 +593,20 @@ pub fn build_wasi_cluster_trace(
             WasiClusterFault::CorruptDiskSector { node, xor_mask, .. } => {
                 raw.push((
                     t,
-                    node.0 as u16,
+                    detwasm_types::node_sentinel::to_legacy_u16(node.0),
                     trace_kind::NODE_CRASH,
                     0xB170_0000 | u32::from(*xor_mask),
                     [0u8; 32],
                 ));
             }
             WasiClusterFault::InjectNextSyncEio { node, .. } => {
-                raw.push((t, node.0 as u16, trace_kind::NODE_CRASH, 0xE10, [0u8; 32]));
+                raw.push((
+                    t,
+                    detwasm_types::node_sentinel::to_legacy_u16(node.0),
+                    trace_kind::NODE_CRASH,
+                    0xE10,
+                    [0u8; 32],
+                ));
             }
             WasiClusterFault::ClogLink {
                 src,
@@ -558,10 +614,11 @@ pub fn build_wasi_cluster_trace(
                 duration_ms,
                 ..
             } => {
-                raw.push((t, src.0 as u16, trace_kind::PARTITION_ON, dst.0, [0u8; 32]));
+                let s16 = detwasm_types::node_sentinel::to_legacy_u16(src.0);
+                raw.push((t, s16, trace_kind::PARTITION_ON, dst.0, [0u8; 32]));
                 raw.push((
                     t.saturating_add(duration_ms.saturating_mul(1_000_000)),
-                    src.0 as u16,
+                    s16,
                     trace_kind::PARTITION_OFF,
                     dst.0,
                     [0u8; 32],
@@ -571,9 +628,10 @@ pub fn build_wasi_cluster_trace(
     }
     for out in outcomes {
         let props = parse_wasi_property_markers(&out.stdout, &out.stderr);
+        let n16 = detwasm_types::node_sentinel::to_legacy_u16(out.node_id.0);
         raw.push((
             out.final_time.0,
-            out.node_id.0 as u16,
+            n16,
             trace_kind::COMMIT,
             out.exit_code as u32,
             out.vfs_merkle_root.0,
@@ -584,7 +642,7 @@ pub fn build_wasi_cluster_trace(
         {
             raw.push((
                 out.final_time.0,
-                out.node_id.0 as u16,
+                n16,
                 trace_kind::VIOLATION,
                 out.exit_code as u32,
                 final_sockets_merkle.0,

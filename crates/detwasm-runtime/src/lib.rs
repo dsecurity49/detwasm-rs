@@ -45,12 +45,14 @@ pub use actor::{
 };
 pub use engine::{DetEngineOptions, build_deterministic_engine};
 pub use instrument::{
-    CoverageInstrumentOptions, MAX_CMPLOG_SITES, instrument_edge_coverage_with_options,
+    COV_BR_TABLE_FLAG, CoverageInstrumentOptions, InstrumentationMap, MAX_CMPLOG_SITES,
+    export_mutable_globals_with_map, instrument_edge_coverage_with_options,
 };
 pub use sockets::{
     DetHttpRequest, DetHttpResponse, GreyFailureConfig, NodeNetNs, SwizzleClogConfig, TcpRfcState,
 };
 pub use vfs::PersistenceProfile;
+pub use wasi_core::{WasiPoolConfig, build_wasi_component_engine_with_pool_config};
 
 /// Execute a `WasiClusterManifest` on either the WASI 0.2 or WASI 0.3 cluster runner.
 pub fn run_wasi_manifest(

@@ -20,8 +20,10 @@ wasmparser.workspace = true
 wasmtime.workspace = true
 
 [dev-dependencies]
+detwasm-sansio = { path = "../detwasm-sansio", version = "0.4.0" }
 detwasm-verify = { path = "../detwasm-verify", version = "0.4.0" }
 wat.workspace = true
+wit-parser = "0.261.0"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

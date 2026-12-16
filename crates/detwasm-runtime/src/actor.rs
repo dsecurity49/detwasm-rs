@@ -19,10 +19,16 @@ use wasmtime::{
 };
 
 use crate::instrument::{
-    DETWASM_CMP_I32_IMPORT, DETWASM_CMP_I64_IMPORT, DETWASM_COV_HIT_IMPORT,
-    DETWASM_FUNC_EXPORT_PREFIX, export_mutable_globals, instrument_edge_coverage,
+    COV_BR_TABLE_FLAG, DETWASM_CMP_I32_IMPORT, DETWASM_CMP_I64_IMPORT, DETWASM_COV_HIT_IMPORT,
+    DETWASM_FUNC_EXPORT_PREFIX, InstrumentationMap, export_mutable_globals,
+    export_mutable_globals_with_map, instrument_edge_coverage,
 };
 use crate::memory;
+
+/// Extra fuel headroom granted above the caller's step budget for instrumented modules so an
+/// injected coverage/CmpLog probe sequence (at most 10 instructions) can never trap with
+/// `OutOfFuel` mid-probe before its host refund callback executes.
+const PROBE_FUEL_HEADROOM: u64 = 16;
 
 /// Fixed capacity of the per-actor bounded CmpLog operand ring buffer (4,096 slots).
 pub const CMPLOG_RING_CAPACITY: usize = 4_096;
@@ -138,6 +144,8 @@ pub struct ActorHostState {
     pub node_id: NodeId,
     /// Current deterministic virtual timestamp.
     pub now: SimTimeNs,
+    /// Per-node virtual wall-clock timestamp in nanoseconds (may jump backward under NTP chaos).
+    pub realtime_ns: i128,
     /// Isolated per-node ChaCha8 PRNG stream.
     pub rng: DetRng,
     /// Isolated PRNG stream exclusively for `env::det_buggify` so fault biasing never perturbs `env::rand_u64`.
@@ -148,8 +156,12 @@ pub struct ActorHostState {
     pub cmplog: CmpLogRing,
     /// Previous basic-block location ID for AFL++ edge-pair hashing `(prev >> 1) ^ cur`.
     pub cov_prev_loc: u32,
-    /// Exact fuel budget armed for the active guest call (used to bound instrumentation refunds).
+    /// Exact fuel budget armed for the active guest call (including any probe headroom).
     pub step_fuel_budget: u64,
+    /// Fuel headroom reserved above the guest's real budget (`0` for uninstrumented modules).
+    pub fuel_headroom: u64,
+    /// Optional remapping table back to original uninstrumented Wasm coordinates.
+    pub inst_map: Option<Arc<InstrumentationMap>>,
     /// Wasmtime linear memory and table resource limits.
     pub limits: StoreLimits,
 }
@@ -164,6 +176,7 @@ pub struct WasmActorBlueprint {
     module: Module,
     instance_pre: InstancePre<ActorHostState>,
     total_edges: u32,
+    inst_map: Option<Arc<InstrumentationMap>>,
 }
 
 impl WasmActorBlueprint {
@@ -174,10 +187,14 @@ impl WasmActorBlueprint {
         coverage: bool,
     ) -> Result<Self, DetError> {
         let engine = crate::engine::build_deterministic_engine(options)?;
-        let (module, total_edges) = if coverage {
-            WasmActorNode::compile_with_coverage(&engine, raw_wasm)?
+        let (module, total_edges, inst_map) = if coverage {
+            let (m, edges, map) = WasmActorNode::compile_with_coverage_and_map(&engine, raw_wasm)?;
+            (m, edges, Some(map))
         } else {
-            (WasmActorNode::compile_instrumented(&engine, raw_wasm)?, 0)
+            let (patched, map) = export_mutable_globals_with_map(raw_wasm)?;
+            let m = Module::new(&engine, &patched)
+                .map_err(|e| DetError::Runtime(format!("Module::new failed: {e}")))?;
+            (m, 0, Some(Arc::new(map)))
         };
         let instance_pre = WasmActorNode::precompile(&engine, &module)?;
         Ok(Self {
@@ -185,12 +202,18 @@ impl WasmActorBlueprint {
             module,
             instance_pre,
             total_edges,
+            inst_map,
         })
     }
 
     /// Total instrumented branch edges when compiled with `coverage = true` (`0` otherwise).
     pub fn total_edges(&self) -> u32 {
         self.total_edges
+    }
+
+    /// Optional instrumentation coordinate map back to the original uninstrumented Wasm module.
+    pub fn instrumentation_map(&self) -> Option<&Arc<InstrumentationMap>> {
+        self.inst_map.as_ref()
     }
 
     /// Instantiates a fresh [`WasmActorNode`] directly from the hoisted [`InstancePre`].
@@ -201,7 +224,7 @@ impl WasmActorBlueprint {
         rng: DetRng,
         max_memory_bytes: usize,
     ) -> Result<WasmActorNode, DetError> {
-        WasmActorNode::new_with_pre(
+        let mut node = WasmActorNode::new_with_pre(
             self.engine.clone(),
             self.module.clone(),
             self.instance_pre.clone(),
@@ -209,7 +232,11 @@ impl WasmActorBlueprint {
             incarnation,
             rng,
             max_memory_bytes,
-        )
+        )?;
+        if let Some(map) = &self.inst_map {
+            node.set_instrumentation_map(Arc::clone(map));
+        }
+        Ok(node)
     }
 }
 
@@ -234,6 +261,8 @@ pub struct WasmActorNode {
     max_memory_bytes: usize,
     last_num_nodes: u32,
     last_bug_mode: i32,
+    has_probes: bool,
+    inst_map: Option<Arc<InstrumentationMap>>,
 }
 
 impl WasmActorNode {
@@ -252,10 +281,27 @@ impl WasmActorNode {
         engine: &Engine,
         raw_wasm: &[u8],
     ) -> Result<(Module, u32), DetError> {
+        let (module, total_edges, _) = Self::compile_with_coverage_and_map(engine, raw_wasm)?;
+        Ok((module, total_edges))
+    }
+
+    /// Runs load-time Wasm bytecode coverage/CmpLog instrumentation and returns the compiled
+    /// module, total edge count, and exact [`InstrumentationMap`] for DWARF symbolization.
+    pub fn compile_with_coverage_and_map(
+        engine: &Engine,
+        raw_wasm: &[u8],
+    ) -> Result<(Module, u32, Arc<InstrumentationMap>), DetError> {
         let res = instrument_edge_coverage(raw_wasm)?;
         let module = Module::new(engine, &res.wasm)
             .map_err(|e| DetError::Runtime(format!("Module::new failed: {e}")))?;
-        Ok((module, res.total_edges))
+        Ok((module, res.total_edges, Arc::new(res.map)))
+    }
+
+    /// Attaches an [`InstrumentationMap`] so captured trap/assertion backtraces remap cleanly to
+    /// original uninstrumented `func_index` and `module_offset` coordinates.
+    pub fn set_instrumentation_map(&mut self, map: Arc<InstrumentationMap>) {
+        self.store.data_mut().inst_map = Some(Arc::clone(&map));
+        self.inst_map = Some(map);
     }
 
     /// Pre-links all deterministic actor host imports into a reusable [`InstancePre`].
@@ -302,6 +348,12 @@ impl WasmActorNode {
         rng: DetRng,
         max_memory_bytes: usize,
     ) -> Result<Self, DetError> {
+        let has_probes = module.imports().any(|i| {
+            i.module() == "env"
+                && (i.name() == DETWASM_COV_HIT_IMPORT
+                    || i.name() == DETWASM_CMP_I32_IMPORT
+                    || i.name() == DETWASM_CMP_I64_IMPORT)
+        });
         let (
             store,
             instance,
@@ -318,6 +370,7 @@ impl WasmActorNode {
             node_id,
             rng,
             max_memory_bytes,
+            None,
         )?;
         let initial_len = tracked.active_len();
         let current_tree = PageTree::empty(initial_len);
@@ -341,6 +394,8 @@ impl WasmActorNode {
             max_memory_bytes,
             last_num_nodes: 0,
             last_bug_mode: 0,
+            has_probes,
+            inst_map: None,
         })
     }
 
@@ -351,6 +406,20 @@ impl WasmActorNode {
                 "env",
                 "clock_now",
                 |caller: Caller<'_, ActorHostState>| -> i64 { caller.data().now.as_ms() as i64 },
+            )
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "clock_realtime_ns",
+                |caller: Caller<'_, ActorHostState>| -> i64 {
+                    caller
+                        .data()
+                        .realtime_ns
+                        .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                        as i64
+                },
             )
             .map_err(|e| DetError::Runtime(e.to_string()))?;
 
@@ -427,7 +496,8 @@ impl WasmActorNode {
                     if cond == 0 {
                         let id = read_guest_str(&mut caller, ptr, len);
                         let bt = WasmBacktrace::force_capture(&caller);
-                        let frames = extract_backtrace_frames(&bt);
+                        let frames =
+                            extract_backtrace_frames(&bt, caller.data().inst_map.as_deref());
                         let outbox = &mut caller.data_mut().outbox;
                         outbox.always_violations.push(id);
                         if outbox.trap_frames.is_empty() {
@@ -458,7 +528,7 @@ impl WasmActorNode {
                 move |mut caller: Caller<'_, ActorHostState>, ptr: i32, len: i32| {
                     let id = read_guest_str(&mut caller, ptr, len);
                     let bt = WasmBacktrace::force_capture(&caller);
-                    let frames = extract_backtrace_frames(&bt);
+                    let frames = extract_backtrace_frames(&bt, caller.data().inst_map.as_deref());
                     let outbox = &mut caller.data_mut().outbox;
                     outbox.unreachable_hits.push(id);
                     if outbox.trap_frames.is_empty() {
@@ -513,18 +583,25 @@ impl WasmActorNode {
                 "env",
                 DETWASM_COV_HIT_IMPORT,
                 |mut caller: Caller<'_, ActorHostState>, cur_loc: i32| {
-                    let cur = cur_loc as u32;
+                    let raw = cur_loc as u32;
+                    let is_br_table = (raw & COV_BR_TABLE_FLAG) != 0;
+                    let cur = raw & !COV_BR_TABLE_FLAG;
                     let st = caller.data_mut();
                     // AFL++ edge-pair hashing: `(prev_loc >> 1) ^ cur_loc`.
                     let edge = (st.cov_prev_loc >> 1) ^ cur;
                     st.cov_prev_loc = cur;
                     st.outbox.cov_edges.push(edge);
-                    // Refund the 2 injected Wasm instructions without ever exceeding `step_fuel_budget`.
+                    // Refund exact injected instruction count (10 for BrTable arm probe, 2 otherwise).
+                    let refund = if is_br_table { 10u64 } else { 2u64 };
                     let max_budget = caller.data().step_fuel_budget;
-                    if let Ok(rem) = caller.get_fuel()
-                        && rem > 0
-                    {
-                        let _ = caller.set_fuel(rem.saturating_add(2).min(max_budget));
+                    let headroom = caller.data().fuel_headroom;
+                    if let Ok(rem) = caller.get_fuel() {
+                        let refunded = rem.saturating_add(refund).min(max_budget);
+                        if headroom > 0 && refunded <= headroom {
+                            let _ = caller.set_fuel(0);
+                        } else if refunded > 0 {
+                            let _ = caller.set_fuel(refunded);
+                        }
                     }
                 },
             )
@@ -562,10 +639,14 @@ impl WasmActorNode {
                     }
                     // Refund the 7 injected stack-invariant CmpLog instructions without exceeding budget.
                     let max_budget = caller.data().step_fuel_budget;
-                    if let Ok(rem) = caller.get_fuel()
-                        && rem > 0
-                    {
-                        let _ = caller.set_fuel(rem.saturating_add(7).min(max_budget));
+                    let headroom = caller.data().fuel_headroom;
+                    if let Ok(rem) = caller.get_fuel() {
+                        let refunded = rem.saturating_add(7).min(max_budget);
+                        if headroom > 0 && refunded <= headroom {
+                            let _ = caller.set_fuel(0);
+                        } else if refunded > 0 {
+                            let _ = caller.set_fuel(refunded);
+                        }
                     }
                 },
             )
@@ -603,10 +684,14 @@ impl WasmActorNode {
                     }
                     // Refund the 7 injected stack-invariant CmpLog instructions without exceeding budget.
                     let max_budget = caller.data().step_fuel_budget;
-                    if let Ok(rem) = caller.get_fuel()
-                        && rem > 0
-                    {
-                        let _ = caller.set_fuel(rem.saturating_add(7).min(max_budget));
+                    let headroom = caller.data().fuel_headroom;
+                    if let Ok(rem) = caller.get_fuel() {
+                        let refunded = rem.saturating_add(7).min(max_budget);
+                        if headroom > 0 && refunded <= headroom {
+                            let _ = caller.set_fuel(0);
+                        } else if refunded > 0 {
+                            let _ = caller.set_fuel(refunded);
+                        }
                     }
                 },
             )
@@ -630,6 +715,32 @@ impl WasmActorNode {
                             id,
                             true_count: true_count as u32,
                             total_count: total_count as u32,
+                            maximize_true: true,
+                        });
+                },
+            )
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "det_guide_bool_v2",
+                move |mut caller: Caller<'_, ActorHostState>,
+                      ptr: i32,
+                      len: i32,
+                      maximize_true: i32,
+                      true_count: i32,
+                      total_count: i32| {
+                    let id = read_guest_str(&mut caller, ptr, len);
+                    caller
+                        .data_mut()
+                        .outbox
+                        .guidance_hits
+                        .push(detwasm_sim::GuidanceHit::Bool {
+                            id,
+                            true_count: true_count as u32,
+                            total_count: total_count as u32,
+                            maximize_true: maximize_true != 0,
                         });
                 },
             )
@@ -646,6 +757,7 @@ impl WasmActorNode {
         node_id: NodeId,
         rng: DetRng,
         max_memory_bytes: usize,
+        inst_map: Option<Arc<InstrumentationMap>>,
     ) -> Result<
         (
             Store<ActorHostState>,
@@ -673,12 +785,15 @@ impl WasmActorNode {
         let host_state = ActorHostState {
             node_id,
             now: SimTimeNs::ZERO,
+            realtime_ns: 0,
             rng,
             fault_rng,
             outbox: HostOutbox::default(),
             cmplog: CmpLogRing::new(),
             cov_prev_loc: 0,
             step_fuel_budget: 1_000_000,
+            fuel_headroom: 0,
+            inst_map,
             limits,
         };
 
@@ -868,9 +983,16 @@ impl WasmActorNode {
 
     /// Invokes a zero-argument exported `() -> i32` function with the given fuel budget.
     pub fn call_exported_i32(&mut self, name: &str, fuel: u64) -> Result<i32, DetError> {
-        self.store.data_mut().step_fuel_budget = fuel;
+        let headroom = if self.has_probes {
+            PROBE_FUEL_HEADROOM
+        } else {
+            0
+        };
+        let total = fuel.saturating_add(headroom);
+        self.store.data_mut().step_fuel_budget = total;
+        self.store.data_mut().fuel_headroom = headroom;
         self.store
-            .set_fuel(fuel)
+            .set_fuel(total)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         let f = self
             .instance
@@ -887,9 +1009,16 @@ impl WasmActorNode {
         arg: i32,
         fuel: u64,
     ) -> Result<i32, DetError> {
-        self.store.data_mut().step_fuel_budget = fuel;
+        let headroom = if self.has_probes {
+            PROBE_FUEL_HEADROOM
+        } else {
+            0
+        };
+        let total = fuel.saturating_add(headroom);
+        self.store.data_mut().step_fuel_budget = total;
+        self.store.data_mut().fuel_headroom = headroom;
         self.store
-            .set_fuel(fuel)
+            .set_fuel(total)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         let f = self
             .instance
@@ -901,9 +1030,16 @@ impl WasmActorNode {
 
     /// Invokes a zero-argument exported `() -> ()` function with the given fuel budget.
     pub fn call_exported_void(&mut self, name: &str, fuel: u64) -> Result<(), DetError> {
-        self.store.data_mut().step_fuel_budget = fuel;
+        let headroom = if self.has_probes {
+            PROBE_FUEL_HEADROOM
+        } else {
+            0
+        };
+        let total = fuel.saturating_add(headroom);
+        self.store.data_mut().step_fuel_budget = total;
+        self.store.data_mut().fuel_headroom = headroom;
         self.store
-            .set_fuel(fuel)
+            .set_fuel(total)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         let f = self
             .instance
@@ -922,13 +1058,26 @@ impl WasmActorNode {
     where
         F: FnOnce(&mut Store<ActorHostState>, &Instance) -> wasmtime::Result<()>,
     {
+        if fuel == 0 {
+            return Ok((
+                StepOutcome::FuelExhausted { consumed_fuel: 0 },
+                HostOutbox::default(),
+            ));
+        }
+        let headroom = if self.has_probes {
+            PROBE_FUEL_HEADROOM
+        } else {
+            0
+        };
+        let total_fuel = fuel.saturating_add(headroom);
         self.quiescent = false;
         self.store.data_mut().now = now;
         self.store.data_mut().outbox = HostOutbox::default();
         self.store.data_mut().cmplog.reset_step();
-        self.store.data_mut().step_fuel_budget = fuel;
+        self.store.data_mut().step_fuel_budget = total_fuel;
+        self.store.data_mut().fuel_headroom = headroom;
         self.store
-            .set_fuel(fuel)
+            .set_fuel(total_fuel)
             .map_err(|e| DetError::Runtime(format!("set_fuel failed: {e}")))?;
 
         let call_res = f(&mut self.store, &self.instance);
@@ -938,13 +1087,25 @@ impl WasmActorNode {
         match call_res {
             Ok(()) => {
                 let rem = self.store.get_fuel().unwrap_or(0);
-                let consumed = fuel.saturating_sub(rem);
-                Ok((
-                    StepOutcome::Completed {
-                        consumed_fuel: consumed,
-                    },
-                    outbox,
-                ))
+                let consumed = total_fuel.saturating_sub(rem);
+                if consumed > fuel {
+                    let _ = self.store.set_fuel(0);
+                    outbox.sent_msgs.clear();
+                    outbox.commits.clear();
+                    Ok((
+                        StepOutcome::FuelExhausted {
+                            consumed_fuel: fuel,
+                        },
+                        outbox,
+                    ))
+                } else {
+                    Ok((
+                        StepOutcome::Completed {
+                            consumed_fuel: consumed,
+                        },
+                        outbox,
+                    ))
+                }
             }
             Err(err) => {
                 // Seal post-trap fuel imprecision by zeroing residual store fuel, and drop
@@ -953,8 +1114,14 @@ impl WasmActorNode {
                 let _ = self.store.set_fuel(0);
                 outbox.sent_msgs.clear();
                 outbox.commits.clear();
+                let mut trap_frames = Vec::new();
                 if let Some(bt) = err.downcast_ref::<WasmBacktrace>() {
-                    outbox.trap_frames = extract_backtrace_frames(bt);
+                    trap_frames = extract_backtrace_frames(bt, self.inst_map.as_deref());
+                    // Preserve earlier `det_always`/`det_unreachable` frames in `outbox.trap_frames`
+                    // if already captured; `StepOutcome::Trapped.trap_frames` carries the trap's own frames.
+                    if outbox.trap_frames.is_empty() {
+                        outbox.trap_frames = trap_frames.clone();
+                    }
                 }
                 let reason = classify_trap(&err);
                 let outcome = if matches!(reason, TrapReason::OutOfFuel) {
@@ -965,6 +1132,7 @@ impl WasmActorNode {
                     StepOutcome::Trapped {
                         reason,
                         consumed_fuel: fuel,
+                        trap_frames,
                     }
                 };
                 Ok((outcome, outbox))
@@ -1074,13 +1242,22 @@ impl WasmActorNode {
     }
 }
 
-fn extract_backtrace_frames(bt: &WasmBacktrace) -> Vec<WasmTrapFrame> {
+fn extract_backtrace_frames(
+    bt: &WasmBacktrace,
+    inst_map: Option<&InstrumentationMap>,
+) -> Vec<WasmTrapFrame> {
     bt.frames()
         .iter()
-        .map(|frame| WasmTrapFrame {
-            func_index: frame.func_index(),
-            module_offset: frame.module_offset().map(|off| off as u64),
-            func_name: frame.func_name().map(str::to_string),
+        .map(|frame| {
+            let mut tf = WasmTrapFrame {
+                func_index: frame.func_index(),
+                module_offset: frame.module_offset().map(|off| off as u64),
+                func_name: frame.func_name().map(str::to_string),
+            };
+            if let Some(map) = inst_map {
+                map.remap_frame(&mut tf);
+            }
+            tf
         })
         .collect()
 }
@@ -1174,16 +1351,8 @@ impl SimNode for WasmActorNode {
         next_inc: IncarnationId,
         new_rng: DetRng,
     ) -> Result<(), DetError> {
-        // Preserve durable memory slice [0x1000..active_len] while cleanly re-instantiating the
-        // Wasm module so all volatile globals, __stack_pointer, tables, RefCells, cov_prev_loc,
-        // and fault_rng reset cleanly on reboot.
-        let active_len = self.tracked.active_len();
-        let durable_bytes = if active_len > 0x1000 {
-            self.memory.data(&self.store)[0x1000..active_len].to_vec()
-        } else {
-            Vec::new()
-        };
-
+        // Honest power-loss reboot: wipe all volatile linear memory, globals, tables,
+        // RefCells, cov_prev_loc, and fault_rng by cleanly re-instantiating the Wasm module.
         let (
             store,
             instance,
@@ -1200,6 +1369,7 @@ impl SimNode for WasmActorNode {
             self.node_id,
             new_rng,
             self.max_memory_bytes,
+            self.inst_map.clone(),
         )?;
         self.store = store;
         self.instance = instance;
@@ -1209,21 +1379,6 @@ impl SimNode for WasmActorNode {
         self.funcref_tables = funcref_tables;
         self.func_by_idx = func_by_idx;
         self.idx_by_raw = idx_by_raw;
-
-        if !durable_bytes.is_empty() {
-            let needed = 0x1000 + durable_bytes.len();
-            if self.tracked.active_len() < needed {
-                let delta_pages = ((needed - self.tracked.active_len()).div_ceil(65536)) as u64;
-                self.memory
-                    .grow(&mut self.store, delta_pages)
-                    .map_err(|e| DetError::Runtime(format!("crash restart memory.grow: {e}")))?;
-            }
-            self.tracked
-                .mark_range_writable(0x1000, durable_bytes.len())
-                .map_err(|e| DetError::Runtime(format!("crash mark_range_writable: {e}")))?;
-            self.memory.data_mut(&mut self.store)[0x1000..0x1000 + durable_bytes.len()]
-                .copy_from_slice(&durable_bytes);
-        }
 
         self.current_tree = PageTree::empty(self.tracked.active_len());
         self.incarnation = next_inc;
@@ -1306,6 +1461,7 @@ impl SimNode for WasmActorNode {
                 self.node_id,
                 rng,
                 self.max_memory_bytes,
+                self.inst_map.clone(),
             )?;
             self.store = store;
             self.instance = instance;
@@ -1356,6 +1512,10 @@ impl SimNode for WasmActorNode {
 
     fn set_cov_prev_loc(&mut self, val: u32) {
         self.store.data_mut().cov_prev_loc = val;
+    }
+
+    fn set_node_realtime_ns(&mut self, realtime_ns: i128) {
+        self.store.data_mut().realtime_ns = realtime_ns;
     }
 }
 
@@ -1933,25 +2093,24 @@ mod tests {
         )
         .unwrap();
 
-        let (trap_out, trap_box) = node.call_tick(SimTimeNs::from_ms(1), 100_000).unwrap();
-        assert!(matches!(
-            trap_out,
-            StepOutcome::Trapped {
-                reason: TrapReason::UnreachableCode,
-                ..
-            }
-        ));
+        let (trap_out, _trap_box) = node.call_tick(SimTimeNs::from_ms(1), 100_000).unwrap();
+        let StepOutcome::Trapped {
+            reason,
+            trap_frames,
+            ..
+        } = trap_out
+        else {
+            panic!("expected StepOutcome::Trapped, got {trap_out:?}");
+        };
+        assert_eq!(reason, TrapReason::UnreachableCode);
         assert!(
-            !trap_box.trap_frames.is_empty(),
-            "guest trap must capture real WasmTrapFrame backtrace"
+            !trap_frames.is_empty(),
+            "guest trap must capture real WasmTrapFrame backtrace directly in StepOutcome::Trapped"
         );
         assert!(
-            trap_box
-                .trap_frames
-                .iter()
-                .any(|f| f.module_offset.is_some()),
+            trap_frames.iter().any(|f| f.module_offset.is_some()),
             "captured trap frame must carry a real module_offset PC: {:?}",
-            trap_box.trap_frames
+            trap_frames
         );
 
         let dummy_msg = NetMessage {
@@ -1970,6 +2129,317 @@ mod tests {
         assert!(
             !msg_box.trap_frames.is_empty(),
             "guest always! failure must capture live WasmBacktrace frames"
+        );
+    }
+
+    #[test]
+    fn det_guide_bool_v2_preserves_directionality_without_inverting_counts() {
+        let wat_src = r#"
+            (module
+              (import "env" "det_guide_bool_v2" (func $guide_v2 (param i32 i32 i32 i32 i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "always_some_alive")
+              (func (export "init") (param i32 i32 i32))
+              (func (export "on_tick")
+                ;; maximize_true = 0 (false), true_count = 1, total_count = 4
+                (call $guide_v2 (i32.const 0) (i32.const 17) (i32.const 0) (i32.const 1) (i32.const 4))
+              )
+              (func (export "on_message") (param i32 i32 i32 i32 i32))
+              (func (export "on_client_write") (param i32 i32) (result i32) (i32.const 1))
+            )
+        "#;
+        let wasm = wat::parse_str(wat_src).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let module = Module::new(&engine, &wasm).unwrap();
+        let pre = WasmActorNode::precompile(&engine, &module).unwrap();
+        let rng = detwasm_types::Seed64(77).derive_node_rng(NodeId(0), IncarnationId(0));
+        let mut node = WasmActorNode::new_with_pre(
+            engine,
+            module,
+            pre,
+            NodeId(0),
+            IncarnationId(0),
+            rng,
+            4 << 20,
+        )
+        .unwrap();
+
+        let (out, outbox) = node.call_tick(SimTimeNs::from_ms(1), 100_000).unwrap();
+        assert!(matches!(out, StepOutcome::Completed { .. }));
+        assert_eq!(outbox.guidance_hits.len(), 1);
+        assert_eq!(
+            outbox.guidance_hits[0],
+            detwasm_sim::GuidanceHit::Bool {
+                id: "always_some_alive".to_string(),
+                true_count: 1,
+                total_count: 4,
+                maximize_true: false,
+            }
+        );
+        assert_eq!(outbox.guidance_hits[0].score(), 750_000);
+    }
+
+    #[test]
+    fn sansio_wit_contract_parses_and_enforces_directed_bool_and_structured_msg() {
+        let mut resolve = wit_parser::Resolve::default();
+        let pkg_id = resolve
+            .push_str("detwasm-sim.wit", detwasm_sansio::WIT_CONTRACT)
+            .expect("detwasm-sansio/wit/detwasm-sim.wit must parse cleanly with wit-parser");
+        let pkg = &resolve.packages[pkg_id];
+        assert_eq!(pkg.name.namespace, "detwasm");
+        assert_eq!(pkg.name.name, "sim");
+        assert_eq!(
+            pkg.name.version.as_ref().map(|v| v.to_string()),
+            Some("0.4.0".to_string())
+        );
+
+        let world_id = *pkg
+            .worlds
+            .get("detwasm-actor")
+            .expect("world detwasm-actor must exist");
+        let world = &resolve.worlds[world_id];
+        assert!(!world.imports.is_empty() && !world.exports.is_empty());
+
+        let types_id = *pkg
+            .interfaces
+            .get("types")
+            .expect("interface types must exist");
+        let types_iface = &resolve.interfaces[types_id];
+
+        let net_msg_id = *types_iface
+            .types
+            .get("net-msg")
+            .expect("record net-msg must exist");
+        let wit_parser::TypeDefKind::Record(net_msg_rec) = &resolve.types[net_msg_id].kind else {
+            panic!("net-msg must be a record");
+        };
+        let net_msg_fields: Vec<&str> =
+            net_msg_rec.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            net_msg_fields,
+            vec!["src", "msg-type", "term", "key", "val", "payload"]
+        );
+
+        let delta_id = *types_iface
+            .types
+            .get("assertion-delta")
+            .expect("record assertion-delta must exist");
+        let wit_parser::TypeDefKind::Record(delta_rec) = &resolve.types[delta_id].kind else {
+            panic!("assertion-delta must be a record");
+        };
+        let delta_fields: Vec<&str> = delta_rec.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(delta_fields, vec!["true-inc", "false-inc", "maximize-true"]);
+
+        let host_id = *pkg
+            .interfaces
+            .get("host")
+            .expect("interface host must exist");
+        let host_iface = &resolve.interfaces[host_id];
+        let guide_bool_fn = host_iface
+            .functions
+            .get("det-guide-bool")
+            .expect("host::det-guide-bool must exist");
+        let param_names: Vec<&str> = guide_bool_fn
+            .params
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(param_names, vec!["id", "delta"]);
+
+        let disk_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../detwasm-sansio/wit/detwasm-sim.wit");
+        let on_disk = std::fs::read_to_string(&disk_path).expect("wit file must exist on disk");
+        assert_eq!(on_disk, detwasm_sansio::WIT_CONTRACT);
+    }
+
+    #[test]
+    fn instrumented_trap_backtrace_remaps_to_original_func_index_and_module_offset() {
+        let wat = r#"
+            (module
+              (import "env" "det_always" (func $always (param i32 i32 i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "inv")
+              (func $helper_trap
+                (if (i32.eq (i32.const 1) (i32.const 1))
+                  (then (unreachable))
+                )
+              )
+              (func (export "init") (param i32 i32 i32))
+              (func (export "on_tick")
+                (call $helper_trap)
+              )
+              (func (export "on_message") (param i32 i32 i32 i32 i32))
+              (func (export "on_client_write") (param i32 i32) (result i32) (i32.const 0))
+            )
+        "#;
+        let raw_wasm = wat::parse_str(wat).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+
+        // Capture reference frames from uninstrumented Wasm.
+        let raw_mod = Module::new(&engine, &raw_wasm).unwrap();
+        let mut raw_node = WasmActorNode::new(
+            engine.clone(),
+            raw_mod,
+            NodeId(0),
+            IncarnationId(0),
+            Seed64(1).derive_node_rng(NodeId(0), IncarnationId(0)),
+            4 << 20,
+        )
+        .unwrap();
+        let (
+            StepOutcome::Trapped {
+                trap_frames: raw_frames,
+                ..
+            },
+            _,
+        ) = raw_node.call_tick(SimTimeNs::ZERO, 100_000).unwrap()
+        else {
+            panic!("expected trap on raw node");
+        };
+
+        // Capture remapped frames from coverage+CmpLog instrumented Wasm via WasmActorBlueprint.
+        let bp =
+            WasmActorBlueprint::compile(&raw_wasm, &DetEngineOptions::default(), true).unwrap();
+        let mut inst_node = bp
+            .instantiate_node(
+                NodeId(0),
+                IncarnationId(0),
+                Seed64(1).derive_node_rng(NodeId(0), IncarnationId(0)),
+                4 << 20,
+            )
+            .unwrap();
+        let (
+            StepOutcome::Trapped {
+                trap_frames: inst_frames,
+                ..
+            },
+            _,
+        ) = inst_node.call_tick(SimTimeNs::ZERO, 100_000).unwrap()
+        else {
+            panic!("expected trap on instrumented node");
+        };
+
+        assert_eq!(inst_frames.len(), raw_frames.len());
+        for (inst_f, raw_f) in inst_frames.iter().zip(raw_frames.iter()) {
+            assert_eq!(inst_f.func_index, raw_f.func_index, "func_index must remap");
+            assert_eq!(
+                inst_f.module_offset, raw_f.module_offset,
+                "module_offset must remap exactly back to uninstrumented Wasm"
+            );
+        }
+    }
+
+    #[test]
+    fn br_table_instrumentation_and_tight_fuel_headroom_preserve_exact_fuel() {
+        let wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "init") (param i32 i32 i32))
+              (func (export "on_tick"))
+              (func (export "on_message") (param i32 i32 i32 i32 i32))
+              (func (export "on_client_write") (param $k i32) (param $v i32) (result i32)
+                (block $d
+                  (block $b2
+                    (block $b1
+                      (block $b0
+                        (local.get $v)
+                        (br_table $b0 $b1 $b2 $d)
+                      )
+                      (return (i32.const 10))
+                    )
+                    (return (i32.const 20))
+                  )
+                  (return (i32.const 30))
+                )
+                (i32.const 99)
+              )
+            )
+        "#;
+        let raw_wasm = wat::parse_str(wat).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let raw_mod = Module::new(&engine, &raw_wasm).unwrap();
+        let (inst_mod, _, map) =
+            WasmActorNode::compile_with_coverage_and_map(&engine, &raw_wasm).unwrap();
+
+        let mut raw_node = WasmActorNode::new(
+            engine.clone(),
+            raw_mod,
+            NodeId(0),
+            IncarnationId(0),
+            Seed64(9).derive_node_rng(NodeId(0), IncarnationId(0)),
+            1 << 20,
+        )
+        .unwrap();
+        let mut inst_node = WasmActorNode::new(
+            engine,
+            inst_mod,
+            NodeId(0),
+            IncarnationId(0),
+            Seed64(9).derive_node_rng(NodeId(0), IncarnationId(0)),
+            1 << 20,
+        )
+        .unwrap();
+        inst_node.set_instrumentation_map(map);
+
+        for arm in 0..=3i32 {
+            let (
+                StepOutcome::Completed {
+                    consumed_fuel: raw_fuel,
+                },
+                _,
+            ) = raw_node
+                .call_client_write(SimTimeNs(1), 0, arm, 10_000)
+                .unwrap()
+            else {
+                panic!("raw br_table failed");
+            };
+            // Run instrumented node with the EXACT tight fuel budget == raw_fuel!
+            // Without PROBE_FUEL_HEADROOM and 10-fuel BrTable refund, this would trap OutOfFuel!
+            let (
+                StepOutcome::Completed {
+                    consumed_fuel: inst_fuel,
+                },
+                _,
+            ) = inst_node
+                .call_client_write(SimTimeNs(1), 0, arm, raw_fuel)
+                .unwrap()
+            else {
+                panic!("instrumented br_table failed under exact fuel={raw_fuel} for arm={arm}");
+            };
+            assert_eq!(inst_fuel, raw_fuel, "BrTable fuel mismatch for arm={arm}");
+        }
+    }
+
+    #[test]
+    fn simulate_crash_and_restart_wipes_volatile_linear_memory() {
+        let wasm = actor_wat(r#"(i32.store (i32.const 4096) (i32.const 0x12345678))"#);
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let module = WasmActorNode::compile_instrumented(&engine, &wasm).unwrap();
+        let mut node = WasmActorNode::new(
+            engine,
+            module,
+            NodeId(0),
+            IncarnationId(0),
+            Seed64(7).derive_node_rng(NodeId(0), IncarnationId(0)),
+            4 << 20,
+        )
+        .unwrap();
+        node.call_init(1, 0).unwrap();
+        node.call_tick(SimTimeNs::from_ms(1), 10_000).unwrap();
+        assert_eq!(
+            i32::from_le_bytes(node.probe_memory(4096, 4).try_into().unwrap()),
+            0x12345678
+        );
+
+        node.simulate_crash_and_restart(
+            IncarnationId(1),
+            Seed64(7).derive_node_rng(NodeId(0), IncarnationId(1)),
+        )
+        .unwrap();
+        assert_eq!(
+            i32::from_le_bytes(node.probe_memory(4096, 4).try_into().unwrap()),
+            0,
+            "power-loss crash restart must wipe volatile RAM instead of copying raw memory"
         );
     }
 }

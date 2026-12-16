@@ -835,6 +835,88 @@ impl DetVfs {
         })
     }
 
+    /// Appends bytes to an open file by inode number (including unlinked-but-open orphans).
+    pub fn append_inode(&mut self, ino: u64, bytes: &[u8]) -> Result<usize, VfsError> {
+        if let Some(live_path) = self.path_for_inode(ino) {
+            return self.append(&live_path, bytes);
+        }
+        let cur_len = self
+            .orphan_inodes
+            .get(&ino)
+            .ok_or(VfsError::NotFound)?
+            .data
+            .len() as u64;
+        self.write_at_inode(ino, cur_len, bytes)
+    }
+
+    /// Resizes an open file by inode number (including unlinked-but-open orphans).
+    pub fn set_size_inode(&mut self, ino: u64, new_size: u64) -> Result<(), VfsError> {
+        if let Some(live_path) = self.path_for_inode(ino) {
+            return self.set_size(&live_path, new_size);
+        }
+        let sz = usize::try_from(new_size).map_err(|_| VfsError::InvalidArgument)?;
+        let orphan = self.orphan_inodes.get_mut(&ino).ok_or(VfsError::NotFound)?;
+        let old_len = orphan.data.len();
+        orphan.data.resize(sz, 0);
+        orphan.size_dirty = true;
+        if sz > old_len {
+            let start_sec = old_len / SECTOR_SIZE;
+            let end_sec = (sz - 1) / SECTOR_SIZE;
+            for s in start_sec..=end_sec {
+                orphan.dirty_sectors.insert(s);
+            }
+        } else {
+            orphan.dirty_sectors.retain(|&s| s * SECTOR_SIZE < sz);
+        }
+        Ok(())
+    }
+
+    /// Flushes an open file by inode number (no-op for unlinked orphans since no directory entry remains).
+    pub fn sync_inode(&mut self, ino: u64) -> Result<(), VfsError> {
+        if let Some(live_path) = self.path_for_inode(ino) {
+            return self.sync_file(&live_path);
+        }
+        if let Some(orphan) = self.orphan_inodes.get_mut(&ino) {
+            orphan.dirty_sectors.clear();
+            orphan.size_dirty = false;
+            return Ok(());
+        }
+        Err(VfsError::NotFound)
+    }
+
+    /// Checks disk quota for an open file by inode number (including unlinked-but-open orphans).
+    pub fn check_write_quota_inode(
+        &self,
+        ino: u64,
+        offset: u64,
+        len: usize,
+        append: bool,
+    ) -> Result<(), VfsError> {
+        if let Some(live_path) = self.path_for_inode(ino) {
+            return self.check_write_quota(&live_path, offset, len, append);
+        }
+        let Some(limit) = self.max_disk_bytes else {
+            return Ok(());
+        };
+        let orphan = self.orphan_inodes.get(&ino).ok_or(VfsError::NotFound)?;
+        let old_len = orphan.data.len();
+        let end = if append {
+            old_len.checked_add(len).ok_or(VfsError::InvalidArgument)?
+        } else {
+            let off = usize::try_from(offset).map_err(|_| VfsError::InvalidArgument)?;
+            off.checked_add(len).ok_or(VfsError::InvalidArgument)?
+        };
+        if end > old_len {
+            let needed = self
+                .total_cached_bytes()
+                .saturating_add((end - old_len) as u64);
+            if needed > limit {
+                return Err(VfsError::NoSpace);
+            }
+        }
+        Ok(())
+    }
+
     /// Canonical BLAKE3 hash over all durable and cached VFS state (order-invariant via BTreeMap).
     pub fn merkle_root(&self) -> PageHash {
         let mut h = blake3::Hasher::new();
@@ -917,6 +999,7 @@ impl DetVfs {
                 u8::from(cf.size_dirty),
                 u8::from(cf.fsyncgate_discarded),
                 u8::from(cf.replaced_durable),
+                u8::from(cf.phantom_discarded),
             ]);
             h.update(&(cf.data.len() as u64).to_le_bytes());
             h.update(&cf.data);
@@ -924,6 +1007,36 @@ impl DetVfs {
             for &sec in &cf.dirty_sectors {
                 h.update(&(sec as u64).to_le_bytes());
             }
+        }
+        h.update(&(self.durable_inodes.len() as u64).to_le_bytes());
+        for (&ino, bytes) in &self.durable_inodes {
+            h.update(&ino.to_le_bytes());
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        }
+        h.update(&(self.orphan_inodes.len() as u64).to_le_bytes());
+        for (&ino, cf) in &self.orphan_inodes {
+            h.update(&ino.to_le_bytes());
+            h.update(&[
+                u8::from(cf.created_unfsynced),
+                u8::from(cf.dir_entry_synced),
+                u8::from(cf.unlinked_unfsynced),
+                u8::from(cf.size_dirty),
+                u8::from(cf.fsyncgate_discarded),
+                u8::from(cf.replaced_durable),
+                u8::from(cf.phantom_discarded),
+            ]);
+            h.update(&(cf.data.len() as u64).to_le_bytes());
+            h.update(&cf.data);
+            h.update(&(cf.dirty_sectors.len() as u64).to_le_bytes());
+            for &sec in &cf.dirty_sectors {
+                h.update(&(sec as u64).to_le_bytes());
+            }
+        }
+        h.update(&(self.open_inode_refs.len() as u64).to_le_bytes());
+        for (&ino, &refs) in &self.open_inode_refs {
+            h.update(&ino.to_le_bytes());
+            h.update(&(refs as u64).to_le_bytes());
         }
         h.update(&(self.corrupted_sectors.len() as u64).to_le_bytes());
         for (&(ino, sec), &(byte_in_sec, bit_mask)) in &self.corrupted_sectors {
@@ -934,19 +1047,30 @@ impl DetVfs {
         }
         h.update(&self.misdirected_writes.to_le_bytes());
         h.update(&self.fsyncgate_eios.to_le_bytes());
+        h.update(&self.phantom_syncs.to_le_bytes());
         h.update(&self.disk_faults.torn_write_prob_ppm.to_le_bytes());
         h.update(&[
             u8::from(self.disk_faults.drop_unfsynced_creates),
             u8::from(self.disk_faults.require_parent_dir_sync),
+            match self.disk_faults.persistence_profile {
+                PersistenceProfile::StrictPosix => 0,
+                PersistenceProfile::Ext4Ordered => 1,
+                PersistenceProfile::XfsReorder => 2,
+            },
         ]);
         h.update(&self.disk_faults.read_bitrot_prob_ppm.to_le_bytes());
         h.update(&self.disk_faults.write_misdirect_prob_ppm.to_le_bytes());
         h.update(&self.disk_faults.crash_corrupt_prob_ppm.to_le_bytes());
         h.update(&self.disk_faults.fsync_eio_prob_ppm.to_le_bytes());
+        h.update(&self.disk_faults.phantom_write_prob_ppm.to_le_bytes());
         let fr = self.fault_rng.snapshot();
         h.update(&fr.seed);
         h.update(&fr.word_pos.to_le_bytes());
         h.update(&fr.stream.to_le_bytes());
+        h.update(&[match fr.version {
+            detwasm_types::RngVersion::V1LegacyModulo => 1,
+            detwasm_types::RngVersion::V2LemireUnbiased => 2,
+        }]);
         h.update(&self.disk_latency.base_read_ns.to_le_bytes());
         h.update(&self.disk_latency.base_write_ns.to_le_bytes());
         h.update(&self.disk_latency.base_sync_ns.to_le_bytes());
@@ -956,6 +1080,10 @@ impl DetVfs {
         h.update(&lr.seed);
         h.update(&lr.word_pos.to_le_bytes());
         h.update(&lr.stream.to_le_bytes());
+        h.update(&[match lr.version {
+            detwasm_types::RngVersion::V1LegacyModulo => 1,
+            detwasm_types::RngVersion::V2LemireUnbiased => 2,
+        }]);
         PageHash(*h.finalize().as_bytes())
     }
 
@@ -3449,5 +3577,43 @@ mod tests {
         );
         assert_eq!(rep_p.phantom_writes_dropped, 1);
         assert_eq!(pvfs.read_at("/ledger", 0, 32).unwrap(), b"v1-durable");
+    }
+
+    #[test]
+    fn merkle_root_captures_orphan_inodes_open_refs_and_persistence_profile() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/tmp.dat", true, false, true).unwrap();
+        vfs.write_at("/tmp.dat", 0, b"open-data").unwrap();
+        let ino = vfs.stat("/tmp.dat").unwrap().ino;
+
+        let h0 = vfs.merkle_root();
+        vfs.retain_open_inode(ino);
+        let h1 = vfs.merkle_root();
+        assert_ne!(h0, h1, "open_inode_refs must affect merkle_root");
+
+        vfs.unlink("/tmp.dat").unwrap();
+        let h2 = vfs.merkle_root();
+        assert_ne!(h1, h2);
+        vfs.append_inode(ino, b"-more").unwrap();
+        assert_eq!(vfs.read_at_inode(ino, 0, 64).unwrap(), b"open-data-more");
+        assert_ne!(
+            vfs.merkle_root(),
+            h2,
+            "orphan_inodes mutation must affect merkle_root"
+        );
+
+        vfs.release_open_inode(ino);
+        assert!(vfs.read_at_inode(ino, 0, 16).is_err());
+
+        let h_pre_prof = vfs.merkle_root();
+        vfs.set_disk_faults(DiskFaultConfig {
+            persistence_profile: PersistenceProfile::Ext4Ordered,
+            ..Default::default()
+        });
+        assert_ne!(
+            vfs.merkle_root(),
+            h_pre_prof,
+            "persistence_profile must affect merkle_root"
+        );
     }
 }

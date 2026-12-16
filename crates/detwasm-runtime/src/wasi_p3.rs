@@ -24,7 +24,7 @@ use crate::vfs::{CrashDiskReport, DetVfs, VfsError, VfsFileType};
 use crate::wasi_core::{
     ClusterShared, DetWasiConfig, DetWasiExit, WasiClusterFault, WasiClusterManifest,
     WasiClusterReport, WasiRunOutcome, apply_monotonic_drift, apply_wall_clock_skew,
-    build_wasi_component_engine, build_wasi_component_engine_with_options,
+    build_wasi_component_engine, build_wasi_component_engine_with_pool_config,
     local_monotonic_to_global_ns, noop_waker,
 };
 
@@ -84,6 +84,7 @@ impl HasData for P3HostData {
 #[derive(Debug, Clone)]
 struct P3DescriptorBacking {
     path: String,
+    ino: Option<u64>,
     is_dir: bool,
     readable: bool,
     writable: bool,
@@ -324,7 +325,13 @@ impl<D, T: Unpin + Send + Sync + 'static, E: Send + 'static> StreamProducer<D>
 /// Bounded 64 KiB streaming VFS reader that pulls chunks on demand without whole-file buffering.
 struct VfsReadStreamProducer {
     vfs: Arc<Mutex<DetVfs>>,
+    shared: Arc<Mutex<ClusterShared>>,
+    wait_deadlines: Arc<Mutex<BTreeMap<u64, u64>>>,
+    timer_id: u64,
+    cluster_mode: bool,
+    pending_deadline_ns: Option<u64>,
     path: String,
+    ino: Option<u64>,
     offset: u64,
     finished: bool,
     completion: Arc<Mutex<CompletionState<filesystem::types::ErrorCode>>>,
@@ -332,6 +339,14 @@ struct VfsReadStreamProducer {
 
 impl Drop for VfsReadStreamProducer {
     fn drop(&mut self) {
+        if let Ok(mut dl) = self.wait_deadlines.lock() {
+            dl.remove(&self.timer_id);
+        }
+        if let Some(ino) = self.ino.take()
+            && let Ok(mut vfs) = self.vfs.lock()
+        {
+            vfs.release_open_inode(ino);
+        }
         if !self.finished {
             self.finished = true;
             CompletionState::finish(&self.completion, None);
@@ -344,40 +359,80 @@ impl<D> StreamProducer<D> for VfsReadStreamProducer {
     type Buffer = VecBuffer<u8>;
 
     fn poll_produce<'a>(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         store: StoreContextMut<D>,
         mut destination: Destination<'a, Self::Item, Self::Buffer>,
         _finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
         const CHUNK_BYTES: usize = 65_536;
-        if self.finished {
+        let this = self.get_mut();
+        if this.finished {
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
         let rem = destination.remaining(store);
         if rem == Some(0) {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
-        let max_take = rem.unwrap_or(CHUNK_BYTES).clamp(1, CHUNK_BYTES);
-        let chunk_res =
-            self.vfs
+        if let Some(deadline_ns) = this.pending_deadline_ns {
+            let mut sh = this.shared.lock().unwrap();
+            if sh.now.0 < deadline_ns {
+                this.wait_deadlines
+                    .lock()
+                    .unwrap()
+                    .insert(this.timer_id, deadline_ns);
+                sh.p3_wakers.push(cx.waker().clone());
+                return Poll::Pending;
+            }
+            drop(sh);
+            this.wait_deadlines.lock().unwrap().remove(&this.timer_id);
+            this.pending_deadline_ns = None;
+        } else {
+            let lat_ns = this
+                .vfs
                 .lock()
                 .unwrap()
-                .read_at_with_faults(&self.path, self.offset, max_take);
+                .sample_io_latency_ns(crate::vfs::DiskOpKind::Read);
+            if lat_ns > 0 {
+                if this.cluster_mode {
+                    let mut sh = this.shared.lock().unwrap();
+                    let deadline_ns = sh.now.0.saturating_add(lat_ns);
+                    this.pending_deadline_ns = Some(deadline_ns);
+                    this.wait_deadlines
+                        .lock()
+                        .unwrap()
+                        .insert(this.timer_id, deadline_ns);
+                    sh.p3_wakers.push(cx.waker().clone());
+                    return Poll::Pending;
+                } else {
+                    let mut sh = this.shared.lock().unwrap();
+                    sh.now = sh.now.saturating_add(lat_ns);
+                }
+            }
+        }
+        let max_take = rem.unwrap_or(CHUNK_BYTES).clamp(1, CHUNK_BYTES);
+        let chunk_res = {
+            let mut vfs = this.vfs.lock().unwrap();
+            if let Some(ino) = this.ino {
+                vfs.read_at_inode(ino, this.offset, max_take)
+            } else {
+                vfs.read_at_with_faults(&this.path, this.offset, max_take)
+            }
+        };
         match chunk_res {
             Ok(bytes) if bytes.is_empty() => {
-                self.finished = true;
-                CompletionState::finish(&self.completion, None);
+                this.finished = true;
+                CompletionState::finish(&this.completion, None);
                 Poll::Ready(Ok(StreamResult::Dropped))
             }
             Ok(bytes) => {
-                self.offset = self.offset.saturating_add(bytes.len() as u64);
+                this.offset = this.offset.saturating_add(bytes.len() as u64);
                 destination.set_buffer(bytes.into());
                 Poll::Ready(Ok(StreamResult::Completed))
             }
             Err(e) => {
-                self.finished = true;
-                CompletionState::finish(&self.completion, Some(map_vfs_err(e)));
+                this.finished = true;
+                CompletionState::finish(&this.completion, Some(map_vfs_err(e)));
                 Poll::Ready(Ok(StreamResult::Dropped))
             }
         }
@@ -418,59 +473,44 @@ impl<E> Drop for VecByteConsumer<E> {
 
 /// Stream consumer that writes incoming bytes into a `DetVfs` file at a running offset.
 struct VfsWriteConsumer {
+    node_id: NodeId,
     vfs: Arc<Mutex<DetVfs>>,
     shared: Arc<Mutex<ClusterShared>>,
+    wait_deadlines: Arc<Mutex<BTreeMap<u64, u64>>>,
+    timer_id: u64,
+    cluster_mode: bool,
+    pending_write: Option<(Vec<u8>, u64)>,
     path: String,
+    ino: Option<u64>,
     offset: u64,
     append: bool,
     completion: Arc<Mutex<CompletionState<filesystem::types::ErrorCode>>>,
 }
 
-impl<D> StreamConsumer<D> for VfsWriteConsumer {
-    type Item = u8;
-
-    fn poll_consume(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        mut store: StoreContextMut<D>,
-        mut source: Source<'_, Self::Item>,
-        _finish: bool,
-    ) -> Poll<wasmtime::Result<StreamResult>> {
-        let incoming = source.remaining(&mut store);
-        if incoming > 0 {
-            let quota_res = self.vfs.lock().unwrap().check_write_quota(
-                &self.path,
-                self.offset,
-                incoming,
-                self.append,
-            );
-            if let Err(e) = quota_res {
-                CompletionState::finish(&self.completion, Some(map_vfs_err(e)));
-                return Poll::Ready(Ok(StreamResult::Dropped));
-            }
-        }
-        let cap = incoming.clamp(1, 65536);
-        let mut chunk = Vec::with_capacity(cap);
-        source.read(&mut store, &mut chunk)?;
-        if chunk.is_empty() {
-            return Poll::Ready(Ok(StreamResult::Completed));
-        }
-        let (write_res, lat_ns) = {
+impl VfsWriteConsumer {
+    fn commit_chunk(&mut self, chunk: &[u8]) -> Poll<wasmtime::Result<StreamResult>> {
+        let write_res = {
             let mut vfs = self.vfs.lock().unwrap();
-            let r = if self.append {
-                vfs.append(&self.path, &chunk)
+            if let Some(ino) = self.ino {
+                if self.append {
+                    vfs.append_inode(ino, chunk)
+                } else {
+                    vfs.write_at_inode(ino, self.offset, chunk)
+                }
+            } else if self.append {
+                vfs.append(&self.path, chunk)
             } else {
-                vfs.write_at(&self.path, self.offset, &chunk)
-            };
-            let lat = vfs.sample_io_latency_ns(crate::vfs::DiskOpKind::Write);
-            (r, lat)
+                vfs.write_at(&self.path, self.offset, chunk)
+            }
         };
-        if lat_ns > 0 {
-            let mut sh = self.shared.lock().unwrap();
-            sh.now = sh.now.saturating_add(lat_ns);
-        }
         match write_res {
             Ok(n) => {
+                self.shared.lock().unwrap().record_trace(
+                    self.node_id,
+                    detwasm_types::trace_kind::DISK_WRITE,
+                    n as u32,
+                    [0u8; 32],
+                );
                 if !self.append {
                     self.offset = self.offset.saturating_add(n as u64);
                 }
@@ -484,8 +524,88 @@ impl<D> StreamConsumer<D> for VfsWriteConsumer {
     }
 }
 
+impl<D> StreamConsumer<D> for VfsWriteConsumer {
+    type Item = u8;
+
+    fn poll_consume(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut store: StoreContextMut<D>,
+        mut source: Source<'_, Self::Item>,
+        _finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        let this = self.get_mut();
+        if let Some((chunk, deadline_ns)) = this.pending_write.take() {
+            let mut sh = this.shared.lock().unwrap();
+            if sh.now.0 < deadline_ns {
+                this.pending_write = Some((chunk, deadline_ns));
+                this.wait_deadlines
+                    .lock()
+                    .unwrap()
+                    .insert(this.timer_id, deadline_ns);
+                sh.p3_wakers.push(cx.waker().clone());
+                return Poll::Pending;
+            }
+            drop(sh);
+            this.wait_deadlines.lock().unwrap().remove(&this.timer_id);
+            return this.commit_chunk(&chunk);
+        }
+        let incoming = source.remaining(&mut store);
+        if incoming > 0 {
+            let quota_res = {
+                let vfs = this.vfs.lock().unwrap();
+                if let Some(ino) = this.ino {
+                    vfs.check_write_quota_inode(ino, this.offset, incoming, this.append)
+                } else {
+                    vfs.check_write_quota(&this.path, this.offset, incoming, this.append)
+                }
+            };
+            if let Err(e) = quota_res {
+                CompletionState::finish(&this.completion, Some(map_vfs_err(e)));
+                return Poll::Ready(Ok(StreamResult::Dropped));
+            }
+        }
+        let cap = incoming.clamp(1, 65536);
+        let mut chunk = Vec::with_capacity(cap);
+        source.read(&mut store, &mut chunk)?;
+        if chunk.is_empty() {
+            return Poll::Ready(Ok(StreamResult::Completed));
+        }
+        let lat_ns = this
+            .vfs
+            .lock()
+            .unwrap()
+            .sample_io_latency_ns(crate::vfs::DiskOpKind::Write);
+        if lat_ns > 0 {
+            if this.cluster_mode {
+                let mut sh = this.shared.lock().unwrap();
+                let deadline_ns = sh.now.0.saturating_add(lat_ns);
+                this.pending_write = Some((chunk, deadline_ns));
+                this.wait_deadlines
+                    .lock()
+                    .unwrap()
+                    .insert(this.timer_id, deadline_ns);
+                sh.p3_wakers.push(cx.waker().clone());
+                return Poll::Pending;
+            } else {
+                let mut sh = this.shared.lock().unwrap();
+                sh.now = sh.now.saturating_add(lat_ns);
+            }
+        }
+        this.commit_chunk(&chunk)
+    }
+}
+
 impl Drop for VfsWriteConsumer {
     fn drop(&mut self) {
+        if let Ok(mut dl) = self.wait_deadlines.lock() {
+            dl.remove(&self.timer_id);
+        }
+        if let Some(ino) = self.ino.take()
+            && let Ok(mut vfs) = self.vfs.lock()
+        {
+            vfs.release_open_inode(ino);
+        }
         CompletionState::finish(&self.completion, None);
     }
 }
@@ -594,6 +714,14 @@ impl Drop for DetWasiP3Host {
             }
             for sid in self.udp_sockets.values() {
                 sh.sockets.close_any(*sid);
+            }
+            sh.sockets.gc_closed_sockets();
+        }
+        if let Ok(mut vfs) = self.vfs.lock() {
+            for d in self.descriptors.values() {
+                if let Some(ino) = d.ino {
+                    vfs.release_open_inode(ino);
+                }
             }
         }
     }
@@ -872,6 +1000,7 @@ impl filesystem::preopens::Host for DetWasiP3Host {
             r,
             P3DescriptorBacking {
                 path: "/".to_string(),
+                ino: None,
                 is_dir: true,
                 readable: true,
                 writable: true,
@@ -886,7 +1015,11 @@ impl filesystem::types::Host for DetWasiP3Host {}
 
 impl filesystem::types::HostDescriptor for DetWasiP3Host {
     fn drop(&mut self, rep: Resource<ResP3Descriptor>) -> wasmtime::Result<()> {
-        self.descriptors.remove(&rep.rep());
+        if let Some(d) = self.descriptors.remove(&rep.rep())
+            && let Some(ino) = d.ino
+        {
+            self.vfs.lock().unwrap().release_open_inode(ino);
+        }
         Ok(())
     }
 }
@@ -906,17 +1039,38 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 None => Err(filesystem::types::ErrorCode::BadDescriptor),
                 Some(d) if d.is_dir => Err(filesystem::types::ErrorCode::IsDirectory),
                 Some(d) if !d.readable => Err(filesystem::types::ErrorCode::NotPermitted),
-                Some(d) => Ok((host.vfs.clone(), d.path)),
+                Some(d) => {
+                    if let Some(ino) = d.ino {
+                        host.vfs.lock().unwrap().retain_open_inode(ino);
+                    }
+                    let tid = host.next_timer_id;
+                    host.next_timer_id = host.next_timer_id.wrapping_add(1).max(1);
+                    Ok((
+                        host.vfs.clone(),
+                        host.shared.clone(),
+                        host.wait_deadlines.clone(),
+                        tid,
+                        host.cluster_mode,
+                        d.path,
+                        d.ino,
+                    ))
+                }
             }
         };
         match open_res {
-            Ok((vfs, path)) => {
+            Ok((vfs, shared, wait_deadlines, timer_id, cluster_mode, path, ino)) => {
                 let comp = CompletionState::<filesystem::types::ErrorCode>::new(false);
                 let stream = StreamReader::new(
                     &mut store,
                     VfsReadStreamProducer {
                         vfs,
+                        shared,
+                        wait_deadlines,
+                        timer_id,
+                        cluster_mode,
+                        pending_deadline_ns: None,
                         path,
+                        ino,
                         offset,
                         finished: false,
                         completion: comp.clone(),
@@ -957,11 +1111,17 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
         data: StreamReader<u8>,
         offset: filesystem::types::Filesize,
     ) -> wasmtime::Result<FutureReader<Result<(), filesystem::types::ErrorCode>>> {
-        let (vfs, shared, desc) = {
+        let (node_id, vfs, shared, wait_deadlines, timer_id, cluster_mode, desc) = {
             let host = store.get();
+            let tid = host.next_timer_id;
+            host.next_timer_id = host.next_timer_id.wrapping_add(1).max(1);
             (
+                host.node_id,
                 host.vfs.clone(),
                 host.shared.clone(),
+                host.wait_deadlines.clone(),
+                tid,
+                host.cluster_mode,
                 host.descriptors.get(&self_.rep()).cloned(),
             )
         };
@@ -992,13 +1152,22 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 },
             );
         }
+        if let Some(ino) = d.ino {
+            vfs.lock().unwrap().retain_open_inode(ino);
+        }
         let comp = CompletionState::<filesystem::types::ErrorCode>::new(false);
         data.pipe(
             &mut store,
             VfsWriteConsumer {
+                node_id,
                 vfs,
                 shared,
+                wait_deadlines,
+                timer_id,
+                cluster_mode,
+                pending_write: None,
                 path: d.path,
+                ino: d.ino,
                 offset,
                 append: false,
                 completion: comp.clone(),
@@ -1018,11 +1187,17 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
         self_: Resource<ResP3Descriptor>,
         data: StreamReader<u8>,
     ) -> wasmtime::Result<FutureReader<Result<(), filesystem::types::ErrorCode>>> {
-        let (vfs, shared, desc) = {
+        let (node_id, vfs, shared, wait_deadlines, timer_id, cluster_mode, desc) = {
             let host = store.get();
+            let tid = host.next_timer_id;
+            host.next_timer_id = host.next_timer_id.wrapping_add(1).max(1);
             (
+                host.node_id,
                 host.vfs.clone(),
                 host.shared.clone(),
+                host.wait_deadlines.clone(),
+                tid,
+                host.cluster_mode,
                 host.descriptors.get(&self_.rep()).cloned(),
             )
         };
@@ -1049,13 +1224,22 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 },
             );
         }
+        if let Some(ino) = d.ino {
+            vfs.lock().unwrap().retain_open_inode(ino);
+        }
         let comp = CompletionState::<filesystem::types::ErrorCode>::new(false);
         data.pipe(
             &mut store,
             VfsWriteConsumer {
+                node_id,
                 vfs,
                 shared,
+                wait_deadlines,
+                timer_id,
+                cluster_mode,
+                pending_write: None,
                 path: d.path,
+                ino: d.ino,
                 offset: 0,
                 append: true,
                 completion: comp.clone(),
@@ -1149,12 +1333,25 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
         // Commit the sync barrier ONLY after waking from the latency wait without a crash.
         let res = accessor.with(|mut store| {
             let host = store.get();
-            let mut vfs = host.vfs.lock().unwrap();
-            if d.is_dir {
-                vfs.sync_dir(&d.path).map_err(map_vfs_err)
-            } else {
-                vfs.sync_file(&d.path).map_err(map_vfs_err)
+            let r = {
+                let mut vfs = host.vfs.lock().unwrap();
+                if d.is_dir {
+                    vfs.sync_dir(&d.path).map_err(map_vfs_err)
+                } else if let Some(ino) = d.ino {
+                    vfs.sync_inode(ino).map_err(map_vfs_err)
+                } else {
+                    vfs.sync_file(&d.path).map_err(map_vfs_err)
+                }
+            };
+            if r.is_ok() {
+                host.shared.lock().unwrap().record_trace(
+                    host.node_id,
+                    detwasm_types::trace_kind::SYNC_COMMIT,
+                    u32::from(d.is_dir),
+                    [0u8; 32],
+                );
             }
+            r
         });
         Ok(res)
     }
@@ -1217,11 +1414,13 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             if !d.writable {
                 return Err(filesystem::types::ErrorCode::NotPermitted);
             }
-            host.vfs
-                .lock()
-                .unwrap()
-                .set_size(&d.path, size)
-                .map_err(map_vfs_err)
+            let mut vfs = host.vfs.lock().unwrap();
+            let res = if let Some(ino) = d.ino {
+                vfs.set_size_inode(ino, size)
+            } else {
+                vfs.set_size(&d.path, size)
+            };
+            res.map_err(map_vfs_err)
         }))
     }
 
@@ -1368,10 +1567,13 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             let Some(d) = host.descriptors.get(&self_.rep()).cloned() else {
                 return Err(filesystem::types::ErrorCode::BadDescriptor);
             };
-            host.vfs
-                .lock()
-                .unwrap()
-                .stat(&d.path)
+            let vfs = host.vfs.lock().unwrap();
+            let st_res = if let Some(ino) = d.ino {
+                vfs.stat_inode(ino)
+            } else {
+                vfs.stat(&d.path)
+            };
+            st_res
                 .map(|st| vfs_stat_to_p3(st, host.now_ns()))
                 .map_err(map_vfs_err)
         }))
@@ -1512,7 +1714,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
 
             let full = DetVfs::resolve_path(&parent.path, &path).map_err(map_vfs_err)?;
             let wall_ns = host.wall_clock_ns();
-            let (resolved, is_dir) = {
+            let (resolved, is_dir, ino) = {
                 let mut vfs = host.vfs.lock().unwrap();
                 vfs.set_clock_ns(wall_ns);
                 if directory {
@@ -1529,7 +1731,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                     if truncate {
                         return Err(filesystem::types::ErrorCode::IsDirectory);
                     }
-                    (res, true)
+                    (res, true, None)
                 } else {
                     match vfs.stat_with_follow(&full, follow) {
                         Ok(st) if st.file_type == VfsFileType::Directory => {
@@ -1542,13 +1744,17 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                             let res = vfs
                                 .resolve_path_following(&full, follow)
                                 .map_err(map_vfs_err)?;
-                            (res, true)
+                            (res, true, None)
                         }
                         _ => {
                             let res = vfs
                                 .open_file_with_follow(&full, create, exclusive, truncate, follow)
                                 .map_err(map_vfs_err)?;
-                            (res, false)
+                            let ino = vfs.stat(&res).ok().map(|s| s.ino);
+                            if let Some(inode) = ino {
+                                vfs.retain_open_inode(inode);
+                            }
+                            (res, false, ino)
                         }
                     }
                 }
@@ -1558,6 +1764,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 r,
                 P3DescriptorBacking {
                     path: resolved,
+                    ino,
                     is_dir,
                     readable: req_read && parent.readable,
                     writable: req_write && parent.writable,
@@ -1701,8 +1908,10 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             ) {
                 (Some(a), Some(b)) => {
                     let vfs = host.vfs.lock().unwrap();
-                    match (vfs.stat(&a.path), vfs.stat(&b.path)) {
-                        (Ok(sa), Ok(sb)) => sa.ino == sb.ino,
+                    let ino_a = a.ino.or_else(|| vfs.stat(&a.path).ok().map(|s| s.ino));
+                    let ino_b = b.ino.or_else(|| vfs.stat(&b.path).ok().map(|s| s.ino));
+                    match (ino_a, ino_b) {
+                        (Some(ia), Some(ib)) => ia == ib,
                         _ => a.path == b.path,
                     }
                 }
@@ -1721,12 +1930,13 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             let Some(d) = host.descriptors.get(&self_.rep()) else {
                 return Err(filesystem::types::ErrorCode::BadDescriptor);
             };
-            let st = host
-                .vfs
-                .lock()
-                .unwrap()
-                .stat(&d.path)
-                .map_err(map_vfs_err)?;
+            let vfs = host.vfs.lock().unwrap();
+            let st = if let Some(ino) = d.ino {
+                vfs.stat_inode(ino)
+            } else {
+                vfs.stat(&d.path)
+            }
+            .map_err(map_vfs_err)?;
             Ok(filesystem::types::MetadataHashValue {
                 lower: st.ino,
                 upper: 0,
@@ -2352,6 +2562,7 @@ impl sockets::types::HostTcpSocket for DetWasiP3Host {
         if let Some(id) = self.tcp_sockets.remove(&rep.rep()) {
             let mut sh = self.shared.lock().unwrap();
             sh.sockets.close(id);
+            sh.sockets.gc_closed_sockets();
             sh.io_progress = true;
             sh.wake_all_p3();
         }
@@ -2729,7 +2940,9 @@ impl sockets::types::HostUdpSocket for DetWasiP3Host {
 
     fn drop(&mut self, rep: Resource<ResP3UdpSocket>) -> wasmtime::Result<()> {
         if let Some(id) = self.udp_sockets.remove(&rep.rep()) {
-            self.shared.lock().unwrap().sockets.udp_close(id);
+            let mut sh = self.shared.lock().unwrap();
+            sh.sockets.udp_close(id);
+            sh.sockets.gc_closed_sockets();
         }
         Ok(())
     }
@@ -2972,7 +3185,10 @@ impl DetWasiP3Cluster {
         }
 
         let node_ids: Vec<NodeId> = node_cfgs.iter().map(|c| c.node_id).collect();
-        let mut next_swizzle_ns: Option<u64> = self.swizzle_clog.map(|_| 0u64);
+        let start_ns = self.shared.lock().unwrap().now.0;
+        let mut next_swizzle_ns: Option<u64> = self
+            .swizzle_clog
+            .map(|(_, interval_ns)| start_ns.saturating_add(interval_ns.max(1)));
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         let mut fault_cursor = 0usize;
@@ -2984,6 +3200,20 @@ impl DetWasiP3Cluster {
                 let now = sh.now;
                 if sh.sockets.deliver_ready(now) {
                     sh.io_progress = true;
+                    sh.wake_all_p3();
+                }
+                sh.sockets.gc_closed_sockets();
+                let expired = sh.sockets.expire_clogs(now);
+                if !expired.is_empty() {
+                    sh.io_progress = true;
+                    for (src, dst) in expired {
+                        sh.record_trace(
+                            src,
+                            detwasm_types::trace_kind::PARTITION_OFF,
+                            dst.0,
+                            [0u8; 32],
+                        );
+                    }
                     sh.wake_all_p3();
                 }
                 if let (Some((sc, interval_ns)), Some(due_ns)) =
@@ -2999,7 +3229,7 @@ impl DetWasiP3Cluster {
                             [0u8; 32],
                         );
                     }
-                    next_swizzle_ns = Some(now.0.saturating_add(interval_ns));
+                    next_swizzle_ns = Some(now.0.saturating_add(interval_ns.max(1)));
                 }
                 now.0
             };
@@ -3241,11 +3471,26 @@ impl DetWasiP3Cluster {
                     next_ns = next_ns.min(min_dl);
                 }
             }
-            if let Some(pkt_ns) = self.shared.lock().unwrap().sockets.next_delivery_ns() {
-                next_ns = next_ns.min(pkt_ns);
+            {
+                let sh = self.shared.lock().unwrap();
+                let now = sh.now;
+                if let Some(pkt_ns) = sh.sockets.next_delivery_ns() {
+                    next_ns = next_ns.min(pkt_ns);
+                }
+                if let Some(unclog_at) = sh.sockets.next_clog_expiry_ns(now) {
+                    next_ns = next_ns.min(unclog_at);
+                }
+                if let Some(refill_at) = sh.sockets.next_bandwidth_refill_ns(now) {
+                    next_ns = next_ns.min(refill_at);
+                }
             }
             if fault_cursor < self.faults.len() {
                 next_ns = next_ns.min(self.faults[fault_cursor].at_ns());
+            }
+            if next_ns != u64::MAX
+                && let Some(swizzle_at) = next_swizzle_ns
+            {
+                next_ns = next_ns.min(swizzle_at);
             }
             if next_ns == u64::MAX {
                 return Err(DetError::Simulation(
@@ -3389,7 +3634,9 @@ pub fn run_wasip3_manifest(
     base_dir: &std::path::Path,
     manifest: &WasiClusterManifest,
 ) -> Result<WasiClusterReport, DetError> {
-    let engine = build_wasi_component_engine_with_options(manifest.use_pooling_allocator)?;
+    let pool_cfg = manifest.pool_config.unwrap_or_default();
+    let engine =
+        build_wasi_component_engine_with_pool_config(manifest.use_pooling_allocator, pool_cfg)?;
     let mut sockets = DetSocketHub::new();
     sockets.set_max_recv_buf_bytes(manifest.tcp_recv_buf_bytes);
     sockets.set_default_delay_ns(manifest.tcp_delay_ms.saturating_mul(1_000_000));
@@ -3397,6 +3644,12 @@ pub fn run_wasip3_manifest(
     sockets.set_tcp_pathology(manifest.tcp_pathology.clone());
     sockets.set_udp_pathology(manifest.udp_pathology.clone());
     sockets.set_grey_failure(manifest.grey_failure.clone());
+    if manifest.isolate_loopback {
+        sockets.set_loopback_isolated(true);
+        for node in &manifest.nodes {
+            sockets.register_node_netns(NodeId(node.id));
+        }
+    }
 
     let mut cluster = DetWasiP3Cluster::new(engine.clone(), SimTimeNs::ZERO, sockets);
     if let Some(sc) = manifest.swizzle_clog {
@@ -3442,7 +3695,7 @@ pub fn run_wasip3_manifest(
                 env: node.env.clone(),
                 stdin: Vec::new(),
                 fuel_budget: node.fuel,
-                max_memory_bytes: 64 * 1024 * 1024,
+                max_memory_bytes: pool_cfg.max_memory_bytes,
                 clock_offset_ns: node.clock_offset_ns,
                 clock_drift_ppm: node.clock_drift_ppm,
             },
@@ -3497,9 +3750,19 @@ mod tests {
         vfs.write_at("/big.bin", 0, &payload).unwrap();
         let vfs_arc = Arc::new(Mutex::new(vfs));
         let comp = CompletionState::<filesystem::types::ErrorCode>::new(false);
+        let shared = Arc::new(Mutex::new(ClusterShared::new(
+            SimTimeNs::ZERO,
+            DetSocketHub::new(),
+        )));
         let mut prod = VfsReadStreamProducer {
             vfs: vfs_arc,
+            shared,
+            wait_deadlines: Arc::new(Mutex::new(BTreeMap::new())),
+            timer_id: 1,
+            cluster_mode: false,
+            pending_deadline_ns: None,
             path: "/big.bin".into(),
+            ino: None,
             offset: 0,
             finished: false,
             completion: comp.clone(),
