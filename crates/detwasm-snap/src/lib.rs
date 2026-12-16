@@ -28,12 +28,22 @@ pub use delta::{
     simd_page_is_zero_4k, simd_pages_equal_4k, xor_delta_apply_inplace, xor_delta_encode,
     xor_delta_reconstruct,
 };
-use detwasm_types::{DetRngState, DetVal, IncarnationId, NodeId, PageHash, SimTimeNs, SnapshotId};
+use detwasm_types::{
+    DetRngState, DetVal, IncarnationId, NodeId, PageHash, RngVersion, SimTimeNs, SnapshotId,
+};
 pub use page_tree::{PageTree, SNAP_PAGE_SIZE, zobrist_mix128};
 pub use tracked_region::{
-    DirtyBackendTier, TrackedRegion, host_os_page_size, probe_dirty_backend_tier,
-    recommended_tier_for_heap, snapshot_backend_name,
+    DirtyBackendTier, SMALL_HEAP_THRESHOLD, TrackedRegion, host_os_page_size,
+    probe_dirty_backend_tier, recommended_tier_for_heap, snapshot_backend_name,
 };
+
+#[inline]
+const fn rng_version_tag(version: RngVersion) -> u8 {
+    match version {
+        RngVersion::V1LegacyModulo => 1,
+        RngVersion::V2LemireUnbiased => 2,
+    }
+}
 
 /// Serializable snapshot of a single Wasm `funcref` table (size + canonical function indices).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +141,7 @@ impl NodeSnapshot {
         h.update(&rng.seed);
         h.update(&rng.stream.to_le_bytes());
         h.update(&rng.word_pos.to_le_bytes());
+        h.update(&[rng_version_tag(rng.version)]);
         PageHash(*h.finalize().as_bytes())
     }
 
@@ -154,6 +165,7 @@ impl NodeSnapshot {
                 h.update(&fr.seed);
                 h.update(&fr.stream.to_le_bytes());
                 h.update(&fr.word_pos.to_le_bytes());
+                h.update(&[rng_version_tag(fr.version)]);
                 PageHash(*h.finalize().as_bytes())
             }
         }
@@ -193,12 +205,21 @@ impl<S> ClusterSnapshot<S> {
     }
 
     /// Computes a fast 128-bit Zobrist cluster state digest over `(now, nodes)`.
+    ///
+    /// Incorporates each node's full `state_hash` (covering globals, tables, RNGs, incarnation,
+    /// and linear memory) alongside `memory.zobrist_hash` so non-memory mutations always alter
+    /// the resulting 128-bit Zobrist digest.
     pub fn compute_cluster_zobrist(now: SimTimeNs, nodes: &[NodeSnapshot]) -> u128 {
         let mut acc = u128::from(now.0).wrapping_mul(0x9E37_79B9_7F4A_7C15_D1B5_4A32_D192_ED03);
         for n in nodes {
+            let h_lo = u128::from_le_bytes(n.state_hash.0[0..16].try_into().unwrap());
+            let h_hi = u128::from_le_bytes(n.state_hash.0[16..32].try_into().unwrap());
+            let state_mix = h_lo ^ h_hi.rotate_left(47);
             let node_mix = (u128::from(n.node_id.0) << 64) ^ u128::from(n.incarnation.0);
-            acc ^= n.memory.zobrist_hash.rotate_left((n.node_id.0 * 13) & 127)
+            let combined = (n.memory.zobrist_hash ^ state_mix)
+                .rotate_left((n.node_id.0.wrapping_mul(13)) & 127)
                 ^ node_mix.wrapping_mul(0xD6E8_FEB8_6659_FD93_94D0_49BB_1331_11EB);
+            acc ^= combined;
         }
         acc
     }
@@ -399,61 +420,98 @@ impl<S> SnapshotStore<S> {
         let mut incremental_slab_bytes = 0usize;
 
         for (node_idx, node) in nodes.iter().enumerate() {
-            let num_4k = node.memory.byte_len.div_ceil(SNAP_PAGE_SIZE);
-            let mut node_handles = Vec::new();
             let parent_entry = parent.and_then(|pid| self.entries.get(&pid));
             let parent_node = parent_entry.and_then(|e| e.snapshot.nodes.get(node_idx));
             let parent_handles = parent_entry.and_then(|e| e.slab_pages.get(node_idx));
 
-            for page_idx in 0..num_4k {
-                let Some(page_bytes) = node.memory.get_page(page_idx) else {
-                    continue;
-                };
-                let parent_pid = parent_handles.and_then(|hs| {
-                    hs.binary_search_by_key(&page_idx, |(idx, _)| *idx)
-                        .ok()
-                        .map(|pos| hs[pos].1)
-                });
-                let pid = if let Some(ppid) = parent_pid {
-                    let unchanged = parent_node
-                        .and_then(|pn| pn.memory.get_page(page_idx))
-                        .is_some_and(|pb| {
-                            std::ptr::eq(pb.as_ptr(), page_bytes.as_ptr())
-                                || simd_pages_equal_4k(pb, page_bytes)
-                        });
-                    if unchanged {
-                        self.slab.retain(ppid);
-                        ppid
-                    } else {
-                        self.slab
-                            .store_delta_or_keyframe(ppid, page_bytes)
-                            .unwrap_or_else(|_| self.slab.store_keyframe(page_bytes))
+            let mut node_handles = Vec::new();
+            if let (Some(pnode), Some(phandles)) = (parent_node, parent_handles) {
+                // O(D_diff) incremental update: only pages differing between parent and child
+                // are encoded into CasSlabArena; unchanged parent handles are retained directly
+                // without walking 0..num_4k or re-counting shared bytes in incremental_slab_bytes.
+                let mut diff_pages = Vec::new();
+                pnode.memory.diff_to(&node.memory, &mut diff_pages);
+                diff_pages.sort_unstable_by_key(|(idx, _)| *idx);
+                let new_max_pages = node.memory.byte_len.div_ceil(SNAP_PAGE_SIZE);
+
+                node_handles.reserve(phandles.len().saturating_add(diff_pages.len()));
+                let mut pi = 0usize;
+                let mut di = 0usize;
+                while pi < phandles.len() || di < diff_pages.len() {
+                    let next_p = phandles.get(pi).copied();
+                    let next_d = diff_pages.get(di);
+                    match (next_p, next_d) {
+                        (Some((p_idx, p_pid)), Some((d_idx, d_opt))) if p_idx < *d_idx => {
+                            if p_idx < new_max_pages {
+                                self.slab.retain(p_pid);
+                                node_handles.push((p_idx, p_pid));
+                            }
+                            pi += 1;
+                        }
+                        (Some((p_idx, p_pid)), Some((d_idx, d_opt))) if p_idx == *d_idx => {
+                            if p_idx < new_max_pages
+                                && let Some(page_bytes) = d_opt.as_deref()
+                            {
+                                let pid = self
+                                    .slab
+                                    .store_delta_or_keyframe(p_pid, page_bytes)
+                                    .unwrap_or_else(|_| self.slab.store_keyframe(page_bytes));
+                                if pid.is_delta() {
+                                    delta_page_count += 1;
+                                }
+                                if pid != p_pid {
+                                    incremental_slab_bytes = incremental_slab_bytes
+                                        .saturating_add(SLAB_CLASS_SIZES[pid.size_class()]);
+                                }
+                                node_handles.push((p_idx, pid));
+                            }
+                            pi += 1;
+                            di += 1;
+                        }
+                        (_, Some((d_idx, d_opt))) => {
+                            if *d_idx < new_max_pages
+                                && let Some(page_bytes) = d_opt.as_deref()
+                            {
+                                let pid = self.slab.store_keyframe(page_bytes);
+                                incremental_slab_bytes = incremental_slab_bytes
+                                    .saturating_add(SLAB_CLASS_SIZES[pid.size_class()]);
+                                node_handles.push((*d_idx, pid));
+                            }
+                            di += 1;
+                        }
+                        (Some((p_idx, p_pid)), None) => {
+                            if p_idx < new_max_pages {
+                                self.slab.retain(p_pid);
+                                node_handles.push((p_idx, p_pid));
+                            }
+                            pi += 1;
+                        }
+                        (None, None) => break,
                     }
-                } else {
-                    self.slab.store_keyframe(page_bytes)
-                };
-                if pid.is_delta() {
-                    delta_page_count += 1;
                 }
-                incremental_slab_bytes =
-                    incremental_slab_bytes.saturating_add(SLAB_CLASS_SIZES[pid.size_class()]);
-                node_handles.push((page_idx, pid));
+            } else {
+                // Root snapshot (no live parent): visit ONLY non-zero leaves in O(non-zero pages).
+                node.memory.for_each_non_zero_page(|page_idx, page_bytes| {
+                    let pid = self.slab.store_keyframe(page_bytes);
+                    incremental_slab_bytes =
+                        incremental_slab_bytes.saturating_add(SLAB_CLASS_SIZES[pid.size_class()]);
+                    node_handles.push((page_idx, pid));
+                });
             }
             slab_pages.push(node_handles);
         }
 
-        // Track metadata + radix structural overhead + real compressed slab bytes (or fallback).
-        let base_meta = estimate_snapshot_bytes(&nodes).min(
-            2048usize
-                .saturating_add(incremental_slab_bytes)
-                .saturating_add(
-                    nodes
-                        .iter()
-                        .map(|n| n.globals.len() * 64 + n.tables.len() * 128)
-                        .sum::<usize>(),
-                ),
+        // Track metadata + globals/tables + newly allocated incremental slab bytes (never double-
+        // counting unchanged pages already retained from the parent snapshot).
+        let meta_bytes = 512usize.saturating_add(
+            nodes
+                .iter()
+                .map(|n| n.globals.len().saturating_mul(64) + n.tables.len().saturating_mul(128))
+                .sum::<usize>(),
         );
-        let estimated_bytes = base_meta.max(incremental_slab_bytes.saturating_add(512));
+        let estimated_bytes = meta_bytes
+            .saturating_add(incremental_slab_bytes)
+            .min(estimate_snapshot_bytes(&nodes).max(meta_bytes));
         let cluster_hash = ClusterSnapshot::<S>::compute_cluster_hash(now, &nodes);
         let zobrist_hash = ClusterSnapshot::<S>::compute_cluster_zobrist(now, &nodes);
         let snap = ClusterSnapshot {
@@ -482,7 +540,7 @@ impl<S> SnapshotStore<S> {
         if let Some(limit) = self.memory_budget_bytes
             && self.tracked_bytes > limit
         {
-            self.evict_to_budget(limit);
+            self.evict_to_budget_excluding(limit, Some(id));
         }
         id
     }
@@ -542,6 +600,36 @@ impl<S> SnapshotStore<S> {
             .try_apply_inplace_between(res_pid, tgt_pid, live_page)
     }
 
+    /// Restores a live [`TrackedRegion`] for `node_idx` to `target_snap`, automatically taking
+    /// the [`CasSlabArena`] Depth-1 `XorDelta4K` in-place fast path when `resident_snap` is known
+    /// and a page has not been dirtied since `resident_snap`.
+    pub fn restore_node_memory(
+        &self,
+        resident_snap: Option<SnapshotId>,
+        target_snap: SnapshotId,
+        node_idx: usize,
+        current_tree: &PageTree,
+        region: &TrackedRegion,
+    ) -> std::io::Result<usize> {
+        let target_node = self
+            .entries
+            .get(&target_snap)
+            .and_then(|e| e.snapshot.nodes.get(node_idx))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("target snapshot {target_snap:?} / node {node_idx} not found"),
+                )
+            })?;
+        region.restore_in_place_with_delta(current_tree, &target_node.memory, |page_idx, live| {
+            let Some(res_id) = resident_snap else {
+                return false;
+            };
+            self.try_restore_page_inplace(res_id, target_snap, node_idx, page_idx, live)
+                .unwrap_or(false)
+        })
+    }
+
     /// Updates the Doom [`PurgeTag`] for an existing snapshot.
     pub fn set_purge_tag(&mut self, id: SnapshotId, tag: PurgeTag) -> bool {
         if let Some(e) = self.entries.get_mut(&id) {
@@ -575,13 +663,13 @@ impl<S> SnapshotStore<S> {
         self.evicted_recipes.len()
     }
 
-    /// Evicts all [`PurgeTag::Cache`] snapshots (Apollo Tier-1 shed), keeping their [`EliteRecipe`]s.
-    /// Returns the number of evicted snapshots.
+    /// Evicts unretained (`refcount <= 1`) [`PurgeTag::Cache`] snapshots (Apollo Tier-1 shed),
+    /// keeping their [`EliteRecipe`]s. Returns the number of evicted snapshots.
     pub fn evict_cache_tier(&mut self) -> usize {
         let victims: Vec<SnapshotId> = self
             .entries
             .iter()
-            .filter(|(_, e)| e.tag == PurgeTag::Cache)
+            .filter(|(_, e)| e.tag == PurgeTag::Cache && e.refcount <= 1)
             .map(|(id, _)| *id)
             .collect();
         for id in &victims {
@@ -591,11 +679,20 @@ impl<S> SnapshotStore<S> {
     }
 
     /// Runs deterministic `BudgetDAG-GC` until `tracked_bytes <= target_bytes` or only
-    /// [`PurgeTag::Pinned`] entries remain.
+    /// [`PurgeTag::Pinned`] or externally retained (`refcount > 1`) entries remain.
     ///
-    /// Evicts oldest [`PurgeTag::Cache`] snapshots first, then oldest [`PurgeTag::Frontier`]
-    /// snapshots if still over budget. Never evicts [`PurgeTag::Pinned`].
+    /// Evicts oldest unretained [`PurgeTag::Cache`] snapshots first, then oldest unretained
+    /// [`PurgeTag::Frontier`] snapshots if still over budget. Never evicts [`PurgeTag::Pinned`]
+    /// or entries with `refcount > 1`.
     pub fn evict_to_budget(&mut self, target_bytes: usize) -> usize {
+        self.evict_to_budget_excluding(target_bytes, None)
+    }
+
+    fn evict_to_budget_excluding(
+        &mut self,
+        target_bytes: usize,
+        exclude_id: Option<SnapshotId>,
+    ) -> usize {
         let mut evicted = 0usize;
         for tier in [PurgeTag::Cache, PurgeTag::Frontier] {
             if self.tracked_bytes <= target_bytes {
@@ -604,7 +701,7 @@ impl<S> SnapshotStore<S> {
             let candidates: Vec<SnapshotId> = self
                 .entries
                 .iter()
-                .filter(|(_, e)| e.tag == tier)
+                .filter(|(id, e)| e.tag == tier && e.refcount <= 1 && exclude_id != Some(**id))
                 .map(|(id, _)| *id)
                 .collect();
             for id in candidates {
@@ -1182,5 +1279,152 @@ mod tests {
         assert!(store.slab_empty_chunks() >= 2);
         base_page[0] = 0x22;
         assert_ne!(base_page, child_page);
+    }
+
+    #[test]
+    fn node_hash_includes_rng_version_and_zobrist_includes_non_memory_state() {
+        let mem = PageTree::empty(SNAP_PAGE_SIZE);
+        let globals = BTreeMap::new();
+        let tables = BTreeMap::new();
+        let mut r_v1 = sample_rng(5);
+        r_v1.version = RngVersion::V1LegacyModulo;
+        let mut r_v2 = sample_rng(5);
+        r_v2.version = RngVersion::V2LemireUnbiased;
+
+        let h_v1 =
+            NodeSnapshot::compute_hash(NodeId(0), IncarnationId(0), &mem, &globals, &tables, &r_v1);
+        let h_v2 =
+            NodeSnapshot::compute_hash(NodeId(0), IncarnationId(0), &mem, &globals, &tables, &r_v2);
+        assert_ne!(
+            h_v1, h_v2,
+            "rng.version must affect NodeSnapshot::compute_hash"
+        );
+
+        let hf_v1 = NodeSnapshot::compute_hash_with_fault_rng(
+            NodeId(0),
+            IncarnationId(0),
+            &mem,
+            &globals,
+            &tables,
+            &r_v2,
+            Some(&r_v1),
+        );
+        let hf_v2 = NodeSnapshot::compute_hash_with_fault_rng(
+            NodeId(0),
+            IncarnationId(0),
+            &mem,
+            &globals,
+            &tables,
+            &r_v2,
+            Some(&r_v2),
+        );
+        assert_ne!(
+            hf_v1, hf_v2,
+            "fault_rng.version must affect compute_hash_with_fault_rng"
+        );
+
+        // Non-memory mutation (global change) MUST change compute_cluster_zobrist.
+        let n_a = sample_node(0, 0, 1);
+        let n_b = sample_node(0, 0, 2);
+        assert_eq!(n_a.memory.zobrist_hash, n_b.memory.zobrist_hash);
+        let z_a = ClusterSnapshot::<()>::compute_cluster_zobrist(SimTimeNs(10), &[n_a]);
+        let z_b = ClusterSnapshot::<()>::compute_cluster_zobrist(SimTimeNs(10), &[n_b]);
+        assert_ne!(
+            z_a, z_b,
+            "globals/state_hash mutation must alter cluster zobrist"
+        );
+    }
+
+    #[test]
+    fn insert_with_tag_never_self_evicts_and_gc_respects_refcount() {
+        let mut store: SnapshotStore<u64> = SnapshotStore::new();
+        // Tiny budget (1 byte): inserting a Cache snapshot must NEVER self-evict!
+        store.set_memory_budget_bytes(Some(1));
+        let s1 = store.insert_with_tag(
+            None,
+            SimTimeNs(1),
+            vec![sample_node(0, 0, 1)],
+            1,
+            PurgeTag::Cache,
+            None,
+        );
+        assert!(
+            store.get(s1).is_some(),
+            "insert_with_tag must never evict the newly inserted id"
+        );
+
+        // Retain s1 (refcount == 2), then insert s2: s1 must NOT be evicted by budget GC or evict_cache_tier!
+        assert!(store.retain(s1));
+        let s2 = store.insert_with_tag(
+            Some(s1),
+            SimTimeNs(2),
+            vec![sample_node(0, 0, 2)],
+            2,
+            PurgeTag::Cache,
+            None,
+        );
+        assert!(
+            store.get(s1).is_some(),
+            "retained snapshot (refcount > 1) must survive evict_to_budget"
+        );
+        assert!(
+            store.get(s2).is_some(),
+            "newly inserted s2 must survive its own insert_with_tag"
+        );
+
+        let evicted = store.evict_cache_tier();
+        assert_eq!(evicted, 1, "only unretained s2 should be evicted");
+        assert!(
+            store.get(s1).is_some(),
+            "retained s1 must survive evict_cache_tier"
+        );
+        assert!(store.get(s2).is_none());
+    }
+
+    #[test]
+    fn snapshot_store_restore_node_memory_uses_xor_delta_and_avoids_counting_shared_pages() {
+        let ps = host_os_page_size();
+        let region =
+            TrackedRegion::new_with_tier(2 * ps, 4 * ps, 0, DirtyBackendTier::SimdPageDiff)
+                .unwrap();
+        let mut store: SnapshotStore<u64> = SnapshotStore::new();
+
+        // Populate 2 non-zero pages in live memory and capture s0.
+        unsafe {
+            std::ptr::write_bytes(region.base_ptr(), 0x11, SNAP_PAGE_SIZE);
+            std::ptr::write_bytes(region.base_ptr().add(ps), 0x22, SNAP_PAGE_SIZE);
+        }
+        let empty = PageTree::empty(2 * ps);
+        let (t0, _) = region.snapshot_into_tree(&empty).unwrap();
+        let mut n0 = sample_node(0, 0, 1);
+        n0.memory = t0.clone();
+        let s0 = store.insert(None, SimTimeNs(0), vec![n0], 0);
+        let bytes_after_s0 = store.tracked_bytes();
+
+        // Mutate only 16 bytes in page 0 (page 1 remains shared with parent).
+        unsafe {
+            for i in 64..80 {
+                *region.base_ptr().add(i) ^= 0x5A;
+            }
+        }
+        let (t1, _) = region.snapshot_into_tree(&t0).unwrap();
+        let mut n1 = sample_node(0, 0, 2);
+        n1.memory = t1.clone();
+        let s1 = store.insert(Some(s0), SimTimeNs(10), vec![n1], 1);
+        let delta_tracked = store.tracked_bytes() - bytes_after_s0;
+        // Incremental tracked bytes must NOT include the shared 4096 B page 1!
+        assert!(
+            delta_tracked < SNAP_PAGE_SIZE,
+            "shared parent page should not be counted in incremental_slab_bytes (got {delta_tracked})"
+        );
+
+        // Restore live region from s1 -> s0 through SnapshotStore::restore_node_memory (XOR delta fast path).
+        let restored = store
+            .restore_node_memory(Some(s1), s0, 0, &t1, &region)
+            .unwrap();
+        assert_eq!(restored, 1);
+        let (t_check, d_check) = region.snapshot_into_tree(&t0).unwrap();
+        assert_eq!(d_check, 0);
+        assert_eq!(t_check.root_hash, t0.root_hash);
     }
 }

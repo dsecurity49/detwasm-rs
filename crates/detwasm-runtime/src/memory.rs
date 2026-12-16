@@ -137,9 +137,8 @@ unsafe impl MemoryCreator for DetMemoryCreator {
         cap = align_up(cap)?;
         let guard = align_up(guard_size_in_bytes.max(self.guard_bytes))?;
 
-        let tier = detwasm_snap::recommended_tier_for_heap(init_len);
-        let region = TrackedRegion::new_with_tier(init_len, cap, guard, tier)
-            .map_err(|e| format!("TrackedRegion::new_with_tier({tier:?}) failed: {e}"))?;
+        let region = TrackedRegion::new_adaptive(init_len, cap, guard)
+            .map_err(|e| format!("TrackedRegion::new_adaptive failed: {e}"))?;
 
         SIGNAL_TARGET.with(|cell| {
             if let Some(target) = cell.borrow().as_ref() {

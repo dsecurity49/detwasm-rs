@@ -239,7 +239,7 @@ unsafe fn page_is_zero_4k_neon(page: &[u8; SNAP_PAGE_SIZE]) -> bool {
 /// - `[27:0]`  `slot_index` (up to `268,435,456` slots per size class)
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PageId(pub u32);
+pub struct PageId(u32);
 
 impl PageId {
     const DELTA_BIT: u32 = 1u32 << 31;
@@ -256,6 +256,23 @@ impl PageId {
         let d = if is_delta { Self::DELTA_BIT } else { 0 };
         let c = ((size_class as u32) & Self::CLASS_MASK) << Self::CLASS_SHIFT;
         Some(Self(d | c | (slot_index & Self::SLOT_MASK)))
+    }
+
+    /// Reconstructs a [`PageId`] from its packed `u32` representation, returning `None` if
+    /// the encoded `size_class` is out of bounds (`>= SLAB_CLASS_SIZES.len()`).
+    #[inline]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        let class = ((raw >> Self::CLASS_SHIFT) & Self::CLASS_MASK) as usize;
+        if class >= SLAB_CLASS_SIZES.len() {
+            return None;
+        }
+        Some(Self(raw))
+    }
+
+    /// Returns the packed 32-bit representation of this [`PageId`].
+    #[inline]
+    pub const fn to_raw(self) -> u32 {
+        self.0
     }
 
     /// Returns `true` if this handle references a Depth-1 `XorDelta4K` entry.
@@ -606,8 +623,9 @@ impl SlabClassPool {
         }
         let chunk_idx = slot_idx / self.slots_per_chunk;
         let offset = (slot_idx % self.slots_per_chunk) * self.slot_size;
-        let slice =
-            &self.chunks[chunk_idx].as_slice()[offset..offset + (meta.payload_len as usize)];
+        let end = offset.checked_add(meta.payload_len as usize)?;
+        let chunk = self.chunks.get(chunk_idx)?;
+        let slice = chunk.as_slice().get(offset..end)?;
         Some((slice, meta))
     }
 
@@ -638,9 +656,10 @@ impl SlabClassPool {
         let hash = meta.keyframe_hash.take();
         let base = meta.delta_header.take().map(|h| h.base_keyframe);
         let chunk_idx = slot_idx / self.slots_per_chunk;
-        let chunk = &mut self.chunks[chunk_idx];
-        chunk.occupied_slots = chunk.occupied_slots.saturating_sub(1);
-        chunk.advise_dontneed_if_empty();
+        if let Some(chunk) = self.chunks.get_mut(chunk_idx) {
+            chunk.occupied_slots = chunk.occupied_slots.saturating_sub(1);
+            chunk.advise_dontneed_if_empty();
+        }
         self.live_slots = self.live_slots.saturating_sub(1);
         self.free_list.push(slot_idx as u32);
         Some((hash, base))
@@ -719,6 +738,14 @@ impl CasSlabArena {
         id
     }
 
+    #[inline]
+    fn read_checked(&self, id: PageId) -> Result<(&[u8], &SlabSlotMeta), DeltaError> {
+        self.pools
+            .get(id.size_class())
+            .and_then(|pool| pool.read_slot(id.slot_index()))
+            .ok_or(DeltaError::UnknownPageId(id))
+    }
+
     /// Stores `cur` as a Depth-1 `XorDelta4K` against `parent`'s base keyframe when the delta
     /// fits in `<= XOR_DELTA_MAX_LEN` (768 bytes), or falls back to a deduplicated keyframe.
     ///
@@ -731,19 +758,21 @@ impl CasSlabArena {
     ) -> Result<PageId, DeltaError> {
         // Resolve the true Keyframe base to strictly enforce D_max == 1.
         let base_keyframe = if parent.is_delta() {
-            let (_, meta) = self.pools[parent.size_class()]
-                .read_slot(parent.slot_index())
-                .ok_or(DeltaError::UnknownPageId(parent))?;
+            let (_, meta) = self.read_checked(parent)?;
             meta.delta_header
                 .ok_or(DeltaError::UnknownPageId(parent))?
                 .base_keyframe
         } else {
             parent
         };
-        debug_assert!(!base_keyframe.is_delta());
+        if base_keyframe.is_delta() {
+            return Err(DeltaError::UnknownPageId(base_keyframe));
+        }
 
-        let (base_bytes, _) = self.pools[base_keyframe.size_class()]
-            .read_slot(base_keyframe.slot_index())
+        let (base_bytes, _) = self
+            .pools
+            .get(base_keyframe.size_class())
+            .and_then(|pool| pool.read_slot(base_keyframe.slot_index()))
             .ok_or(DeltaError::UnknownPageId(base_keyframe))?;
         let base_arr: &[u8; SNAP_PAGE_SIZE] = base_bytes
             .try_into()
@@ -798,17 +827,16 @@ impl CasSlabArena {
         id: PageId,
         out: &mut [u8; SNAP_PAGE_SIZE],
     ) -> Result<(), DeltaError> {
-        let (bytes, meta) = self.pools[id.size_class()]
-            .read_slot(id.slot_index())
-            .ok_or(DeltaError::UnknownPageId(id))?;
+        let (bytes, meta) = self.read_checked(id)?;
         if !id.is_delta() {
+            if bytes.len() != SNAP_PAGE_SIZE {
+                return Err(DeltaError::UnknownPageId(id));
+            }
             out.copy_from_slice(bytes);
             return Ok(());
         }
         let hdr = meta.delta_header.ok_or(DeltaError::UnknownPageId(id))?;
-        let (base_bytes, _) = self.pools[hdr.base_keyframe.size_class()]
-            .read_slot(hdr.base_keyframe.slot_index())
-            .ok_or(DeltaError::UnknownPageId(hdr.base_keyframe))?;
+        let (base_bytes, _) = self.read_checked(hdr.base_keyframe)?;
         let base_arr: &[u8; SNAP_PAGE_SIZE] = base_bytes
             .try_into()
             .map_err(|_| DeltaError::UnknownPageId(hdr.base_keyframe))?;
@@ -830,9 +858,7 @@ impl CasSlabArena {
         }
         // Forward: live holds `base_keyframe`, target is `Delta(base_keyframe)`.
         if target_id.is_delta() && !resident_id.is_delta() {
-            let (delta_bytes, meta) = self.pools[target_id.size_class()]
-                .read_slot(target_id.slot_index())
-                .ok_or(DeltaError::UnknownPageId(target_id))?;
+            let (delta_bytes, meta) = self.read_checked(target_id)?;
             if let Some(hdr) = meta.delta_header
                 && hdr.base_keyframe == resident_id
             {
@@ -842,9 +868,7 @@ impl CasSlabArena {
         }
         // Rewind: live holds `Delta(base_keyframe)`, target is `base_keyframe`.
         if resident_id.is_delta() && !target_id.is_delta() {
-            let (delta_bytes, meta) = self.pools[resident_id.size_class()]
-                .read_slot(resident_id.slot_index())
-                .ok_or(DeltaError::UnknownPageId(resident_id))?;
+            let (delta_bytes, meta) = self.read_checked(resident_id)?;
             if let Some(hdr) = meta.delta_header
                 && hdr.base_keyframe == target_id
             {
@@ -854,12 +878,8 @@ impl CasSlabArena {
         }
         // Sibling rewind: both share the same `base_keyframe`! Apply `delta_resident` then `delta_target`.
         if resident_id.is_delta() && target_id.is_delta() {
-            let (d_res, m_res) = self.pools[resident_id.size_class()]
-                .read_slot(resident_id.slot_index())
-                .ok_or(DeltaError::UnknownPageId(resident_id))?;
-            let (d_tgt, m_tgt) = self.pools[target_id.size_class()]
-                .read_slot(target_id.slot_index())
-                .ok_or(DeltaError::UnknownPageId(target_id))?;
+            let (d_res, m_res) = self.read_checked(resident_id)?;
+            let (d_tgt, m_tgt) = self.read_checked(target_id)?;
             if let (Some(h_res), Some(h_tgt)) = (m_res.delta_header, m_tgt.delta_header)
                 && h_res.base_keyframe == h_tgt.base_keyframe
             {
@@ -876,20 +896,23 @@ impl CasSlabArena {
         if !id.is_delta() {
             return None;
         }
-        let (_, meta) = self.pools[id.size_class()].read_slot(id.slot_index())?;
+        let (_, meta) = self.read_checked(id).ok()?;
         meta.delta_header
     }
 
     /// Increments the reference count for `id`.
     pub fn retain(&mut self, id: PageId) -> bool {
-        self.pools[id.size_class()].retain_slot(id.slot_index())
+        self.pools
+            .get_mut(id.size_class())
+            .is_some_and(|pool| pool.retain_slot(id.slot_index()))
     }
 
     /// Decrements the reference count for `id`, cascading release to its base keyframe if freed.
     pub fn release(&mut self, id: PageId) {
-        if let Some((removed_hash, removed_base)) =
-            self.pools[id.size_class()].release_slot(id.slot_index())
-        {
+        let Some(pool) = self.pools.get_mut(id.size_class()) else {
+            return;
+        };
+        if let Some((removed_hash, removed_base)) = pool.release_slot(id.slot_index()) {
             if let Some(h) = removed_hash {
                 self.keyframe_index.remove(&h);
             }
@@ -1413,5 +1436,36 @@ mod tests {
         assert_eq!(keep.first(), Some(&0));
         assert_eq!(keep.last(), Some(&1000));
         assert!(keep.len() <= 8);
+    }
+
+    #[test]
+    fn page_id_rejects_invalid_size_class_and_arena_handles_oob_without_panic() {
+        // Class 7 (0b111 << 28) must be rejected by both `new` and `from_raw`.
+        assert!(PageId::new(false, 7, 0).is_none());
+        assert!(PageId::from_raw(7u32 << 28).is_none());
+        assert!(PageId::from_raw((1u32 << 31) | (7u32 << 28) | 42).is_none());
+
+        // Valid class with huge unallocated slot_index must return Err/false/None without panicking.
+        let mut arena = CasSlabArena::new();
+        let bogus = PageId::new(false, 6, 0x0FFF_FFFF).unwrap();
+        let bogus_delta = PageId::new(true, 0, 0x0FFF_FFFF).unwrap();
+        let page = [0x33u8; SNAP_PAGE_SIZE];
+        let mut out = [0u8; SNAP_PAGE_SIZE];
+
+        assert!(matches!(
+            arena.store_delta_or_keyframe(bogus, &page),
+            Err(DeltaError::UnknownPageId(_))
+        ));
+        assert!(matches!(
+            arena.resolve_page(bogus, &mut out),
+            Err(DeltaError::UnknownPageId(_))
+        ));
+        assert!(matches!(
+            arena.try_apply_inplace_between(bogus, bogus_delta, &mut out),
+            Err(DeltaError::UnknownPageId(_))
+        ));
+        assert!(arena.delta_header(bogus_delta).is_none());
+        assert!(!arena.retain(bogus));
+        arena.release(bogus); // must be a safe no-op
     }
 }

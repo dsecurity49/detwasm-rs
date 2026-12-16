@@ -125,6 +125,15 @@ impl TrackedRegion {
         Self::new(initial_len, reserved_capacity, guard_size)
     }
 
+    /// Creates a portable [`TrackedRegion`] (always runs [`DirtyBackendTier::SimdPageDiff`]).
+    pub fn new_adaptive(
+        initial_len: usize,
+        reserved_capacity: usize,
+        guard_size: usize,
+    ) -> io::Result<Arc<Self>> {
+        Self::new(initial_len, reserved_capacity, guard_size)
+    }
+
     /// Returns [`DirtyBackendTier::SimdPageDiff`] on portable hosts.
     pub fn active_tier(&self) -> DirtyBackendTier {
         DirtyBackendTier::SimdPageDiff
@@ -241,9 +250,22 @@ impl TrackedRegion {
     /// Restores live memory in-place to match `target` when `self.active_len() <= target.byte_len`.
     pub fn restore_in_place(
         &self,
-        _current_tree: &PageTree,
+        current_tree: &PageTree,
         target: &PageTree,
     ) -> io::Result<usize> {
+        self.restore_in_place_with_delta(current_tree, target, |_, _| false)
+    }
+
+    /// Restores live memory in-place with an optional Depth-1 `XorDelta4K` fast path.
+    pub fn restore_in_place_with_delta<F>(
+        &self,
+        current_tree: &PageTree,
+        target: &PageTree,
+        mut try_delta_inplace: F,
+    ) -> io::Result<usize>
+    where
+        F: FnMut(usize, &mut [u8; SNAP_PAGE_SIZE]) -> bool,
+    {
         let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cur_len = self.active_len();
         if cur_len > target.byte_len {
@@ -266,6 +288,17 @@ impl TrackedRegion {
                 match target.get_page(p4k) {
                     Some(src) => {
                         if !simd_pages_equal_4k(live_slice, src) {
+                            let matches_current = match current_tree.get_page(p4k) {
+                                Some(c) => simd_pages_equal_4k(live_slice, c),
+                                None => simd_page_is_zero_4k(live_slice),
+                            };
+                            if matches_current {
+                                let live_mut = &mut *(dst as *mut [u8; SNAP_PAGE_SIZE]);
+                                if try_delta_inplace(p4k, live_mut) {
+                                    restored += 1;
+                                    continue;
+                                }
+                            }
                             std::ptr::copy_nonoverlapping(src.as_ptr(), dst, SNAP_PAGE_SIZE);
                             restored += 1;
                         }
