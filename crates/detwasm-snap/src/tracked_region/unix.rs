@@ -1203,6 +1203,7 @@ impl TrackedRegion {
             self.grow_to_locked(target.byte_len)?;
         }
 
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut degraded = self.degraded_full_scan.load(Ordering::Acquire);
 
         // Collect all 4 KiB pages that differ between `current_tree` and `target`,
