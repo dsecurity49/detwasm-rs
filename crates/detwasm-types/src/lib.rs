@@ -26,8 +26,14 @@ use thiserror::Error;
 pub struct Seed64(pub u64);
 
 impl Seed64 {
-    /// Derives a domain-separated [`DetRng`] using BLAKE3 over `(domain, seed, a, b)`.
-    fn derive_stream(&self, domain: &[u8], a: u64, b: u64) -> DetRng {
+    /// Derives a domain-separated [`DetRng`] using BLAKE3 over `(domain, seed, a, b)` with explicit [`RngVersion`].
+    fn derive_stream_versioned(
+        &self,
+        domain: &[u8],
+        a: u64,
+        b: u64,
+        version: RngVersion,
+    ) -> DetRng {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"detwasm-rng-v1:");
         hasher.update(domain);
@@ -36,7 +42,16 @@ impl Seed64 {
         hasher.update(&b.to_le_bytes());
         let key = *hasher.finalize().as_bytes();
         // Mix both coordinates into the ChaCha8 stream selector as defense-in-depth.
-        DetRng::from_seed(key, a ^ (b.rotate_left(32)))
+        let stream = a ^ (b.rotate_left(32));
+        match version {
+            RngVersion::V1LegacyModulo => DetRng::from_seed_v1(key, stream),
+            RngVersion::V2LemireUnbiased => DetRng::from_seed(key, stream),
+        }
+    }
+
+    /// Derives a domain-separated [`DetRng`] using BLAKE3 over `(domain, seed, a, b)`.
+    fn derive_stream(&self, domain: &[u8], a: u64, b: u64) -> DetRng {
+        self.derive_stream_versioned(domain, a, b, RngVersion::V2LemireUnbiased)
     }
 
     /// Derives a length-prefixed, domain-separated [`DetRng`] (`v2`) using keyed BLAKE3.
@@ -77,9 +92,24 @@ impl Seed64 {
         self.derive_stream(b"node", u64::from(node.0), incarnation.0)
     }
 
+    /// Derives the isolated PRNG stream for `(node, incarnation)` with explicit [`RngVersion`].
+    pub fn derive_node_rng_versioned(
+        &self,
+        node: NodeId,
+        incarnation: IncarnationId,
+        version: RngVersion,
+    ) -> DetRng {
+        self.derive_stream_versioned(b"node", u64::from(node.0), incarnation.0, version)
+    }
+
     /// Derives the PRNG stream governing network latency, reordering, and packet drops.
     pub fn derive_net_rng(&self) -> DetRng {
         self.derive_stream(b"net", 0, 0)
+    }
+
+    /// Derives the network PRNG stream with explicit [`RngVersion`].
+    pub fn derive_net_rng_versioned(&self, version: RngVersion) -> DetRng {
+        self.derive_stream_versioned(b"net", 0, 0, version)
     }
 
     /// Derives the per-node PRNG stream for virtual disk/filesystem fault injection.
@@ -90,6 +120,11 @@ impl Seed64 {
     /// Derives the global PRNG stream for cluster-wide fault injection (crashes, partitions).
     pub fn derive_fault_rng(&self) -> DetRng {
         self.derive_stream(b"fault", 0, 0)
+    }
+
+    /// Derives the global fault-injection PRNG stream with explicit [`RngVersion`].
+    pub fn derive_fault_rng_versioned(&self, version: RngVersion) -> DetRng {
+        self.derive_stream_versioned(b"fault", 0, 0, version)
     }
 }
 
@@ -144,19 +179,36 @@ impl OrthogonalPrf {
     /// Evaluates a deterministic 64-bit pseudorandom word at `(domain, src, dst, edge_seq, sub_id)`.
     #[inline]
     pub fn draw_u64(&self, domain: u8, src: u32, dst: u32, edge_seq: u64, sub_id: u16) -> u64 {
-        let mut msg = [0u8; 19];
+        self.draw_u64_attempt(domain, src, dst, edge_seq, sub_id, 0)
+    }
+
+    /// Evaluates a deterministic 64-bit pseudorandom word with an explicit rejection-sampling
+    /// `attempt` counter separate from `sub_id`, guaranteeing retry attempts never collide with
+    /// adjacent `sub_id` coordinates.
+    #[inline]
+    pub fn draw_u64_attempt(
+        &self,
+        domain: u8,
+        src: u32,
+        dst: u32,
+        edge_seq: u64,
+        sub_id: u16,
+        attempt: u16,
+    ) -> u64 {
+        let mut msg = [0u8; 21];
         msg[0] = domain;
         msg[1..5].copy_from_slice(&src.to_le_bytes());
         msg[5..9].copy_from_slice(&dst.to_le_bytes());
         msg[9..17].copy_from_slice(&edge_seq.to_le_bytes());
         msg[17..19].copy_from_slice(&sub_id.to_le_bytes());
+        msg[19..21].copy_from_slice(&attempt.to_le_bytes());
         let hash = blake3::keyed_hash(&self.key, &msg);
         let b = hash.as_bytes();
         u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
     }
 
     /// Evaluates an unbiased integer in `[min, max]` using Lemire's rejection method with
-    /// deterministic retry sub-indices so no global PRNG state is mutated.
+    /// an independent `attempt` coordinate so retries never collide with adjacent `sub_id` values.
     pub fn gen_range_u64(&self, coord: PrfCoord, min: u64, max: u64) -> u64 {
         if min >= max {
             return min;
@@ -174,12 +226,13 @@ impl OrthogonalPrf {
         let threshold = span.wrapping_neg() % span;
         let mut attempt = 0u16;
         loop {
-            let x = self.draw_u64(
+            let x = self.draw_u64_attempt(
                 coord.domain,
                 coord.src,
                 coord.dst,
                 coord.edge_seq,
-                coord.sub_id.wrapping_add(attempt),
+                coord.sub_id,
+                attempt,
             );
             let m = u128::from(x) * u128::from(span);
             let lo = m as u64;
@@ -208,12 +261,32 @@ pub struct NodeId(pub u32);
 
 /// Reserved 32-bit node ID sentinels used in [`TraceEntryV2::node_id`].
 pub mod node_sentinel {
+    /// First reserved sentinel value (`0xFFFF_FF00..=0xFFFF_FFFF` are reserved, never valid node IDs).
+    pub const FIRST_RESERVED: u32 = 0xFFFF_FF00;
     /// Cluster-wide event not tied to a single node.
     pub const CLUSTER: u32 = 0xFFFF_FFFF;
     /// Host/runtime orchestration event.
     pub const HOST: u32 = 0xFFFF_FFFE;
     /// Global fault-injector event.
     pub const FAULT: u32 = 0xFFFF_FFFD;
+
+    /// Returns `true` if `node_id` falls in the reserved sentinel namespace.
+    #[inline]
+    pub const fn is_reserved(node_id: u32) -> bool {
+        node_id >= FIRST_RESERVED
+    }
+
+    /// Projects a 32-bit `node_id` or sentinel into legacy 16-bit [`super::TraceEntry::node_id`].
+    #[inline]
+    pub const fn to_legacy_u16(node_id: u32) -> u16 {
+        if is_reserved(node_id) {
+            u16::MAX
+        } else if node_id >= u16::MAX as u32 {
+            u16::MAX - 1
+        } else {
+            node_id as u16
+        }
+    }
 }
 
 /// Monotonic per-node restart incarnation used to fence stale in-flight timers and events.
@@ -340,12 +413,11 @@ pub mod trace_flags {
 
 /// Fixed 64-byte, single-cache-line, endian-independent binary trace entry (`v2`).
 ///
-/// Every integer field is stored in canonical little-endian byte order so trace
-/// files are byte-for-byte identical across x86_64, AArch64, and big-endian hosts.
-/// Fits cleanly in a single 64-byte CPU cache line (`align(64)`), carries full
-/// 32-bit `node_id` and `parent_seq_id` (enabling Causal Cone Trace Slicing),
-/// and avoids storing a 32-byte Merkle root inline on every step.
-#[repr(C, align(64))]
+/// Every integer field is stored as explicit little-endian byte arrays so `align_of == 1`
+/// (eliminating `bytemuck::from_bytes` alignment panics on unaligned file/zstd buffers),
+/// while still fitting exactly in one 64-byte CPU cache line (`size_of == 64`), carrying
+/// full 32-bit `node_id` and `parent_seq_id` (enabling Causal Cone Trace Slicing).
+#[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct TraceEntryV2 {
     /// Strictly monotonic global simulation sequence (`>= 1`, little-endian).
@@ -370,9 +442,9 @@ pub struct TraceEntryV2 {
     pub payload_or_hash: [u8; 16],
 }
 
-// Compile-time ABI guards: TraceEntryV2 must occupy exactly one 64-byte cache line.
+// Compile-time ABI guards: TraceEntryV2 is exactly 64 bytes with 1-byte alignment (zero-copy safe on any slice).
 const _: () = assert!(std::mem::size_of::<TraceEntryV2>() == 64);
-const _: () = assert!(std::mem::align_of::<TraceEntryV2>() == 64);
+const _: () = assert!(std::mem::align_of::<TraceEntryV2>() == 1);
 
 impl TraceEntryV2 {
     /// Constructs a canonical little-endian [`TraceEntryV2`].
@@ -401,6 +473,35 @@ impl TraceEntryV2 {
             flags_le: flags.to_le_bytes(),
             payload_len_le: payload_len.to_le_bytes(),
             payload_or_hash,
+        }
+    }
+
+    /// Encodes this record into its canonical 64-byte little-endian representation.
+    #[inline]
+    pub fn to_bytes(&self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        out.copy_from_slice(bytemuck::bytes_of(self));
+        out
+    }
+
+    /// Decodes a canonical 64-byte little-endian buffer without alignment requirements.
+    #[inline]
+    pub fn from_bytes(raw: &[u8; 64]) -> Self {
+        *bytemuck::from_bytes(raw)
+    }
+
+    /// Projects this v2 record into a legacy 80-byte [`TraceEntry`] for backward-compatible tools.
+    #[inline]
+    pub const fn to_legacy_v1(&self, state_merkle_root: [u8; 32]) -> TraceEntry {
+        TraceEntry {
+            sim_time_ns: self.sim_time_ns(),
+            seq_id: self.seq_id(),
+            node_id: node_sentinel::to_legacy_u16(self.node_id()),
+            event_kind: self.kind(),
+            flags: self.flags() as u32,
+            payload_ref: self.payload_len() as u64,
+            payload_hash: self.payload_or_hash,
+            state_merkle_root,
         }
     }
 
@@ -528,6 +629,10 @@ pub enum RngVersion {
     V2LemireUnbiased,
 }
 
+fn default_legacy_rng_version() -> RngVersion {
+    RngVersion::V1LegacyModulo
+}
+
 /// Explicit serializable PRNG state for bit-exact snapshot and restore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetRngState {
@@ -537,8 +642,8 @@ pub struct DetRngState {
     pub stream: u64,
     /// 128-bit ChaCha8 word position within the stream.
     pub word_pos: u128,
-    /// Range-sampling algorithm version (defaults to `V2LemireUnbiased`).
-    #[serde(default)]
+    /// Range-sampling algorithm version (omitted fields in legacy v0.3 artifacts default to `V1LegacyModulo`).
+    #[serde(default = "default_legacy_rng_version")]
     pub version: RngVersion,
 }
 
@@ -663,27 +768,26 @@ impl DetRng {
     }
 }
 
-/// Maps any IEEE-754 `f64` into an order-preserving `i64` for numeric guidance signals.
+/// Maps any non-NaN IEEE-754 `f64` into an order-preserving `i64` for numeric guidance signals.
 ///
 /// Preserves strict total order across `-Inf`, negative finite/subnormal values,
-/// `-0.0 == +0.0`, positive subnormal/finite values, and `+Inf`, while canonicalizing
-/// all `NaN` payloads to a single sentinel above `+Inf`.
+/// `-0.0 == +0.0`, positive subnormal/finite values, and `+Inf`. Returns `None` for
+/// any `NaN` so unordered floating-point values never poison monotonic guidance extrema.
 #[inline]
-pub fn f64_to_ordered_i64(x: f64) -> i64 {
-    let bits = if x.is_nan() {
-        0x7FF8_0000_0000_0000u64
-    } else if x == 0.0 {
-        0u64
-    } else {
-        x.to_bits()
-    };
+pub fn f64_to_ordered_i64(x: f64) -> Option<i64> {
+    if x.is_nan() {
+        return None;
+    }
+    let bits = if x == 0.0 { 0u64 } else { x.to_bits() };
     let mask = (((bits as i64) >> 63) as u64) >> 1;
-    (bits ^ mask) as i64
+    Some((bits ^ mask) as i64)
 }
 
-/// Maps any IEEE-754 `f32` into an order-preserving `i64` via lossless promotion to `f64`.
+/// Maps any non-NaN IEEE-754 `f32` into an order-preserving `i64` via lossless promotion to `f64`.
+///
+/// Returns `None` for any `NaN`.
 #[inline]
-pub fn f32_to_ordered_i64(x: f32) -> i64 {
+pub fn f32_to_ordered_i64(x: f32) -> Option<i64> {
     f64_to_ordered_i64(f64::from(x))
 }
 
@@ -798,6 +902,9 @@ pub enum StepOutcome {
         reason: TrapReason,
         /// Fuel consumed prior to the trap.
         consumed_fuel: u64,
+        /// Captured guest Wasm stack frames at the trap site (innermost frame first).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        trap_frames: Vec<WasmTrapFrame>,
     },
 }
 
@@ -1045,9 +1152,9 @@ mod tests {
     }
 
     #[test]
-    fn trace_entry_v2_is_64_bytes_aligned_and_roundtrips_endian_independently() {
+    fn trace_entry_v2_is_64_bytes_align1_and_roundtrips_unaligned() {
         assert_eq!(std::mem::size_of::<TraceEntryV2>(), 64);
-        assert_eq!(std::mem::align_of::<TraceEntryV2>(), 64);
+        assert_eq!(std::mem::align_of::<TraceEntryV2>(), 1);
         let entry = TraceEntryV2::new(
             42,
             41,
@@ -1060,9 +1167,14 @@ mod tests {
             128,
             [0xAB; 16],
         );
-        let raw = bytemuck::bytes_of(&entry);
+        let raw = entry.to_bytes();
         assert_eq!(raw.len(), 64);
-        let decoded: &TraceEntryV2 = bytemuck::from_bytes(raw);
+        // Place at odd byte offset (+1) to prove zero bytemuck alignment panics.
+        let mut unaligned = [0u8; 67];
+        unaligned[1..65].copy_from_slice(&raw);
+        let decoded: &TraceEntryV2 = bytemuck::from_bytes(&unaligned[1..65]);
+        assert_eq!(*decoded, entry);
+        assert_eq!(TraceEntryV2::from_bytes(&raw), entry);
         assert_eq!(decoded.seq_id(), 42);
         assert_eq!(decoded.parent_seq_id(), 41);
         assert_eq!(decoded.sim_time_ns(), 1_234_567_890);
@@ -1098,10 +1210,12 @@ mod tests {
         for _ in 0..50 {
             assert_eq!(r_v2.gen_range_u64(0, 999), restored.gen_range_u64(0, 999));
         }
+        // Verify legacy v0.3 serde default maps omitted `version` to V1LegacyModulo.
+        assert_eq!(default_legacy_rng_version(), RngVersion::V1LegacyModulo);
     }
 
     #[test]
-    fn derive_stream_v2_and_orthogonal_prf_are_domain_isolated() {
+    fn derive_stream_v2_and_orthogonal_prf_are_domain_isolated_including_retries() {
         let seed = Seed64(0x1234_5678);
         // Length-prefixing prevents ("ab", [1]) colliding with ("a", [b'b', ...]).
         let mut s1 = seed.derive_stream_v2(b"ab", &[1, 2]);
@@ -1116,6 +1230,21 @@ mod tests {
         assert_ne!(a, b);
         // Drawing on link (0->2) never changes the value drawn on link (0->1).
         assert_eq!(a, prf.draw_u64(1, 0, 1, 5, 0));
+        // Retry attempt=1 on sub_id=0 MUST NOT collide with attempt=0 on sub_id=1.
+        assert_ne!(
+            prf.draw_u64_attempt(1, 0, 1, 5, 0, 1),
+            prf.draw_u64_attempt(1, 0, 1, 5, 1, 0)
+        );
+        // Sentinel namespace helpers protect reserved sentinel IDs.
+        assert!(node_sentinel::is_reserved(node_sentinel::CLUSTER));
+        assert!(node_sentinel::is_reserved(node_sentinel::HOST));
+        assert!(node_sentinel::is_reserved(node_sentinel::FAULT));
+        assert!(!node_sentinel::is_reserved(0));
+        assert_eq!(
+            node_sentinel::to_legacy_u16(node_sentinel::CLUSTER),
+            u16::MAX
+        );
+        assert_eq!(node_sentinel::to_legacy_u16(7), 7);
     }
 
     #[test]
@@ -1137,12 +1266,14 @@ mod tests {
             1.5,
             1e100,
             f64::INFINITY,
-            f64::NAN,
         ];
         assert_eq!(f64_to_ordered_i64(-0.0), f64_to_ordered_i64(0.0));
+        assert_eq!(f64_to_ordered_i64(f64::NAN), None);
+        assert_eq!(f64_to_ordered_i64(-f64::NAN), None);
+        assert_eq!(f32_to_ordered_i64(f32::NAN), None);
         for w in samples.windows(2) {
-            let a = f64_to_ordered_i64(w[0]);
-            let b = f64_to_ordered_i64(w[1]);
+            let a = f64_to_ordered_i64(w[0]).expect("non-NaN sample must map to Some");
+            let b = f64_to_ordered_i64(w[1]).expect("non-NaN sample must map to Some");
             if w[0] == 0.0 && w[1] == 0.0 {
                 assert_eq!(a, b);
             } else {

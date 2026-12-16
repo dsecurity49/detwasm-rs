@@ -12,6 +12,9 @@
 
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 
+/// Embedded `detwasm:sim@0.4.0` WebAssembly Interface Types (WIT) contract for component-model actors.
+pub const WIT_CONTRACT: &str = include_str!("../wit/detwasm-sim.wit");
+
 /// Fixed-layout wire message delivered between actors in `SimCluster`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Msg {
@@ -61,27 +64,66 @@ pub trait DetHost {
     /// when `false`, it favors states with smaller `left - right`.
     fn guide_numeric(&mut self, _id: &str, _maximize: bool, _left: i64, _right: i64) {}
 
-    /// Emits a boolean conjunction guidance signal (`true_count` satisfied out of `total_count`).
+    /// Emits a legacy boolean conjunction guidance signal (`true_count` satisfied out of `total_count`,
+    /// implicitly maximizing `true_count`).
     fn guide_bool(&mut self, _id: &str, _true_count: u32, _total_count: u32) {}
 
-    /// Emits a named [`AssertionDelta`] describing satisfied (`true_inc`) and unsatisfied
-    /// (`false_inc`) sub-conditions without positional parameter ambiguity.
+    /// Emits a directed boolean guidance signal (`true_count` out of `total_count`, never inverted).
+    ///
+    /// When `maximize_true` is `true`, the explorer rewards more `true` clauses (`sometimes_all!`).
+    /// When `maximize_true` is `false`, the explorer rewards more `false` clauses toward an
+    /// all-false violation (`always_some!`).
+    fn guide_bool_directed(
+        &mut self,
+        id: &str,
+        maximize_true: bool,
+        true_count: u32,
+        total_count: u32,
+    ) {
+        let clamped_true = true_count.min(total_count);
+        let progress = if maximize_true {
+            clamped_true
+        } else {
+            total_count - clamped_true
+        };
+        self.guide_bool(id, progress, total_count);
+    }
+
+    /// Emits a named [`AssertionDelta`] describing satisfied (`true_inc`), unsatisfied
+    /// (`false_inc`), and guidance direction (`maximize_true`) without positional ambiguity.
     fn guide_assertion_delta(&mut self, id: &str, delta: AssertionDelta) {
-        self.guide_bool(
+        self.guide_bool_directed(
             id,
+            delta.maximize_true,
             delta.true_inc,
             delta.true_inc.saturating_add(delta.false_inc),
         );
     }
 }
 
-/// Named boolean assertion outcome delta preventing positional `(true, false)` inversion bugs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Named boolean assertion outcome delta with explicit guidance directionality.
+///
+/// `true_inc` and `false_inc` always report the truthful counts of satisfied and unsatisfied
+/// clauses; `maximize_true` controls whether the explorer rewards more `true` clauses
+/// (`sometimes_all!`) or more `false` clauses toward violation (`always_some!`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssertionDelta {
     /// Count of sub-conditions that evaluated to `true`.
     pub true_inc: u32,
     /// Count of sub-conditions that evaluated to `false`.
     pub false_inc: u32,
+    /// `true` rewards more satisfied clauses; `false` rewards more unsatisfied clauses.
+    pub maximize_true: bool,
+}
+
+impl Default for AssertionDelta {
+    fn default() -> Self {
+        Self {
+            true_inc: 0,
+            false_inc: 0,
+            maximize_true: true,
+        }
+    }
 }
 
 /// Error returned by [`StateCell::try_with`] and [`StateCell::try_reset_and_with`].
@@ -126,6 +168,13 @@ mod ffi {
         pub fn det_buggify(ptr: i32, len: i32, ppm: i32) -> i32;
         pub fn det_guide_numeric(ptr: i32, len: i32, maximize: i32, left: i64, right: i64);
         pub fn det_guide_bool(ptr: i32, len: i32, true_count: i32, total_count: i32);
+        pub fn det_guide_bool_v2(
+            ptr: i32,
+            len: i32,
+            maximize_true: i32,
+            true_count: i32,
+            total_count: i32,
+        );
     }
 }
 
@@ -265,21 +314,65 @@ impl DetHost for WasmHost {
             let _ = (id, true_count, total_count);
         }
     }
+
+    #[inline]
+    fn guide_bool_directed(
+        &mut self,
+        id: &str,
+        maximize_true: bool,
+        true_count: u32,
+        total_count: u32,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            ffi::det_guide_bool_v2(
+                id.as_ptr() as i32,
+                id.len() as i32,
+                i32::from(maximize_true),
+                true_count as i32,
+                total_count as i32,
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (id, maximize_true, true_count, total_count);
+        }
+    }
 }
 
-/// Lock-free 3-state atomic state container used by [`export_det_state_machine!`].
+#[cfg(any(test, feature = "std"))]
+#[inline]
+fn current_thread_tag() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_THREAD_TAG: AtomicU64 = AtomicU64::new(1);
+    std::thread_local! {
+        static THREAD_TAG: u64 = NEXT_THREAD_TAG.fetch_add(1, Ordering::Relaxed);
+    }
+    THREAD_TAG.with(|t| *t)
+}
+
+/// Atomic 3-state container used by [`export_det_state_machine!`].
 ///
-/// Transitions strictly between `IDLE (0)`, `BORROWED (1)`, and `POISONED (2)` via
-/// atomic compare-and-swap so re-entrant borrows fail cleanly with [`StateError::Reentrant`]
-/// instead of deadlocking a `Mutex` or spinning forever on an `AtomicBool`.
+/// Transitions atomically between `IDLE (0)`, `BORROWED (1)`, and `POISONED (2)` via
+/// a single CAS loop so re-entrant borrows on the same thread fail cleanly with
+/// [`StateError::Reentrant`] instead of deadlocking.
+///
+/// - Under `std` / `test`, cross-thread contention yields cleanly until the owning thread
+///   releases the cell (zero spurious panics), and panics that unwind through `extern "C-unwind"`
+///   entrypoints mark the cell `POISONED` until recovered by `init` (`reset_and_with`).
+/// - On `wasm32` (`panic=abort`), unwinding destructors do not run: a trapped Wasm call leaves
+///   the cell `BORROWED` so accidental re-entry fails fast instead of reading half-mutated state,
+///   while `detwasm-runtime` recovers cleanly by restoring a snapshot or restarting the instance.
 #[doc(hidden)]
 pub struct StateCell<T> {
     state: core::sync::atomic::AtomicU8,
+    #[cfg(any(test, feature = "std"))]
+    owner: core::sync::atomic::AtomicU64,
     value: core::cell::UnsafeCell<Option<T>>,
 }
 
-// SAFETY: Exclusive mutable access to `value` is strictly enforced by the `IDLE -> BORROWED`
-// Acquire/Release CAS transition in `StateCell::try_access`.
+// SAFETY: Exclusive mutable access to `value` is strictly enforced by the Acquire/Release
+// CAS transition into `BORROWED` in `StateCell::try_access`.
 unsafe impl<T: Send> Sync for StateCell<T> {}
 
 impl<T: Default> StateCell<T> {
@@ -291,6 +384,8 @@ impl<T: Default> StateCell<T> {
     pub const fn new() -> Self {
         Self {
             state: core::sync::atomic::AtomicU8::new(Self::IDLE),
+            #[cfg(any(test, feature = "std"))]
+            owner: core::sync::atomic::AtomicU64::new(0),
             value: core::cell::UnsafeCell::new(None),
         }
     }
@@ -301,61 +396,64 @@ impl<T: Default> StateCell<T> {
 
         struct StateGuard<'a> {
             state: &'a core::sync::atomic::AtomicU8,
+            #[cfg(any(test, feature = "std"))]
+            owner: &'a core::sync::atomic::AtomicU64,
             armed: bool,
         }
 
         impl Drop for StateGuard<'_> {
             fn drop(&mut self) {
                 if self.armed {
-                    // Normal completion disarms the guard; reaching Drop while armed means unwind.
+                    // Clear `owner` BEFORE publishing `POISONED` so contending threads observe cleanly.
+                    #[cfg(any(test, feature = "std"))]
+                    self.owner.store(0, Ordering::Release);
                     self.state
                         .store(StateCell::<()>::POISONED, Ordering::Release);
                 }
             }
         }
 
-        let current = if reset {
-            // Re-initialization (`init`) is permitted to recover a poisoned cell, but never a live borrow.
-            match self.state.compare_exchange(
-                Self::IDLE,
-                Self::BORROWED,
-                Ordering::Acquire,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => Ok(()),
-                Err(Self::POISONED) => self
+        #[cfg(any(test, feature = "std"))]
+        let me = current_thread_tag();
+
+        // Single atomic CAS loop eliminates TOCTOU between checking IDLE and POISONED on `reset=true`.
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            if cur == Self::IDLE || (reset && cur == Self::POISONED) {
+                if self
                     .state
-                    .compare_exchange(
-                        Self::POISONED,
-                        Self::BORROWED,
-                        Ordering::Acquire,
-                        Ordering::Relaxed,
-                    )
-                    .map(|_| ())
-                    .map_err(|_| StateError::Reentrant),
-                Err(_) => Err(StateError::Reentrant),
+                    .compare_exchange_weak(cur, Self::BORROWED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break;
+                }
+                continue;
             }
-        } else {
-            self.state
-                .compare_exchange(
-                    Self::IDLE,
-                    Self::BORROWED,
-                    Ordering::Acquire,
-                    Ordering::Acquire,
-                )
-                .map(|_| ())
-                .map_err(|prev| {
-                    if prev == Self::POISONED {
-                        StateError::Poisoned
-                    } else {
-                        StateError::Reentrant
-                    }
-                })
-        };
-        current?;
+            if cur == Self::POISONED {
+                return Err(StateError::Poisoned);
+            }
+            // `cur == Self::BORROWED`: distinguish same-thread re-entrancy from cross-thread contention.
+            #[cfg(any(test, feature = "std"))]
+            {
+                let holder = self.owner.load(Ordering::Acquire);
+                if holder == me {
+                    return Err(StateError::Reentrant);
+                }
+                std::thread::yield_now();
+            }
+            #[cfg(not(any(test, feature = "std")))]
+            {
+                return Err(StateError::Reentrant);
+            }
+        }
+
+        #[cfg(any(test, feature = "std"))]
+        self.owner.store(me, Ordering::Release);
 
         let mut guard = StateGuard {
             state: &self.state,
+            #[cfg(any(test, feature = "std"))]
+            owner: &self.owner,
             armed: true,
         };
         // SAFETY: `self.state == BORROWED` guarantees exclusive mutable access until release.
@@ -367,6 +465,8 @@ impl<T: Default> StateCell<T> {
         };
         let out = f(val);
         guard.armed = false;
+        #[cfg(any(test, feature = "std"))]
+        self.owner.store(0, Ordering::Release);
         self.state.store(Self::IDLE, Ordering::Release);
         Ok(out)
     }
@@ -412,26 +512,35 @@ impl<T: Default> Default for StateCell<T> {
 
 /// Exports the four `detwasm-runtime` Core Actor C ABI entrypoints (`init`, `on_tick`,
 /// `on_message`, `on_client_write`) for a [`DetStateMachine`] type.
+///
+/// Uses `extern "C-unwind"` so Wasm exports match the exact C ABI on `wasm32` while native
+/// test harnesses can catch unwinding panics and exercise [`StateCell`] poison recovery via `init`.
 #[macro_export]
 macro_rules! export_det_state_machine {
     ($ty:ty) => {
         static __DETWASM_STATE: $crate::StateCell<$ty> = $crate::StateCell::new();
 
         #[unsafe(no_mangle)]
-        pub extern "C" fn init(node_id: i32, num_nodes: i32, bug_mode: i32) {
+        pub extern "C-unwind" fn init(node_id: i32, num_nodes: i32, bug_mode: i32) {
             __DETWASM_STATE.reset_and_with(|s| {
                 <$ty as $crate::DetStateMachine>::init(s, node_id, num_nodes, bug_mode)
             });
         }
 
         #[unsafe(no_mangle)]
-        pub extern "C" fn on_tick() {
+        pub extern "C-unwind" fn on_tick() {
             let mut host = $crate::WasmHost;
             __DETWASM_STATE.with(|s| <$ty as $crate::DetStateMachine>::on_tick(s, &mut host));
         }
 
         #[unsafe(no_mangle)]
-        pub extern "C" fn on_message(src: i32, msg_type: i32, term: i32, key: i32, val: i32) {
+        pub extern "C-unwind" fn on_message(
+            src: i32,
+            msg_type: i32,
+            term: i32,
+            key: i32,
+            val: i32,
+        ) {
             let mut host = $crate::WasmHost;
             let msg = $crate::Msg {
                 src,
@@ -445,7 +554,7 @@ macro_rules! export_det_state_machine {
         }
 
         #[unsafe(no_mangle)]
-        pub extern "C" fn on_client_write(key: i32, val: i32) -> i32 {
+        pub extern "C-unwind" fn on_client_write(key: i32, val: i32) -> i32 {
             let mut host = $crate::WasmHost;
             __DETWASM_STATE
                 .with(|s| <$ty as $crate::DetStateMachine>::on_client_write(s, &mut host, key, val))
@@ -485,26 +594,26 @@ macro_rules! buggify {
     };
 }
 
-/// Maps any IEEE-754 `f64` into a strictly order-preserving `i64` for guidance signals.
+/// Maps any non-NaN IEEE-754 `f64` into a strictly order-preserving `i64` for guidance signals.
 ///
 /// Unlike `x as i64` (which collapses `(-1.0, 1.0)` to `0`), this preserves exact ordering
-/// across `-Inf`, subnormals, `-0.0 == +0.0`, fractional floats, and `+Inf`.
+/// across `-Inf`, subnormals, `-0.0 == +0.0`, fractional floats, and `+Inf`. Returns `None`
+/// for any `NaN` so unordered floats never poison monotonic guidance extrema.
 #[inline]
-pub fn f64_to_ordered_i64(x: f64) -> i64 {
-    let bits = if x.is_nan() {
-        0x7FF8_0000_0000_0000u64
-    } else if x == 0.0 {
-        0u64
-    } else {
-        x.to_bits()
-    };
+pub fn f64_to_ordered_i64(x: f64) -> Option<i64> {
+    if x.is_nan() {
+        return None;
+    }
+    let bits = if x == 0.0 { 0u64 } else { x.to_bits() };
     let mask = (((bits as i64) >> 63) as u64) >> 1;
-    (bits ^ mask) as i64
+    Some((bits ^ mask) as i64)
 }
 
-/// Maps any IEEE-754 `f32` into an order-preserving `i64`.
+/// Maps any non-NaN IEEE-754 `f32` into an order-preserving `i64`.
+///
+/// Returns `None` for any `NaN`.
 #[inline]
-pub fn f32_to_ordered_i64(x: f32) -> i64 {
+pub fn f32_to_ordered_i64(x: f32) -> Option<i64> {
     f64_to_ordered_i64(f64::from(x))
 }
 
@@ -514,12 +623,12 @@ pub const fn u64_to_ordered_i64(v: u64) -> i64 {
     (v ^ (1u64 << 63)) as i64
 }
 
-/// Order-preserving conversion into `i64` for numeric guidance signals without altering the
+/// Order-preserving conversion into `Option<i64>` for numeric guidance signals without altering the
 /// original typed comparison performed by [`always_lt!`], [`always_gt!`], etc.
 #[doc(hidden)]
 pub trait IntoGuidanceI64: Copy {
-    /// Converts `self` into an order-preserving `i64` margin coordinate.
-    fn into_guidance_i64(self) -> i64;
+    /// Converts `self` into an order-preserving `i64` margin coordinate, or `None` for `NaN`.
+    fn into_guidance_i64(self) -> Option<i64>;
 }
 
 macro_rules! impl_into_guidance_i64_int {
@@ -527,8 +636,8 @@ macro_rules! impl_into_guidance_i64_int {
         $(
             impl IntoGuidanceI64 for $ty {
                 #[inline]
-                fn into_guidance_i64(self) -> i64 {
-                    i64::from(self)
+                fn into_guidance_i64(self) -> Option<i64> {
+                    Some(i64::from(self))
                 }
             }
         )+
@@ -539,35 +648,35 @@ impl_into_guidance_i64_int!(i8, i16, i32, i64, u8, u16, u32);
 
 impl IntoGuidanceI64 for isize {
     #[inline]
-    fn into_guidance_i64(self) -> i64 {
-        self as i64
+    fn into_guidance_i64(self) -> Option<i64> {
+        Some(self as i64)
     }
 }
 
 impl IntoGuidanceI64 for u64 {
     #[inline]
-    fn into_guidance_i64(self) -> i64 {
-        u64_to_ordered_i64(self)
+    fn into_guidance_i64(self) -> Option<i64> {
+        Some(u64_to_ordered_i64(self))
     }
 }
 
 impl IntoGuidanceI64 for usize {
     #[inline]
-    fn into_guidance_i64(self) -> i64 {
-        u64_to_ordered_i64(self as u64)
+    fn into_guidance_i64(self) -> Option<i64> {
+        Some(u64_to_ordered_i64(self as u64))
     }
 }
 
 impl IntoGuidanceI64 for f32 {
     #[inline]
-    fn into_guidance_i64(self) -> i64 {
+    fn into_guidance_i64(self) -> Option<i64> {
         f32_to_ordered_i64(self)
     }
 }
 
 impl IntoGuidanceI64 for f64 {
     #[inline]
-    fn into_guidance_i64(self) -> i64 {
+    fn into_guidance_i64(self) -> Option<i64> {
         f64_to_ordered_i64(self)
     }
 }
@@ -581,13 +690,12 @@ macro_rules! always_lt {
         let __l = $left;
         let __r = $right;
         $crate::DetHost::always(__host, __id, __l < __r);
-        $crate::DetHost::guide_numeric(
-            __host,
-            __id,
-            true,
+        if let (Some(__gl), Some(__gr)) = (
             $crate::IntoGuidanceI64::into_guidance_i64(__l),
             $crate::IntoGuidanceI64::into_guidance_i64(__r),
-        );
+        ) {
+            $crate::DetHost::guide_numeric(__host, __id, true, __gl, __gr);
+        }
     }};
 }
 
@@ -600,13 +708,12 @@ macro_rules! always_le {
         let __l = $left;
         let __r = $right;
         $crate::DetHost::always(__host, __id, __l <= __r);
-        $crate::DetHost::guide_numeric(
-            __host,
-            __id,
-            true,
+        if let (Some(__gl), Some(__gr)) = (
             $crate::IntoGuidanceI64::into_guidance_i64(__l),
             $crate::IntoGuidanceI64::into_guidance_i64(__r),
-        );
+        ) {
+            $crate::DetHost::guide_numeric(__host, __id, true, __gl, __gr);
+        }
     }};
 }
 
@@ -619,13 +726,12 @@ macro_rules! always_gt {
         let __l = $left;
         let __r = $right;
         $crate::DetHost::always(__host, __id, __l > __r);
-        $crate::DetHost::guide_numeric(
-            __host,
-            __id,
-            false,
+        if let (Some(__gl), Some(__gr)) = (
             $crate::IntoGuidanceI64::into_guidance_i64(__l),
             $crate::IntoGuidanceI64::into_guidance_i64(__r),
-        );
+        ) {
+            $crate::DetHost::guide_numeric(__host, __id, false, __gl, __gr);
+        }
     }};
 }
 
@@ -638,13 +744,12 @@ macro_rules! always_ge {
         let __l = $left;
         let __r = $right;
         $crate::DetHost::always(__host, __id, __l >= __r);
-        $crate::DetHost::guide_numeric(
-            __host,
-            __id,
-            false,
+        if let (Some(__gl), Some(__gr)) = (
             $crate::IntoGuidanceI64::into_guidance_i64(__l),
             $crate::IntoGuidanceI64::into_guidance_i64(__r),
-        );
+        ) {
+            $crate::DetHost::guide_numeric(__host, __id, false, __gl, __gr);
+        }
     }};
 }
 
@@ -657,13 +762,12 @@ macro_rules! sometimes_gt {
         let __l = $left;
         let __r = $right;
         $crate::DetHost::sometimes(__host, __id, __l > __r);
-        $crate::DetHost::guide_numeric(
-            __host,
-            __id,
-            true,
+        if let (Some(__gl), Some(__gr)) = (
             $crate::IntoGuidanceI64::into_guidance_i64(__l),
             $crate::IntoGuidanceI64::into_guidance_i64(__r),
-        );
+        ) {
+            $crate::DetHost::guide_numeric(__host, __id, true, __gl, __gr);
+        }
     }};
 }
 
@@ -676,13 +780,12 @@ macro_rules! sometimes_lt {
         let __l = $left;
         let __r = $right;
         $crate::DetHost::sometimes(__host, __id, __l < __r);
-        $crate::DetHost::guide_numeric(
-            __host,
-            __id,
-            false,
+        if let (Some(__gl), Some(__gr)) = (
             $crate::IntoGuidanceI64::into_guidance_i64(__l),
             $crate::IntoGuidanceI64::into_guidance_i64(__r),
-        );
+        ) {
+            $crate::DetHost::guide_numeric(__host, __id, false, __gl, __gr);
+        }
     }};
 }
 
@@ -708,6 +811,7 @@ macro_rules! sometimes_all {
             $crate::AssertionDelta {
                 true_inc: __true_cnt,
                 false_inc: __false_cnt,
+                maximize_true: true,
             },
         );
     }};
@@ -729,14 +833,15 @@ macro_rules! always_some {
             }
         )+
         $crate::DetHost::always(__host, __id, __true_cnt > 0);
-        // Violation pressure increases as more clauses become false: pass false_inc as progress
-        // toward the all-false violation state via explicit named AssertionDelta fields.
+        // Report truthful true_inc/false_inc counts and set maximize_true = false so the
+        // explorer maximizes unsatisfied clauses toward the all-false violation state.
         $crate::DetHost::guide_assertion_delta(
             __host,
             __id,
             $crate::AssertionDelta {
-                true_inc: __false_cnt,
-                false_inc: __true_cnt,
+                true_inc: __true_cnt,
+                false_inc: __false_cnt,
+                maximize_true: false,
             },
         );
     }};
@@ -890,8 +995,10 @@ pub struct MockHost {
     pub buggify_enabled: bool,
     /// Recorded numeric guidance signals `(id, maximize, left, right)`.
     pub guidance_numeric: std::vec::Vec<(std::string::String, bool, i64, i64)>,
-    /// Recorded boolean guidance signals `(id, true_count, total_count)`.
+    /// Recorded boolean guidance signals `(id, true_count, total_count)` (truthful counts).
     pub guidance_bool: std::vec::Vec<(std::string::String, u32, u32)>,
+    /// Recorded directed boolean assertion deltas `(id, AssertionDelta)`.
+    pub guidance_bool_deltas: std::vec::Vec<(std::string::String, AssertionDelta)>,
 }
 
 #[cfg(any(test, feature = "std"))]
@@ -910,6 +1017,7 @@ impl MockHost {
             buggify_enabled: true,
             guidance_numeric: std::vec::Vec::new(),
             guidance_bool: std::vec::Vec::new(),
+            guidance_bool_deltas: std::vec::Vec::new(),
         }
     }
 }
@@ -973,6 +1081,33 @@ impl DetHost for MockHost {
     fn guide_bool(&mut self, id: &str, true_count: u32, total_count: u32) {
         self.guidance_bool
             .push((std::string::String::from(id), true_count, total_count));
+        self.guidance_bool_deltas.push((
+            std::string::String::from(id),
+            AssertionDelta {
+                true_inc: true_count,
+                false_inc: total_count.saturating_sub(true_count),
+                maximize_true: true,
+            },
+        ));
+    }
+
+    fn guide_bool_directed(
+        &mut self,
+        id: &str,
+        maximize_true: bool,
+        true_count: u32,
+        total_count: u32,
+    ) {
+        self.guidance_bool
+            .push((std::string::String::from(id), true_count, total_count));
+        self.guidance_bool_deltas.push((
+            std::string::String::from(id),
+            AssertionDelta {
+                true_inc: true_count,
+                false_inc: total_count.saturating_sub(true_count),
+                maximize_true,
+            },
+        ));
     }
 }
 
@@ -1011,6 +1146,9 @@ mod tests {
         }
 
         fn on_client_write<H: DetHost>(&mut self, host: &mut H, key: i32, val: i32) -> i32 {
+            if self.bug_mode == 99 {
+                panic!("injected native unwind panic for poison recovery test");
+            }
             host.commit(self.ticks, key, val);
             1
         }
@@ -1075,7 +1213,29 @@ mod tests {
         assert_eq!(h.guidance_numeric[2], ("quorum_min".into(), false, 3, 1));
         assert_eq!(h.guidance_bool.len(), 3);
         assert_eq!(h.guidance_bool[0], ("all_ready".into(), 2, 3));
-        assert_eq!(h.guidance_bool[2], ("some_alive".into(), 2, 2));
+        assert_eq!(h.guidance_bool[2], ("some_alive".into(), 0, 2));
+        assert_eq!(
+            h.guidance_bool_deltas[0],
+            (
+                "all_ready".into(),
+                AssertionDelta {
+                    true_inc: 2,
+                    false_inc: 1,
+                    maximize_true: true,
+                }
+            )
+        );
+        assert_eq!(
+            h.guidance_bool_deltas[2],
+            (
+                "some_alive".into(),
+                AssertionDelta {
+                    true_inc: 0,
+                    false_inc: 2,
+                    maximize_true: false,
+                }
+            )
+        );
     }
 
     #[test]
@@ -1136,7 +1296,39 @@ mod tests {
             init(1, 3, 0);
             on_tick();
             on_tick();
-            init(2, 3, 0);
+            assert_eq!(
+                __DETWASM_STATE.with(|s| (s.id, s.num_nodes, s.bug_mode, s.ticks)),
+                (1, 3, 0, 2)
+            );
+            init(2, 5, 1);
+            assert_eq!(
+                __DETWASM_STATE.with(|s| (s.id, s.num_nodes, s.bug_mode, s.ticks)),
+                (2, 5, 1, 0)
+            );
+            assert_eq!(on_client_write(1, 2), 1);
+        }
+
+        #[test]
+        fn exported_c_unwind_panic_poisons_and_init_recovers_cleanly() {
+            let _guard = EXPORTED_ABI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            init(7, 3, 99);
+            let res = std::panic::catch_unwind(|| {
+                let _ = on_client_write(1, 2);
+            });
+            assert!(
+                res.is_err(),
+                "bug_mode=99 must unwind across extern C-unwind"
+            );
+            assert_eq!(
+                __DETWASM_STATE.try_with(|s| s.id),
+                Err(StateError::Poisoned),
+                "unwinding panic must poison StateCell"
+            );
+            init(8, 4, 0);
+            assert_eq!(
+                __DETWASM_STATE.try_with(|s| (s.id, s.num_nodes, s.ticks)),
+                Ok((8, 4, 0))
+            );
             assert_eq!(on_client_write(1, 2), 1);
         }
     }
@@ -1244,5 +1436,41 @@ mod tests {
         });
         assert_eq!(recovered, Ok(4));
         assert_eq!(cell.try_with(|a| a.id), Ok(4));
+    }
+
+    #[test]
+    fn state_cell_handles_multithreaded_contention_without_panics() {
+        let cell = std::sync::Arc::new(StateCell::<EchoActor>::new());
+        let mut handles = std::vec::Vec::new();
+        for _ in 0..4 {
+            let c = std::sync::Arc::clone(&cell);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..500 {
+                    c.with(|a| {
+                        a.ticks += 1;
+                    });
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("contending thread must never panic");
+        }
+        assert_eq!(cell.with(|a| a.ticks), 2000);
+    }
+
+    #[test]
+    fn nan_float_guidance_never_poisons_numeric_extrema() {
+        let mut h = MockHost::new(55);
+        sometimes_gt!(&mut h, "ratio_high", 0.5_f64, 1.0_f64);
+        sometimes_gt!(&mut h, "ratio_high", f64::NAN, 1.0_f64);
+        sometimes_lt!(&mut h, "ratio_low", 1.0_f32, f32::NAN);
+        always_lt!(&mut h, "bound_f64", f64::NAN, 10.0_f64);
+        assert_eq!(h.always_failures, vec!["bound_f64"]);
+        assert!(h.sometimes_hits.is_empty());
+        assert_eq!(h.guidance_numeric.len(), 1);
+        assert_eq!(h.guidance_numeric[0].0, "ratio_high");
+        assert!(f64_to_ordered_i64(f64::NAN).is_none());
+        assert!(f32_to_ordered_i64(f32::NAN).is_none());
+        assert!(WIT_CONTRACT.contains("detwasm:sim@0.4.0"));
     }
 }

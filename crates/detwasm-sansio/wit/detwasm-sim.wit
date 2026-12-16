@@ -1,15 +1,41 @@
 package detwasm:sim@0.4.0;
 
+/// Shared message and guidance types for the `detwasm:sim@0.4.0` component contract.
+interface types {
+    /// Structured inter-node message carrying fast-path integer header fields
+    /// alongside an optional variable-length byte payload.
+    record net-msg {
+        src: u32,
+        msg-type: s32,
+        term: s32,
+        key: s32,
+        val: s32,
+        payload: list<u8>,
+    }
+
+    /// Truthful boolean assertion delta with explicit guidance directionality.
+    ///
+    /// - `maximize-true = true`: rewards more `true` clauses (e.g. `sometimes_all!`).
+    /// - `maximize-true = false`: rewards more `false` clauses toward an all-false violation (e.g. `always_some!`).
+    record assertion-delta {
+        true-inc: u32,
+        false-inc: u32,
+        maximize-true: bool,
+    }
+}
+
 /// Deterministic host capabilities imported by Sans-I/O protocol actors.
 interface host {
+    use types.{net-msg, assertion-delta};
+
     /// Returns the deterministic logical clock in milliseconds for the calling node.
     clock-now: func() -> s64;
 
     /// Draws a deterministic 64-bit pseudorandom integer from the node's isolated ChaCha8 stream.
     rand-u64: func() -> u64;
 
-    /// Enqueues a fixed-layout wire message for delivery to `dst` through the simulated network.
-    send-msg: func(dst: s32, msg-type: s32, term: s32, key: s32, val: s32) -> s32;
+    /// Enqueues a structured wire message for delivery to `dst` through the simulated network.
+    send-msg: func(dst: u32, msg: net-msg) -> s32;
 
     /// Records a protocol commit event visible to `detwasm-verify` safety and linearizability oracles.
     log-commit: func(term: s32, key: s32, val: s32);
@@ -29,20 +55,22 @@ interface host {
     /// Emits a scalar numeric guidance signal (`left` vs `right`) for guided multiverse exploration.
     det-guide-numeric: func(id: string, maximize: bool, left: s64, right: s64);
 
-    /// Emits a boolean conjunction guidance signal (`true-count` satisfied out of `total-count`).
-    det-guide-bool: func(id: string, true-count: u32, total-count: u32);
+    /// Emits a directed boolean assertion delta (`true-inc`, `false-inc`, `maximize-true`).
+    det-guide-bool: func(id: string, delta: assertion-delta);
 }
 
 /// Core Sans-I/O protocol state-machine exports driven by `detwasm-sim`.
 interface actor {
+    use types.{net-msg};
+
     /// Initializes node identity, cluster size, and optional fault/bug injection mode.
-    init: func(node-id: s32, num-nodes: s32, bug-mode: s32);
+    init: func(node-id: u32, num-nodes: u32, bug-mode: s32);
 
     /// Advances timers, elections, heartbeats, or retry loops on a scheduled deterministic tick.
     on-tick: func();
 
-    /// Handles a single incoming message delivered by the simulated network.
-    on-message: func(src: s32, msg-type: s32, term: s32, key: s32, val: s32);
+    /// Handles a single incoming structured message delivered by the simulated network.
+    on-message: func(msg: net-msg);
 
     /// Handles an external client write request; returns a protocol-defined status code.
     on-client-write: func(key: s32, val: s32) -> s32;
