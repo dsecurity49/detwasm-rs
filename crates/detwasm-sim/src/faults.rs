@@ -74,16 +74,19 @@ pub struct SwarmProfile {
     /// When `true`, enables ASPLOS '25 Selectively Uniform Random Walk (`SchedulerMode::Urw`).
     #[serde(default)]
     pub use_urw: bool,
+    /// Optional explicit scheduler override (`Pos`, `Dpor`, `Ql`, etc.).
+    #[serde(default)]
+    pub scheduler_override: Option<SchedulerMode>,
 }
 
 impl SwarmProfile {
     /// Deterministically samples a sparse VOPR-style swarm regime from `seed`.
     pub fn sample(seed: Seed64, _base: &ChaosConfig) -> Self {
         let mut h = blake3::Hasher::new();
-        h.update(b"detwasm-swarm-profile-v1:");
+        h.update(b"detwasm-swarm-profile-v2:");
         h.update(&seed.0.to_le_bytes());
         let mut rng = DetRng::from_seed(*h.finalize().as_bytes(), 0);
-        let mode = rng.gen_range_u64(0, 5);
+        let mode = rng.gen_range_u64(0, 8);
         match mode {
             0 => Self {
                 regime: "partition_heavy".to_string(),
@@ -95,6 +98,7 @@ impl SwarmProfile {
                 crash_scale_pct: rng.gen_range_u64(0, 80) as u32,
                 pctcp_depth: 0,
                 use_urw: false,
+                scheduler_override: None,
             },
             1 => Self {
                 regime: "crash_storm".to_string(),
@@ -106,6 +110,7 @@ impl SwarmProfile {
                 crash_scale_pct: rng.gen_range_u64(150, 300) as u32,
                 pctcp_depth: 0,
                 use_urw: false,
+                scheduler_override: None,
             },
             2 => Self {
                 regime: "drop_reorder_heavy".to_string(),
@@ -117,6 +122,7 @@ impl SwarmProfile {
                 crash_scale_pct: rng.gen_range_u64(25, 100) as u32,
                 pctcp_depth: 0,
                 use_urw: false,
+                scheduler_override: None,
             },
             3 => Self {
                 regime: "pctcp_deep".to_string(),
@@ -128,6 +134,7 @@ impl SwarmProfile {
                 crash_scale_pct: rng.gen_range_u64(80, 200) as u32,
                 pctcp_depth: rng.gen_range_u64(2, 5) as usize,
                 use_urw: false,
+                scheduler_override: None,
             },
             4 => Self {
                 regime: "urw_uniform".to_string(),
@@ -139,6 +146,43 @@ impl SwarmProfile {
                 crash_scale_pct: rng.gen_range_u64(70, 180) as u32,
                 pctcp_depth: 0,
                 use_urw: true,
+                scheduler_override: Some(SchedulerMode::Urw { window_ms: 40 }),
+            },
+            5 => Self {
+                regime: "pos_race".to_string(),
+                enable_drops: rng.chance_ppm(600_000),
+                enable_partitions: true,
+                enable_crashes: rng.chance_ppm(600_000),
+                drop_scale_pct: rng.gen_range_u64(60, 160) as u32,
+                partition_scale_pct: rng.gen_range_u64(60, 180) as u32,
+                crash_scale_pct: rng.gen_range_u64(60, 180) as u32,
+                pctcp_depth: 0,
+                use_urw: false,
+                scheduler_override: Some(SchedulerMode::Pos { window_ms: 40 }),
+            },
+            6 => Self {
+                regime: "dpor_minimal".to_string(),
+                enable_drops: rng.chance_ppm(500_000),
+                enable_partitions: true,
+                enable_crashes: rng.chance_ppm(500_000),
+                drop_scale_pct: rng.gen_range_u64(50, 150) as u32,
+                partition_scale_pct: rng.gen_range_u64(50, 160) as u32,
+                crash_scale_pct: rng.gen_range_u64(50, 160) as u32,
+                pctcp_depth: 0,
+                use_urw: false,
+                scheduler_override: Some(SchedulerMode::Dpor { window_ms: 40 }),
+            },
+            7 => Self {
+                regime: "ql_guided".to_string(),
+                enable_drops: rng.chance_ppm(700_000),
+                enable_partitions: true,
+                enable_crashes: rng.chance_ppm(700_000),
+                drop_scale_pct: rng.gen_range_u64(70, 170) as u32,
+                partition_scale_pct: rng.gen_range_u64(70, 180) as u32,
+                crash_scale_pct: rng.gen_range_u64(70, 180) as u32,
+                pctcp_depth: 0,
+                use_urw: false,
+                scheduler_override: Some(SchedulerMode::Ql { window_ms: 40 }),
             },
             _ => Self {
                 regime: "balanced_sparse".to_string(),
@@ -150,6 +194,7 @@ impl SwarmProfile {
                 crash_scale_pct: rng.gen_range_u64(50, 150) as u32,
                 pctcp_depth: 0,
                 use_urw: false,
+                scheduler_override: None,
             },
         }
     }
@@ -181,7 +226,9 @@ impl SwarmProfile {
         } else {
             0
         };
-        if self.pctcp_depth >= 1 {
+        if let Some(sched) = self.scheduler_override {
+            c.scheduler = sched;
+        } else if self.pctcp_depth >= 1 {
             c.scheduler = SchedulerMode::Pctcp {
                 depth: self.pctcp_depth,
                 window_ms: 40,

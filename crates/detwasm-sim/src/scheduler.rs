@@ -5,10 +5,16 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use detwasm_types::{DetRng, DetRngState, IncarnationId, NodeId, Seed64, SeqId, SimTimeNs};
+use detwasm_types::{
+    CrashReason, DetRng, DetRngState, IncarnationId, NodeId, Seed64, SeqId, SimTimeNs,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::NetMessage;
+
+fn default_crash_reason() -> CrashReason {
+    CrashReason::InjectedPowerLoss
+}
 
 /// Discrete event payload scheduled in [`crate::SimCluster`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +34,9 @@ pub enum EventKind {
     CrashNode {
         /// Reboot delay in virtual milliseconds.
         restart_delay_ms: u64,
+        /// Classification of what caused this crash.
+        #[serde(default = "default_crash_reason")]
+        reason: CrashReason,
     },
     /// Reboot a previously crashed node with an incremented [`IncarnationId`].
     RestartNode,
@@ -379,8 +388,15 @@ impl PctcpState {
 pub(crate) struct PosState {
     /// Persistent random priority assigned to each pending event's `seq_id`.
     priorities: BTreeMap<u64, u64>,
+    /// Consecutive steps each eligible waiting event has been deferred in the active window.
+    #[serde(default)]
+    defer_ages: BTreeMap<u64, u32>,
     rng_state: DetRngState,
 }
+
+/// Number of consecutive deferrals after which a waiting POS event is boosted to prevent
+/// sliding-window starvation while preserving polynomial race sampling on asymmetric chains.
+const POS_STARVATION_LIMIT: u32 = 24;
 
 impl Default for PosState {
     fn default() -> Self {
@@ -393,6 +409,7 @@ impl PosState {
         let rng = seed.derive_node_rng(NodeId(u32::MAX - 3), IncarnationId(0));
         Self {
             priorities: BTreeMap::new(),
+            defer_ages: BTreeMap::new(),
             rng_state: rng.snapshot(),
         }
     }
@@ -405,6 +422,7 @@ impl PosState {
         if candidates.len() <= 1 {
             if let Some(c) = candidates.first() {
                 self.priorities.remove(&c.seq_id.0);
+                self.defer_ages.remove(&c.seq_id.0);
             }
             return 0;
         }
@@ -418,6 +436,7 @@ impl PosState {
         let mut best_idx = 0usize;
         let mut best_key = (
             false,
+            false,
             0u64,
             std::cmp::Reverse(SimTimeNs(u64::MAX)),
             std::cmp::Reverse(SeqId(u64::MAX)),
@@ -427,9 +446,13 @@ impl PosState {
                 .get(c.target.0 as usize)
                 .copied()
                 .unwrap_or(NodeLifecycle::Running);
+            let eligible = c.kind.is_eligible(lc);
+            let age = self.defer_ages.get(&c.seq_id.0).copied().unwrap_or(0);
+            let starving = eligible && age >= POS_STARVATION_LIMIT;
             let prio = self.priorities.get(&c.seq_id.0).copied().unwrap_or(0);
             let key = (
-                c.kind.is_eligible(lc),
+                eligible,
+                starving,
                 prio,
                 std::cmp::Reverse(c.deliver_at),
                 std::cmp::Reverse(c.seq_id),
@@ -441,10 +464,21 @@ impl PosState {
         }
         let chosen = &candidates[best_idx];
         self.priorities.remove(&chosen.seq_id.0);
+        self.defer_ages.remove(&chosen.seq_id.0);
         // POS key invariant: reassign fresh priorities ONLY to remaining events conflicting with `chosen`.
         for (i, c) in candidates.iter().enumerate() {
-            if i != best_idx && events_conflict(chosen, c) {
-                self.priorities.insert(c.seq_id.0, rng.next_u64());
+            if i != best_idx {
+                if events_conflict(chosen, c) {
+                    self.priorities.insert(c.seq_id.0, rng.next_u64());
+                }
+                let lc = lifecycle
+                    .get(c.target.0 as usize)
+                    .copied()
+                    .unwrap_or(NodeLifecycle::Running);
+                if c.kind.is_eligible(lc) {
+                    let age = self.defer_ages.entry(c.seq_id.0).or_insert(0);
+                    *age = age.saturating_add(1);
+                }
             }
         }
         // Bound map memory if events were dropped/pruned externally.
@@ -452,6 +486,7 @@ impl PosState {
             let live_seqs: std::collections::BTreeSet<u64> =
                 candidates.iter().map(|c| c.seq_id.0).collect();
             self.priorities.retain(|k, _| live_seqs.contains(k));
+            self.defer_ages.retain(|k, _| live_seqs.contains(k));
         }
         self.rng_state = rng.snapshot();
         best_idx
@@ -466,8 +501,14 @@ pub(crate) struct DporState {
     /// Sleep set of `(target_node, event_kind_tag)` pairs deferred because an independent peer
     /// event was already chosen in the current causal epoch.
     sleep_set: std::collections::BTreeSet<(u32, u8)>,
+    /// Per-node consecutive deferral counter so slept independent peers cannot starve forever.
+    #[serde(default)]
+    defer_counts: BTreeMap<u32, u32>,
     rng_state: DetRngState,
 }
+
+/// Maximum consecutive deferrals before a slept DPOR peer is forcefully woken.
+const DPOR_MAX_DEFER: u32 = 4;
 
 impl Default for DporState {
     fn default() -> Self {
@@ -481,6 +522,7 @@ impl DporState {
         Self {
             last_node_seq: vec![0; num_nodes.max(1)],
             sleep_set: std::collections::BTreeSet::new(),
+            defer_counts: BTreeMap::new(),
             rng_state: rng.snapshot(),
         }
     }
@@ -503,10 +545,18 @@ impl DporState {
         lifecycle: &[NodeLifecycle],
     ) -> usize {
         if candidates.len() <= 1 {
+            if let Some(c) = candidates.first() {
+                self.defer_counts.remove(&c.target.0);
+            }
             return 0;
         }
         let mut rng = DetRng::restore(&self.rng_state);
+        // Wake any slept node whose deferral count reached the fairness bound.
+        self.sleep_set.retain(|&(node, _)| {
+            self.defer_counts.get(&node).copied().unwrap_or(0) < DPOR_MAX_DEFER
+        });
         let mut awake_eligible = Vec::new();
+        let mut starved_eligible = Vec::new();
         let mut all_eligible = Vec::new();
         for (i, c) in candidates.iter().enumerate() {
             let lc = lifecycle
@@ -515,6 +565,10 @@ impl DporState {
                 .unwrap_or(NodeLifecycle::Running);
             if c.kind.is_eligible(lc) {
                 all_eligible.push(i);
+                let deferred = self.defer_counts.get(&c.target.0).copied().unwrap_or(0);
+                if deferred >= DPOR_MAX_DEFER {
+                    starved_eligible.push(i);
+                }
                 if !self
                     .sleep_set
                     .contains(&(c.target.0, Self::kind_tag(&c.kind)))
@@ -523,7 +577,9 @@ impl DporState {
                 }
             }
         }
-        let pool = if !awake_eligible.is_empty() {
+        let pool = if !starved_eligible.is_empty() {
+            &starved_eligible
+        } else if !awake_eligible.is_empty() {
             &awake_eligible
         } else {
             self.sleep_set.clear();
@@ -546,12 +602,12 @@ impl DporState {
                 conflicting.push(idx);
             }
         }
-        let chosen_idx = if !conflicting.is_empty() {
+        let chosen_idx = if !conflicting.is_empty() && starved_eligible.is_empty() {
             let pick = rng.gen_range_u64(0, (conflicting.len() - 1) as u64) as usize;
             conflicting[pick]
         } else {
-            // All awake events are mutually independent -> canonical lowest `(node_id, seq_id)`
-            // collapses all k! independent permutations into 1 canonical linearization!
+            // All awake events are mutually independent (or fairness-woken) -> canonical lowest
+            // `(node_id, seq_id)` collapses all k! independent permutations into 1 canonical order.
             *pool
                 .iter()
                 .min_by_key(|&&i| (candidates[i].target.0, candidates[i].seq_id))
@@ -564,6 +620,17 @@ impl DporState {
             self.last_node_seq.resize(tgt + 1, 0);
         }
         self.last_node_seq[tgt] = chosen.seq_id.0;
+        self.defer_counts.remove(&chosen.target.0);
+
+        // Update deferral counts for every other eligible node left waiting in the window.
+        let mut bumped_nodes = std::collections::BTreeSet::new();
+        for &idx in &all_eligible {
+            let node_id = candidates[idx].target.0;
+            if node_id != chosen.target.0 && bumped_nodes.insert(node_id) {
+                let cnt = self.defer_counts.entry(node_id).or_insert(0);
+                *cnt = cnt.saturating_add(1);
+            }
+        }
 
         // Wake any slept event that conflicts with `chosen`; sleep independent siblings we skipped
         // earlier in canonical order so we never re-explore symmetric interleavings.
@@ -576,10 +643,11 @@ impl DporState {
         });
         for &idx in pool {
             if idx != chosen_idx && !events_conflict(chosen, &candidates[idx]) {
-                self.sleep_set.insert((
-                    candidates[idx].target.0,
-                    Self::kind_tag(&candidates[idx].kind),
-                ));
+                let node_id = candidates[idx].target.0;
+                if self.defer_counts.get(&node_id).copied().unwrap_or(0) < DPOR_MAX_DEFER {
+                    self.sleep_set
+                        .insert((node_id, Self::kind_tag(&candidates[idx].kind)));
+                }
             }
         }
         if self.sleep_set.len() > 256 {
@@ -840,5 +908,90 @@ mod tests {
         ql.observe_reward(4_000);
         let state = QlState::abstract_state(&lc, 10, 0);
         assert_eq!(ql.q_table.get(&(state, rewarded_action)), Some(&1_000));
+    }
+
+    #[test]
+    fn dpor_wakes_slept_independent_peers_without_permanent_starvation() {
+        let mut dpor = DporState::new(Seed64(42), 2);
+        let lc = [NodeLifecycle::Running; 2];
+        let mut seq = 1u64;
+        let mut n0_steps = 0usize;
+        let mut n1_steps = 0usize;
+        let mut pending = vec![
+            ScheduledEvent {
+                deliver_at: SimTimeNs(10),
+                seq_id: SeqId(seq),
+                target: NodeId(0),
+                target_incarnation: None,
+                kind: EventKind::Tick,
+            },
+            ScheduledEvent {
+                deliver_at: SimTimeNs(10),
+                seq_id: SeqId(seq + 1),
+                target: NodeId(1),
+                target_incarnation: None,
+                kind: EventKind::Tick,
+            },
+        ];
+        seq += 2;
+        for _ in 0..20 {
+            let idx = dpor.pick_index(&pending, &lc);
+            let ev = pending.swap_remove(idx);
+            if ev.target == NodeId(0) {
+                n0_steps += 1;
+            } else {
+                n1_steps += 1;
+            }
+            // Re-arm self-tick immediately like a live cluster.
+            pending.push(ScheduledEvent {
+                deliver_at: SimTimeNs(10),
+                seq_id: SeqId(seq),
+                target: ev.target,
+                target_incarnation: None,
+                kind: EventKind::Tick,
+            });
+            seq += 1;
+        }
+        assert!(
+            n0_steps > 0 && n1_steps > 0,
+            "DPOR must not permanently starve independent peer ticks (n0={n0_steps}, n1={n1_steps})"
+        );
+    }
+
+    #[test]
+    fn pos_bounds_sliding_window_starvation_for_low_priority_event() {
+        let mut pos = PosState::new(Seed64(77));
+        let lc = [NodeLifecycle::Running; 2];
+        // Give seq 1 the lowest possible priority (`0`) while continually injecting high-priority peers.
+        pos.priorities.insert(1, 0);
+        let mut pending = vec![ScheduledEvent {
+            deliver_at: SimTimeNs(10),
+            seq_id: SeqId(1),
+            target: NodeId(1),
+            target_incarnation: None,
+            kind: EventKind::Tick,
+        }];
+        let mut seq1_dispatched_at = None;
+        for step in 0..40u64 {
+            let new_seq = 2 + step;
+            pos.priorities.insert(new_seq, u64::MAX - step);
+            pending.push(ScheduledEvent {
+                deliver_at: SimTimeNs(10),
+                seq_id: SeqId(new_seq),
+                target: NodeId(0),
+                target_incarnation: None,
+                kind: EventKind::Tick,
+            });
+            let idx = pos.pick_index(&pending, &lc);
+            let ev = pending.swap_remove(idx);
+            if ev.seq_id == SeqId(1) {
+                seq1_dispatched_at = Some(step as usize);
+                break;
+            }
+        }
+        assert!(
+            seq1_dispatched_at.is_some_and(|s| s <= POS_STARVATION_LIMIT as usize),
+            "POS must dispatch low-priority waiting event within POS_STARVATION_LIMIT steps (got {seq1_dispatched_at:?})"
+        );
     }
 }

@@ -27,6 +27,13 @@ use crate::scheduler::ScheduledEvent;
 /// Maximum binary network frame payload supported by [`NetFrameArena`] (64 KiB).
 pub const MAX_NET_FRAME_BYTES: usize = 65_536;
 
+/// Default maximum total capacity of [`NetFrameArena`] (4 MiB) to bound trace memory usage.
+pub const DEFAULT_MAX_ARENA_BYTES: usize = 4 * 1024 * 1024;
+
+/// Hard upper bound on [`SparseSetU32`] backing universe (`1,048,576` indices = 4 MiB max)
+/// so untrusted guest edge IDs can never trigger host OOM allocations.
+pub const MAX_SPARSE_UNIVERSE: usize = 1 << 20;
+
 /// Default reserve size held by [`MemoryParachute`] (256 KiB).
 pub const DEFAULT_PARACHUTE_RESERVE_BYTES: usize = 256 * 1024;
 
@@ -62,6 +69,10 @@ pub struct RadixTimingWheel {
     free_head: u32,
     occ: [u64; WHEEL_LEVELS],
     buckets: Vec<Vec<EventId>>, // flat WHEEL_LEVELS * WHEEL_BUCKETS
+    /// Side-buffer for window-requeued events with `deliver_at < cur_time`, sorted descending
+    /// by `(deliver_at, seq_id)` so `deferred.last()` is always the strictly minimum event.
+    /// Avoids O(N log N) full-wheel rebuilds under non-FIFO window schedulers.
+    deferred: Vec<ScheduledEvent>,
 }
 
 impl Default for RadixTimingWheel {
@@ -82,6 +93,7 @@ impl RadixTimingWheel {
             buckets: (0..WHEEL_LEVELS * WHEEL_BUCKETS)
                 .map(|_| Vec::new())
                 .collect(),
+            deferred: Vec::with_capacity(64),
         }
     }
 
@@ -137,16 +149,17 @@ impl RadixTimingWheel {
 
     /// Pushes a [`ScheduledEvent`] into the wheel.
     ///
-    /// If `ev.deliver_at.0 < cur_time` (e.g., an event scheduled slightly in the past before
-    /// `cur_time`), the wheel lowers `cur_time` via a full rebase only when needed so
-    /// strict `(deliver_at, seq_id)` ordering is preserved without losing any event.
+    /// Events with `ev.deliver_at.0 < cur_time` (such as deferred candidates pushed back by a
+    /// non-FIFO reordering window) are inserted into a small reverse-sorted `deferred` side-buffer
+    /// in $O(W)$ time without rebuilding the full radix wheel. Because every wheel event satisfies
+    /// `deliver_at >= cur_time`, every deferred event is strictly earlier than every wheel event.
     pub fn push(&mut self, ev: ScheduledEvent) {
         let t = ev.deliver_at.0;
         if t < self.cur_time {
-            // Rare fallback: re-anchor wheel at `t` so monotonic invariant `all >= cur_time` holds.
-            let mut all = self.snapshot_events();
-            all.push(ev);
-            self.restore_from_events(SimTimeNs(t), &all);
+            // Insert into `deferred` sorted descending by `(deliver_at, seq_id)` so `last()` is min.
+            let pos = self.deferred.partition_point(|existing| existing > &ev);
+            self.deferred.insert(pos, ev);
+            self.len += 1;
             return;
         }
         let id = self.alloc_slot(ev);
@@ -176,12 +189,16 @@ impl RadixTimingWheel {
         }
         self.pool.clear();
         self.free_head = FREE_NONE;
+        self.deferred.clear();
     }
 
     /// Peeks the minimum `(deliver_at, seq_id)` timestamp without popping.
     pub fn peek_min_time(&mut self) -> Option<SimTimeNs> {
         if self.len == 0 {
             return None;
+        }
+        if let Some(ev) = self.deferred.last() {
+            return Some(ev.deliver_at);
         }
         self.ensure_level0_populated();
         let b0 = self.occ[0].trailing_zeros() as usize;
@@ -194,6 +211,10 @@ impl RadixTimingWheel {
     pub fn pop(&mut self) -> Option<ScheduledEvent> {
         if self.len == 0 {
             return None;
+        }
+        if let Some(ev) = self.deferred.pop() {
+            self.len -= 1;
+            return Some(ev);
         }
         self.ensure_level0_populated();
         let b0 = self.occ[0].trailing_zeros() as usize;
@@ -274,6 +295,7 @@ impl RadixTimingWheel {
                 out.push(ev.clone());
             }
         }
+        out.extend(self.deferred.iter().cloned());
         out.sort();
         out
     }
@@ -307,42 +329,58 @@ pub struct SparseSetU32 {
 }
 
 impl SparseSetU32 {
-    /// Creates a sparse set pre-sized for indices in `0..universe`.
+    /// Creates a sparse set pre-sized for indices in `0..universe` (capped at [`MAX_SPARSE_UNIVERSE`]).
     pub fn with_universe(universe: usize) -> Self {
+        let capped = universe.min(MAX_SPARSE_UNIVERSE);
         Self {
-            sparse: vec![0; universe],
-            dense: Vec::with_capacity(universe.min(4096)),
+            sparse: vec![0; capped],
+            dense: Vec::with_capacity(capped.min(4096)),
             len: 0,
+        }
+    }
+
+    #[inline]
+    fn fold_val(val: u32) -> u32 {
+        if (val as usize) < MAX_SPARSE_UNIVERSE {
+            val
+        } else {
+            (val.wrapping_mul(0x9E37_79B9) >> 12) & ((MAX_SPARSE_UNIVERSE as u32) - 1)
         }
     }
 
     /// Returns `true` if `val` is currently in the set in $O(1)$ time.
     #[inline]
     pub fn contains(&self, val: u32) -> bool {
-        let idx = val as usize;
+        let folded = Self::fold_val(val);
+        let idx = folded as usize;
         if idx >= self.sparse.len() {
             return false;
         }
         let pos = self.sparse[idx] as usize;
-        pos < self.len && self.dense[pos] == val
+        pos < self.len && self.dense[pos] == folded
     }
 
     /// Inserts `val` into the set; returns `true` iff `val` was newly inserted.
+    ///
+    /// Indices `>= MAX_SPARSE_UNIVERSE` are folded deterministically into `0..MAX_SPARSE_UNIVERSE`
+    /// so malicious or malformed guest edge IDs can never cause multi-gigabyte allocations.
     #[inline]
     pub fn insert(&mut self, val: u32) -> bool {
-        if self.contains(val) {
+        let folded = Self::fold_val(val);
+        if self.contains(folded) {
             return false;
         }
-        let idx = val as usize;
+        let idx = folded as usize;
         if idx >= self.sparse.len() {
-            self.sparse.resize(idx + 1, 0);
+            let new_len = (idx + 1).next_power_of_two().min(MAX_SPARSE_UNIVERSE);
+            self.sparse.resize(new_len.max(idx + 1), 0);
         }
         let pos = self.len;
         self.sparse[idx] = pos as u32;
         if pos < self.dense.len() {
-            self.dense[pos] = val;
+            self.dense[pos] = folded;
         } else {
-            self.dense.push(val);
+            self.dense.push(folded);
         }
         self.len += 1;
         true
@@ -592,6 +630,15 @@ impl MemoryParachute {
         self.deployed
     }
 
+    /// Returns the zero-alloc JSON slice stored in the pre-allocated formatting buffer if deployed.
+    pub fn last_flushed_json(&self) -> Option<&str> {
+        if self.deployed && !self.format_buf.is_empty() {
+            Some(self.format_buf.as_str())
+        } else {
+            None
+        }
+    }
+
     /// Drops the `256 KiB` reserve, formats the emergency `.detrepro` JSON directly into the
     /// pre-allocated `64 KiB` buffer (zero heap allocations!), writes it to `output_file` if
     /// configured, and returns the exact serialized JSON slice.
@@ -708,6 +755,10 @@ impl NodeClockState {
 // 5. Arena-Backed Binary NetFrame (Up to 64 KiB)
 // ---------------------------------------------------------------------------
 
+fn default_max_arena_bytes() -> usize {
+    DEFAULT_MAX_ARENA_BYTES
+}
+
 /// Handle into a [`NetFrameArena`] identifying a binary payload up to [`MAX_NET_FRAME_BYTES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetFrameRef {
@@ -717,24 +768,89 @@ pub struct NetFrameRef {
     pub len: u32,
 }
 
+impl NetFrameRef {
+    /// Packs `(offset, len)` into a non-zero `u64` (`0` is strictly reserved as the empty sentinel
+    /// so a valid frame at `offset == 0` never collides with an absent payload).
+    #[inline]
+    pub const fn pack_u64(self) -> u64 {
+        ((self.offset as u64 + 1) << 20) | ((self.len as u64) & 0xF_FFFF)
+    }
+
+    /// Unpacks a packed `u64` produced by [`Self::pack_u64`], returning `None` for sentinel `0`
+    /// or malformed lengths exceeding [`MAX_NET_FRAME_BYTES`].
+    #[inline]
+    pub const fn unpack_u64(raw: u64) -> Option<Self> {
+        let shifted = raw >> 20;
+        if shifted == 0 {
+            return None;
+        }
+        let offset_u64 = shifted - 1;
+        if offset_u64 > u32::MAX as u64 {
+            return None;
+        }
+        let len = (raw & 0xF_FFFF) as u32;
+        if (len as usize) > MAX_NET_FRAME_BYTES {
+            return None;
+        }
+        Some(Self {
+            offset: offset_u64 as u32,
+            len,
+        })
+    }
+}
+
 /// Contiguous arena storing variable-length binary network payloads (up to 64 KiB per frame)
-/// without per-packet heap allocations.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// without per-packet heap allocations, bounded by `max_bytes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetFrameArena {
     buf: Vec<u8>,
+    #[serde(default = "default_max_arena_bytes")]
+    max_bytes: usize,
+}
+
+impl Default for NetFrameArena {
+    fn default() -> Self {
+        Self::with_capacity_and_max(0, DEFAULT_MAX_ARENA_BYTES)
+    }
 }
 
 impl NetFrameArena {
-    /// Creates an empty arena with `initial_capacity` bytes reserved.
+    /// Creates an empty arena with `initial_capacity` bytes reserved and [`DEFAULT_MAX_ARENA_BYTES`] cap.
     pub fn with_capacity(initial_capacity: usize) -> Self {
+        Self::with_capacity_and_max(
+            initial_capacity,
+            DEFAULT_MAX_ARENA_BYTES.max(initial_capacity),
+        )
+    }
+
+    /// Creates an empty arena with explicit initial capacity and hard byte ceiling `max_bytes`.
+    pub fn with_capacity_and_max(initial_capacity: usize, max_bytes: usize) -> Self {
         Self {
-            buf: Vec::with_capacity(initial_capacity),
+            buf: Vec::with_capacity(initial_capacity.min(max_bytes)),
+            max_bytes,
         }
     }
 
-    /// Appends a binary frame (`<= 64 KiB`) and returns its [`NetFrameRef`], or `None` if oversized.
+    /// Returns the hard byte ceiling configured for this arena.
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Updates the hard byte ceiling configured for this arena.
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        if self.buf.len() > max_bytes {
+            self.buf.truncate(max_bytes);
+        }
+    }
+
+    /// Appends a binary frame (`<= 64 KiB`) and returns its [`NetFrameRef`], or `None` if oversized
+    /// or if appending would exceed [`Self::max_bytes`].
     pub fn push(&mut self, bytes: &[u8]) -> Option<NetFrameRef> {
         if bytes.len() > MAX_NET_FRAME_BYTES {
+            return None;
+        }
+        if self.buf.len().saturating_add(bytes.len()) > self.max_bytes {
             return None;
         }
         let offset = u32::try_from(self.buf.len()).ok()?;
@@ -941,9 +1057,66 @@ mod tests {
         let mut arena = NetFrameArena::with_capacity(MAX_NET_FRAME_BYTES);
         let payload = vec![0x5Au8; MAX_NET_FRAME_BYTES];
         let h = arena.push(&payload).expect("64 KiB frame fits");
+        assert_eq!(h.offset, 0);
+        let packed = h.pack_u64();
+        assert_ne!(packed, 0, "offset 0 must never collide with empty sentinel");
+        assert_eq!(NetFrameRef::unpack_u64(packed), Some(h));
+        assert_eq!(NetFrameRef::unpack_u64(0), None);
         assert_eq!(arena.get(h).unwrap().len(), MAX_NET_FRAME_BYTES);
         assert!(arena.push(&vec![0u8; MAX_NET_FRAME_BYTES + 1]).is_none());
         arena.clear();
         assert_eq!(arena.len_bytes(), 0);
+
+        let mut capped = NetFrameArena::with_capacity_and_max(64, 64);
+        assert!(capped.push(&[1u8; 40]).is_some());
+        assert!(
+            capped.push(&[2u8; 40]).is_none(),
+            "bounded cap must reject growth past max_bytes"
+        );
+    }
+
+    #[test]
+    fn sparse_set_caps_huge_guest_edge_ids_without_oom() {
+        let mut set = SparseSetU32::with_universe(64);
+        assert!(set.insert(0x4000_0000));
+        assert!(set.contains(0x4000_0000));
+        assert!(set.insert(u32::MAX));
+        assert!(set.contains(u32::MAX));
+        assert!(set.sparse.len() <= MAX_SPARSE_UNIVERSE);
+    }
+
+    #[test]
+    fn radix_wheel_window_requeue_preserves_exact_order_without_full_rebase() {
+        let mut wheel = RadixTimingWheel::new();
+        for i in 0..500u64 {
+            wheel.push(ScheduledEvent {
+                deliver_at: SimTimeNs(1_000 + i * 10),
+                seq_id: SeqId(i),
+                target: NodeId((i % 3) as u32),
+                target_incarnation: None,
+                kind: EventKind::Tick,
+            });
+        }
+        // Pop a window of 5 events, keep #3, push back #0,#1,#2,#4 (which are < cur_time).
+        let mut win = Vec::new();
+        for _ in 0..5 {
+            win.push(wheel.pop().unwrap());
+        }
+        let chosen = win.remove(3);
+        assert_eq!(chosen.seq_id, SeqId(3));
+        for ev in win {
+            wheel.push(ev);
+        }
+        // Next pops must return 0, 1, 2, 4, 5, ... in exact canonical order.
+        let mut prev: Option<ScheduledEvent> = None;
+        let mut count = 0usize;
+        while let Some(ev) = wheel.pop() {
+            if let Some(p) = prev {
+                assert!(ev > p, "out of order pop: {ev:?} <= {p:?}");
+            }
+            prev = Some(ev);
+            count += 1;
+        }
+        assert_eq!(count, 499);
     }
 }
