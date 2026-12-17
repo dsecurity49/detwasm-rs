@@ -67,16 +67,25 @@ impl Default for CmpLogRing {
 }
 
 impl CmpLogRing {
-    /// Creates an empty 4,096-slot CmpLog ring buffer.
+    /// Creates an empty lazily-allocated CmpLog ring buffer (`0` bytes until first probe write).
     pub fn new() -> Self {
         Self {
-            slots: vec![CmpLogEntry::default(); CMPLOG_RING_CAPACITY],
+            slots: Vec::new(),
             head: 0,
             len: 0,
             total_recorded: 0,
             saturated_drops: 0,
             per_site_hits: BTreeMap::new(),
         }
+    }
+
+    /// Clears recorded ring history and per-site counters (used on snapshot restore).
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+        self.total_recorded = 0;
+        self.saturated_drops = 0;
+        self.per_site_hits.clear();
     }
 
     /// Resets per-site step hit counters at the start of a new actor step while preserving ring history.
@@ -92,6 +101,9 @@ impl CmpLogRing {
             return false;
         }
         *count += 1;
+        if self.slots.is_empty() {
+            self.slots = vec![CmpLogEntry::default(); CMPLOG_RING_CAPACITY];
+        }
         let idx = (self.head + self.len) % CMPLOG_RING_CAPACITY;
         if self.len == CMPLOG_RING_CAPACITY {
             self.head = (self.head + 1) % CMPLOG_RING_CAPACITY;
@@ -186,10 +198,30 @@ impl WasmActorBlueprint {
         options: &crate::engine::DetEngineOptions,
         coverage: bool,
     ) -> Result<Self, DetError> {
+        Self::compile_with_options(
+            raw_wasm,
+            options,
+            coverage.then(crate::instrument::CoverageInstrumentOptions::default),
+        )
+    }
+
+    /// Compiles and pre-links `raw_wasm` with explicit [`crate::instrument::CoverageInstrumentOptions`].
+    pub fn compile_with_options(
+        raw_wasm: &[u8],
+        options: &crate::engine::DetEngineOptions,
+        coverage_opts: Option<crate::instrument::CoverageInstrumentOptions>,
+    ) -> Result<Self, DetError> {
+        if options.use_pooling_allocator {
+            return Err(DetError::Runtime(
+                "WasmActorBlueprint requires OnDemand DetMemoryCreator (use_pooling_allocator is unsupported)".into(),
+            ));
+        }
         let engine = crate::engine::build_deterministic_engine(options)?;
-        let (module, total_edges, inst_map) = if coverage {
-            let (m, edges, map) = WasmActorNode::compile_with_coverage_and_map(&engine, raw_wasm)?;
-            (m, edges, Some(map))
+        let (module, total_edges, inst_map) = if let Some(cov_opts) = coverage_opts {
+            let res = crate::instrument::instrument_edge_coverage_with_options(raw_wasm, cov_opts)?;
+            let m = Module::new(&engine, &res.wasm)
+                .map_err(|e| DetError::Runtime(format!("Module::new failed: {e}")))?;
+            (m, res.total_edges, Some(Arc::new(res.map)))
         } else {
             let (patched, map) = export_mutable_globals_with_map(raw_wasm)?;
             let m = Module::new(&engine, &patched)
@@ -542,15 +574,23 @@ impl WasmActorNode {
             .func_wrap(
                 "env",
                 "det_buggify",
-                |mut caller: Caller<'_, ActorHostState>, _ptr: i32, _len: i32, ppm: i32| -> i32 {
+                move |mut caller: Caller<'_, ActorHostState>, ptr: i32, len: i32, ppm: i32| -> i32 {
                     let p = ppm.clamp(0, 1_000_000) as u32;
                     if p == 0 {
                         return 0;
                     }
-                    if p >= 1_000_000 {
-                        return 1;
+                    let fired = p >= 1_000_000 || caller.data_mut().fault_rng.chance_ppm(p);
+                    if fired && len > 0 {
+                        let site = read_guest_str(&mut caller, ptr, len);
+                        if !site.is_empty() {
+                            caller
+                                .data_mut()
+                                .outbox
+                                .sometimes_hits
+                                .push(format!("buggify:{site}"));
+                        }
                     }
-                    i32::from(caller.data_mut().fault_rng.chance_ppm(p))
+                    i32::from(fired)
                 },
             )
             .map_err(|e| DetError::Runtime(e.to_string()))?;
@@ -614,34 +654,33 @@ impl WasmActorNode {
                 |mut caller: Caller<'_, ActorHostState>, site_id: i32, lhs: i32, rhs: i32| {
                     let raw_id = site_id as u32;
                     let unsigned = (raw_id & 0x8000_0000) != 0;
-                    let clean_site = raw_id & 0x7FFF_FFFF;
-                    let recorded = caller.data_mut().cmplog.record(
+                    let unary = (raw_id & 0x4000_0000) != 0;
+                    let clean_site = raw_id & 0x3FFF_FFFF;
+                    let _ = caller.data_mut().cmplog.record(
                         clean_site,
                         u64::from(lhs as u32),
                         u64::from(rhs as u32),
                         unsigned,
                     );
-                    if recorded {
-                        let dist = if unsigned {
-                            u64::from((lhs as u32).abs_diff(rhs as u32))
-                        } else {
-                            (i64::from(lhs) - i64::from(rhs)).unsigned_abs()
-                        };
-                        let entry = caller
-                            .data_mut()
-                            .outbox
-                            .cmp_distances
-                            .entry(clean_site)
-                            .or_insert(u64::MAX);
-                        if dist < *entry {
-                            *entry = dist;
-                        }
+                    let dist = if unsigned {
+                        u64::from((lhs as u32).abs_diff(rhs as u32))
+                    } else {
+                        (i64::from(lhs) - i64::from(rhs)).unsigned_abs()
+                    };
+                    let entry = caller
+                        .data_mut()
+                        .outbox
+                        .cmp_distances
+                        .entry(clean_site)
+                        .or_insert(u64::MAX);
+                    if dist < *entry {
+                        *entry = dist;
                     }
-                    // Refund the 7 injected stack-invariant CmpLog instructions without exceeding budget.
+                    let refund_ops = if unary { 6u64 } else { 7u64 };
                     let max_budget = caller.data().step_fuel_budget;
                     let headroom = caller.data().fuel_headroom;
                     if let Ok(rem) = caller.get_fuel() {
-                        let refunded = rem.saturating_add(7).min(max_budget);
+                        let refunded = rem.saturating_add(refund_ops).min(max_budget);
                         if headroom > 0 && refunded <= headroom {
                             let _ = caller.set_fuel(0);
                         } else if refunded > 0 {
@@ -659,34 +698,33 @@ impl WasmActorNode {
                 |mut caller: Caller<'_, ActorHostState>, site_id: i32, lhs: i64, rhs: i64| {
                     let raw_id = site_id as u32;
                     let unsigned = (raw_id & 0x8000_0000) != 0;
-                    let clean_site = raw_id & 0x7FFF_FFFF;
-                    let recorded = caller
+                    let unary = (raw_id & 0x4000_0000) != 0;
+                    let clean_site = raw_id & 0x3FFF_FFFF;
+                    let _ = caller
                         .data_mut()
                         .cmplog
                         .record(clean_site, lhs as u64, rhs as u64, unsigned);
-                    if recorded {
-                        let dist = if unsigned {
-                            (lhs as u64).abs_diff(rhs as u64)
-                        } else {
-                            (i128::from(lhs) - i128::from(rhs))
-                                .unsigned_abs()
-                                .min(u128::from(u64::MAX)) as u64
-                        };
-                        let entry = caller
-                            .data_mut()
-                            .outbox
-                            .cmp_distances
-                            .entry(clean_site)
-                            .or_insert(u64::MAX);
-                        if dist < *entry {
-                            *entry = dist;
-                        }
+                    let dist = if unsigned {
+                        (lhs as u64).abs_diff(rhs as u64)
+                    } else {
+                        (i128::from(lhs) - i128::from(rhs))
+                            .unsigned_abs()
+                            .min(u128::from(u64::MAX)) as u64
+                    };
+                    let entry = caller
+                        .data_mut()
+                        .outbox
+                        .cmp_distances
+                        .entry(clean_site)
+                        .or_insert(u64::MAX);
+                    if dist < *entry {
+                        *entry = dist;
                     }
-                    // Refund the 7 injected stack-invariant CmpLog instructions without exceeding budget.
+                    let refund_ops = if unary { 6u64 } else { 7u64 };
                     let max_budget = caller.data().step_fuel_budget;
                     let headroom = caller.data().fuel_headroom;
                     if let Ok(rem) = caller.get_fuel() {
-                        let refunded = rem.saturating_add(7).min(max_budget);
+                        let refunded = rem.saturating_add(refund_ops).min(max_budget);
                         if headroom > 0 && refunded <= headroom {
                             let _ = caller.set_fuel(0);
                         } else if refunded > 0 {
@@ -777,11 +815,16 @@ impl WasmActorNode {
             .instances(4)
             .build();
 
-        let fault_rng = detwasm_types::Seed64(
-            u64::from_le_bytes(rng.snapshot().seed[0..8].try_into().unwrap())
-                ^ (u64::from(node_id.0) << 32),
-        )
-        .derive_fault_rng();
+        let rng_snap = rng.snapshot();
+        let mut frng_h = blake3::Hasher::new();
+        frng_h.update(b"detwasm-actor-fault-rng-v1");
+        frng_h.update(&rng_snap.seed);
+        frng_h.update(&rng_snap.word_pos.to_le_bytes());
+        frng_h.update(&node_id.0.to_le_bytes());
+        let frng_digest = frng_h.finalize();
+        let mut frng_seed_bytes = [0u8; 8];
+        frng_seed_bytes.copy_from_slice(&frng_digest.as_bytes()[0..8]);
+        let fault_rng = detwasm_types::Seed64(u64::from_le_bytes(frng_seed_bytes)).derive_fault_rng();
         let host_state = ActorHostState {
             node_id,
             now: SimTimeNs::ZERO,
@@ -814,7 +857,7 @@ impl WasmActorNode {
             unsafe {
                 store.set_signal_handler(move |signum, siginfo, _ucontext| {
                     #[cfg(target_os = "linux")]
-                    let is_write_sig = signum == libc::SIGSEGV;
+                    let is_write_sig = signum == libc::SIGSEGV && !siginfo.is_null() && (*siginfo).si_code == 2 /* SEGV_ACCERR */;
                     #[cfg(target_os = "macos")]
                     let is_write_sig = signum == libc::SIGBUS || signum == libc::SIGSEGV;
 
@@ -856,7 +899,7 @@ impl WasmActorNode {
             unsafe {
                 store.set_signal_handler(move |signum, siginfo, _ucontext| {
                     #[cfg(target_os = "linux")]
-                    let is_write_sig = signum == libc::SIGSEGV;
+                    let is_write_sig = signum == libc::SIGSEGV && !siginfo.is_null() && (*siginfo).si_code == 2 /* SEGV_ACCERR */;
                     #[cfg(target_os = "macos")]
                     let is_write_sig = signum == libc::SIGBUS || signum == libc::SIGSEGV;
 
@@ -902,9 +945,14 @@ impl WasmActorNode {
         for exp in module.exports() {
             match exp.ty() {
                 wasmtime::ExternType::Table(tty) => {
-                    if matches!(tty.element().heap_type(), wasmtime::HeapType::Func)
-                        && let Some(t) = instance.get_table(&mut store, exp.name())
-                    {
+                    if !matches!(tty.element().heap_type(), wasmtime::HeapType::Func) {
+                        return Err(DetError::Runtime(format!(
+                            "unsupported non-funcref table `{}` ({:?}) cannot be snapshotted",
+                            exp.name(),
+                            tty.element().heap_type()
+                        )));
+                    }
+                    if let Some(t) = instance.get_table(&mut store, exp.name()) {
                         tables_map.insert(exp.name().to_string(), t);
                     }
                 }
@@ -998,8 +1046,14 @@ impl WasmActorNode {
             .instance
             .get_typed_func::<(), i32>(&mut self.store, name)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
-        f.call(&mut self.store, ())
-            .map_err(|e| DetError::Runtime(e.to_string()))
+        let res = f
+            .call(&mut self.store, ())
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+        let rem = self.store.get_fuel().unwrap_or(0);
+        if total.saturating_sub(rem) > fuel {
+            return Err(DetError::Runtime("exported call exceeded fuel budget".into()));
+        }
+        Ok(res)
     }
 
     /// Invokes an exported `(i32) -> i32` function with the given fuel budget.
@@ -1024,8 +1078,14 @@ impl WasmActorNode {
             .instance
             .get_typed_func::<i32, i32>(&mut self.store, name)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
-        f.call(&mut self.store, arg)
-            .map_err(|e| DetError::Runtime(e.to_string()))
+        let res = f
+            .call(&mut self.store, arg)
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+        let rem = self.store.get_fuel().unwrap_or(0);
+        if total.saturating_sub(rem) > fuel {
+            return Err(DetError::Runtime("exported call exceeded fuel budget".into()));
+        }
+        Ok(res)
     }
 
     /// Invokes a zero-argument exported `() -> ()` function with the given fuel budget.
@@ -1046,7 +1106,12 @@ impl WasmActorNode {
             .get_typed_func::<(), ()>(&mut self.store, name)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         f.call(&mut self.store, ())
-            .map_err(|e| DetError::Runtime(e.to_string()))
+            .map_err(|e| DetError::Runtime(e.to_string()))?;
+        let rem = self.store.get_fuel().unwrap_or(0);
+        if total.saturating_sub(rem) > fuel {
+            return Err(DetError::Runtime("exported call exceeded fuel budget".into()));
+        }
+        Ok(())
     }
 
     fn run_step<F>(
@@ -1497,6 +1562,7 @@ impl SimNode for WasmActorNode {
         self.current_tree = snap.memory.clone();
         self.incarnation = snap.incarnation;
         self.store.data_mut().rng = DetRng::restore(&snap.rng);
+        self.store.data_mut().cmplog.clear();
         if let Some(fr) = &snap.fault_rng {
             self.store.data_mut().fault_rng = DetRng::restore(fr);
         }

@@ -204,18 +204,10 @@ impl ClusterTestHarness {
         self
     }
 
-    fn run_with_seed(&self, seed: Seed64) -> Result<WasiClusterReport, DetError> {
+    fn compile_once(&self) -> Result<(wasmtime::Engine, Vec<Component>), DetError> {
         let engine = build_wasi_component_engine()?;
-        let mut sockets = DetSocketHub::new();
-        sockets.set_max_recv_buf_bytes(self.tcp_recv_buf_bytes);
-        sockets.set_default_delay_ns(self.tcp_delay_ms.saturating_mul(1_000_000));
-        sockets.set_pathology_seed(seed);
-        sockets.set_tcp_pathology(self.tcp_pathology.clone());
-        sockets.set_udp_pathology(self.udp_pathology.clone());
-
-        // Deduplicate component compilation by BLAKE3 hash when nodes share a binary.
         let mut compiled: BTreeMap<[u8; 32], Component> = BTreeMap::new();
-        let mut prepared = Vec::with_capacity(self.nodes.len());
+        let mut components = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let digest = *blake3::hash(&node.wasm_bytes).as_bytes();
             let comp = match compiled.get(&digest) {
@@ -227,6 +219,32 @@ impl ClusterTestHarness {
                     c
                 }
             };
+            components.push(comp);
+        }
+        Ok((engine, components))
+    }
+
+    fn run_with_seed(&self, seed: Seed64) -> Result<WasiClusterReport, DetError> {
+        let (engine, components) = self.compile_once()?;
+        self.run_with_compiled(seed, &engine, &components)
+    }
+
+    fn run_with_compiled(
+        &self,
+        seed: Seed64,
+        engine: &wasmtime::Engine,
+        components: &[Component],
+    ) -> Result<WasiClusterReport, DetError> {
+        let mut sockets = DetSocketHub::new();
+        sockets.set_max_recv_buf_bytes(self.tcp_recv_buf_bytes);
+        sockets.set_default_delay_ns(self.tcp_delay_ms.saturating_mul(1_000_000));
+        sockets.set_pathology_seed(seed);
+        sockets.set_tcp_pathology(self.tcp_pathology.clone());
+        sockets.set_udp_pathology(self.udp_pathology.clone());
+
+        let mut prepared = Vec::with_capacity(self.nodes.len());
+        for (node, comp) in self.nodes.iter().zip(components.iter()) {
+            let comp = comp.clone();
             let mut full_args = vec![format!("node_{}.wasm", node.id.0)];
             full_args.extend(node.args.iter().cloned());
             let mut vfs = node.vfs.clone();
@@ -270,12 +288,12 @@ impl ClusterTestHarness {
                 self.fuzz_faults,
                 self.fuzz_window_ms,
             ));
-            sort_cluster_faults(&mut all_faults);
         }
+        sort_cluster_faults(&mut all_faults);
 
         let (outcomes, _, final_sockets) = match self.wasi_version {
             WasiVersion::P2 => {
-                let mut cluster = DetWasiP2Cluster::new(engine, SimTimeNs::ZERO, sockets);
+                let mut cluster = DetWasiP2Cluster::new(engine.clone(), SimTimeNs::ZERO, sockets);
                 for (cfg, comp, vfs) in prepared {
                     cluster.add_node(cfg, comp, vfs);
                 }
@@ -285,7 +303,7 @@ impl ClusterTestHarness {
                 cluster.run(self.max_rounds)?
             }
             WasiVersion::P3 => {
-                let mut cluster = DetWasiP3Cluster::new(engine, SimTimeNs::ZERO, sockets);
+                let mut cluster = DetWasiP3Cluster::new(engine.clone(), SimTimeNs::ZERO, sockets);
                 for (cfg, comp, vfs) in prepared {
                     cluster.add_node(cfg, comp, vfs);
                 }
@@ -316,8 +334,9 @@ impl ClusterTestHarness {
     /// Executes the cluster twice from clean state and fails if any output, virtual time,
     /// VFS Merkle root, or socket Merkle root diverges.
     pub fn assert_deterministic(&self) -> Result<WasiClusterReport, DetError> {
-        let r1 = self.run_with_seed(self.seed)?;
-        let r2 = self.run_with_seed(self.seed)?;
+        let (engine, components) = self.compile_once()?;
+        let r1 = self.run_with_compiled(self.seed, &engine, &components)?;
+        let r2 = self.run_with_compiled(self.seed, &engine, &components)?;
         let same_nodes = r1.outcomes.len() == r2.outcomes.len()
             && r1.outcomes.iter().zip(r2.outcomes.iter()).all(|(a, b)| {
                 a.node_id == b.node_id
@@ -330,7 +349,7 @@ impl ClusterTestHarness {
                     && a.vfs_merkle_root == b.vfs_merkle_root
                     && a.sockets_merkle_root == b.sockets_merkle_root
             });
-        if !same_nodes || r1.final_sockets_merkle != r2.final_sockets_merkle {
+        if !same_nodes || r1.final_sockets_merkle != r2.final_sockets_merkle || r1.trace_entries != r2.trace_entries {
             return Err(DetError::Simulation(format!(
                 "cluster non-determinism detected on seed={}",
                 self.seed.0
@@ -345,9 +364,10 @@ impl ClusterTestHarness {
     where
         F: FnMut(Seed64, &WasiClusterReport) -> Result<(), String>,
     {
+        let (engine, components) = self.compile_once()?;
         for offset in 0..seeds {
             let s = Seed64(self.seed.0.wrapping_add(offset));
-            let rep = self.run_with_seed(s)?;
+            let rep = self.run_with_compiled(s, &engine, &components)?;
             if let Err(msg) = check(s, &rep) {
                 return Err(DetError::Simulation(format!("seed {}: {msg}", s.0)));
             }

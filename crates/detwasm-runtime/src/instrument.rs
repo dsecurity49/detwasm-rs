@@ -59,8 +59,16 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
                 for imp in reader {
                     let imp = imp.map_err(|e| DetError::Instrument(e.to_string()))?;
                     match imp.ty {
-                        wasmparser::TypeRef::Global(_) => num_imported_globals += 1,
-                        wasmparser::TypeRef::Table(_) => num_imported_tables += 1,
+                        wasmparser::TypeRef::Global(g) => {
+                            if g.mutable {
+                                mutable_global_indices.push(num_imported_globals);
+                            }
+                            num_imported_globals += 1;
+                        }
+                        wasmparser::TypeRef::Table(_) => {
+                            table_indices.push(num_imported_tables);
+                            num_imported_tables += 1;
+                        }
                         wasmparser::TypeRef::Func(_) => num_imported_funcs += 1,
                         _ => {}
                     }
@@ -233,6 +241,9 @@ pub struct InstrumentationMap {
     /// Per-defined-function sorted table of `(instrumented_module_offset, original_module_offset)`.
     /// Empty when only export-section rewriting ran (constant section-base shift).
     pub func_offset_maps: Vec<Vec<(u64, u64)>>,
+    /// Original `func_index -> name` table from the uninstrumented `name` custom section,
+    /// preventing +3 function-index shift corruption in trap backtrace symbolization.
+    pub orig_func_names: std::collections::BTreeMap<u32, String>,
 }
 
 impl InstrumentationMap {
@@ -248,6 +259,13 @@ impl InstrumentationMap {
             frame.func_index
         };
         frame.func_index = orig_func_index;
+        if self.injected_imports > 0 {
+            frame.func_name = self.orig_func_names.get(&orig_func_index).cloned();
+        } else if frame.func_name.is_none()
+            && let Some(name) = self.orig_func_names.get(&orig_func_index)
+        {
+            frame.func_name = Some(name.clone());
+        }
 
         if let Some(instr_off) = frame.module_offset {
             if !self.func_offset_maps.is_empty() {
@@ -265,6 +283,31 @@ impl InstrumentationMap {
             }
         }
     }
+}
+
+/// Extracts original function names from the Wasm `name` custom section.
+fn scan_orig_func_names(wasm_bytes: &[u8]) -> std::collections::BTreeMap<u32, String> {
+    let mut names = std::collections::BTreeMap::new();
+    for payload in Parser::new(0).parse_all(wasm_bytes) {
+        let Ok(Payload::CustomSection(reader)) = payload else {
+            continue;
+        };
+        if reader.name() != "name" {
+            continue;
+        }
+        let section_reader = wasmparser::NameSectionReader::new(wasmparser::BinaryReader::new(
+            reader.data(),
+            reader.data_offset(),
+        ));
+        for sub in section_reader.into_iter().flatten() {
+            if let wasmparser::Name::Function(func_map) = sub {
+                for naming in func_map.into_iter().flatten() {
+                    names.insert(naming.index, naming.name.to_string());
+                }
+            }
+        }
+    }
+    names
 }
 
 /// Extracts `(imported_func_count, code_section_base)` from a core Wasm binary.
@@ -307,6 +350,7 @@ pub fn export_mutable_globals_with_map(
             orig_code_section_base,
             instr_code_section_base,
             func_offset_maps: Vec::new(),
+            orig_func_names: scan_orig_func_names(wasm_bytes),
         },
     ))
 }
@@ -467,7 +511,7 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
         let mut f = wasm_encoder::Function::new(locals);
 
         // Function-entry basic block probe (2 instructions).
-        let entry_id = self.next_edge_id;
+        let entry_id = self.next_edge_id & 0x7FFF_FFFF;
         self.next_edge_id = self.next_edge_id.saturating_add(1);
         f.instruction(&wasm_encoder::Instruction::I32Const(entry_id as i32));
         f.instruction(&wasm_encoder::Instruction::Call(self.cov_func_idx));
@@ -481,6 +525,10 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
                 .saturating_sub(self.base_code_section_base)
                 .saturating_add(self.orig_code_section_base);
             const CMP_UNSIGNED_FLAG: u32 = 0x8000_0000;
+/// Bit 30 of `site_id` marks unary `i32.eqz`/`i64.eqz` probes (6 active instructions instead of 7).
+const CMP_UNARY_FLAG: u32 = 0x4000_0000;
+/// Lower 30 bits carry the clean CmpLog site ID.
+const CMP_SITE_ID_MASK: u32 = 0x3FFF_FFFF;
             let is_i32_cmp = matches!(
                 op,
                 wasmparser::Operator::I32Eq
@@ -524,7 +572,7 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
             let can_inject_cmp =
                 self.enable_cmplog && self.next_cmp_site_id < self.max_cmplog_sites;
             if can_inject_cmp && is_i32_cmp {
-                let raw_id = self.next_cmp_site_id & 0x7FFF_FFFF;
+                let raw_id = self.next_cmp_site_id & CMP_SITE_ID_MASK;
                 self.next_cmp_site_id = self.next_cmp_site_id.saturating_add(1);
                 let encoded_id = if is_i32_unsigned {
                     raw_id | CMP_UNSIGNED_FLAG
@@ -541,19 +589,21 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
                 f.instruction(&wasm_encoder::Instruction::Call(self.cmp_i32_func_idx));
                 emitted_op_idx += 7;
             } else if can_inject_cmp && matches!(op, wasmparser::Operator::I32Eqz) {
-                let raw_id = self.next_cmp_site_id & 0x7FFF_FFFF;
+                let raw_id = self.next_cmp_site_id & CMP_SITE_ID_MASK;
                 self.next_cmp_site_id = self.next_cmp_site_id.saturating_add(1);
-                // Stack-invariant unary compare vs 0: [lhs] -> [lhs] (exactly 7 instructions)
+                // Stack-invariant unary compare vs 0: [lhs] -> [lhs] (6 active fuel-consuming ops;
+                // no `Nop` padding since Wasmtime charges 0 fuel for `nop`).
                 f.instruction(&wasm_encoder::Instruction::LocalSet(tmp_i32_a));
                 f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i32_a));
-                f.instruction(&wasm_encoder::Instruction::I32Const(raw_id as i32));
+                f.instruction(&wasm_encoder::Instruction::I32Const(
+                    (raw_id | CMP_UNARY_FLAG) as i32,
+                ));
                 f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i32_a));
                 f.instruction(&wasm_encoder::Instruction::I32Const(0));
-                f.instruction(&wasm_encoder::Instruction::Nop);
                 f.instruction(&wasm_encoder::Instruction::Call(self.cmp_i32_func_idx));
-                emitted_op_idx += 7;
+                emitted_op_idx += 6;
             } else if can_inject_cmp && is_i64_cmp {
-                let raw_id = self.next_cmp_site_id & 0x7FFF_FFFF;
+                let raw_id = self.next_cmp_site_id & CMP_SITE_ID_MASK;
                 self.next_cmp_site_id = self.next_cmp_site_id.saturating_add(1);
                 let encoded_id = if is_i64_unsigned {
                     raw_id | CMP_UNSIGNED_FLAG
@@ -570,22 +620,24 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
                 f.instruction(&wasm_encoder::Instruction::Call(self.cmp_i64_func_idx));
                 emitted_op_idx += 7;
             } else if can_inject_cmp && matches!(op, wasmparser::Operator::I64Eqz) {
-                let raw_id = self.next_cmp_site_id & 0x7FFF_FFFF;
+                let raw_id = self.next_cmp_site_id & CMP_SITE_ID_MASK;
                 self.next_cmp_site_id = self.next_cmp_site_id.saturating_add(1);
-                // Stack-invariant unary compare vs 0: [lhs] -> [lhs] (exactly 7 instructions)
+                // Stack-invariant unary compare vs 0: [lhs] -> [lhs] (6 active fuel-consuming ops;
+                // no `Nop` padding since Wasmtime charges 0 fuel for `nop`).
                 f.instruction(&wasm_encoder::Instruction::LocalSet(tmp_i64_a));
                 f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i64_a));
-                f.instruction(&wasm_encoder::Instruction::I32Const(raw_id as i32));
+                f.instruction(&wasm_encoder::Instruction::I32Const(
+                    (raw_id | CMP_UNARY_FLAG) as i32,
+                ));
                 f.instruction(&wasm_encoder::Instruction::LocalGet(tmp_i64_a));
                 f.instruction(&wasm_encoder::Instruction::I64Const(0));
-                f.instruction(&wasm_encoder::Instruction::Nop);
                 f.instruction(&wasm_encoder::Instruction::Call(self.cmp_i64_func_idx));
-                emitted_op_idx += 7;
+                emitted_op_idx += 6;
             }
 
             if let wasmparser::Operator::BrTable { ref targets } = op {
                 let num_arms = targets.len();
-                let base_edge = self.next_edge_id & 0x7FFF_FFFF;
+                let base_edge = if (self.next_edge_id & 0x7FFF_FFFF).saturating_add(num_arms) >= 0x8000_0000 { 0 } else { self.next_edge_id & 0x7FFF_FFFF };
                 self.next_edge_id = self.next_edge_id.saturating_add(num_arms.saturating_add(1));
                 // Stack-invariant BrTable arm capture: [idx] -> [idx] (exactly 10 instructions).
                 // Encodes COV_BR_TABLE_FLAG in bit 31 so the host refunds all 10 instructions.
@@ -630,6 +682,7 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
 }
 
 fn build_coverage_inst_map(
+    orig_wasm: &[u8],
     final_wasm: &[u8],
     orig_imported_funcs: u32,
     orig_code_section_base: u64,
@@ -668,6 +721,7 @@ fn build_coverage_inst_map(
         orig_code_section_base,
         instr_code_section_base,
         func_offset_maps,
+        orig_func_names: scan_orig_func_names(orig_wasm),
     }
 }
 
@@ -832,6 +886,7 @@ pub fn instrument_edge_coverage_with_options(
             .validate_all(&final_wasm)
             .map_err(|e| DetError::Instrument(format!("instrumented wasm invalid: {e}")))?;
         let map = build_coverage_inst_map(
+            wasm_bytes,
             &final_wasm,
             orig_imported_funcs,
             orig_code_section_base,
@@ -850,6 +905,7 @@ pub fn instrument_edge_coverage_with_options(
         .validate_all(&final_wasm)
         .map_err(|e| DetError::Instrument(format!("instrumented wasm invalid: {e}")))?;
     let map = build_coverage_inst_map(
+        wasm_bytes,
         &final_wasm,
         orig_imported_funcs,
         orig_code_section_base,

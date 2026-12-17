@@ -57,6 +57,10 @@ pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, Det
     }
     cfg.shared_memory(false);
     cfg.wasm_gc(false);
+    cfg.wasm_multi_memory(false);
+    cfg.wasm_memory64(false);
+    cfg.wasm_custom_page_sizes(false);
+    cfg.async_stack_zeroing(true);
     cfg.consume_fuel(true);
     cfg.epoch_interruption(false);
     cfg.memory_init_cow(false);
