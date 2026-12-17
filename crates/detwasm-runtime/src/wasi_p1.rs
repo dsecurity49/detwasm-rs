@@ -37,6 +37,72 @@ const ERRNO_NOSPC: u16 = 51;
 const ERRNO_NOTDIR: u16 = 54;
 const ERRNO_NOTEMPTY: u16 = 55;
 const ERRNO_PERM: u16 = 63;
+const ERRNO_NOTCAPABLE: u16 = 76;
+
+// WASI Preview 1 rights bitflags (`wasi_snapshot_preview1` ABI).
+const RIGHTS_FD_DATASYNC: u64 = 1 << 0;
+const RIGHTS_FD_READ: u64 = 1 << 1;
+const RIGHTS_FD_SEEK: u64 = 1 << 2;
+const RIGHTS_FD_FDSTAT_SET_FLAGS: u64 = 1 << 3;
+const RIGHTS_FD_SYNC: u64 = 1 << 4;
+const RIGHTS_FD_TELL: u64 = 1 << 5;
+const RIGHTS_FD_WRITE: u64 = 1 << 6;
+const RIGHTS_FD_ADVISE: u64 = 1 << 7;
+const RIGHTS_FD_ALLOCATE: u64 = 1 << 8;
+const RIGHTS_PATH_CREATE_DIRECTORY: u64 = 1 << 9;
+const RIGHTS_PATH_CREATE_FILE: u64 = 1 << 10;
+const RIGHTS_PATH_LINK_SOURCE: u64 = 1 << 11;
+const RIGHTS_PATH_LINK_TARGET: u64 = 1 << 12;
+const RIGHTS_PATH_OPEN: u64 = 1 << 13;
+const RIGHTS_FD_READDIR: u64 = 1 << 14;
+const RIGHTS_PATH_READLINK: u64 = 1 << 15;
+const RIGHTS_PATH_RENAME_SOURCE: u64 = 1 << 16;
+const RIGHTS_PATH_RENAME_TARGET: u64 = 1 << 17;
+const RIGHTS_PATH_FILESTAT_GET: u64 = 1 << 18;
+const RIGHTS_PATH_FILESTAT_SET_SIZE: u64 = 1 << 19;
+const RIGHTS_PATH_FILESTAT_SET_TIMES: u64 = 1 << 20;
+const RIGHTS_FD_FILESTAT_GET: u64 = 1 << 21;
+const RIGHTS_FD_FILESTAT_SET_SIZE: u64 = 1 << 22;
+const RIGHTS_FD_FILESTAT_SET_TIMES: u64 = 1 << 23;
+const RIGHTS_PATH_SYMLINK: u64 = 1 << 24;
+const RIGHTS_PATH_REMOVE_DIRECTORY: u64 = 1 << 25;
+const RIGHTS_PATH_UNLINK_FILE: u64 = 1 << 26;
+const RIGHTS_POLL_FD_READWRITE: u64 = 1 << 27;
+
+const RIGHTS_PREOPEN_BASE: u64 = RIGHTS_FD_DATASYNC
+    | RIGHTS_FD_SYNC
+    | RIGHTS_FD_ADVISE
+    | RIGHTS_PATH_CREATE_DIRECTORY
+    | RIGHTS_PATH_CREATE_FILE
+    | RIGHTS_PATH_LINK_SOURCE
+    | RIGHTS_PATH_LINK_TARGET
+    | RIGHTS_PATH_OPEN
+    | RIGHTS_FD_READDIR
+    | RIGHTS_PATH_READLINK
+    | RIGHTS_PATH_RENAME_SOURCE
+    | RIGHTS_PATH_RENAME_TARGET
+    | RIGHTS_PATH_FILESTAT_GET
+    | RIGHTS_PATH_FILESTAT_SET_SIZE
+    | RIGHTS_PATH_FILESTAT_SET_TIMES
+    | RIGHTS_FD_FILESTAT_GET
+    | RIGHTS_FD_FILESTAT_SET_TIMES
+    | RIGHTS_PATH_SYMLINK
+    | RIGHTS_PATH_REMOVE_DIRECTORY
+    | RIGHTS_PATH_UNLINK_FILE
+    | RIGHTS_POLL_FD_READWRITE;
+
+const RIGHTS_PREOPEN_INHERITING: u64 = RIGHTS_PREOPEN_BASE
+    | RIGHTS_FD_READ
+    | RIGHTS_FD_SEEK
+    | RIGHTS_FD_FDSTAT_SET_FLAGS
+    | RIGHTS_FD_TELL
+    | RIGHTS_FD_WRITE
+    | RIGHTS_FD_ALLOCATE
+    | RIGHTS_FD_FILESTAT_SET_SIZE;
+
+const RIGHTS_STDIN: u64 = RIGHTS_FD_READ | RIGHTS_FD_FILESTAT_GET | RIGHTS_POLL_FD_READWRITE;
+const RIGHTS_STDOUT_STDERR: u64 =
+    RIGHTS_FD_WRITE | RIGHTS_FD_FILESTAT_GET | RIGHTS_POLL_FD_READWRITE;
 
 // WASI Preview 1 filetypes.
 const FILETYPE_CHARACTER_DEVICE: u8 = 2;
@@ -62,10 +128,13 @@ impl std::error::Error for WasiP1Exit {}
 struct P1Fd {
     path: String,
     is_dir: bool,
+    is_preopen: bool,
     offset: u64,
     append: bool,
     readable: bool,
     writable: bool,
+    rights_base: u64,
+    rights_inheriting: u64,
 }
 
 /// Deterministic WASI Preview 1 (`wasi_snapshot_preview1`) host state for a single core module.
@@ -94,10 +163,13 @@ impl DetWasiP1Host {
             P1Fd {
                 path: "/".to_string(),
                 is_dir: true,
+                is_preopen: true,
                 offset: 0,
                 append: false,
                 readable: true,
                 writable: true,
+                rights_base: RIGHTS_PREOPEN_BASE,
+                rights_inheriting: RIGHTS_PREOPEN_INHERITING,
             },
         );
         let limits = StoreLimitsBuilder::new()
@@ -682,7 +754,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 let Some(mem) = get_mem(&mut caller) else {
                     return ERRNO_INVAL as u32;
                 };
-                if fd != PREOPEN_ROOT_FD {
+                if !caller.data().fds.get(&fd).is_some_and(|e| e.is_preopen) {
                     return ERRNO_BADF as u32;
                 }
                 let mut prestat = [0u8; 8];
@@ -707,7 +779,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 let Some(mem) = get_mem(&mut caller) else {
                     return ERRNO_INVAL as u32;
                 };
-                if fd != PREOPEN_ROOT_FD {
+                if !caller.data().fds.get(&fd).is_some_and(|e| e.is_preopen) {
                     return ERRNO_BADF as u32;
                 }
                 if path_len < 1 {
@@ -732,8 +804,10 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 let Some(mem) = get_mem(&mut caller) else {
                     return ERRNO_INVAL as u32;
                 };
-                let (ft, flags): (u8, u16) = if fd <= 2 {
-                    (FILETYPE_CHARACTER_DEVICE, 0)
+                let (ft, flags, rights_base, rights_inheriting): (u8, u16, u64, u64) = if fd == 0 {
+                    (FILETYPE_CHARACTER_DEVICE, 0, RIGHTS_STDIN, 0)
+                } else if fd == 1 || fd == 2 {
+                    (FILETYPE_CHARACTER_DEVICE, 0, RIGHTS_STDOUT_STDERR, 0)
                 } else if let Some(entry) = caller.data().fds.get(&fd) {
                     (
                         if entry.is_dir {
@@ -742,6 +816,8 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                             FILETYPE_REGULAR_FILE
                         },
                         if entry.append { 1 } else { 0 },
+                        entry.rights_base,
+                        entry.rights_inheriting,
                     )
                 } else {
                     return ERRNO_BADF as u32;
@@ -750,8 +826,8 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 let mut buf = [0u8; 24];
                 buf[0] = ft;
                 buf[2..4].copy_from_slice(&flags.to_le_bytes());
-                buf[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
-                buf[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+                buf[8..16].copy_from_slice(&rights_base.to_le_bytes());
+                buf[16..24].copy_from_slice(&rights_inheriting.to_le_bytes());
                 if mem
                     .write(caller.as_context_mut(), stat_ptr as usize, &buf)
                     .is_err()
@@ -1253,7 +1329,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
             MOD,
             "fd_close",
             |mut caller: Caller<'_, DetWasiP1Host>, fd: u32| -> u32 {
-                if fd <= PREOPEN_ROOT_FD {
+                if fd <= 2 {
                     return ERRNO_SUCCESS as u32;
                 }
                 if caller.data_mut().fds.remove(&fd).is_some() {
@@ -1445,7 +1521,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
              path_len: u32,
              oflags: u32,
              fs_rights_base: u64,
-             _fs_rights_inheriting: u64,
+             fs_rights_inheriting: u64,
              fdflags: u32,
              opened_fd_ptr: u32|
              -> u32 {
@@ -1458,15 +1534,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 if !dir.is_dir {
                     return ERRNO_NOTDIR as u32;
                 }
-                let Ok(rel) = read_str(&mem, caller.as_context(), path_ptr, path_len) else {
-                    return ERRNO_INVAL as u32;
-                };
-                let full = match DetVfs::resolve_path(&dir.path, &rel) {
-                    Ok(p) => p,
-                    Err(e) => return map_vfs_err(e) as u32,
-                };
-                const RIGHTS_FD_READ: u64 = 1 << 1;
-                const RIGHTS_FD_WRITE: u64 = 1 << 6;
+                if (dir.rights_base & RIGHTS_PATH_OPEN) == 0 {
+                    return ERRNO_NOTCAPABLE as u32;
+                }
                 let follow = (dirflags & 1) != 0;
                 let create = (oflags & 1) != 0;
                 let directory = (oflags & 2) != 0;
@@ -1476,6 +1546,19 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 if directory && (create || trunc) {
                     return ERRNO_ISDIR as u32;
                 }
+                if create && (dir.rights_base & RIGHTS_PATH_CREATE_FILE) == 0 {
+                    return ERRNO_NOTCAPABLE as u32;
+                }
+                if trunc && (dir.rights_base & RIGHTS_PATH_FILESTAT_SET_SIZE) == 0 {
+                    return ERRNO_NOTCAPABLE as u32;
+                }
+                let Ok(rel) = read_str(&mem, caller.as_context(), path_ptr, path_len) else {
+                    return ERRNO_INVAL as u32;
+                };
+                let full = match DetVfs::resolve_path(&dir.path, &rel) {
+                    Ok(p) => p,
+                    Err(e) => return map_vfs_err(e) as u32,
+                };
                 caller.data_mut().sync_vfs_clock();
                 let (resolved, is_dir) = if directory {
                     match caller.data().vfs.stat_with_follow(&full, follow) {
@@ -1501,15 +1584,20 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 if is_dir && (fs_rights_base & RIGHTS_FD_WRITE) != 0 {
                     return ERRNO_ISDIR as u32;
                 }
-                let readable = dir.readable && (fs_rights_base & RIGHTS_FD_READ) != 0;
-                let writable = dir.writable && (fs_rights_base & RIGHTS_FD_WRITE) != 0;
+                let rights_base = fs_rights_base & dir.rights_inheriting;
+                let rights_inheriting = fs_rights_inheriting & dir.rights_inheriting;
+                let readable = (rights_base & RIGHTS_FD_READ) != 0;
+                let writable = (rights_base & RIGHTS_FD_WRITE) != 0;
                 let new_fd = caller.data_mut().alloc_fd(P1Fd {
                     path: resolved,
                     is_dir,
+                    is_preopen: false,
                     offset: 0,
                     append,
                     readable,
                     writable,
+                    rights_base,
+                    rights_inheriting,
                 });
                 if write_u32(&mem, caller.as_context_mut(), opened_fd_ptr, new_fd).is_err() {
                     caller.data_mut().fds.remove(&new_fd);
@@ -1537,6 +1625,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 };
                 if !dir.is_dir {
                     return ERRNO_NOTDIR as u32;
+                }
+                if (dir.rights_base & RIGHTS_PATH_CREATE_DIRECTORY) == 0 {
+                    return ERRNO_NOTCAPABLE as u32;
                 }
                 let Ok(rel) = read_str(&mem, caller.as_context(), path_ptr, path_len) else {
                     return ERRNO_INVAL as u32;
@@ -1572,6 +1663,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 if !dir.is_dir {
                     return ERRNO_NOTDIR as u32;
                 }
+                if (dir.rights_base & RIGHTS_PATH_REMOVE_DIRECTORY) == 0 {
+                    return ERRNO_NOTCAPABLE as u32;
+                }
                 let Ok(rel) = read_str(&mem, caller.as_context(), path_ptr, path_len) else {
                     return ERRNO_INVAL as u32;
                 };
@@ -1605,6 +1699,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 };
                 if !dir.is_dir {
                     return ERRNO_NOTDIR as u32;
+                }
+                if (dir.rights_base & RIGHTS_PATH_UNLINK_FILE) == 0 {
+                    return ERRNO_NOTCAPABLE as u32;
                 }
                 let Ok(rel) = read_str(&mem, caller.as_context(), path_ptr, path_len) else {
                     return ERRNO_INVAL as u32;
@@ -1645,6 +1742,11 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 };
                 if !d1.is_dir || !d2.is_dir {
                     return ERRNO_NOTDIR as u32;
+                }
+                if (d1.rights_base & RIGHTS_PATH_RENAME_SOURCE) == 0
+                    || (d2.rights_base & RIGHTS_PATH_RENAME_TARGET) == 0
+                {
+                    return ERRNO_NOTCAPABLE as u32;
                 }
                 let Ok(r1) = read_str(&mem, caller.as_context(), old_ptr, old_len) else {
                     return ERRNO_INVAL as u32;
@@ -1689,6 +1791,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 if !dir.is_dir {
                     return ERRNO_NOTDIR as u32;
                 }
+                if (dir.rights_base & RIGHTS_PATH_FILESTAT_GET) == 0 {
+                    return ERRNO_NOTCAPABLE as u32;
+                }
                 let Ok(rel) = read_str(&mem, caller.as_context(), path_ptr, path_len) else {
                     return ERRNO_INVAL as u32;
                 };
@@ -1729,6 +1834,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 };
                 if !dir.is_dir {
                     return ERRNO_NOTDIR as u32;
+                }
+                if (dir.rights_base & RIGHTS_PATH_FILESTAT_SET_TIMES) == 0 {
+                    return ERRNO_NOTCAPABLE as u32;
                 }
                 let Ok(rel) = read_str(&mem, caller.as_context(), path_ptr, path_len) else {
                     return ERRNO_INVAL as u32;
@@ -1785,6 +1893,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 if !dir.is_dir {
                     return ERRNO_NOTDIR as u32;
                 }
+                if (dir.rights_base & RIGHTS_PATH_SYMLINK) == 0 {
+                    return ERRNO_NOTCAPABLE as u32;
+                }
                 let Ok(target) = read_str(&mem, caller.as_context(), old_ptr, old_len) else {
                     return ERRNO_INVAL as u32;
                 };
@@ -1824,6 +1935,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 };
                 if !dir.is_dir {
                     return ERRNO_NOTDIR as u32;
+                }
+                if (dir.rights_base & RIGHTS_PATH_READLINK) == 0 {
+                    return ERRNO_NOTCAPABLE as u32;
                 }
                 let Ok(rel) = read_str(&mem, caller.as_context(), path_ptr, path_len) else {
                     return ERRNO_INVAL as u32;
@@ -1922,6 +2036,11 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 };
                 if !old_entry.is_dir || !new_entry.is_dir {
                     return ERRNO_NOTDIR as u32;
+                }
+                if (old_entry.rights_base & RIGHTS_PATH_LINK_SOURCE) == 0
+                    || (new_entry.rights_base & RIGHTS_PATH_LINK_TARGET) == 0
+                {
+                    return ERRNO_NOTCAPABLE as u32;
                 }
                 let (old_base, new_base) = (old_entry.path, new_entry.path);
                 let Ok(old_rel) = read_str(&mem, caller.as_context(), old_ptr, old_len) else {
@@ -2532,5 +2651,115 @@ mod tests {
             Module::new(&engine, &wasm).is_err(),
             "shared deterministic config must reject multi-memory modules in wasip1"
         );
+    }
+
+    #[test]
+    fn wasip1_path_rights_attenuation_and_fdstat_get() {
+        let wat = r#"(module
+            (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fdstat (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_remove_directory" (func $rmdir (param i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_rename" (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_filestat_get" (func $stat (param i32 i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_filestat_set_times" (func $times (param i32 i32 i32 i32 i64 i64 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_symlink" (func $symlink (param i32 i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_readlink" (func $readlink (param i32 i32 i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_link" (func $link (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 16) "sub")
+            (data (i32.const 32) "a.txt")
+            (data (i32.const 48) "x")
+            (func (export "_start") (local $dfd i32) (local $zdfd i32) (local $ffd i32)
+                ;; Check fd_fdstat_get on stdin(0), stdout(1), preopen(3) reports real rights (not u64::MAX).
+                (if (i32.ne (call $fdstat (i32.const 0) (i32.const 256)) (i32.const 0)) (then (unreachable)))
+                (if (i64.eq (i64.load (i32.const 264)) (i64.const -1)) (then (unreachable)))
+                (if (i64.ne (i64.load (i32.const 272)) (i64.const 0)) (then (unreachable)))
+                (if (i32.ne (call $fdstat (i32.const 1) (i32.const 256)) (i32.const 0)) (then (unreachable)))
+                (if (i64.eq (i64.load (i32.const 264)) (i64.const -1)) (then (unreachable)))
+                (if (i32.ne (call $fdstat (i32.const 3) (i32.const 256)) (i32.const 0)) (then (unreachable)))
+                (if (i64.eq (i64.load (i32.const 264)) (i64.const -1)) (then (unreachable)))
+
+                ;; Open "sub" with rights_base = RIGHTS_PATH_OPEN (8192), rights_inheriting = RIGHTS_FD_READ (2).
+                (if (i32.ne (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 3) (i32.const 2) (i64.const 8192) (i64.const 2) (i32.const 0) (i32.const 64)) (i32.const 0)) (then (unreachable)))
+                (local.set $dfd (i32.load (i32.const 64)))
+                ;; Verify fd_fdstat_get reports attenuated rights (8192, 2).
+                (if (i32.ne (call $fdstat (local.get $dfd) (i32.const 256)) (i32.const 0)) (then (unreachable)))
+                (if (i64.ne (i64.load (i32.const 264)) (i64.const 8192)) (then (unreachable)))
+                (if (i64.ne (i64.load (i32.const 272)) (i64.const 2)) (then (unreachable)))
+
+                ;; All unauthorized path_* syscalls must fail with ENOTCAPABLE (76).
+                (if (i32.ne (call $mkdir (local.get $dfd) (i32.const 48) (i32.const 1)) (i32.const 76)) (then (unreachable)))
+                (if (i32.ne (call $rmdir (local.get $dfd) (i32.const 48) (i32.const 1)) (i32.const 76)) (then (unreachable)))
+                (if (i32.ne (call $unlink (local.get $dfd) (i32.const 32) (i32.const 5)) (i32.const 76)) (then (unreachable)))
+                (if (i32.ne (call $rename (local.get $dfd) (i32.const 32) (i32.const 5) (i32.const 3) (i32.const 48) (i32.const 1)) (i32.const 76)) (then (unreachable)))
+                (if (i32.ne (call $rename (i32.const 3) (i32.const 48) (i32.const 1) (local.get $dfd) (i32.const 48) (i32.const 1)) (i32.const 76)) (then (unreachable)))
+                (if (i32.ne (call $stat (local.get $dfd) (i32.const 0) (i32.const 32) (i32.const 5) (i32.const 320)) (i32.const 76)) (then (unreachable)))
+                (if (i32.ne (call $times (local.get $dfd) (i32.const 0) (i32.const 32) (i32.const 5) (i64.const 0) (i64.const 0) (i32.const 0)) (i32.const 76)) (then (unreachable)))
+                (if (i32.ne (call $symlink (i32.const 32) (i32.const 5) (local.get $dfd) (i32.const 48) (i32.const 1)) (i32.const 76)) (then (unreachable)))
+                (if (i32.ne (call $readlink (local.get $dfd) (i32.const 48) (i32.const 1) (i32.const 320) (i32.const 16) (i32.const 352)) (i32.const 76)) (then (unreachable)))
+                (if (i32.ne (call $link (local.get $dfd) (i32.const 0) (i32.const 32) (i32.const 5) (i32.const 3) (i32.const 48) (i32.const 1)) (i32.const 76)) (then (unreachable)))
+                (if (i32.ne (call $link (i32.const 3) (i32.const 0) (i32.const 48) (i32.const 1) (local.get $dfd) (i32.const 48) (i32.const 1)) (i32.const 76)) (then (unreachable)))
+                ;; path_open with O_CREAT (1) or O_TRUNC (8) must fail with ENOTCAPABLE (76).
+                (if (i32.ne (call $open (local.get $dfd) (i32.const 0) (i32.const 48) (i32.const 1) (i32.const 1) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 68)) (i32.const 76)) (then (unreachable)))
+                (if (i32.ne (call $open (local.get $dfd) (i32.const 0) (i32.const 32) (i32.const 5) (i32.const 8) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 68)) (i32.const 76)) (then (unreachable)))
+
+                ;; Open existing "a.txt" requesting READ|WRITE (66): attenuated to READ (2) by dir.rights_inheriting.
+                (if (i32.ne (call $open (local.get $dfd) (i32.const 0) (i32.const 32) (i32.const 5) (i32.const 0) (i64.const 66) (i64.const 66) (i32.const 0) (i32.const 68)) (i32.const 0)) (then (unreachable)))
+                (local.set $ffd (i32.load (i32.const 68)))
+                (if (i32.ne (call $fdstat (local.get $ffd) (i32.const 256)) (i32.const 0)) (then (unreachable)))
+                (if (i64.ne (i64.load (i32.const 264)) (i64.const 2)) (then (unreachable)))
+                (if (i64.ne (i64.load (i32.const 272)) (i64.const 2)) (then (unreachable)))
+                (i32.store (i32.const 80) (i32.const 128))
+                (i32.store (i32.const 84) (i32.const 4))
+                ;; fd_read succeeds, fd_write fails with EACCES (2).
+                (if (i32.ne (call $read (local.get $ffd) (i32.const 80) (i32.const 1) (i32.const 96)) (i32.const 0)) (then (unreachable)))
+                (if (i32.ne (call $write (local.get $ffd) (i32.const 80) (i32.const 1) (i32.const 96)) (i32.const 2)) (then (unreachable)))
+
+                ;; Open "sub" with rights_base = 0: path_open on it must return ENOTCAPABLE (76).
+                (if (i32.ne (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 3) (i32.const 2) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 72)) (i32.const 0)) (then (unreachable)))
+                (local.set $zdfd (i32.load (i32.const 72)))
+                (if (i32.ne (call $open (local.get $zdfd) (i32.const 0) (i32.const 32) (i32.const 5) (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 76)) (i32.const 76)) (then (unreachable)))
+            )
+        )"#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let mut vfs = DetVfs::new();
+        vfs.mkdir("/sub").unwrap();
+        vfs.open_file_with_follow("/sub/a.txt", true, false, true, true)
+            .unwrap();
+        vfs.write_at("/sub/a.txt", 0, b"data").unwrap();
+        let out = run_wasip1_bytes(&wasm, DetWasiConfig::default(), &mut vfs).unwrap();
+        assert_eq!(out.exit_code, 0);
+    }
+
+    #[test]
+    fn wasip1_fd_close_preopen_root_invalidates_fd() {
+        let wat = r#"(module
+            (import "wasi_snapshot_preview1" "fd_prestat_get" (func $prestat (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_prestat_dir_name" (func $prestat_name (param i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fdstat (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 16) "a.txt")
+            (func (export "_start")
+                ;; Preopen fd 3 is valid before closing.
+                (if (i32.ne (call $prestat (i32.const 3) (i32.const 64)) (i32.const 0)) (then (unreachable)))
+                ;; Closing preopen fd 3 succeeds once, then invalidates all subsequent uses (EBADF=8).
+                (if (i32.ne (call $close (i32.const 3)) (i32.const 0)) (then (unreachable)))
+                (if (i32.ne (call $close (i32.const 3)) (i32.const 8)) (then (unreachable)))
+                (if (i32.ne (call $prestat (i32.const 3) (i32.const 64)) (i32.const 8)) (then (unreachable)))
+                (if (i32.ne (call $prestat_name (i32.const 3) (i32.const 64) (i32.const 4)) (i32.const 8)) (then (unreachable)))
+                (if (i32.ne (call $fdstat (i32.const 3) (i32.const 64)) (i32.const 8)) (then (unreachable)))
+                (if (i32.ne (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 5) (i32.const 1) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 96)) (i32.const 8)) (then (unreachable)))
+            )
+        )"#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let mut vfs = DetVfs::new();
+        let out = run_wasip1_bytes(&wasm, DetWasiConfig::default(), &mut vfs).unwrap();
+        assert_eq!(out.exit_code, 0);
     }
 }

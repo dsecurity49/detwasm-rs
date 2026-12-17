@@ -347,6 +347,31 @@ impl<D, T: Unpin + Send + Sync + 'static, E: Send + 'static> StreamProducer<D>
 }
 
 /// Bounded 64 KiB streaming VFS reader that pulls chunks on demand without whole-file buffering.
+/// RAII guard that retains an open VFS inode on creation and releases it on drop.
+struct OpenInodeGuard {
+    vfs: Arc<Mutex<DetVfs>>,
+    ino: u64,
+}
+
+impl OpenInodeGuard {
+    fn retain(vfs: Arc<Mutex<DetVfs>>, ino: u64) -> Self {
+        vfs.lock().unwrap().retain_open_inode(ino);
+        Self { vfs, ino }
+    }
+
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+}
+
+impl Drop for OpenInodeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut vfs) = self.vfs.lock() {
+            vfs.release_open_inode(self.ino);
+        }
+    }
+}
+
 struct VfsReadStreamProducer {
     vfs: Arc<Mutex<DetVfs>>,
     shared: Arc<Mutex<ClusterShared>>,
@@ -354,7 +379,7 @@ struct VfsReadStreamProducer {
     timer_id: u64,
     pending_deadline_ns: Option<u64>,
     path: String,
-    ino: Option<u64>,
+    ino: Option<OpenInodeGuard>,
     offset: u64,
     finished: bool,
     completion: Arc<Mutex<CompletionState<filesystem::types::ErrorCode>>>,
@@ -365,11 +390,7 @@ impl Drop for VfsReadStreamProducer {
         if let Ok(mut dl) = self.wait_deadlines.lock() {
             dl.remove(&self.timer_id);
         }
-        if let Some(ino) = self.ino.take()
-            && let Ok(mut vfs) = self.vfs.lock()
-        {
-            vfs.release_open_inode(ino);
-        }
+        drop(self.ino.take());
         if !self.finished {
             self.finished = true;
             CompletionState::finish(&self.completion, None);
@@ -438,8 +459,8 @@ impl<D> StreamProducer<D> for VfsReadStreamProducer {
         let max_take = rem.unwrap_or(CHUNK_BYTES).clamp(1, CHUNK_BYTES);
         let chunk_res = {
             let mut vfs = this.vfs.lock().unwrap();
-            if let Some(ino) = this.ino {
-                vfs.read_at_inode(ino, this.offset, max_take)
+            if let Some(ino) = &this.ino {
+                vfs.read_at_inode(ino.ino(), this.offset, max_take)
             } else {
                 vfs.read_at_with_faults(&this.path, this.offset, max_take)
             }
@@ -507,7 +528,7 @@ struct VfsWriteConsumer {
     timer_id: u64,
     pending_write: Option<(Vec<u8>, u64)>,
     path: String,
-    ino: Option<u64>,
+    ino: Option<OpenInodeGuard>,
     offset: u64,
     append: bool,
     completion: Arc<Mutex<CompletionState<filesystem::types::ErrorCode>>>,
@@ -520,11 +541,11 @@ impl VfsWriteConsumer {
         let write_res = {
             let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
             vfs.set_clock_ns(wall_ns);
-            if let Some(ino) = self.ino {
+            if let Some(ino) = &self.ino {
                 if self.append {
-                    vfs.append_inode(ino, chunk)
+                    vfs.append_inode(ino.ino(), chunk)
                 } else {
-                    vfs.write_at_inode(ino, self.offset, chunk)
+                    vfs.write_at_inode(ino.ino(), self.offset, chunk)
                 }
             } else if self.append {
                 vfs.append(&self.path, chunk)
@@ -596,8 +617,8 @@ impl<D> StreamConsumer<D> for VfsWriteConsumer {
         if incoming > 0 {
             let quota_res = {
                 let vfs = this.vfs.lock().unwrap();
-                if let Some(ino) = this.ino {
-                    vfs.check_write_quota_inode(ino, this.offset, incoming, this.append)
+                if let Some(ino) = &this.ino {
+                    vfs.check_write_quota_inode(ino.ino(), this.offset, incoming, this.append)
                 } else {
                     vfs.check_write_quota(&this.path, this.offset, incoming, this.append)
                 }
@@ -644,11 +665,7 @@ impl Drop for VfsWriteConsumer {
         } else {
             None
         };
-        if let Some(ino) = self.ino.take()
-            && let Ok(mut vfs) = self.vfs.lock()
-        {
-            vfs.release_open_inode(ino);
-        }
+        drop(self.ino.take());
         CompletionState::finish(&self.completion, drop_err);
     }
 }
@@ -1086,9 +1103,6 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 Some(d) if d.is_dir => Err(filesystem::types::ErrorCode::IsDirectory),
                 Some(d) if !d.readable => Err(filesystem::types::ErrorCode::NotPermitted),
                 Some(d) => {
-                    if let Some(ino) = d.ino {
-                        host.vfs.lock().unwrap().retain_open_inode(ino);
-                    }
                     let tid = host.next_timer_id;
                     host.next_timer_id = host.next_timer_id.wrapping_add(1).max(1);
                     Ok((
@@ -1105,7 +1119,16 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
         match open_res {
             Ok((vfs, shared, wait_deadlines, timer_id, path, ino)) => {
                 let comp = CompletionState::<filesystem::types::ErrorCode>::new(false);
-                let stream = StreamReader::new(
+                // Allocate the future before retaining the inode so setup errors never leak refs.
+                let mut fut = FutureReader::new(
+                    &mut store,
+                    ReadyResultFuture {
+                        completion: Some(comp.clone()),
+                        immediate: None,
+                    },
+                )?;
+                let ino_guard = ino.map(|i| OpenInodeGuard::retain(vfs.clone(), i));
+                let stream = match StreamReader::new(
                     &mut store,
                     VfsReadStreamProducer {
                         vfs,
@@ -1114,19 +1137,18 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                         timer_id,
                         pending_deadline_ns: None,
                         path,
-                        ino,
+                        ino: ino_guard,
                         offset,
                         finished: false,
-                        completion: comp.clone(),
+                        completion: comp,
                     },
-                )?;
-                let fut = FutureReader::new(
-                    &mut store,
-                    ReadyResultFuture {
-                        completion: Some(comp),
-                        immediate: None,
-                    },
-                )?;
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = fut.close(&mut store);
+                        return Err(e);
+                    }
+                };
                 Ok((stream, fut))
             }
             Err(code) => {
@@ -1200,11 +1222,24 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 filesystem::types::ErrorCode::NotPermitted,
             );
         }
-        if let Some(ino) = d.ino {
-            vfs.lock().unwrap().retain_open_inode(ino);
-        }
         let comp = CompletionState::<filesystem::types::ErrorCode>::new(false);
-        data.pipe(
+        // Allocate the future before retaining the inode so setup errors never leak refs.
+        let mut fut = match FutureReader::new(
+            &mut store,
+            ReadyResultFuture {
+                completion: Some(comp.clone()),
+                immediate: None,
+            },
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                let mut data = data;
+                let _ = data.close(&mut store);
+                return Err(e);
+            }
+        };
+        let ino_guard = d.ino.map(|i| OpenInodeGuard::retain(vfs.clone(), i));
+        if let Err(e) = data.pipe(
             &mut store,
             VfsWriteConsumer {
                 node_id,
@@ -1216,19 +1251,16 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 timer_id,
                 pending_write: None,
                 path: d.path,
-                ino: d.ino,
+                ino: ino_guard,
                 offset,
                 append: false,
-                completion: comp.clone(),
+                completion: comp,
             },
-        )?;
-        FutureReader::new(
-            &mut store,
-            ReadyResultFuture {
-                completion: Some(comp),
-                immediate: None,
-            },
-        )
+        ) {
+            let _ = fut.close(&mut store);
+            return Err(e);
+        }
+        Ok(fut)
     }
 
     fn append_via_stream(
@@ -1275,11 +1307,24 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             };
             return close_and_err_future(&mut store, data, code);
         }
-        if let Some(ino) = d.ino {
-            vfs.lock().unwrap().retain_open_inode(ino);
-        }
         let comp = CompletionState::<filesystem::types::ErrorCode>::new(false);
-        data.pipe(
+        // Allocate the future before retaining the inode so setup errors never leak refs.
+        let mut fut = match FutureReader::new(
+            &mut store,
+            ReadyResultFuture {
+                completion: Some(comp.clone()),
+                immediate: None,
+            },
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                let mut data = data;
+                let _ = data.close(&mut store);
+                return Err(e);
+            }
+        };
+        let ino_guard = d.ino.map(|i| OpenInodeGuard::retain(vfs.clone(), i));
+        if let Err(e) = data.pipe(
             &mut store,
             VfsWriteConsumer {
                 node_id,
@@ -1291,19 +1336,16 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 timer_id,
                 pending_write: None,
                 path: d.path,
-                ino: d.ino,
+                ino: ino_guard,
                 offset: 0,
                 append: true,
-                completion: comp.clone(),
+                completion: comp,
             },
-        )?;
-        FutureReader::new(
-            &mut store,
-            ReadyResultFuture {
-                completion: Some(comp),
-                immediate: None,
-            },
-        )
+        ) {
+            let _ = fut.close(&mut store);
+            return Err(e);
+        }
+        Ok(fut)
     }
 
     async fn advise(
@@ -1488,8 +1530,12 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             let mtime = resolve_p3_new_ts(data_modification_timestamp, wall_ns);
             let mut vfs = host.vfs.lock().unwrap();
             vfs.set_clock_ns(wall_ns);
-            vfs.set_times(&d.path, atime, mtime, true)
-                .map_err(map_vfs_err)
+            let res = if let Some(ino) = d.ino {
+                vfs.set_times_inode(ino, atime, mtime)
+            } else {
+                vfs.set_times(&d.path, atime, mtime, true)
+            };
+            res.map_err(map_vfs_err)
         }))
     }
 
@@ -4272,5 +4318,175 @@ mod tests {
         assert!(shared.lock().unwrap().sockets.remote_addr(tcp_id).is_err());
         assert!(!host.tcp_send_started.contains(&tcp_id));
         assert!(!host.tcp_recv_started.contains(&tcp_id));
+    }
+
+    #[test]
+    fn p3_descriptor_set_times_updates_open_inode_after_rename_and_unlink() {
+        use bindings::wasi::clocks::system_clock::Instant;
+        use bindings::wasi::filesystem::types::{
+            DescriptorFlags, HostDescriptorWithStore, NewTimestamp, OpenFlags, PathFlags,
+        };
+        use std::task::{Context, Poll, Waker};
+
+        let mut vfs = DetVfs::new();
+        vfs.set_clock_ns(1_000_000_000);
+        vfs.open_file("/orig.txt", true, false, true).unwrap();
+        vfs.write_at("/orig.txt", 0, b"original").unwrap();
+
+        let engine = build_wasip3_engine().expect("p3 engine");
+        let shared = Arc::new(Mutex::new(ClusterShared::new(
+            SimTimeNs::ZERO,
+            DetSocketHub::new(),
+        )));
+        let host = DetWasiP3Host::new(DetWasiConfig::default(), vfs, shared);
+        let vfs_arc = host.vfs.clone();
+        let mut store = Store::new(&engine, host);
+
+        let mut fut = Box::pin(store.run_concurrent(async |accessor| {
+            let p3_acc = accessor.with_getter::<P3HostData>(|h| h);
+            let root_rep = p3_acc.with(|mut s| {
+                use bindings::wasi::filesystem::preopens::Host as HostPreopens;
+                HostPreopens::get_directories(s.get())
+                    .unwrap()
+                    .remove(0)
+                    .0
+                    .rep()
+            });
+            let fd = P3HostData::open_at(
+                &p3_acc,
+                Resource::new_borrow(root_rep),
+                PathFlags::empty(),
+                "orig.txt".into(),
+                OpenFlags::empty(),
+                DescriptorFlags::READ | DescriptorFlags::WRITE,
+            )
+            .await
+            .unwrap()
+            .expect("open orig.txt");
+
+            // Rename open file and create a distinct replacement at the old path.
+            {
+                let mut v = vfs_arc.lock().unwrap();
+                v.rename("/orig.txt", "/moved.txt").unwrap();
+                v.set_clock_ns(5_000_000_000);
+                v.open_file("/orig.txt", true, false, true).unwrap();
+                v.write_at("/orig.txt", 0, b"replacement").unwrap();
+            }
+
+            P3HostData::set_times(
+                &p3_acc,
+                Resource::new_borrow(fd.rep()),
+                NewTimestamp::Timestamp(Instant {
+                    seconds: 100,
+                    nanoseconds: 25,
+                }),
+                NewTimestamp::Timestamp(Instant {
+                    seconds: 200,
+                    nanoseconds: 50,
+                }),
+            )
+            .await
+            .unwrap()
+            .expect("set_times on renamed open fd");
+
+            let st_fd = P3HostData::stat(&p3_acc, Resource::new_borrow(fd.rep()))
+                .await
+                .unwrap()
+                .expect("stat open fd");
+            assert_eq!(st_fd.data_access_timestamp.unwrap().seconds, 100);
+            assert_eq!(st_fd.data_access_timestamp.unwrap().nanoseconds, 25);
+            assert_eq!(st_fd.data_modification_timestamp.unwrap().seconds, 200);
+            assert_eq!(st_fd.data_modification_timestamp.unwrap().nanoseconds, 50);
+
+            let st_rep = vfs_arc.lock().unwrap().stat("/orig.txt").unwrap();
+            assert_eq!(st_rep.mtime_ns, 5_000_000_000);
+
+            // Unlink the renamed path; set_times on the still-open fd must still succeed.
+            vfs_arc.lock().unwrap().unlink("/moved.txt").unwrap();
+            P3HostData::set_times(
+                &p3_acc,
+                Resource::new_borrow(fd.rep()),
+                NewTimestamp::Timestamp(Instant {
+                    seconds: 300,
+                    nanoseconds: 75,
+                }),
+                NewTimestamp::Timestamp(Instant {
+                    seconds: 400,
+                    nanoseconds: 99,
+                }),
+            )
+            .await
+            .unwrap()
+            .expect("set_times on unlinked open fd");
+
+            let st_unlinked = P3HostData::stat(&p3_acc, Resource::new_borrow(fd.rep()))
+                .await
+                .unwrap()
+                .expect("stat unlinked open fd");
+            assert_eq!(st_unlinked.data_access_timestamp.unwrap().seconds, 300);
+            assert_eq!(
+                st_unlinked.data_modification_timestamp.unwrap().seconds,
+                400
+            );
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    }
+
+    #[test]
+    fn p3_stream_open_inode_guard_releases_refcount_on_error_and_drop() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/ephemeral.txt", true, false, true).unwrap();
+        let ino = vfs.stat("/ephemeral.txt").unwrap().ino;
+        vfs.retain_open_inode(ino);
+        vfs.unlink("/ephemeral.txt").unwrap();
+
+        let vfs_arc = Arc::new(Mutex::new(vfs));
+        let shared = Arc::new(Mutex::new(ClusterShared::new(
+            SimTimeNs::ZERO,
+            DetSocketHub::new(),
+        )));
+
+        // Dropping VfsReadStreamProducer and VfsWriteConsumer (e.g., on StreamReader::new or
+        // data.pipe Err) must release their retained open inode refcounts via OpenInodeGuard.
+        {
+            let _read_prod = VfsReadStreamProducer {
+                vfs: vfs_arc.clone(),
+                shared: shared.clone(),
+                wait_deadlines: Arc::new(Mutex::new(BTreeMap::new())),
+                timer_id: 1,
+                pending_deadline_ns: None,
+                path: "/ephemeral.txt".into(),
+                ino: Some(OpenInodeGuard::retain(vfs_arc.clone(), ino)),
+                offset: 0,
+                finished: false,
+                completion: CompletionState::<filesystem::types::ErrorCode>::new(false),
+            };
+            let _write_cons = VfsWriteConsumer {
+                node_id: NodeId(0),
+                clock_offset_ns: 0,
+                clock_drift_ppm: 0,
+                vfs: vfs_arc.clone(),
+                shared,
+                wait_deadlines: Arc::new(Mutex::new(BTreeMap::new())),
+                timer_id: 2,
+                pending_write: None,
+                path: "/ephemeral.txt".into(),
+                ino: Some(OpenInodeGuard::retain(vfs_arc.clone(), ino)),
+                offset: 0,
+                append: false,
+                completion: CompletionState::<filesystem::types::ErrorCode>::new(false),
+            };
+        }
+
+        // Inode stays alive while descriptor still holds its own refcount.
+        assert!(vfs_arc.lock().unwrap().stat_inode(ino).is_ok());
+
+        // Releasing the descriptor's single refcount must fully reclaim the unlinked inode.
+        vfs_arc.lock().unwrap().release_open_inode(ino);
+        assert_eq!(
+            vfs_arc.lock().unwrap().stat_inode(ino),
+            Err(VfsError::NotFound)
+        );
     }
 }

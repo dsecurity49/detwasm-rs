@@ -1718,9 +1718,12 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let mtime = resolve_p2_new_ts(data_modification_timestamp, wall_ns);
         let mut vfs = self.vfs.lock().unwrap();
         vfs.set_clock_ns(wall_ns);
-        Ok(vfs
-            .set_times(&d.path, atime, mtime, true)
-            .map_err(map_vfs_err))
+        let res = if let Some(ino) = d.ino {
+            vfs.set_times_inode(ino, atime, mtime)
+        } else {
+            vfs.set_times(&d.path, atime, mtime, true)
+        };
+        Ok(res.map_err(map_vfs_err))
     }
 
     async fn read(
@@ -1746,17 +1749,27 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         self.wait_disk_latency(lat_ns).await;
         let res = {
             let mut vfs = self.vfs.lock().unwrap();
-            if let Some(ino) = d.ino {
+            let read_res = if let Some(ino) = d.ino {
                 vfs.read_at_inode(ino, offset, max_len)
             } else {
                 vfs.read_at_with_faults(&d.path, offset, max_len)
-            }
+            };
+            read_res.map(|bytes| {
+                let file_size = if let Some(ino) = d.ino {
+                    vfs.stat_inode(ino).map(|s| s.size).ok()
+                } else {
+                    vfs.stat(&d.path).map(|s| s.size).ok()
+                };
+                // Report EOF against file size so zero-length reads before EOF return eof=false.
+                let eof = match file_size {
+                    Some(size) => offset >= size || (length > 0 && bytes.is_empty()),
+                    None => length > 0 && bytes.is_empty(),
+                };
+                (bytes, eof)
+            })
         };
         match res {
-            Ok(bytes) => {
-                let eof = bytes.is_empty();
-                Ok(Ok((bytes, eof)))
-            }
+            Ok((bytes, eof)) => Ok(Ok((bytes, eof))),
             Err(e) => Ok(Err(map_vfs_err(e))),
         }
     }
@@ -3455,14 +3468,37 @@ impl DetWasiP2Cluster {
     /// firing scheduled network partitions and full process-restart power-loss crashes
     /// at their exact virtual timestamps.
     pub fn run(
-        mut self,
+        self,
         max_rounds: usize,
     ) -> Result<(Vec<WasiP2RunOutcome>, Vec<DetVfs>, DetSocketHub), DetError> {
+        let (res, vfs_vec, sockets) = self.run_preserving_state(max_rounds);
+        res.map(|outcomes| (outcomes, vfs_vec, sockets))
+    }
+
+    fn run_preserving_state(
+        mut self,
+        max_rounds: usize,
+    ) -> (
+        Result<Vec<WasiP2RunOutcome>, DetError>,
+        Vec<DetVfs>,
+        DetSocketHub,
+    ) {
         let mut linker: Linker<DetWasiP2Host> = Linker::new(&self.engine);
         let mut link_opts = bindings::LinkOptions::default();
         link_opts.clocks_timezone(true).network_error_code(true);
-        bindings::Command::add_to_linker::<_, HasSelf<_>>(&mut linker, &link_opts, |state| state)
-            .map_err(|e| DetError::Runtime(format!("link wasi p2: {e}")))?;
+        if let Err(e) =
+            bindings::Command::add_to_linker::<_, HasSelf<_>>(&mut linker, &link_opts, |state| {
+                state
+            })
+        {
+            let vfs_vec = self.nodes.into_iter().map(|(_, _, v)| v).collect();
+            let sockets = std::mem::take(&mut self.shared.lock().unwrap().sockets);
+            return (
+                Err(DetError::Runtime(format!("link wasi p2: {e}"))),
+                vfs_vec,
+                sockets,
+            );
+        }
         let linker = Arc::new(linker);
 
         self.faults.sort_by_key(WasiClusterFault::at_ns);
@@ -3765,7 +3801,18 @@ impl DetWasiP2Cluster {
                         remaining -= 1;
                         completed_this_round = true;
                     }
-                    Poll::Ready(Err(e)) => return Err(e),
+                    Poll::Ready(Err(e)) => {
+                        drop(futures);
+                        let vfs_vec = final_vfs
+                            .into_iter()
+                            .zip(node_vfs)
+                            .map(|(f, arc)| {
+                                f.unwrap_or_else(|| std::mem::take(&mut *arc.lock().unwrap()))
+                            })
+                            .collect();
+                        let sockets = std::mem::take(&mut self.shared.lock().unwrap().sockets);
+                        return (Err(e), vfs_vec, sockets);
+                    }
                     Poll::Pending => {}
                 }
             }
@@ -3806,10 +3853,21 @@ impl DetWasiP2Cluster {
                 earliest = earliest.min(swizzle_at);
             }
             if earliest == NO_DEADLINE {
-                return Err(DetError::Simulation(
-                    "wasip2 cluster deadlock: all active nodes blocked with no pending timers or I/O"
-                        .to_string(),
-                ));
+                drop(futures);
+                let vfs_vec = final_vfs
+                    .into_iter()
+                    .zip(node_vfs)
+                    .map(|(f, arc)| f.unwrap_or_else(|| std::mem::take(&mut *arc.lock().unwrap())))
+                    .collect();
+                let sockets = std::mem::take(&mut self.shared.lock().unwrap().sockets);
+                return (
+                    Err(DetError::Simulation(
+                        "wasip2 cluster deadlock: all active nodes blocked with no pending timers or I/O"
+                            .to_string(),
+                    )),
+                    vfs_vec,
+                    sockets,
+                );
             }
             let mut sh = self.shared.lock().unwrap();
             if earliest > sh.now.0 {
@@ -3818,15 +3876,26 @@ impl DetWasiP2Cluster {
         }
 
         if remaining > 0 {
-            return Err(DetError::Simulation(format!(
-                "wasip2 cluster exceeded max_rounds={max_rounds} with {remaining} active nodes"
-            )));
+            drop(futures);
+            let vfs_vec = final_vfs
+                .into_iter()
+                .zip(node_vfs)
+                .map(|(f, arc)| f.unwrap_or_else(|| std::mem::take(&mut *arc.lock().unwrap())))
+                .collect();
+            let sockets = std::mem::take(&mut self.shared.lock().unwrap().sockets);
+            return (
+                Err(DetError::Simulation(format!(
+                    "wasip2 cluster exceeded max_rounds={max_rounds} with {remaining} active nodes"
+                ))),
+                vfs_vec,
+                sockets,
+            );
         }
 
         let out_vec: Vec<WasiP2RunOutcome> = outcomes.into_iter().map(Option::unwrap).collect();
         let vfs_vec: Vec<DetVfs> = final_vfs.into_iter().map(Option::unwrap).collect();
         let sockets = std::mem::take(&mut self.shared.lock().unwrap().sockets);
-        Ok((out_vec, vfs_vec, sockets))
+        (Ok(out_vec), vfs_vec, sockets)
     }
 }
 
@@ -3844,10 +3913,13 @@ pub fn run_wasip2_component(
     let start_time = cfg.start_time;
     let mut cluster = DetWasiP2Cluster::new(engine.clone(), start_time, std::mem::take(sockets));
     cluster.add_node(cfg, component.clone(), std::mem::take(vfs));
-    let (mut outcomes, mut vfs_list, final_socks) = cluster.run(100_000)?;
-    *vfs = vfs_list.pop().unwrap_or_default();
+    let (res, mut vfs_list, final_socks) = cluster.run_preserving_state(100_000);
+    // Restore caller state unconditionally so errors never leave vfs/sockets cleared.
+    if let Some(restored_vfs) = vfs_list.pop() {
+        *vfs = restored_vfs;
+    }
     *sockets = final_socks;
-    Ok(outcomes.pop().unwrap())
+    res.map(|mut outcomes| outcomes.pop().unwrap())
 }
 
 /// Convenience wrapper compiling and executing raw `wasm32-wasip2` component bytes so
@@ -5059,5 +5131,174 @@ mod tests {
         assert_eq!(wake, Some(8_000_000));
         assert!(hub.deliver_ready(SimTimeNs(8_000_000)));
         assert_eq!(hub.recv(cli, 16), Err(SocketErr::ConnectionReset));
+    }
+
+    #[test]
+    fn wasip2_descriptor_set_times_updates_open_inode_after_rename_and_unlink() {
+        use bindings::wasi::clocks::wall_clock::Datetime;
+        use bindings::wasi::filesystem::types::NewTimestamp;
+
+        let mut vfs = DetVfs::new();
+        vfs.set_clock_ns(1_000_000_000);
+        vfs.open_file("/orig.txt", true, false, true).unwrap();
+        vfs.write_at("/orig.txt", 0, b"original").unwrap();
+
+        let vfs_arc = Arc::new(Mutex::new(vfs));
+        let shared = Arc::new(Mutex::new(ClusterShared::new(
+            SimTimeNs::ZERO,
+            DetSocketHub::new(),
+        )));
+        let mut host = DetWasiP2Host::new(
+            DetWasiP2Config::default(),
+            vfs_arc.clone(),
+            shared,
+            Arc::new(NodeWaitHandle::default()),
+        );
+        let root = host.get_directories().unwrap().remove(0).0;
+        let fd = host
+            .open_at(
+                Resource::new_borrow(root.rep()),
+                PathFlags::empty(),
+                "orig.txt".into(),
+                OpenFlags::empty(),
+                DescriptorFlags::READ | DescriptorFlags::WRITE,
+            )
+            .unwrap()
+            .expect("open orig.txt");
+
+        // Rename open file and place a distinct file at the old path.
+        {
+            let mut v = vfs_arc.lock().unwrap();
+            v.rename("/orig.txt", "/moved.txt").unwrap();
+            v.set_clock_ns(5_000_000_000);
+            v.open_file("/orig.txt", true, false, true).unwrap();
+            v.write_at("/orig.txt", 0, b"replacement").unwrap();
+        }
+
+        host.set_times(
+            Resource::new_borrow(fd.rep()),
+            NewTimestamp::Timestamp(Datetime {
+                seconds: 100,
+                nanoseconds: 25,
+            }),
+            NewTimestamp::Timestamp(Datetime {
+                seconds: 200,
+                nanoseconds: 50,
+            }),
+        )
+        .unwrap()
+        .expect("set_times on renamed open fd");
+
+        let st_fd = host
+            .stat(Resource::new_borrow(fd.rep()))
+            .unwrap()
+            .expect("stat open fd");
+        assert_eq!(st_fd.data_access_timestamp.unwrap().seconds, 100);
+        assert_eq!(st_fd.data_access_timestamp.unwrap().nanoseconds, 25);
+        assert_eq!(st_fd.data_modification_timestamp.unwrap().seconds, 200);
+        assert_eq!(st_fd.data_modification_timestamp.unwrap().nanoseconds, 50);
+
+        // Replacement file at old path must not be mutated.
+        let st_rep = vfs_arc.lock().unwrap().stat("/orig.txt").unwrap();
+        assert_eq!(st_rep.mtime_ns, 5_000_000_000);
+
+        // Unlink the renamed path; set_times on the still-open fd must still succeed.
+        vfs_arc.lock().unwrap().unlink("/moved.txt").unwrap();
+        host.set_times(
+            Resource::new_borrow(fd.rep()),
+            NewTimestamp::Timestamp(Datetime {
+                seconds: 300,
+                nanoseconds: 75,
+            }),
+            NewTimestamp::Timestamp(Datetime {
+                seconds: 400,
+                nanoseconds: 99,
+            }),
+        )
+        .unwrap()
+        .expect("set_times on unlinked open fd");
+        let st_unlinked = host
+            .stat(Resource::new_borrow(fd.rep()))
+            .unwrap()
+            .expect("stat unlinked open fd");
+        assert_eq!(st_unlinked.data_access_timestamp.unwrap().seconds, 300);
+        assert_eq!(
+            st_unlinked.data_modification_timestamp.unwrap().seconds,
+            400
+        );
+    }
+
+    #[test]
+    fn wasip2_descriptor_read_zero_length_before_eof_reports_eof_false() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/data.txt", true, false, true).unwrap();
+        vfs.write_at("/data.txt", 0, b"hello").unwrap();
+
+        let shared = Arc::new(Mutex::new(ClusterShared::new(
+            SimTimeNs::ZERO,
+            DetSocketHub::new(),
+        )));
+        let mut host = DetWasiP2Host::new(
+            DetWasiP2Config::default(),
+            Arc::new(Mutex::new(vfs)),
+            shared,
+            Arc::new(NodeWaitHandle::default()),
+        );
+        let root = host.get_directories().unwrap().remove(0).0;
+        let fd = host
+            .open_at(
+                Resource::new_borrow(root.rep()),
+                PathFlags::empty(),
+                "data.txt".into(),
+                OpenFlags::empty(),
+                DescriptorFlags::READ,
+            )
+            .unwrap()
+            .expect("open data.txt");
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut poll_read = |len: u64, off: u64| -> (Vec<u8>, bool) {
+            let mut fut = Box::pin(host.read(Resource::new_borrow(fd.rep()), len, off));
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(Ok(pair))) => pair,
+                other => panic!("unexpected poll result: {other:?}"),
+            }
+        };
+
+        assert_eq!(poll_read(0, 0), (Vec::new(), false));
+        assert_eq!(poll_read(0, 3), (Vec::new(), false));
+        assert_eq!(poll_read(0, 5), (Vec::new(), true));
+        assert_eq!(poll_read(10, 5), (Vec::new(), true));
+        assert_eq!(poll_read(3, 0), (b"hel".to_vec(), false));
+    }
+
+    #[test]
+    fn wasip2_run_component_restores_vfs_and_sockets_on_error() {
+        let engine = build_wasip2_engine().expect("p2 engine");
+        let bad_component =
+            Component::new(&engine, b"\x00asm\x0d\x00\x01\x00").expect("empty component");
+
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/keep.txt", true, false, true).unwrap();
+        vfs.write_at("/keep.txt", 0, b"preserved").unwrap();
+
+        let mut sockets = DetSocketHub::new();
+        sockets.register_dns_host("keep.local", vec![VirtIp::V4([10, 0, 0, 42])]);
+
+        let err = run_wasip2_component(
+            &engine,
+            &bad_component,
+            DetWasiP2Config::default(),
+            &mut vfs,
+            &mut sockets,
+        );
+        assert!(err.is_err());
+        assert_eq!(vfs.read_at("/keep.txt", 0, 32).unwrap(), b"preserved");
+        assert!(
+            sockets
+                .resolve_dns_for_node(NodeId(0), "keep.local")
+                .is_ok()
+        );
     }
 }
