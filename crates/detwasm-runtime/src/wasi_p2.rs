@@ -524,8 +524,10 @@ impl io::error::HostError for DetWasiP2Host {
 
 impl io::poll::Host for DetWasiP2Host {
     async fn poll(&mut self, in_: Vec<Resource<ResPollable>>) -> wasmtime::Result<Vec<u32>> {
-        if in_.is_empty() {
-            return Ok(Vec::new());
+        if in_.is_empty() || u32::try_from(in_.len()).is_err() {
+            return Err(wasmtime::Error::msg(
+                "wasi:io/poll.poll called with empty or oversized pollable list",
+            ));
         }
         let mut waited_timer = false;
         loop {
@@ -1029,7 +1031,17 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
         src: Resource<ResInputStream>,
         len: u64,
     ) -> wasmtime::Result<Result<u64, io::streams::StreamError>> {
-        match io::streams::HostInputStream::read(self, src, len)? {
+        // Clamp source read to destination write budget per wasi:io/streams.splice so bytes are
+        // never silently consumed and dropped on destination backpressure.
+        let avail = match self.check_write(Resource::new_borrow(self_.rep()))? {
+            Ok(n) => n,
+            Err(e) => return Ok(Err(e)),
+        };
+        let to_copy = len.min(avail);
+        if to_copy == 0 {
+            return Ok(Ok(0));
+        }
+        match io::streams::HostInputStream::read(self, src, to_copy)? {
             Ok(bytes) => {
                 let n = bytes.len() as u64;
                 match self.write(self_, bytes)? {
@@ -1413,7 +1425,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         self.wait_disk_latency(lat_ns).await;
         let res = {
             let mut vfs = self.vfs.lock().unwrap();
-            if let Some(ino) = d.ino {
+            if d.is_dir {
+                vfs.sync_dir(&d.path).map_err(map_vfs_err)
+            } else if let Some(ino) = d.ino {
                 vfs.sync_inode(ino).map_err(map_vfs_err)
             } else {
                 vfs.sync_file(&d.path).map_err(map_vfs_err)

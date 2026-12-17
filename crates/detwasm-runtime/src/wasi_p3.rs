@@ -125,6 +125,9 @@ pub struct DetWasiP3Host {
     next_rep: u32,
     descriptors: BTreeMap<u32, P3DescriptorBacking>,
     tcp_sockets: BTreeMap<u32, SocketId>,
+    tcp_leases: BTreeMap<u32, Arc<P3TcpLease>>,
+    tcp_send_started: std::collections::BTreeSet<SocketId>,
+    tcp_recv_started: std::collections::BTreeSet<SocketId>,
     udp_sockets: BTreeMap<u32, SocketId>,
 }
 
@@ -162,6 +165,9 @@ impl DetWasiP3Host {
             next_rep: 1,
             descriptors: BTreeMap::new(),
             tcp_sockets: BTreeMap::new(),
+            tcp_leases: BTreeMap::new(),
+            tcp_send_started: std::collections::BTreeSet::new(),
+            tcp_recv_started: std::collections::BTreeSet::new(),
             udp_sockets: BTreeMap::new(),
         }
     }
@@ -490,7 +496,9 @@ struct VfsWriteConsumer {
 impl VfsWriteConsumer {
     fn commit_chunk(&mut self, chunk: &[u8]) -> Poll<wasmtime::Result<StreamResult>> {
         let write_res = {
-            let mut vfs = self.vfs.lock().unwrap();
+            let wall_ns = self.shared.lock().unwrap_or_else(|e| e.into_inner()).now.0;
+        let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
+        vfs.set_clock_ns(wall_ns);
             if let Some(ino) = self.ino {
                 if self.append {
                     vfs.append_inode(ino, chunk)
@@ -2031,9 +2039,27 @@ fn virt_to_p3_addr(v: VirtAddr) -> sockets::types::IpSocketAddress {
 }
 
 /// Stream producer yielding accepted TCP sockets from `DetSocketHub` without Tokio.
+/// Refcounted lease implementing WASI 0.3 `tcp-socket` shared ownership: the underlying
+/// `DetSocketHub` socket is closed only after the socket handle and all derived streams drop.
+struct P3TcpLease {
+    sock_id: SocketId,
+    shared: Arc<Mutex<ClusterShared>>,
+}
+
+impl Drop for P3TcpLease {
+    fn drop(&mut self) {
+        let mut sh = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        sh.sockets.close(self.sock_id);
+        sh.sockets.gc_closed_sockets();
+        sh.io_progress = true;
+        sh.wake_all_p3();
+    }
+}
+
 struct TcpAcceptProducer {
     listener_id: SocketId,
     shared: Arc<Mutex<ClusterShared>>,
+    _lease: Arc<P3TcpLease>,
 }
 
 impl StreamProducer<DetWasiP3Host> for TcpAcceptProducer {
@@ -2072,6 +2098,7 @@ impl StreamProducer<DetWasiP3Host> for TcpAcceptProducer {
 struct TcpRecvProducer {
     sock_id: SocketId,
     shared: Arc<Mutex<ClusterShared>>,
+    _lease: Arc<P3TcpLease>,
     completion: Arc<Mutex<CompletionState<sockets::types::ErrorCode>>>,
 }
 
@@ -2140,6 +2167,7 @@ impl StreamProducer<DetWasiP3Host> for TcpRecvProducer {
 struct TcpSendConsumer {
     sock_id: SocketId,
     shared: Arc<Mutex<ClusterShared>>,
+    _lease: Arc<P3TcpLease>,
     pending: Vec<u8>,
     completion: Arc<Mutex<CompletionState<sockets::types::ErrorCode>>>,
 }
@@ -2560,11 +2588,16 @@ impl sockets::types::HostTcpSocket for DetWasiP3Host {
 
     fn drop(&mut self, rep: Resource<ResP3TcpSocket>) -> wasmtime::Result<()> {
         if let Some(id) = self.tcp_sockets.remove(&rep.rep()) {
-            let mut sh = self.shared.lock().unwrap();
-            sh.sockets.close(id);
-            sh.sockets.gc_closed_sockets();
-            sh.io_progress = true;
-            sh.wake_all_p3();
+            if let Some(lease) = self.tcp_leases.remove(&rep.rep()) {
+                // Shared ownership: closes underlying socket only when all derived streams also drop.
+                drop(lease);
+            } else {
+                let mut sh = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                sh.sockets.close(id);
+                sh.sockets.gc_closed_sockets();
+                sh.io_progress = true;
+                sh.wake_all_p3();
+            }
         }
         Ok(())
     }
@@ -2599,7 +2632,7 @@ impl sockets::types::HostTcpSocketWithStore<DetWasiP3Host> for P3HostData {
         self_: Resource<ResP3TcpSocket>,
     ) -> wasmtime::Result<Result<StreamReader<Resource<ResP3TcpSocket>>, sockets::types::ErrorCode>>
     {
-        let (sock_id, shared) = {
+        let (sock_id, shared, lease) = {
             let host = store.get();
             let Some(&id) = host.tcp_sockets.get(&self_.rep()) else {
                 return Ok(Err(sockets::types::ErrorCode::InvalidState));
@@ -2618,13 +2651,25 @@ impl sockets::types::HostTcpSocketWithStore<DetWasiP3Host> for P3HostData {
             }
             sh.io_progress = true;
             sh.wake_all_p3();
-            (id, host.shared.clone())
+            let shared = host.shared.clone();
+            let lease = host
+                .tcp_leases
+                .entry(self_.rep())
+                .or_insert_with(|| {
+                    Arc::new(P3TcpLease {
+                        sock_id: id,
+                        shared: shared.clone(),
+                    })
+                })
+                .clone();
+            (id, shared, lease)
         };
         let stream = StreamReader::new(
             &mut store,
             TcpAcceptProducer {
                 listener_id: sock_id,
                 shared,
+                _lease: lease,
             },
         )?;
         Ok(Ok(stream))
@@ -2635,7 +2680,7 @@ impl sockets::types::HostTcpSocketWithStore<DetWasiP3Host> for P3HostData {
         self_: Resource<ResP3TcpSocket>,
         data: StreamReader<u8>,
     ) -> wasmtime::Result<FutureReader<Result<(), sockets::types::ErrorCode>>> {
-        let (sock_id, shared) = {
+        let (sock_id, shared, lease) = {
             let host = store.get();
             let Some(&id) = host.tcp_sockets.get(&self_.rep()) else {
                 return FutureReader::new(
@@ -2646,7 +2691,27 @@ impl sockets::types::HostTcpSocketWithStore<DetWasiP3Host> for P3HostData {
                     },
                 );
             };
-            (id, host.shared.clone())
+            if !host.tcp_send_started.insert(id) {
+                return FutureReader::new(
+                    &mut store,
+                    ReadyResultFuture {
+                        completion: None,
+                        immediate: Some(Err(sockets::types::ErrorCode::InvalidState)),
+                    },
+                );
+            }
+            let shared = host.shared.clone();
+            let lease = host
+                .tcp_leases
+                .entry(self_.rep())
+                .or_insert_with(|| {
+                    Arc::new(P3TcpLease {
+                        sock_id: id,
+                        shared: shared.clone(),
+                    })
+                })
+                .clone();
+            (id, shared, lease)
         };
         let comp = CompletionState::<sockets::types::ErrorCode>::new(false);
         data.pipe(
@@ -2654,6 +2719,7 @@ impl sockets::types::HostTcpSocketWithStore<DetWasiP3Host> for P3HostData {
             TcpSendConsumer {
                 sock_id,
                 shared,
+                _lease: lease,
                 pending: Vec::new(),
                 completion: comp.clone(),
             },
@@ -2674,7 +2740,7 @@ impl sockets::types::HostTcpSocketWithStore<DetWasiP3Host> for P3HostData {
         StreamReader<u8>,
         FutureReader<Result<(), sockets::types::ErrorCode>>,
     )> {
-        let (sock_id, shared) = {
+        let (sock_id, shared, lease) = {
             let host = store.get();
             let Some(&id) = host.tcp_sockets.get(&self_.rep()) else {
                 let stream = StreamReader::new(
@@ -2693,7 +2759,35 @@ impl sockets::types::HostTcpSocketWithStore<DetWasiP3Host> for P3HostData {
                 )?;
                 return Ok((stream, fut));
             };
-            (id, host.shared.clone())
+            if !host.tcp_recv_started.insert(id) {
+                let stream = StreamReader::new(
+                    &mut store,
+                    VecStreamProducer::<u8, sockets::types::ErrorCode> {
+                        data: Vec::new(),
+                        completion: None,
+                    },
+                )?;
+                let fut = FutureReader::new(
+                    &mut store,
+                    ReadyResultFuture {
+                        completion: None,
+                        immediate: Some(Err(sockets::types::ErrorCode::InvalidState)),
+                    },
+                )?;
+                return Ok((stream, fut));
+            }
+            let shared = host.shared.clone();
+            let lease = host
+                .tcp_leases
+                .entry(self_.rep())
+                .or_insert_with(|| {
+                    Arc::new(P3TcpLease {
+                        sock_id: id,
+                        shared: shared.clone(),
+                    })
+                })
+                .clone();
+            (id, shared, lease)
         };
         let comp = CompletionState::<sockets::types::ErrorCode>::new(false);
         let stream = StreamReader::new(
@@ -2701,6 +2795,7 @@ impl sockets::types::HostTcpSocketWithStore<DetWasiP3Host> for P3HostData {
             TcpRecvProducer {
                 sock_id,
                 shared,
+                _lease: lease,
                 completion: comp.clone(),
             },
         )?;

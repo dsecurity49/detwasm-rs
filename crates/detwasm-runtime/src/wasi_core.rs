@@ -270,6 +270,8 @@ pub fn build_wasi_component_engine_with_pool_config(
     cfg.wasm_component_model(true);
     cfg.wasm_component_model_async(true);
     cfg.cranelift_nan_canonicalization(true);
+    cfg.shared_memory(false);
+    cfg.wasm_gc(false);
     cfg.wasm_relaxed_simd(false);
     cfg.consume_fuel(true);
     cfg.epoch_interruption(false);

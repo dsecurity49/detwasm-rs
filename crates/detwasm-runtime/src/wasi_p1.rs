@@ -939,10 +939,16 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 };
                 let mut total = 0usize;
                 for i in 0..iovs_len {
-                    let Ok(buf_ptr) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8) else {
+                    let Some(iov_off) = i.checked_mul(8).and_then(|o| iovs_ptr.checked_add(o)) else {
+                        return ERRNO_FAULT as u32;
+                    };
+                    let Some(len_off) = iov_off.checked_add(4) else {
+                        return ERRNO_FAULT as u32;
+                    };
+                    let Ok(buf_ptr) = read_u32(&mem, caller.as_context(), iov_off) else {
                         return ERRNO_INVAL as u32;
                     };
-                    let Ok(buf_len) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8 + 4)
+                    let Ok(buf_len) = read_u32(&mem, caller.as_context(), len_off)
                     else {
                         return ERRNO_INVAL as u32;
                     };
@@ -1034,10 +1040,16 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 }
                 let mut total = 0usize;
                 for i in 0..iovs_len {
-                    let Ok(buf_ptr) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8) else {
+                    let Some(iov_off) = i.checked_mul(8).and_then(|o| iovs_ptr.checked_add(o)) else {
+                        return ERRNO_FAULT as u32;
+                    };
+                    let Some(len_off) = iov_off.checked_add(4) else {
+                        return ERRNO_FAULT as u32;
+                    };
+                    let Ok(buf_ptr) = read_u32(&mem, caller.as_context(), iov_off) else {
                         return ERRNO_INVAL as u32;
                     };
-                    let Ok(buf_len) = read_u32(&mem, caller.as_context(), iovs_ptr + i * 8 + 4)
+                    let Ok(buf_len) = read_u32(&mem, caller.as_context(), len_off)
                     else {
                         return ERRNO_INVAL as u32;
                     };
