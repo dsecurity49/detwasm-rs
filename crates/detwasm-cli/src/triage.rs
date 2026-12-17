@@ -495,7 +495,7 @@ impl WasmSymbolizer {
     }
 }
 
-/// Stable SARIF 2.1.0 rule identifiers (`DETWASM001`–`DETWASM007`).
+/// Stable SARIF 2.1.0 rule identifiers (`DETWASM001`–`DETWASM008`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SarifRuleId {
     /// `DETWASM001` — Safety or `always!`/`det_unreachable!` invariant violation.

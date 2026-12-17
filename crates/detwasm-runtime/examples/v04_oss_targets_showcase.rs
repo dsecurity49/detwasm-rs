@@ -4,7 +4,7 @@
 //!    (`GreyFailureConfig`: asymmetric drop + Pareto heavy-tail latency + slow-loris 1-byte TCP),
 //!    FoundationDB `SwizzleClogConfig` rolling link clogs, `FairRecoveryLivenessOracle`
 //!    (`<>[] single_leader`), and Porcupine v2 key-disjoint linearizability verification.
-//! 2. **Turso/Limbo-style SQLite/WAL Storage Engine** under `PersistenceProfile::Ext4Ordered`
+//! 2. **Turso/Limbo-style SQLite/WAL Storage Engine** under `PersistenceProfile::Ext4Writeback`
 //!    (zero-filled un-fsynced append extents), `PersistenceProfile::XfsReorder` (out-of-order
 //!    writeback), and lying `fsync` (`phantom_write_prob_ppm`) demonstrating silent phantom-write
 //!    detection and verified checksummed WAL recovery.
@@ -60,6 +60,9 @@ fn run_openraft_style_grey_failure_and_liveness() {
 
     let cli = hub.create_tcp(NodeId(0));
     hub.start_connect(cli, addr).unwrap();
+    while let Some(next_ns) = hub.next_delivery_ns() {
+        hub.deliver_ready(SimTimeNs(next_ns));
+    }
     hub.finish_connect(cli).unwrap();
     let accepted = hub.accept(srv).unwrap();
 
@@ -156,10 +159,10 @@ fn run_openraft_style_grey_failure_and_liveness() {
 }
 
 fn run_turso_limbo_style_wal_profiles() {
-    // 1. Ext4Ordered: un-fsynced WAL append leaves zero-filled appended sectors on power loss.
+    // 1. Ext4Writeback: un-fsynced WAL append leaves zero-filled appended sectors on power loss.
     let ext4_cfg = DiskFaultConfig {
         torn_write_prob_ppm: 0,
-        persistence_profile: PersistenceProfile::Ext4Ordered,
+        persistence_profile: PersistenceProfile::Ext4Writeback,
         ..DiskFaultConfig::default()
     };
     let mut ext4_vfs = DetVfs::new();
@@ -180,7 +183,7 @@ fn run_turso_limbo_style_wal_profiles() {
     let after_ext4 = ext4_vfs.read_at("/turso.wal", 512, 512).unwrap();
     assert!(
         after_ext4.iter().all(|&b| b == 0),
-        "ext4 data=ordered un-fsynced append must zero-fill on crash"
+        "ext4 data=writeback un-fsynced append must zero-fill on crash"
     );
 
     // 2. Lying fsync (phantom write): sync_file returns Ok(()) while durable disk stays at gen0.
@@ -214,7 +217,7 @@ fn run_turso_limbo_style_wal_profiles() {
     );
 
     println!(
-        "2. Turso/Limbo-style WAL Storage: Ext4Ordered zero-filled {} append sector(s); lying fsync dropped {} phantom write(s)",
+        "2. Turso/Limbo-style WAL Storage: Ext4Writeback zero-filled {} append sector(s); lying fsync dropped {} phantom write(s)",
         ext4_rep.zero_filled_append_sectors, ph_rep.phantom_writes_dropped
     );
 }

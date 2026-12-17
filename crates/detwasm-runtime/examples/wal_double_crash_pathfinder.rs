@@ -173,6 +173,9 @@ fn main() {
 
     let cli = hub.create_tcp(NodeId(1));
     hub.start_connect(cli, addr).unwrap();
+    while let Some(next_ns) = hub.next_delivery_ns() {
+        hub.deliver_ready(SimTimeNs(next_ns));
+    }
     hub.finish_connect(cli).unwrap();
     let accepted = hub.accept(srv).unwrap();
 

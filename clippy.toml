@@ -7,4 +7,5 @@ disallowed-types = [
 disallowed-methods = [
     { path = "std::time::SystemTime::now", reason = "Use SimTimeNs for deterministic simulation time" },
     { path = "std::time::Instant::now", reason = "Use SimTimeNs inside simulation logic" },
+    { path = "rand::thread_rng", reason = "Use DetRng or Seed64 for deterministic randomness" },
 ]

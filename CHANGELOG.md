@@ -2,6 +2,22 @@
 
 All notable changes to `detwasm-rs` are listed below.
 
+## [Unreleased]
+
+### Added & Improved
+- Added `PersistenceProfile::Ext4Writeback` CLI parsing (`--persistence-profile ext4-writeback`), `ClusterTestHarness::with_last_node_fuel`, `export_perfetto_pftrace_v2` CLI export wiring, and `IsolationAnomaly::StrongSiViolation` separating Adya SI from Strong SI.
+- Added RFC 6455 Ping/Pong and Close handling, IPv6 `[::1]` loopback support, and strict single-`Host` header validation in `detwasm studio`.
+- Added `rand::thread_rng` to `clippy.toml` disallowed methods and added Studio rustdoc checks to CI.
+
+### Fixed
+- Fixed degraded-mode XOR delta RAM corruption, `PagemapScan` init fallback, `mprotect` rollback degradation, `SnapshotStore` shared-`Arc` DAG-GC accounting, slab OOM safety, and `Revolve` split math in `detwasm-snap`.
+- Fixed `DetVfs` un-synced rename inode aliasing, durable directory rename subtree loss, `fsyncgate` sector resurrection, distinct `Ext4Ordered`/`Ext4Writeback`/`XfsReorder` crash profiles, per-path Pathfinder barriers, durable bitrot healing, and POSIX path validation.
+- Fixed `DetSocketHub` token-bucket 1 ns livelock, node-scoped loopback/wildcard UDP isolation, TCP keep-alive wakeup scheduling, RTT/clog-aware `finish_connect`, partitioned `FIN` delivery, and RFC 9112 HTTP smuggling validation.
+- Removed 16-instruction `PROBE_FUEL_HEADROOM` overshoot in `detwasm-runtime`, enforced WASI P1 rights/`is_dir`/pointer validation and shared determinism flags, enforced WASI P2/P3 capability-directory containment, fixed P3 `StreamReader` close-on-error and async `finish` cancellation, and wired `resolve_dns_for_node` and `udp_send_at`.
+- Fixed `PctcpState` priority direction, `Tick` trap reward/replay hooks, `StateCell` reset after `wasm32` traps, `SimStateSnapshot` fuel/survival preservation, non-FIFO clock clamping, `DporState`/`QlState` semantics, and guidance macro borrow order.
+- Fixed `LinearizabilityOracle` timeout false positives, separated Adya SI from Strong SI, fixed `find_nonadjacent_rw_cycle_in_scc` pruning and SCC anomaly masking, fixed `ProbDD`/`Ddmin` 1-minimality, deterministic multi-worker `run_swarm` merges, Perfetto v2 kinds/UUIDs/flows, and multiverse beam snapshot budgets.
+- Fixed component DWARF core-module offsets and tombstones, `bisect` scheduler propagation, multi-seed `cluster --check-determinism`, Studio `/api/scrub` timeout responses, and SARIF URI encoding.
+
 ## [0.4.0] - 2026-12-12
 
 ### Added & Improved
@@ -15,13 +31,6 @@ All notable changes to `detwasm-rs` are listed below.
 - Eliminated host memory feedback (`RSS`), non-deterministic floats, and unbounded sparse-table growth from deterministic simulation state and sampling.
 - Fixed snapshot cache refcounts, `grow_to` dirty-page tracking on `PagemapScan`, partial TCP writes under bandwidth limits, idle clock stalls during link clogs, instrumented DWARF frame remapping, Porcupine stack overflow on deep single-key histories, and causal-cone self-loops in `ProbDD`.
 - Consolidated macOS release builds onto `macos-latest`.
-- Fixed degraded-mode XOR delta RAM corruption, `PagemapScan` init fallback, `mprotect` rollback degradation, `SnapshotStore` shared-`Arc` DAG-GC accounting, slab OOM safety, and `Revolve` split math in `detwasm-snap`.
-- Fixed `DetVfs` un-synced rename inode aliasing, durable directory rename subtree loss, `fsyncgate` sector resurrection, `Ext4Ordered`/`Ext4Writeback`/`XfsReorder` crash profiles, per-path Pathfinder barriers, durable bitrot healing, and POSIX path validation.
-- Fixed `DetSocketHub` token-bucket 1 ns livelock, node-scoped loopback/wildcard UDP isolation, TCP keep-alive wakeup scheduling, RTT/clog-aware `finish_connect`, partitioned `FIN` delivery, and RFC 9112 HTTP smuggling validation.
-- Removed 16-instruction `PROBE_FUEL_HEADROOM` overshoot in `detwasm-runtime`, enforced WASI P1 rights/`is_dir`/pointer validation and shared determinism flags, enforced WASI P2/P3 capability-directory containment, fixed P3 `StreamReader` close-on-error and async `finish` cancellation, and wired `resolve_dns_for_node` and `udp_send_at`.
-- Fixed `PctcpState` priority direction, `Tick` trap reward/replay hooks, `StateCell` reset after `wasm32` traps, `SimStateSnapshot` fuel/survival preservation, non-FIFO clock clamping, `DporState`/`QlState` semantics, and guidance macro borrow order.
-- Fixed `LinearizabilityOracle` timeout false positives, separated Adya SI from Strong SI, fixed `find_nonadjacent_rw_cycle_in_scc` pruning and SCC anomaly masking, fixed `ProbDD`/`Ddmin` 1-minimality, deterministic multi-worker `run_swarm` merges, Perfetto v2 kinds/UUIDs/flows, and multiverse beam snapshot budgets.
-- Hardened Studio RFC 6455 WebSocket Ping/Close handling, IPv6 `[::1]` loopback/`Host` validation, `/api/scrub` timeouts, component DWARF core-module offsets and tombstones, `bisect` scheduler propagation, multi-seed `cluster --check-determinism`, `ext4-writeback` CLI parsing, Perfetto v2 export, and SARIF URI encoding.
 
 ## [0.3.0] - 2026-12-10
 
