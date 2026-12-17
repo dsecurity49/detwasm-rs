@@ -22,6 +22,12 @@ pub const DET_VFS_EPOCH_NS: u64 = 1_700_000_000_000_000_000;
 /// Maximum symlink indirection hops before returning `VfsError::Loop` (POSIX `SYMLOOP_MAX`).
 const MAX_SYMLINK_HOPS: usize = 40;
 
+/// Default virtual disk capacity ceiling (64 MiB) to bound guest-driven host allocations.
+pub const DEFAULT_MAX_DISK_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Hard single-file allocation ceiling (256 MiB) enforced even when `max_disk_bytes` is `None`.
+pub const MAX_SINGLE_FILE_BYTES: usize = 256 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 /// Deterministic POSIX-style error codes returned by [`DetVfs`] operations.
 pub enum VfsError {
@@ -417,6 +423,8 @@ pub struct DetVfsSnapshot {
     #[serde(default)]
     orphan_inodes: BTreeMap<u64, CachedFile>,
     #[serde(default)]
+    orphan_times: BTreeMap<u64, VfsTimes>,
+    #[serde(default)]
     open_inode_refs: BTreeMap<u64, usize>,
     #[serde(default)]
     durable_path_inodes: BTreeMap<String, u64>,
@@ -465,6 +473,8 @@ pub struct DetVfs {
     durable_inodes: BTreeMap<u64, Vec<u8>>,
     /// Unlinked-but-still-open regular file inodes kept alive until the last open descriptor closes.
     orphan_inodes: BTreeMap<u64, CachedFile>,
+    /// Timestamps preserved for unlinked-but-still-open orphan inodes.
+    orphan_times: BTreeMap<u64, VfsTimes>,
     /// Open file-descriptor reference count per inode for POSIX unlink-while-open semantics.
     open_inode_refs: BTreeMap<u64, usize>,
     /// Durable path-to-inode mapping separated from volatile `inodes` so un-synced renames
@@ -508,7 +518,7 @@ impl DetVfs {
             times,
             clock_ns: DET_VFS_EPOCH_NS,
             next_ino: 2,
-            max_disk_bytes: None,
+            max_disk_bytes: Some(DEFAULT_MAX_DISK_BYTES),
             fail_next_sync_eio: false,
             persistence_log_enabled: false,
             persistence_log: Vec::new(),
@@ -522,6 +532,7 @@ impl DetVfs {
             phantom_syncs: 0,
             durable_inodes: BTreeMap::new(),
             orphan_inodes: BTreeMap::new(),
+            orphan_times: BTreeMap::new(),
             open_inode_refs: BTreeMap::new(),
             durable_path_inodes,
             pending_dir_renames: BTreeMap::new(),
@@ -688,7 +699,24 @@ impl DetVfs {
                 total = total.saturating_add(f.data.len() as u64);
             }
         }
+        for (&ino, orphan) in &self.orphan_inodes {
+            if seen_inos.insert(ino) {
+                total = total.saturating_add(orphan.data.len() as u64);
+            }
+        }
         total
+    }
+
+    fn grow_file_buf(buf: &mut Vec<u8>, new_len: usize) -> Result<(), VfsError> {
+        if new_len > MAX_SINGLE_FILE_BYTES {
+            return Err(VfsError::NoSpace);
+        }
+        if new_len > buf.len() {
+            buf.try_reserve(new_len - buf.len())
+                .map_err(|_| VfsError::NoSpace)?;
+        }
+        buf.resize(new_len, 0);
+        Ok(())
     }
 
     fn live_nlink(&self, ino: u64) -> u64 {
@@ -762,6 +790,7 @@ impl DetVfs {
             phantom_syncs: self.phantom_syncs,
             durable_inodes: self.durable_inodes.clone(),
             orphan_inodes: self.orphan_inodes.clone(),
+            orphan_times: self.orphan_times.clone(),
             open_inode_refs: self.open_inode_refs.clone(),
             durable_path_inodes: self.durable_path_inodes.clone(),
             pending_dir_renames: self.pending_dir_renames.clone(),
@@ -798,6 +827,7 @@ impl DetVfs {
         self.phantom_syncs = snap.phantom_syncs;
         self.durable_inodes = snap.durable_inodes.clone();
         self.orphan_inodes = snap.orphan_inodes.clone();
+        self.orphan_times = snap.orphan_times.clone();
         self.open_inode_refs = snap.open_inode_refs.clone();
         self.durable_path_inodes = if snap.durable_path_inodes.is_empty() {
             snap.inodes
@@ -831,6 +861,8 @@ impl DetVfs {
             if *cnt == 0 {
                 self.open_inode_refs.remove(&ino);
                 self.orphan_inodes.remove(&ino);
+                self.orphan_times.remove(&ino);
+                self.orphan_times.remove(&ino);
             }
         }
     }
@@ -874,13 +906,32 @@ impl DetVfs {
         if let Some(live_path) = self.path_for_inode(ino) {
             return self.write_at(&live_path, offset, bytes);
         }
-        let orphan = self.orphan_inodes.get_mut(&ino).ok_or(VfsError::NotFound)?;
+        let old_len = self
+            .orphan_inodes
+            .get(&ino)
+            .ok_or(VfsError::NotFound)?
+            .data
+            .len();
         let start = usize::try_from(offset).map_err(|_| VfsError::InvalidArgument)?;
         let end = start
             .checked_add(bytes.len())
             .ok_or(VfsError::InvalidArgument)?;
+        if end > MAX_SINGLE_FILE_BYTES {
+            return Err(VfsError::NoSpace);
+        }
+        if end > old_len
+            && let Some(limit) = self.max_disk_bytes
+        {
+            let needed = self
+                .total_cached_bytes()
+                .saturating_add((end - old_len) as u64);
+            if needed > limit {
+                return Err(VfsError::NoSpace);
+            }
+        }
+        let orphan = self.orphan_inodes.get_mut(&ino).ok_or(VfsError::NotFound)?;
         if end > orphan.data.len() {
-            orphan.data.resize(end, 0);
+            Self::grow_file_buf(&mut orphan.data, end)?;
             orphan.size_dirty = true;
         }
         orphan.data[start..end].copy_from_slice(bytes);
@@ -900,14 +951,19 @@ impl DetVfs {
             return self.stat(&live_path);
         }
         let orphan = self.orphan_inodes.get(&ino).ok_or(VfsError::NotFound)?;
+        let t = self
+            .orphan_times
+            .get(&ino)
+            .copied()
+            .unwrap_or_else(|| VfsTimes::at(self.clock_ns));
         Ok(VfsStat {
             file_type: VfsFileType::RegularFile,
             size: orphan.data.len() as u64,
             ino,
             nlink: 0,
-            atime_ns: self.clock_ns,
-            mtime_ns: self.clock_ns,
-            ctime_ns: self.clock_ns,
+            atime_ns: t.atime_ns,
+            mtime_ns: t.mtime_ns,
+            ctime_ns: t.ctime_ns,
         })
     }
 
@@ -931,9 +987,27 @@ impl DetVfs {
             return self.set_size(&live_path, new_size);
         }
         let sz = usize::try_from(new_size).map_err(|_| VfsError::InvalidArgument)?;
+        if sz > MAX_SINGLE_FILE_BYTES {
+            return Err(VfsError::NoSpace);
+        }
+        let old_len = self
+            .orphan_inodes
+            .get(&ino)
+            .ok_or(VfsError::NotFound)?
+            .data
+            .len();
+        if sz > old_len
+            && let Some(limit) = self.max_disk_bytes
+        {
+            let needed = self
+                .total_cached_bytes()
+                .saturating_add((sz - old_len) as u64);
+            if needed > limit {
+                return Err(VfsError::NoSpace);
+            }
+        }
         let orphan = self.orphan_inodes.get_mut(&ino).ok_or(VfsError::NotFound)?;
-        let old_len = orphan.data.len();
-        orphan.data.resize(sz, 0);
+        Self::grow_file_buf(&mut orphan.data, sz)?;
         orphan.size_dirty = true;
         if sz > old_len {
             let start_sec = old_len / SECTOR_SIZE;
@@ -944,6 +1018,42 @@ impl DetVfs {
         } else {
             orphan.dirty_sectors.retain(|&s| s * SECTOR_SIZE < sz);
         }
+        Ok(())
+    }
+
+    /// Updates access and/or modification timestamps by inode number (including unlinked-but-open orphans).
+    pub fn set_times_inode(
+        &mut self,
+        ino: u64,
+        atime_ns: Option<u64>,
+        mtime_ns: Option<u64>,
+    ) -> Result<(), VfsError> {
+        if let Some(live_path) = self.path_for_inode(ino) {
+            return self.set_times(&live_path, atime_ns, mtime_ns, false);
+        }
+        if let Some(live_path) = self
+            .inodes
+            .iter()
+            .find(|(p, i)| **i == ino && self.entry_exists(p))
+            .map(|(p, _)| p.clone())
+        {
+            return self.set_times(&live_path, atime_ns, mtime_ns, false);
+        }
+        if !self.orphan_inodes.contains_key(&ino) {
+            return Err(VfsError::NotFound);
+        }
+        let now = self.clock_ns;
+        let entry = self
+            .orphan_times
+            .entry(ino)
+            .or_insert_with(|| VfsTimes::at(now));
+        if let Some(a) = atime_ns {
+            entry.atime_ns = a;
+        }
+        if let Some(m) = mtime_ns {
+            entry.mtime_ns = m;
+        }
+        entry.ctime_ns = now;
         Ok(())
     }
 
@@ -971,9 +1081,6 @@ impl DetVfs {
         if let Some(live_path) = self.path_for_inode(ino) {
             return self.check_write_quota(&live_path, offset, len, append);
         }
-        let Some(limit) = self.max_disk_bytes else {
-            return Ok(());
-        };
         let orphan = self.orphan_inodes.get(&ino).ok_or(VfsError::NotFound)?;
         let old_len = orphan.data.len();
         let end = if append {
@@ -982,7 +1089,12 @@ impl DetVfs {
             let off = usize::try_from(offset).map_err(|_| VfsError::InvalidArgument)?;
             off.checked_add(len).ok_or(VfsError::InvalidArgument)?
         };
-        if end > old_len {
+        if end > MAX_SINGLE_FILE_BYTES {
+            return Err(VfsError::NoSpace);
+        }
+        if end > old_len
+            && let Some(limit) = self.max_disk_bytes
+        {
             let needed = self
                 .total_cached_bytes()
                 .saturating_add((end - old_len) as u64);
@@ -1134,6 +1246,13 @@ impl DetVfs {
             for &sec in &cf.dirty_sectors {
                 h.update(&(sec as u64).to_le_bytes());
             }
+        }
+        h.update(&(self.orphan_times.len() as u64).to_le_bytes());
+        for (&ino, t) in &self.orphan_times {
+            h.update(&ino.to_le_bytes());
+            h.update(&t.atime_ns.to_le_bytes());
+            h.update(&t.mtime_ns.to_le_bytes());
+            h.update(&t.ctime_ns.to_le_bytes());
         }
         h.update(&(self.open_inode_refs.len() as u64).to_le_bytes());
         for (&ino, &refs) in &self.open_inode_refs {
@@ -1722,9 +1841,6 @@ impl DetVfs {
         len: usize,
         append: bool,
     ) -> Result<(), VfsError> {
-        let Some(limit) = self.max_disk_bytes else {
-            return Ok(());
-        };
         let p = self.resolve_path_following(path, true)?;
         let cur_len = self
             .cache_files
@@ -1737,10 +1853,15 @@ impl DetVfs {
         } else {
             offset.saturating_add(len as u64).max(cur_len)
         };
-        let delta = new_end.saturating_sub(cur_len);
-        let total_used = self.total_cached_bytes();
-        if total_used.saturating_add(delta) > limit {
+        if new_end > MAX_SINGLE_FILE_BYTES as u64 {
             return Err(VfsError::NoSpace);
+        }
+        if let Some(limit) = self.max_disk_bytes {
+            let delta = new_end.saturating_sub(cur_len);
+            let total_used = self.total_cached_bytes();
+            if total_used.saturating_add(delta) > limit {
+                return Err(VfsError::NoSpace);
+            }
         }
         Ok(())
     }
@@ -1765,6 +1886,9 @@ impl DetVfs {
         let end = off
             .checked_add(bytes.len())
             .ok_or(VfsError::InvalidArgument)?;
+        if end > MAX_SINGLE_FILE_BYTES {
+            return Err(VfsError::NoSpace);
+        }
         if end > old_len
             && let Some(limit) = self.max_disk_bytes
         {
@@ -1820,7 +1944,7 @@ impl DetVfs {
             self.misdirected_writes = self.misdirected_writes.saturating_add(1);
         } else {
             if end > old_len {
-                f.data.resize(end, 0);
+                Self::grow_file_buf(&mut f.data, end)?;
                 f.size_dirty = true;
                 // Mark any zero-extended gap sectors dirty as well.
                 let gap_start = old_len / SECTOR_SIZE;
@@ -1874,6 +1998,9 @@ impl DetVfs {
             return Err(VfsError::IsDirectory);
         }
         let sz = usize::try_from(new_size).map_err(|_| VfsError::InvalidArgument)?;
+        if sz > MAX_SINGLE_FILE_BYTES {
+            return Err(VfsError::NoSpace);
+        }
         let old_len = self
             .cache_files
             .get(&p)
@@ -1897,7 +2024,7 @@ impl DetVfs {
             .get_mut(&p)
             .filter(|f| !f.unlinked_unfsynced)
             .ok_or(VfsError::NotFound)?;
-        f.data.resize(sz, 0);
+        Self::grow_file_buf(&mut f.data, sz)?;
         f.size_dirty = true;
         if sz > old_len {
             let start_sec = old_len / SECTOR_SIZE;
@@ -2051,6 +2178,7 @@ impl DetVfs {
             return Err(VfsError::IsDirectory);
         }
         let maybe_ino = self.inodes.get(&p).copied();
+        let orphan_times_snap = self.times_for(&p);
         let orphan_snapshot = maybe_ino.and_then(|ino| {
             if self.open_inode_refs.get(&ino).copied().unwrap_or(0) > 0 && self.live_nlink(ino) == 1
             {
@@ -2082,6 +2210,7 @@ impl DetVfs {
         }
         if let Some((ino, cf)) = orphan_snapshot {
             self.orphan_inodes.insert(ino, cf);
+            self.orphan_times.insert(ino, orphan_times_snap);
         }
         self.stamp_modified(&parent);
         self.record_op(PersistenceOp::Unlink { path: p });
@@ -2319,6 +2448,7 @@ impl DetVfs {
                 .cloned()
         {
             self.orphan_inodes.insert(dst_ino, dst_cf);
+            self.orphan_times.insert(dst_ino, self.times_for(&new_p));
         }
         let saved_corrupt: Vec<((u64, usize), (usize, u8))> = old_ino
             .map(|ino| {
@@ -2688,11 +2818,18 @@ impl DetVfs {
             self.durable_path_inodes.remove(&p);
         }
 
-        let live_in_dir: Vec<(String, bool)> = self
+        let live_in_dir: Vec<(String, bool, bool, bool)> = self
             .cache_files
             .iter()
             .filter(|(p, cf)| !cf.unlinked_unfsynced && Self::parent_dir(p) == dir)
-            .map(|(p, cf)| (p.clone(), cf.dir_entry_synced))
+            .map(|(p, cf)| {
+                (
+                    p.clone(),
+                    cf.dir_entry_synced,
+                    cf.replaced_durable,
+                    cf.fsyncgate_discarded,
+                )
+            })
             .collect();
         for (p, cf) in &mut self.cache_files {
             if !cf.unlinked_unfsynced && Self::parent_dir(p) == dir {
@@ -2700,7 +2837,8 @@ impl DetVfs {
                 cf.replaced_durable = false;
             }
         }
-        for (p, was_dir_entry_synced) in live_in_dir {
+        for (p, was_dir_entry_synced, was_replaced_durable, was_fsyncgate_discarded) in live_in_dir
+        {
             if let Some(&ino) = self.inodes.get(&p) {
                 let inode_durable = self.durable_inodes.get(&ino).cloned().or_else(|| {
                     self.inodes.iter().find_map(|(other, &o_ino)| {
@@ -2718,6 +2856,19 @@ impl DetVfs {
                     // with the synced inode's durable bytes (POSIX sync_file + rename + sync_dir).
                     self.durable_files.insert(p.clone(), durable_bytes);
                     self.durable_path_inodes.insert(p.clone(), ino);
+                    if let Some(cf) = self.cache_files.get_mut(&p) {
+                        cf.created_unfsynced = false;
+                        cf.replaced_durable = false;
+                    }
+                } else if !was_fsyncgate_discarded
+                    && (!self.durable_files.contains_key(&p)
+                        || (!was_dir_entry_synced && was_replaced_durable))
+                {
+                    // Commit the created/moved dentry durably (0-byte until `sync_file`) so
+                    // `drop_unfsynced_creates` preserves files whose parent directory was synced.
+                    self.durable_files.insert(p.clone(), Vec::new());
+                    self.durable_path_inodes.insert(p.clone(), ino);
+                    self.durable_inodes.entry(ino).or_default();
                     if let Some(cf) = self.cache_files.get_mut(&p) {
                         cf.created_unfsynced = false;
                         cf.replaced_durable = false;
@@ -2832,6 +2983,25 @@ impl DetVfs {
                 && let Some(&cur_ino) = self.inodes.get(path)
                 && !self.durable_inodes.contains_key(&cur_ino)
             {
+                report.dirty_sectors_lost += cf.dirty_sectors.len();
+                continue;
+            }
+            // Prevent impossible rename-duplicate crash images: if `path` came from an un-synced
+            // rename of a durable source that still survives in `durable_files`, do not materialize it.
+            let unsynced_rename_from_durable = !cf.dir_entry_synced
+                && !self.durable_files.contains_key(path)
+                && self.inodes.get(path).is_some_and(|&cur_ino| {
+                    self.durable_path_inodes.iter().any(|(other, &dur_ino)| {
+                        other != path
+                            && dur_ino == cur_ino
+                            && self.durable_files.contains_key(other)
+                            && self
+                                .cache_files
+                                .get(other)
+                                .is_some_and(|o| o.unlinked_unfsynced)
+                    })
+                });
+            if unsynced_rename_from_durable {
                 report.dirty_sectors_lost += cf.dirty_sectors.len();
                 continue;
             }
@@ -3114,6 +3284,7 @@ impl DetVfs {
             }
         }
         self.orphan_inodes.clear();
+        self.orphan_times.clear();
         self.open_inode_refs.clear();
         let live_ino_lens: BTreeMap<u64, usize> = self
             .durable_files
@@ -4705,5 +4876,131 @@ mod tests {
         // Trailing slash remains valid for mkdir per POSIX.
         vfs.mkdir("/valid_dir/").unwrap();
         assert!(vfs.stat("/valid_dir").is_ok());
+    }
+
+    #[test]
+    fn huge_offset_write_and_set_size_and_orphan_quota_return_nospace() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/big.bin", true, false, false).unwrap();
+
+        // Default finite 64 MiB cap rejects huge sparse offsets without host OOM.
+        assert_eq!(
+            vfs.write_at("/big.bin", 1u64 << 40, b"x"),
+            Err(VfsError::NoSpace)
+        );
+        assert_eq!(vfs.set_size("/big.bin", 1u64 << 40), Err(VfsError::NoSpace));
+
+        // Even with max_disk_bytes = None, the 256 MiB single-file safety ceiling holds.
+        vfs.set_max_disk_bytes(None);
+        assert_eq!(
+            vfs.write_at("/big.bin", (MAX_SINGLE_FILE_BYTES as u64) + 1, b"x"),
+            Err(VfsError::NoSpace)
+        );
+        assert_eq!(
+            vfs.set_size("/big.bin", (MAX_SINGLE_FILE_BYTES as u64) + 1),
+            Err(VfsError::NoSpace)
+        );
+
+        // Orphan-inode writes and resizes must also enforce max_disk_bytes.
+        vfs.set_max_disk_bytes(Some(16));
+        let ino = vfs.stat("/big.bin").unwrap().ino;
+        vfs.retain_open_inode(ino);
+        vfs.unlink("/big.bin").unwrap();
+        assert_eq!(vfs.write_at_inode(ino, 0, &[1u8; 16]).unwrap(), 16);
+        assert_eq!(vfs.write_at_inode(ino, 16, b"z"), Err(VfsError::NoSpace));
+        assert_eq!(vfs.set_size_inode(ino, 32), Err(VfsError::NoSpace));
+        vfs.release_open_inode(ino);
+    }
+
+    #[test]
+    fn unsynced_rename_plus_write_does_not_materialize_duplicate_on_crash() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/f", true, false, false).unwrap();
+        vfs.write_at("/f", 0, b"original").unwrap();
+        vfs.sync_file("/f").unwrap();
+        vfs.sync_dir("/").unwrap();
+
+        vfs.rename("/f", "/g").unwrap();
+        vfs.write_at("/g", 0, b"modified").unwrap();
+
+        let mut rng = Seed64(42).derive_disk_rng(NodeId(0));
+        vfs.crash_power_loss(
+            &mut rng,
+            &DiskFaultConfig {
+                torn_write_prob_ppm: 1_000_000,
+                require_parent_dir_sync: false,
+                drop_unfsynced_creates: true,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(vfs.read_at("/f", 0, 64).unwrap(), b"original");
+        assert_eq!(
+            vfs.stat("/g"),
+            Err(VfsError::NotFound),
+            "un-synced rename destination must not materialize alongside surviving durable source"
+        );
+    }
+
+    #[test]
+    fn set_times_inode_updates_live_renamed_and_orphan_inodes() {
+        let mut vfs = DetVfs::new();
+        vfs.set_clock_ns(100);
+        vfs.open_file("/a.txt", true, false, false).unwrap();
+        let ino = vfs.stat("/a.txt").unwrap().ino;
+        vfs.retain_open_inode(ino);
+
+        // Rename /a.txt -> /b.txt and recreate a different file at /a.txt.
+        vfs.rename("/a.txt", "/b.txt").unwrap();
+        vfs.open_file("/a.txt", true, false, false).unwrap();
+        vfs.set_clock_ns(200);
+        vfs.set_times_inode(ino, Some(1111), Some(2222)).unwrap();
+
+        let st_b = vfs.stat("/b.txt").unwrap();
+        assert_eq!(st_b.atime_ns, 1111);
+        assert_eq!(st_b.mtime_ns, 2222);
+        assert_eq!(st_b.ctime_ns, 200);
+        let st_new_a = vfs.stat("/a.txt").unwrap();
+        assert_ne!(st_new_a.mtime_ns, 2222);
+
+        // Unlink /b.txt while still open and update orphan inode timestamps.
+        vfs.unlink("/b.txt").unwrap();
+        vfs.set_clock_ns(300);
+        vfs.set_times_inode(ino, Some(3333), Some(4444)).unwrap();
+        let st_orphan = vfs.stat_inode(ino).unwrap();
+        assert_eq!(st_orphan.atime_ns, 3333);
+        assert_eq!(st_orphan.mtime_ns, 4444);
+        assert_eq!(st_orphan.ctime_ns, 300);
+
+        vfs.release_open_inode(ino);
+        assert_eq!(
+            vfs.set_times_inode(ino, Some(1), Some(2)),
+            Err(VfsError::NotFound)
+        );
+    }
+
+    #[test]
+    fn sync_dir_after_create_persists_entry_under_drop_unfsynced_creates() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/created.txt", true, false, false).unwrap();
+        vfs.write_at("/created.txt", 0, b"unfsynced-payload")
+            .unwrap();
+        vfs.sync_dir("/").unwrap();
+
+        let mut rng = Seed64(7).derive_disk_rng(NodeId(0));
+        vfs.crash_power_loss(
+            &mut rng,
+            &DiskFaultConfig {
+                torn_write_prob_ppm: 0,
+                drop_unfsynced_creates: true,
+                require_parent_dir_sync: true,
+                ..Default::default()
+            },
+        );
+
+        let st = vfs
+            .stat("/created.txt")
+            .expect("sync_dir-persisted file must survive drop_unfsynced_creates");
+        assert_eq!(st.size, 0);
     }
 }

@@ -128,6 +128,42 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
         }
     }
 
+    let has_any_tables = !table_indices.is_empty() || num_imported_tables > 0;
+    // Reject reserved `__detwasm_g<N>`/`__detwasm_t<N>` export collisions instead of silently skipping snapshotting.
+    for (name, kind, idx) in &existing_exports {
+        if let Some(rest) = name.strip_prefix(DETWASM_GLOBAL_EXPORT_PREFIX)
+            && let Ok(parsed) = rest.parse::<u32>()
+            && (*kind != ExportKind::Global
+                || (*idx != parsed
+                    && mutable_global_indices.contains(&parsed)
+                    && !already_exported_globals.contains(&parsed)))
+        {
+            return Err(DetError::Instrument(format!(
+                "reserved export name `{name}` collides with {kind:?} index {idx}"
+            )));
+        }
+        if let Some(rest) = name.strip_prefix(DETWASM_TABLE_EXPORT_PREFIX)
+            && let Ok(parsed) = rest.parse::<u32>()
+            && (*kind != ExportKind::Table
+                || (*idx != parsed
+                    && table_indices.contains(&parsed)
+                    && !already_exported_tables.contains(&parsed)))
+        {
+            return Err(DetError::Instrument(format!(
+                "reserved export name `{name}` collides with {kind:?} index {idx}"
+            )));
+        }
+        if has_any_tables
+            && let Some(rest) = name.strip_prefix(DETWASM_FUNC_EXPORT_PREFIX)
+            && rest.parse::<u32>().is_ok()
+            && *kind != ExportKind::Func
+        {
+            return Err(DetError::Instrument(format!(
+                "reserved export name `{name}` collides with {kind:?} index {idx}"
+            )));
+        }
+    }
+
     let missing_globals: Vec<u32> = mutable_global_indices
         .into_iter()
         .filter(|idx| {
@@ -135,7 +171,6 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
                 && !existing_export_names.contains(&format!("{DETWASM_GLOBAL_EXPORT_PREFIX}{idx}"))
         })
         .collect();
-    let has_any_tables = !table_indices.is_empty() || num_imported_tables > 0;
     let missing_tables: Vec<u32> = table_indices
         .into_iter()
         .filter(|idx| {
@@ -1263,5 +1298,34 @@ mod tests {
         assert_eq!(shifted.get(&5).map(String::as_str), Some("defined_two"));
         assert!(!shifted.contains_key(&1));
         assert!(!shifted.contains_key(&2));
+    }
+
+    #[test]
+    fn reserved_export_name_collision_with_wrong_kind_returns_error() {
+        let wat_global_collision = r#"
+            (module
+              (memory (export "__detwasm_g0") 1)
+              (global (mut i32) (i32.const 7))
+            )
+        "#;
+        let wasm_g = wat::parse_str(wat_global_collision).unwrap();
+        let err_g = export_mutable_globals(&wasm_g).unwrap_err();
+        assert!(
+            matches!(err_g, DetError::Instrument(ref msg) if msg.contains("__detwasm_g0")),
+            "expected Instrument error for __detwasm_g0 collision, got {err_g:?}"
+        );
+
+        let wat_table_collision = r#"
+            (module
+              (table 1 funcref)
+              (func (export "__detwasm_t0"))
+            )
+        "#;
+        let wasm_t = wat::parse_str(wat_table_collision).unwrap();
+        let err_t = export_mutable_globals(&wasm_t).unwrap_err();
+        assert!(
+            matches!(err_t, DetError::Instrument(ref msg) if msg.contains("__detwasm_t0")),
+            "expected Instrument error for __detwasm_t0 collision, got {err_t:?}"
+        );
     }
 }

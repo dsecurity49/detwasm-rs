@@ -2,8 +2,8 @@
 #![warn(missing_docs)]
 //! Single-node deterministic WebAssembly actor runner with CoW memory snapshots.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use detwasm_sim::{HostOutbox, NetMessage, SimNode};
 use detwasm_snap::{NodeSnapshot, PageTree, TableSnapshot, TrackedRegion};
@@ -30,6 +30,71 @@ pub const CMPLOG_RING_CAPACITY: usize = 4_096;
 
 /// Maximum CmpLog observations accepted per comparison site (`site_id`) during a single actor step.
 pub const CMPLOG_PER_PC_CAP: u32 = 64;
+
+/// Hard per-step cap on recorded coverage edge hits to prevent unbounded `outbox.cov_edges` growth.
+pub const MAX_STEP_COV_EDGES: usize = 65_536;
+
+/// Hard per-step ceiling on total probe fuel refunds even for instrumented modules.
+pub const MAX_STEP_FUEL_REFUND: u64 = 2_000_000;
+
+static INSTRUMENTED_MODULES: OnceLock<Mutex<BTreeSet<(usize, usize)>>> = OnceLock::new();
+
+fn module_image_key(module: &Module) -> (usize, usize) {
+    let r = module.image_range();
+    (r.start as usize, r.end as usize)
+}
+
+fn register_instrumented_module(module: &Module) {
+    let set = INSTRUMENTED_MODULES.get_or_init(|| Mutex::new(BTreeSet::new()));
+    if let Ok(mut guard) = set.lock() {
+        guard.insert(module_image_key(module));
+    }
+}
+
+fn is_instrumented_module(module: &Module) -> bool {
+    let Some(set) = INSTRUMENTED_MODULES.get() else {
+        return false;
+    };
+    set.lock()
+        .map(|guard| guard.contains(&module_image_key(module)))
+        .unwrap_or(false)
+}
+
+/// Refunds probe fuel only for coverage-instrumented modules, strictly bounded so fuel never increases.
+fn refund_probe_fuel(caller: &mut Caller<'_, ActorHostState>, requested: u64) {
+    let (is_inst, last_fuel, max_budget, refunded_so_far) = {
+        let st = caller.data();
+        (
+            st.is_instrumented,
+            st.last_probe_fuel,
+            st.step_fuel_budget,
+            st.step_fuel_refunded,
+        )
+    };
+    if !is_inst || requested == 0 {
+        return;
+    }
+    let Ok(rem) = caller.get_fuel() else {
+        return;
+    };
+    if rem == 0 {
+        return;
+    }
+    let spent_since_last = last_fuel.saturating_sub(rem);
+    let max_step_refund = max_budget.saturating_mul(10).min(MAX_STEP_FUEL_REFUND);
+    let remaining_cap = max_step_refund.saturating_sub(refunded_so_far);
+    let actual_refund = requested.min(spent_since_last).min(remaining_cap);
+    let new_rem = rem
+        .saturating_add(actual_refund)
+        .min(last_fuel)
+        .min(max_budget);
+    if actual_refund > 0 {
+        let _ = caller.set_fuel(new_rem);
+    }
+    let st = caller.data_mut();
+    st.last_probe_fuel = new_rem;
+    st.step_fuel_refunded = st.step_fuel_refunded.saturating_add(actual_refund);
+}
 
 /// Single comparison operand observation recorded into [`CmpLogRing`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -165,6 +230,12 @@ pub struct ActorHostState {
     pub cov_prev_loc: u32,
     /// Exact fuel budget armed for the active guest call.
     pub step_fuel_budget: u64,
+    /// Whether this module was compiled with coverage/CmpLog instrumentation (enables bounded refunds).
+    pub is_instrumented: bool,
+    /// Remaining fuel watermark after the previous probe refund (or step start).
+    pub last_probe_fuel: u64,
+    /// Cumulative probe fuel refunded during the active guest call.
+    pub step_fuel_refunded: u64,
     /// Optional remapping table back to original uninstrumented Wasm coordinates.
     pub inst_map: Option<Arc<InstrumentationMap>>,
     /// Wasmtime linear memory and table resource limits.
@@ -181,6 +252,7 @@ pub struct WasmActorBlueprint {
     module: Module,
     instance_pre: InstancePre<ActorHostState>,
     total_edges: u32,
+    is_instrumented: bool,
     inst_map: Option<Arc<InstrumentationMap>>,
 }
 
@@ -210,10 +282,12 @@ impl WasmActorBlueprint {
             ));
         }
         let engine = crate::engine::build_deterministic_engine(options)?;
+        let is_instrumented = coverage_opts.is_some();
         let (module, total_edges, inst_map) = if let Some(cov_opts) = coverage_opts {
             let res = crate::instrument::instrument_edge_coverage_with_options(raw_wasm, cov_opts)?;
             let m = Module::new(&engine, &res.wasm)
                 .map_err(|e| DetError::Runtime(format!("Module::new failed: {e}")))?;
+            register_instrumented_module(&m);
             (m, res.total_edges, Some(Arc::new(res.map)))
         } else {
             let (patched, map) = export_mutable_globals_with_map(raw_wasm)?;
@@ -227,6 +301,7 @@ impl WasmActorBlueprint {
             module,
             instance_pre,
             total_edges,
+            is_instrumented,
             inst_map,
         })
     }
@@ -258,6 +333,7 @@ impl WasmActorBlueprint {
             rng,
             max_memory_bytes,
         )?;
+        node.set_instrumented(self.is_instrumented);
         if let Some(map) = &self.inst_map {
             node.set_instrumentation_map(Arc::clone(map));
         }
@@ -286,6 +362,7 @@ pub struct WasmActorNode {
     max_memory_bytes: usize,
     last_num_nodes: u32,
     last_bug_mode: i32,
+    is_instrumented: bool,
     inst_map: Option<Arc<InstrumentationMap>>,
 }
 
@@ -318,7 +395,14 @@ impl WasmActorNode {
         let res = instrument_edge_coverage(raw_wasm)?;
         let module = Module::new(engine, &res.wasm)
             .map_err(|e| DetError::Runtime(format!("Module::new failed: {e}")))?;
+        register_instrumented_module(&module);
         Ok((module, res.total_edges, Arc::new(res.map)))
+    }
+
+    /// Explicitly marks whether this actor runs coverage-instrumented bytecode.
+    pub fn set_instrumented(&mut self, instrumented: bool) {
+        self.is_instrumented = instrumented;
+        self.store.data_mut().is_instrumented = instrumented;
     }
 
     /// Attaches an [`InstrumentationMap`] so captured trap/assertion backtraces remap cleanly to
@@ -372,6 +456,7 @@ impl WasmActorNode {
         rng: DetRng,
         max_memory_bytes: usize,
     ) -> Result<Self, DetError> {
+        let is_instrumented = is_instrumented_module(&module);
         let (
             store,
             instance,
@@ -389,6 +474,9 @@ impl WasmActorNode {
             rng,
             max_memory_bytes,
             None,
+            SimTimeNs::ZERO,
+            0,
+            is_instrumented,
         )?;
         let initial_len = tracked.active_len();
         let current_tree = PageTree::empty(initial_len);
@@ -412,6 +500,7 @@ impl WasmActorNode {
             max_memory_bytes,
             last_num_nodes: 0,
             last_bug_mode: 0,
+            is_instrumented,
             inst_map: None,
         })
     }
@@ -619,16 +708,12 @@ impl WasmActorNode {
                     // AFL++ edge-pair hashing: `(prev_loc >> 1) ^ cur_loc`.
                     let edge = (st.cov_prev_loc >> 1) ^ cur;
                     st.cov_prev_loc = cur;
-                    st.outbox.cov_edges.push(edge);
+                    if st.outbox.cov_edges.len() < MAX_STEP_COV_EDGES {
+                        st.outbox.cov_edges.push(edge);
+                    }
                     // Refund exact injected instruction count (10 for BrTable arm probe, 2 otherwise).
                     let refund = if is_br_table { 10u64 } else { 2u64 };
-                    let max_budget = caller.data().step_fuel_budget;
-                    if let Ok(rem) = caller.get_fuel()
-                        && rem > 0
-                    {
-                        let refunded = rem.saturating_add(refund).min(max_budget);
-                        let _ = caller.set_fuel(refunded);
-                    }
+                    refund_probe_fuel(&mut caller, refund);
                 },
             )
             .map_err(|e| DetError::Runtime(e.to_string()))?;
@@ -667,13 +752,7 @@ impl WasmActorNode {
                         *entry = dist;
                     }
                     let refund_ops = if unary { 6u64 } else { 7u64 };
-                    let max_budget = caller.data().step_fuel_budget;
-                    if let Ok(rem) = caller.get_fuel()
-                        && rem > 0
-                    {
-                        let refunded = rem.saturating_add(refund_ops).min(max_budget);
-                        let _ = caller.set_fuel(refunded);
-                    }
+                    refund_probe_fuel(&mut caller, refund_ops);
                 },
             )
             .map_err(|e| DetError::Runtime(e.to_string()))?;
@@ -708,13 +787,7 @@ impl WasmActorNode {
                         *entry = dist;
                     }
                     let refund_ops = if unary { 6u64 } else { 7u64 };
-                    let max_budget = caller.data().step_fuel_budget;
-                    if let Ok(rem) = caller.get_fuel()
-                        && rem > 0
-                    {
-                        let refunded = rem.saturating_add(refund_ops).min(max_budget);
-                        let _ = caller.set_fuel(refunded);
-                    }
+                    refund_probe_fuel(&mut caller, refund_ops);
                 },
             )
             .map_err(|e| DetError::Runtime(e.to_string()))?;
@@ -771,7 +844,7 @@ impl WasmActorNode {
         Ok(linker)
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn instantiate_fresh(
         engine: &Engine,
         module: &Module,
@@ -780,6 +853,9 @@ impl WasmActorNode {
         rng: DetRng,
         max_memory_bytes: usize,
         inst_map: Option<Arc<InstrumentationMap>>,
+        initial_now: SimTimeNs,
+        initial_realtime_ns: i128,
+        is_instrumented: bool,
     ) -> Result<
         (
             Store<ActorHostState>,
@@ -812,14 +888,17 @@ impl WasmActorNode {
             detwasm_types::Seed64(u64::from_le_bytes(frng_seed_bytes)).derive_fault_rng();
         let host_state = ActorHostState {
             node_id,
-            now: SimTimeNs::ZERO,
-            realtime_ns: 0,
+            now: initial_now,
+            realtime_ns: initial_realtime_ns,
             rng,
             fault_rng,
             outbox: HostOutbox::default(),
             cmplog: CmpLogRing::new(),
             cov_prev_loc: 0,
             step_fuel_budget: 1_000_000,
+            is_instrumented,
+            last_probe_fuel: 1_000_000,
+            step_fuel_refunded: 0,
             inst_map,
             limits,
         };
@@ -1027,7 +1106,12 @@ impl WasmActorNode {
 
     /// Invokes a zero-argument exported `() -> i32` function with the given exact fuel budget.
     pub fn call_exported_i32(&mut self, name: &str, fuel: u64) -> Result<i32, DetError> {
-        self.store.data_mut().step_fuel_budget = fuel;
+        {
+            let st = self.store.data_mut();
+            st.step_fuel_budget = fuel;
+            st.last_probe_fuel = fuel;
+            st.step_fuel_refunded = 0;
+        }
         self.store
             .set_fuel(fuel)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
@@ -1046,7 +1130,12 @@ impl WasmActorNode {
         arg: i32,
         fuel: u64,
     ) -> Result<i32, DetError> {
-        self.store.data_mut().step_fuel_budget = fuel;
+        {
+            let st = self.store.data_mut();
+            st.step_fuel_budget = fuel;
+            st.last_probe_fuel = fuel;
+            st.step_fuel_refunded = 0;
+        }
         self.store
             .set_fuel(fuel)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
@@ -1060,7 +1149,12 @@ impl WasmActorNode {
 
     /// Invokes a zero-argument exported `() -> ()` function with the given exact fuel budget.
     pub fn call_exported_void(&mut self, name: &str, fuel: u64) -> Result<(), DetError> {
-        self.store.data_mut().step_fuel_budget = fuel;
+        {
+            let st = self.store.data_mut();
+            st.step_fuel_budget = fuel;
+            st.last_probe_fuel = fuel;
+            st.step_fuel_refunded = 0;
+        }
         self.store
             .set_fuel(fuel)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
@@ -1092,7 +1186,12 @@ impl WasmActorNode {
         self.store.data_mut().now = now;
         self.store.data_mut().outbox = HostOutbox::default();
         self.store.data_mut().cmplog.reset_step();
-        self.store.data_mut().step_fuel_budget = fuel;
+        {
+            let st = self.store.data_mut();
+            st.step_fuel_budget = fuel;
+            st.last_probe_fuel = fuel;
+            st.step_fuel_refunded = 0;
+        }
         self.store
             .set_fuel(fuel)
             .map_err(|e| DetError::Runtime(format!("set_fuel failed: {e}")))?;
@@ -1361,7 +1460,7 @@ impl SimNode for WasmActorNode {
         let preserved_now = self.store.data().now;
         let preserved_realtime_ns = self.store.data().realtime_ns;
         let (
-            mut store,
+            store,
             instance,
             memory,
             tracked,
@@ -1377,9 +1476,10 @@ impl SimNode for WasmActorNode {
             new_rng,
             self.max_memory_bytes,
             self.inst_map.clone(),
+            preserved_now,
+            preserved_realtime_ns,
+            self.is_instrumented,
         )?;
-        store.data_mut().now = preserved_now;
-        store.data_mut().realtime_ns = preserved_realtime_ns;
         self.store = store;
         self.instance = instance;
         self.memory = memory;
@@ -1453,6 +1553,8 @@ impl SimNode for WasmActorNode {
         let patched = if needs_reinstantiate {
             // Hole #2 fix: Wasm linear memory & tables cannot shrink in-place without desyncing sizes.
             // Fast re-instantiate from cached `Module`, then restore `PageTree` pages & tables directly.
+            let preserved_now = self.store.data().now;
+            let preserved_realtime_ns = self.store.data().realtime_ns;
             let rng = DetRng::restore(&snap.rng);
             let (
                 store,
@@ -1471,6 +1573,9 @@ impl SimNode for WasmActorNode {
                 rng,
                 self.max_memory_bytes,
                 self.inst_map.clone(),
+                preserved_now,
+                preserved_realtime_ns,
+                self.is_instrumented,
             )?;
             self.store = store;
             self.instance = instance;
@@ -2654,5 +2759,121 @@ mod tests {
             1234,
             "reboot init() must observe preserved virtual clock rather than 0"
         );
+    }
+
+    #[test]
+    fn forged_cov_hit_refund_loop_exhausts_fuel_and_bounds_cov_edges() {
+        let wat = r#"
+            (module
+              (import "env" "__detwasm_cov_hit" (func $cov (param i32)))
+              (memory (export "memory") 1)
+              (func (export "init") (param i32 i32 i32))
+              (func (export "on_tick")
+                (loop $l
+                  (call $cov (i32.const -2147483648))
+                  (br $l)
+                )
+              )
+              (func (export "on_message") (param i32 i32 i32 i32 i32))
+              (func (export "on_client_write") (param i32 i32) (result i32) (i32.const 0))
+            )
+        "#;
+        let raw_wasm = wat::parse_str(wat).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+
+        // Uninstrumented malicious guest must receive 0 refund and halt with FuelExhausted.
+        let uninst_mod = Module::new(&engine, &raw_wasm).unwrap();
+        let mut uninst_node = WasmActorNode::new(
+            engine.clone(),
+            uninst_mod,
+            NodeId(0),
+            IncarnationId(0),
+            Seed64(99).derive_node_rng(NodeId(0), IncarnationId(0)),
+            4 << 20,
+        )
+        .unwrap();
+        let (outcome, outbox) = uninst_node.call_tick(SimTimeNs::from_ms(1), 500).unwrap();
+        assert_eq!(outcome, StepOutcome::FuelExhausted { consumed_fuel: 500 });
+        assert!(outbox.cov_edges.len() <= MAX_STEP_COV_EDGES);
+        assert!(outbox.cov_edges.len() <= 200);
+
+        // Even if marked instrumented, bounded refunds must still halt with FuelExhausted and cap cov_edges.
+        let forced_mod = Module::new(&engine, &raw_wasm).unwrap();
+        let mut forced_inst = WasmActorNode::new(
+            engine,
+            forced_mod,
+            NodeId(0),
+            IncarnationId(0),
+            Seed64(100).derive_node_rng(NodeId(0), IncarnationId(0)),
+            4 << 20,
+        )
+        .unwrap();
+        forced_inst.set_instrumented(true);
+        let (outcome2, outbox2) = forced_inst.call_tick(SimTimeNs::from_ms(1), 500).unwrap();
+        assert_eq!(outcome2, StepOutcome::FuelExhausted { consumed_fuel: 500 });
+        assert!(outbox2.cov_edges.len() <= MAX_STEP_COV_EDGES);
+    }
+
+    #[test]
+    fn start_function_observes_preserved_clock_on_restart_and_restore_reinstantiation() {
+        let wat = r#"
+            (module
+              (import "env" "clock_now" (func $clock_now (result i64)))
+              (import "env" "clock_realtime_ns" (func $clock_rt (result i64)))
+              (memory (export "memory") 1 4)
+              (global $start_now (mut i64) (i64.const -1))
+              (global $start_rt (mut i64) (i64.const -1))
+              (func $on_start
+                (global.set $start_now (call $clock_now))
+                (global.set $start_rt (call $clock_rt))
+                (i64.store (i32.const 0) (global.get $start_now))
+                (i64.store (i32.const 8) (global.get $start_rt))
+              )
+              (start $on_start)
+              (func (export "init") (param i32 i32 i32))
+              (func (export "on_tick")
+                (drop (memory.grow (i32.const 1)))
+              )
+              (func (export "on_message") (param i32 i32 i32 i32 i32))
+              (func (export "on_client_write") (param i32 i32) (result i32) (i32.const 0))
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let module = WasmActorNode::compile_instrumented(&engine, &wasm).unwrap();
+        let mut node = WasmActorNode::new(
+            engine,
+            module,
+            NodeId(0),
+            IncarnationId(0),
+            Seed64(15).derive_node_rng(NodeId(0), IncarnationId(0)),
+            4 << 20,
+        )
+        .unwrap();
+        let (snap0, _) = node.capture_snapshot().unwrap();
+        node.set_node_realtime_ns(9_876_543_210);
+        node.call_tick(SimTimeNs::from_ms(4321), 10_000).unwrap();
+
+        // 1. Crash/restart must pass preserved (now, realtime_ns) before Wasm `start` executes.
+        node.simulate_crash_and_restart(
+            IncarnationId(1),
+            Seed64(15).derive_node_rng(NodeId(0), IncarnationId(1)),
+        )
+        .unwrap();
+        assert_eq!(
+            i64::from_le_bytes(node.probe_memory(0, 8).try_into().unwrap()),
+            4321
+        );
+        assert_eq!(
+            i64::from_le_bytes(node.probe_memory(8, 8).try_into().unwrap()),
+            9_876_543_210
+        );
+
+        // 2. Restore re-instantiation (after memory.grow) must also preserve virtual clock on the store.
+        node.call_tick(SimTimeNs::from_ms(5555), 10_000).unwrap();
+        node.set_node_realtime_ns(1_234_567_890);
+        node.restore_snapshot(&snap0).unwrap();
+        assert_eq!(node.store.data().now, SimTimeNs::from_ms(5555));
+        assert_eq!(node.store.data().realtime_ns, 1_234_567_890);
     }
 }
