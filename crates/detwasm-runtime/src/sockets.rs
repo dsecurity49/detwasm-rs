@@ -270,6 +270,10 @@ struct TcpSocketState {
     peer_reset: bool,
     #[serde(default)]
     last_activity_ns: u64,
+    #[serde(default)]
+    pending_fin: Option<(SimTimeNs, NodeId)>,
+    #[serde(default)]
+    connect_ready_at: Option<SimTimeNs>,
     options: TcpSocketOptions,
 }
 
@@ -456,23 +460,23 @@ impl DetHttpRequest {
         let head = std::str::from_utf8(&buf[..hdr_end]).map_err(|_| SocketErr::InvalidArgument)?;
         let mut lines = head.split("\r\n");
         let req_line = lines.next().ok_or(SocketErr::InvalidArgument)?;
-        let mut parts = req_line.split_whitespace();
-        let method = parts.next().ok_or(SocketErr::InvalidArgument)?.to_string();
-        let path = parts.next().ok_or(SocketErr::InvalidArgument)?.to_string();
-        let mut headers = BTreeMap::new();
-        let mut content_len = 0usize;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v.trim().to_string();
-                if key == "content-length" {
-                    content_len = val
-                        .parse::<usize>()
-                        .map_err(|_| SocketErr::InvalidArgument)?;
-                }
-                headers.insert(key, val);
-            }
+        if req_line.contains('\r') || req_line.contains('\n') {
+            return Err(SocketErr::InvalidArgument);
         }
+        // RFC 9112 §3: method SP request-target SP HTTP-version (strictly single SP).
+        let mut parts = req_line.split(' ');
+        let method = parts.next().ok_or(SocketErr::InvalidArgument)?;
+        let path = parts.next().ok_or(SocketErr::InvalidArgument)?;
+        let version = parts.next().ok_or(SocketErr::InvalidArgument)?;
+        if parts.next().is_some()
+            || !is_valid_http_token(method)
+            || path.is_empty()
+            || !path.bytes().all(|b| (0x21..=0x7E).contains(&b))
+            || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+        {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let (headers, content_len) = parse_http_headers(lines)?;
         let body_start = hdr_end + 4;
         let Some(end) = body_start.checked_add(content_len) else {
             return Err(SocketErr::InvalidArgument);
@@ -483,8 +487,8 @@ impl DetHttpRequest {
         let body = buf[body_start..body_start + content_len].to_vec();
         Ok(Some((
             Self {
-                method,
-                path,
+                method: method.to_string(),
+                path: path.to_string(),
                 headers,
                 body,
             },
@@ -541,27 +545,28 @@ impl DetHttpResponse {
         let head = std::str::from_utf8(&buf[..hdr_end]).map_err(|_| SocketErr::InvalidArgument)?;
         let mut lines = head.split("\r\n");
         let status_line = lines.next().ok_or(SocketErr::InvalidArgument)?;
-        let mut parts = status_line.split_whitespace();
-        let _proto = parts.next().ok_or(SocketErr::InvalidArgument)?;
-        let status: u16 = parts
-            .next()
-            .ok_or(SocketErr::InvalidArgument)?
-            .parse()
-            .map_err(|_| SocketErr::InvalidArgument)?;
-        let mut headers = BTreeMap::new();
-        let mut content_len = 0usize;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v.trim().to_string();
-                if key == "content-length" {
-                    content_len = val
-                        .parse::<usize>()
-                        .map_err(|_| SocketErr::InvalidArgument)?;
-                }
-                headers.insert(key, val);
-            }
+        if status_line.contains('\r') || status_line.contains('\n') {
+            return Err(SocketErr::InvalidArgument);
         }
+        // RFC 9112 §4: HTTP-version SP status-code [ SP reason-phrase ].
+        let mut parts = status_line.splitn(3, ' ');
+        let proto = parts.next().ok_or(SocketErr::InvalidArgument)?;
+        let status_str = parts.next().ok_or(SocketErr::InvalidArgument)?;
+        let reason = parts.next().unwrap_or("");
+        if !matches!(proto, "HTTP/1.1" | "HTTP/1.0")
+            || status_str.len() != 3
+            || !status_str.bytes().all(|b| b.is_ascii_digit())
+            || reason
+                .bytes()
+                .any(|b| (b < 0x20 && b != b'\t') || b == 0x7F)
+        {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let status: u16 = status_str.parse().map_err(|_| SocketErr::InvalidArgument)?;
+        if !(100..=599).contains(&status) {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let (headers, content_len) = parse_http_headers(lines)?;
         let body_start = hdr_end + 4;
         let Some(end) = body_start.checked_add(content_len) else {
             return Err(SocketErr::InvalidArgument);
@@ -581,6 +586,91 @@ impl DetHttpResponse {
     }
 }
 
+fn is_valid_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Validates RFC 9112 header syntax and framing invariants (rejects obs-fold, whitespace before `:`,
+/// `Transfer-Encoding` smuggling, and conflicting or malformed `Content-Length` values).
+fn parse_http_headers<'a>(
+    lines: impl Iterator<Item = &'a str>,
+) -> Result<(BTreeMap<String, String>, usize), SocketErr> {
+    let mut headers = BTreeMap::new();
+    let mut content_len: Option<usize> = None;
+    for line in lines {
+        if line.is_empty()
+            || line.starts_with([' ', '\t'])
+            || line.contains('\r')
+            || line.contains('\n')
+        {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let (raw_key, raw_val) = line.split_once(':').ok_or(SocketErr::InvalidArgument)?;
+        if !is_valid_http_token(raw_key) {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let val = raw_val.trim_matches([' ', '\t']);
+        if val.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F) {
+            return Err(SocketErr::InvalidArgument);
+        }
+        let key = raw_key.to_ascii_lowercase();
+        if key == "transfer-encoding" {
+            // Reject Transfer-Encoding (prevents CL.TE / TE.CL smuggling; DetHttp uses Content-Length).
+            return Err(SocketErr::InvalidArgument);
+        }
+        if key == "content-length" {
+            let mut parsed_any = false;
+            for part in val.split(',') {
+                let p = part.trim_matches([' ', '\t']);
+                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(SocketErr::InvalidArgument);
+                }
+                let n = p.parse::<usize>().map_err(|_| SocketErr::InvalidArgument)?;
+                if let Some(prev) = content_len
+                    && prev != n
+                {
+                    return Err(SocketErr::InvalidArgument);
+                }
+                content_len = Some(n);
+                parsed_any = true;
+            }
+            if !parsed_any {
+                return Err(SocketErr::InvalidArgument);
+            }
+            headers.insert(key, content_len.unwrap().to_string());
+        } else {
+            headers
+                .entry(key)
+                .and_modify(|existing: &mut String| {
+                    existing.push_str(", ");
+                    existing.push_str(val);
+                })
+                .or_insert_with(|| val.to_string());
+        }
+    }
+    Ok((headers, content_len.unwrap_or(0)))
+}
+
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
@@ -596,22 +686,15 @@ pub struct DetSocketHubSnapshot {
     max_recv_buf_bytes: usize,
     default_delay_ns: u64,
     sockets: BTreeMap<SocketId, TcpSocketState>,
-    listeners: BTreeMap<VirtAddr, SocketId>,
-    bound_addrs: BTreeMap<VirtAddr, SocketId>,
+    listeners: BTreeMap<(NodeId, VirtAddr), SocketId>,
+    bound_addrs: BTreeMap<(NodeId, VirtAddr), SocketId>,
     #[serde(default)]
     loopback_isolated: bool,
-    #[serde(default)]
-    local_listeners: BTreeMap<(NodeId, VirtAddr), SocketId>,
-    #[serde(default)]
-    local_bound_addrs: BTreeMap<(NodeId, VirtAddr), SocketId>,
     udp_sockets: BTreeMap<SocketId, UdpSocketState>,
-    udp_bound: BTreeMap<VirtAddr, SocketId>,
-    #[serde(default)]
-    local_udp_bound: BTreeMap<(NodeId, VirtAddr), SocketId>,
+    udp_bound: BTreeMap<(NodeId, VirtAddr), SocketId>,
     #[serde(default)]
     last_now_ns: u64,
     isolated_nodes: BTreeSet<NodeId>,
-    partitioned_links: BTreeSet<(NodeId, NodeId)>,
     dns_hosts: BTreeMap<String, Vec<VirtIp>>,
     udp_pathology: UdpPathologyConfig,
     tcp_pathology: TcpPathologyConfig,
@@ -635,17 +718,13 @@ pub struct DetSocketHub {
     max_recv_buf_bytes: usize,
     default_delay_ns: u64,
     sockets: BTreeMap<SocketId, TcpSocketState>,
-    listeners: BTreeMap<VirtAddr, SocketId>,
-    bound_addrs: BTreeMap<VirtAddr, SocketId>,
+    listeners: BTreeMap<(NodeId, VirtAddr), SocketId>,
+    bound_addrs: BTreeMap<(NodeId, VirtAddr), SocketId>,
     loopback_isolated: bool,
-    local_listeners: BTreeMap<(NodeId, VirtAddr), SocketId>,
-    local_bound_addrs: BTreeMap<(NodeId, VirtAddr), SocketId>,
     udp_sockets: BTreeMap<SocketId, UdpSocketState>,
-    udp_bound: BTreeMap<VirtAddr, SocketId>,
-    local_udp_bound: BTreeMap<(NodeId, VirtAddr), SocketId>,
+    udp_bound: BTreeMap<(NodeId, VirtAddr), SocketId>,
     last_now_ns: u64,
     isolated_nodes: BTreeSet<NodeId>,
-    partitioned_links: BTreeSet<(NodeId, NodeId)>,
     dns_hosts: BTreeMap<String, Vec<VirtIp>>,
     udp_pathology: UdpPathologyConfig,
     tcp_pathology: TcpPathologyConfig,
@@ -673,14 +752,10 @@ impl DetSocketHub {
             listeners: BTreeMap::new(),
             bound_addrs: BTreeMap::new(),
             loopback_isolated: false,
-            local_listeners: BTreeMap::new(),
-            local_bound_addrs: BTreeMap::new(),
             udp_sockets: BTreeMap::new(),
             udp_bound: BTreeMap::new(),
-            local_udp_bound: BTreeMap::new(),
             last_now_ns: 0,
             isolated_nodes: BTreeSet::new(),
-            partitioned_links: BTreeSet::new(),
             dns_hosts: BTreeMap::new(),
             udp_pathology: UdpPathologyConfig::default(),
             tcp_pathology: TcpPathologyConfig::default(),
@@ -702,14 +777,10 @@ impl DetSocketHub {
             listeners: self.listeners.clone(),
             bound_addrs: self.bound_addrs.clone(),
             loopback_isolated: self.loopback_isolated,
-            local_listeners: self.local_listeners.clone(),
-            local_bound_addrs: self.local_bound_addrs.clone(),
             udp_sockets: self.udp_sockets.clone(),
             udp_bound: self.udp_bound.clone(),
-            local_udp_bound: self.local_udp_bound.clone(),
             last_now_ns: self.last_now_ns,
             isolated_nodes: self.isolated_nodes.clone(),
-            partitioned_links: self.partitioned_links.clone(),
             dns_hosts: self.dns_hosts.clone(),
             udp_pathology: self.udp_pathology.clone(),
             tcp_pathology: self.tcp_pathology.clone(),
@@ -730,14 +801,10 @@ impl DetSocketHub {
         self.listeners = snap.listeners.clone();
         self.bound_addrs = snap.bound_addrs.clone();
         self.loopback_isolated = snap.loopback_isolated;
-        self.local_listeners = snap.local_listeners.clone();
-        self.local_bound_addrs = snap.local_bound_addrs.clone();
         self.udp_sockets = snap.udp_sockets.clone();
         self.udp_bound = snap.udp_bound.clone();
-        self.local_udp_bound = snap.local_udp_bound.clone();
         self.last_now_ns = snap.last_now_ns;
         self.isolated_nodes = snap.isolated_nodes.clone();
-        self.partitioned_links = snap.partitioned_links.clone();
         self.dns_hosts = snap.dns_hosts.clone();
         self.udp_pathology = snap.udp_pathology.clone();
         self.tcp_pathology = snap.tcp_pathology.clone();
@@ -765,7 +832,7 @@ impl DetSocketHub {
             h.update(&a.port.to_le_bytes());
         }
         let mut h = blake3::Hasher::new();
-        h.update(b"detwasm-sockets-v7");
+        h.update(b"detwasm-sockets-v8");
         h.update(&(self.max_recv_buf_bytes as u64).to_le_bytes());
         h.update(&self.default_delay_ns.to_le_bytes());
         h.update(&self.next_id.to_le_bytes());
@@ -846,15 +913,36 @@ impl DetSocketHub {
             h.update(&st.options.send_buf_size.to_le_bytes());
             h.update(&st.options.listen_backlog_size.to_le_bytes());
             h.update(&st.last_activity_ns.to_le_bytes());
+            match st.pending_fin {
+                Some((at, src_owner)) => {
+                    h.update(&[1]);
+                    h.update(&at.0.to_le_bytes());
+                    h.update(&src_owner.0.to_le_bytes());
+                }
+                None => {
+                    h.update(&[0]);
+                }
+            }
+            match st.connect_ready_at {
+                Some(at) => {
+                    h.update(&[1]);
+                    h.update(&at.0.to_le_bytes());
+                }
+                None => {
+                    h.update(&[0]);
+                }
+            }
         }
 
         h.update(&(self.listeners.len() as u64).to_le_bytes());
-        for (addr, sid) in &self.listeners {
+        for ((node, addr), sid) in &self.listeners {
+            h.update(&node.0.to_le_bytes());
             hash_addr(&mut h, addr);
             h.update(&sid.0.to_le_bytes());
         }
         h.update(&(self.bound_addrs.len() as u64).to_le_bytes());
-        for (addr, sid) in &self.bound_addrs {
+        for ((node, addr), sid) in &self.bound_addrs {
+            h.update(&node.0.to_le_bytes());
             hash_addr(&mut h, addr);
             h.update(&sid.0.to_le_bytes());
         }
@@ -908,12 +996,7 @@ impl DetSocketHub {
             }
         }
         h.update(&(self.udp_bound.len() as u64).to_le_bytes());
-        for (addr, sid) in &self.udp_bound {
-            hash_addr(&mut h, addr);
-            h.update(&sid.0.to_le_bytes());
-        }
-        h.update(&(self.local_udp_bound.len() as u64).to_le_bytes());
-        for ((node, addr), sid) in &self.local_udp_bound {
+        for ((node, addr), sid) in &self.udp_bound {
             h.update(&node.0.to_le_bytes());
             hash_addr(&mut h, addr);
             h.update(&sid.0.to_le_bytes());
@@ -923,11 +1006,6 @@ impl DetSocketHub {
         h.update(&(self.isolated_nodes.len() as u64).to_le_bytes());
         for n in &self.isolated_nodes {
             h.update(&n.0.to_le_bytes());
-        }
-        h.update(&(self.partitioned_links.len() as u64).to_le_bytes());
-        for (a, b) in &self.partitioned_links {
-            h.update(&a.0.to_le_bytes());
-            h.update(&b.0.to_le_bytes());
         }
         h.update(&(self.dns_hosts.len() as u64).to_le_bytes());
         for (name, ips) in &self.dns_hosts {
@@ -960,18 +1038,6 @@ impl DetSocketHub {
             h.update(&until.0.to_le_bytes());
         }
         h.update(&[u8::from(self.loopback_isolated)]);
-        h.update(&(self.local_listeners.len() as u64).to_le_bytes());
-        for ((node, addr), sid) in &self.local_listeners {
-            h.update(&node.0.to_le_bytes());
-            hash_addr(&mut h, addr);
-            h.update(&sid.0.to_le_bytes());
-        }
-        h.update(&(self.local_bound_addrs.len() as u64).to_le_bytes());
-        for ((node, addr), sid) in &self.local_bound_addrs {
-            h.update(&node.0.to_le_bytes());
-            hash_addr(&mut h, addr);
-            h.update(&sid.0.to_le_bytes());
-        }
         h.update(&(self.grey_failure.asymmetric_drop_links.len() as u64).to_le_bytes());
         for (a, b) in &self.grey_failure.asymmetric_drop_links {
             h.update(&a.0.to_le_bytes());
@@ -993,6 +1059,7 @@ impl DetSocketHub {
             h.update(&b.0.to_le_bytes());
             h.update(&tb.tokens.to_le_bytes());
             h.update(&tb.last_refill_ns.to_le_bytes());
+            h.update(&tb.remainder_ns_bytes.to_le_bytes());
         }
         let rng_snap = self.pathology_rng.snapshot();
         h.update(&rng_snap.seed);
@@ -1077,24 +1144,31 @@ impl DetSocketHub {
             }
             TcpPhase::ListenPending { .. } | TcpPhase::Listening { .. } => TcpRfcState::Listen,
             TcpPhase::Connecting { .. } => TcpRfcState::SynSent,
-            TcpPhase::Connected { .. } => match (st.write_shutdown, st.peer_closed) {
-                (false, false) => TcpRfcState::Established,
-                (true, false) => {
-                    if st.in_flight.is_empty() {
-                        TcpRfcState::FinWait2
-                    } else {
-                        TcpRfcState::FinWait1
+            TcpPhase::Connected { peer, .. } => {
+                // Outbound segments/FIN are queued on the peer socket's inbound queues.
+                let outbound_in_flight = self
+                    .sockets
+                    .get(&peer)
+                    .is_some_and(|p| !p.in_flight.is_empty() || p.pending_fin.is_some());
+                match (st.write_shutdown, st.peer_closed) {
+                    (false, false) => TcpRfcState::Established,
+                    (true, false) => {
+                        if outbound_in_flight {
+                            TcpRfcState::FinWait1
+                        } else {
+                            TcpRfcState::FinWait2
+                        }
+                    }
+                    (false, true) => TcpRfcState::CloseWait,
+                    (true, true) => {
+                        if outbound_in_flight || !st.recv_buf.is_empty() {
+                            TcpRfcState::Closing
+                        } else {
+                            TcpRfcState::LastAck
+                        }
                     }
                 }
-                (false, true) => TcpRfcState::CloseWait,
-                (true, true) => {
-                    if st.recv_buf.is_empty() && st.in_flight.is_empty() {
-                        TcpRfcState::LastAck
-                    } else {
-                        TcpRfcState::Closing
-                    }
-                }
-            },
+            }
             TcpPhase::Closed => TcpRfcState::TimeWait,
         })
     }
@@ -1238,31 +1312,79 @@ impl DetSocketHub {
         reset_ids
     }
 
-    /// Promote all in-flight TCP segments and UDP datagrams with `deliver_at <= now`,
-    /// respecting active link partitions and clogs, and evaluate TCP keep-alive timers.
+    /// Refills a single token bucket to `now`; returns `true` if a depleted bucket gained capacity.
+    fn refill_bucket(tb: &mut TokenBucketState, now: SimTimeNs, bps: u64, burst: u64) -> bool {
+        if bps == 0 {
+            return false;
+        }
+        let elapsed_ns = now.0.saturating_sub(tb.last_refill_ns);
+        if elapsed_ns == 0 {
+            return false;
+        }
+        let was_empty = tb.tokens == 0;
+        let num = u128::from(elapsed_ns) * u128::from(bps) + u128::from(tb.remainder_ns_bytes);
+        let added = (num / 1_000_000_000u128) as u64;
+        let rem = (num % 1_000_000_000u128) as u64;
+        tb.tokens = tb.tokens.saturating_add(added).min(burst);
+        tb.remainder_ns_bytes = if tb.tokens >= burst { 0 } else { rem };
+        tb.last_refill_ns = now.0;
+        was_empty && tb.tokens > 0
+    }
+
+    /// Promote all in-flight TCP segments, queued FINs, pending connects, and UDP datagrams with
+    /// `deliver_at <= now`, refill token buckets, and evaluate TCP keep-alive timers.
     pub fn deliver_ready(&mut self, now: SimTimeNs) -> bool {
+        let prev_now = SimTimeNs(self.last_now_ns);
         self.last_now_ns = self.last_now_ns.max(now.0);
         let mut delivered_any = false;
+        // Refill link token buckets so depleted links wake cleanly without 1 ns event-loop spins.
+        if self.grey_failure.bandwidth_bytes_per_sec > 0 {
+            let bps = self.grey_failure.bandwidth_bytes_per_sec;
+            let burst = (self.grey_failure.burst_bytes as u64).max(1);
+            for tb in self.link_buckets.values_mut() {
+                if Self::refill_bucket(tb, now, bps, burst) {
+                    delivered_any = true;
+                }
+            }
+        }
         let ids: Vec<SocketId> = self.sockets.keys().copied().collect();
         for id in ids {
-            let (dst_owner, peer_opt) = match self.sockets.get(&id) {
-                Some(st) => {
-                    let peer = match st.phase {
-                        TcpPhase::Connected { peer, .. } => Some(peer),
-                        _ => None,
-                    };
-                    (st.owner, peer)
-                }
+            let (dst_owner, peer_opt, connecting_info) = match self.sockets.get(&id) {
+                Some(st) => match st.phase {
+                    TcpPhase::Connected { peer, .. } => (st.owner, Some(peer), None),
+                    TcpPhase::Connecting { remote, .. } => {
+                        (st.owner, None, Some((remote, st.connect_ready_at)))
+                    }
+                    _ => (st.owner, None, None),
+                },
                 None => continue,
             };
-            if let Some(peer_id) = peer_opt
-                && let Some(src_owner) = self.sockets.get(&peer_id).map(|p| p.owner)
-                && (self.is_link_blocked(src_owner, dst_owner)
-                    || self.is_link_clogged(src_owner, dst_owner, now))
-            {
+            if let Some((remote, ready_opt)) = connecting_info {
+                if let Some(ready_at) = ready_opt
+                    && let Some(lid) = self.lookup_bound(&self.listeners, dst_owner, remote)
+                    && let Some(l_owner) = self.sockets.get(&lid).map(|l| l.owner)
+                    && !self.is_link_blocked(dst_owner, l_owner)
+                    && !self.is_link_blocked(l_owner, dst_owner)
+                {
+                    let was_ready = prev_now >= ready_at
+                        && !self.is_link_clogged(dst_owner, l_owner, prev_now)
+                        && !self.is_link_clogged(l_owner, dst_owner, prev_now);
+                    let now_ready = now >= ready_at
+                        && !self.is_link_clogged(dst_owner, l_owner, now)
+                        && !self.is_link_clogged(l_owner, dst_owner, now);
+                    if !was_ready && now_ready {
+                        delivered_any = true;
+                    }
+                }
                 continue;
             }
-            if let Some(st) = self.sockets.get_mut(&id) {
+            let data_blocked_or_clogged = peer_opt
+                .and_then(|pid| self.sockets.get(&pid).map(|p| p.owner))
+                .is_some_and(|src_owner| {
+                    self.is_link_blocked(src_owner, dst_owner)
+                        || self.is_link_clogged(src_owner, dst_owner, now)
+                });
+            if !data_blocked_or_clogged && let Some(st) = self.sockets.get_mut(&id) {
                 while let Some((at, _)) = st.in_flight.front() {
                     if *at <= now {
                         let (_, bytes) = st.in_flight.pop_front().unwrap();
@@ -1274,6 +1396,27 @@ impl DetSocketHub {
                     } else {
                         break;
                     }
+                }
+            }
+            // Deliver queued FIN once all preceding in-flight bytes are drained and link is open.
+            let pending_fin = self.sockets.get(&id).and_then(|st| {
+                if st.in_flight.is_empty() {
+                    st.pending_fin
+                } else {
+                    None
+                }
+            });
+            if let Some((fin_at, src_owner)) = pending_fin
+                && fin_at <= now
+                && !self.is_link_blocked(src_owner, dst_owner)
+                && !self.is_link_clogged(src_owner, dst_owner, now)
+                && let Some(st) = self.sockets.get_mut(&id)
+            {
+                st.pending_fin = None;
+                if !st.peer_closed {
+                    st.peer_closed = true;
+                    st.last_activity_ns = st.last_activity_ns.max(now.0);
+                    delivered_any = true;
                 }
             }
         }
@@ -1350,40 +1493,130 @@ impl DetSocketHub {
             .min()
     }
 
-    /// Returns the earliest timestamp `> now` at which any depleted link token bucket refills
-    /// at least 1 byte of bandwidth capacity.
-    pub fn next_bandwidth_refill_ns(&self, now: SimTimeNs) -> Option<u64> {
+    /// Returns the exact earliest timestamp `> now` at which any depleted link token bucket
+    /// accumulates at least `min_tokens` bytes of bandwidth capacity (never `now.0 + 1` spin).
+    pub fn next_bandwidth_refill_ns_for(&self, now: SimTimeNs, min_tokens: u64) -> Option<u64> {
         let bps = self.grey_failure.bandwidth_bytes_per_sec;
-        if bps == 0 {
+        if bps == 0 || min_tokens == 0 {
             return None;
         }
-        let ns_per_byte = 1_000_000_000u64.div_ceil(bps).max(1);
+        let burst = (self.grey_failure.burst_bytes as u64).max(1);
+        let target = min_tokens.min(burst);
         self.link_buckets
             .values()
-            .filter(|tb| tb.tokens == 0)
-            .map(|tb| tb.last_refill_ns.saturating_add(ns_per_byte).max(now.0 + 1))
+            .filter_map(|tb| {
+                let elapsed = now.0.saturating_sub(tb.last_refill_ns);
+                let num_at_now =
+                    u128::from(elapsed) * u128::from(bps) + u128::from(tb.remainder_ns_bytes);
+                let added_at_now = (num_at_now / 1_000_000_000u128) as u64;
+                let cur_tokens = tb.tokens.saturating_add(added_at_now).min(burst);
+                if cur_tokens >= target {
+                    return None;
+                }
+                let need_tokens = u128::from(target - cur_tokens);
+                let rem_at_now = num_at_now % 1_000_000_000u128;
+                let deficit_ns_bytes = need_tokens * 1_000_000_000u128 - rem_at_now;
+                let dt_ns = deficit_ns_bytes.div_ceil(u128::from(bps));
+                let dt_u64 = u64::try_from(dt_ns).unwrap_or(u64::MAX);
+                Some(now.0.saturating_add(dt_u64))
+            })
             .min()
     }
 
-    /// Earliest deliverable pending in-flight TCP segment timestamp across all unblocked sockets,
-    /// accounting for any active link clogs.
+    /// Returns the exact earliest timestamp `> now` at which any depleted link token bucket refills
+    /// at least 1 byte of bandwidth capacity.
+    pub fn next_bandwidth_refill_ns(&self, now: SimTimeNs) -> Option<u64> {
+        self.next_bandwidth_refill_ns_for(now, 1)
+    }
+
+    /// Returns the earliest keep-alive timeout deadline among connected TCP sockets with
+    /// `keep_alive_enabled` whose peer is currently unreachable (closed, reset, partitioned, or clogged).
+    pub fn next_keep_alive_deadline_ns(&self) -> Option<u64> {
+        self.sockets
+            .values()
+            .filter_map(|st| {
+                if !st.options.keep_alive_enabled || st.peer_reset {
+                    return None;
+                }
+                let TcpPhase::Connected { peer, .. } = st.phase else {
+                    return None;
+                };
+                let probe_span = st
+                    .options
+                    .keep_alive_interval_ns
+                    .saturating_mul(u64::from(st.options.keep_alive_count));
+                let deadline = st
+                    .last_activity_ns
+                    .saturating_add(st.options.keep_alive_idle_ns)
+                    .saturating_add(probe_span);
+                let at = SimTimeNs(deadline);
+                let peer_reachable = matches!(
+                    self.sockets.get(&peer),
+                    Some(p)
+                        if matches!(p.phase, TcpPhase::Connected { .. })
+                            && !p.peer_reset
+                            && !self.is_link_blocked(st.owner, p.owner)
+                            && !self.is_link_blocked(p.owner, st.owner)
+                            && !self.is_link_clogged(st.owner, p.owner, at)
+                            && !self.is_link_clogged(p.owner, st.owner, at)
+                );
+                if peer_reachable { None } else { Some(deadline) }
+            })
+            .min()
+    }
+
+    /// Earliest deliverable pending TCP segment, queued FIN, connect handshake, UDP datagram,
+    /// or unreachable TCP keep-alive deadline across all sockets.
     pub fn next_delivery_ns(&self) -> Option<u64> {
         let tcp_min = self
             .sockets
             .values()
             .filter_map(|st| {
-                let (t, _) = st.in_flight.front()?;
-                if let TcpPhase::Connected { peer, .. } = st.phase
-                    && let Some(src_owner) = self.sockets.get(&peer).map(|p| p.owner)
-                {
+                let data_at = st.in_flight.front().and_then(|(t, _)| {
+                    if let TcpPhase::Connected { peer, .. } = st.phase
+                        && let Some(src_owner) = self.sockets.get(&peer).map(|p| p.owner)
+                    {
+                        if self.is_link_blocked(src_owner, st.owner) {
+                            return None;
+                        }
+                        if let Some(&clog_until) = self.clogged_links.get(&(src_owner, st.owner)) {
+                            return Some(t.0.max(clog_until.0));
+                        }
+                    }
+                    Some(t.0)
+                });
+                let fin_at = st.pending_fin.and_then(|(t, src_owner)| {
                     if self.is_link_blocked(src_owner, st.owner) {
                         return None;
                     }
                     if let Some(&clog_until) = self.clogged_links.get(&(src_owner, st.owner)) {
                         return Some(t.0.max(clog_until.0));
                     }
-                }
-                Some(t.0)
+                    Some(t.0)
+                });
+                let conn_at = if let TcpPhase::Connecting { remote, .. } = st.phase
+                    && let Some(ready_at) = st.connect_ready_at
+                    && let Some(lid) = self.lookup_bound(&self.listeners, st.owner, remote)
+                    && let Some(l_owner) = self.sockets.get(&lid).map(|l| l.owner)
+                    && !self.is_link_blocked(st.owner, l_owner)
+                    && !self.is_link_blocked(l_owner, st.owner)
+                {
+                    let mut at = ready_at.0;
+                    if let Some(&c) = self.clogged_links.get(&(st.owner, l_owner)) {
+                        at = at.max(c.0);
+                    }
+                    if let Some(&c) = self.clogged_links.get(&(l_owner, st.owner)) {
+                        at = at.max(c.0);
+                    }
+                    if at > self.last_now_ns {
+                        Some(at)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                [data_at, fin_at, conn_at].into_iter().flatten().min()
             })
             .min();
         let udp_min = self
@@ -1401,10 +1634,21 @@ impl DetSocketHub {
                 })
             })
             .min();
-        match (tcp_min, udp_min) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let ka_min = self.next_keep_alive_deadline_ns();
+        [tcp_min, udp_min, ka_min].into_iter().flatten().min()
+    }
+
+    /// Unified next virtual wakeup timestamp across packet delivery, FINs, connect handshakes,
+    /// keep-alive timeouts, link clog expiries, and bandwidth token-bucket refills.
+    pub fn next_wakeup_ns(&self, now: SimTimeNs) -> Option<u64> {
+        [
+            self.next_delivery_ns(),
+            self.next_clog_expiry_ns(now),
+            self.next_bandwidth_refill_ns(now),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Isolate or heal a node across all virtual TCP & UDP links.
@@ -1417,11 +1661,12 @@ impl DetSocketHub {
     }
 
     /// Partition or heal a directional virtual link `(src -> dst)`.
+    /// Delegates to `grey_failure.asymmetric_drop_links` as the single canonical directed-drop set.
     pub fn set_link_partition(&mut self, src: NodeId, dst: NodeId, partitioned: bool) {
         if partitioned {
-            self.partitioned_links.insert((src, dst));
+            self.grey_failure.asymmetric_drop_links.insert((src, dst));
         } else {
-            self.partitioned_links.remove(&(src, dst));
+            self.grey_failure.asymmetric_drop_links.remove(&(src, dst));
         }
     }
 
@@ -1432,36 +1677,104 @@ impl DetSocketHub {
         }
         self.isolated_nodes.contains(&src)
             || self.isolated_nodes.contains(&dst)
-            || self.partitioned_links.contains(&(src, dst))
             || self
                 .grey_failure
                 .asymmetric_drop_links
                 .contains(&(src, dst))
     }
 
-    fn addr_conflicts(bound: &BTreeMap<VirtAddr, SocketId>, addr: VirtAddr) -> bool {
-        bound.keys().any(|existing| {
-            existing.port == addr.port
-                && existing.ip.is_v6() == addr.ip.is_v6()
-                && (existing.ip == addr.ip
-                    || existing.ip.is_unspecified()
-                    || addr.ip.is_unspecified())
+    fn node_for_cluster_ip(ip: VirtIp) -> Option<NodeId> {
+        if let VirtIp::V4([10, 0, hi, lo]) = ip {
+            let id = ((u32::from(hi) << 8) | u32::from(lo)).checked_sub(1)?;
+            Some(NodeId(id))
+        } else {
+            None
+        }
+    }
+
+    /// Checks whether binding `(owner, addr)` conflicts with any live socket in `bound`.
+    /// Under `loopback_isolated`, loopback and wildcard binds are scoped per-node.
+    fn addr_conflicts(
+        &self,
+        bound: &BTreeMap<(NodeId, VirtAddr), SocketId>,
+        owner: NodeId,
+        addr: VirtAddr,
+    ) -> bool {
+        bound.keys().any(|&(existing_node, existing)| {
+            if existing.port != addr.port || existing.ip.is_v6() != addr.ip.is_v6() {
+                return false;
+            }
+            if existing_node == owner {
+                existing.ip == addr.ip || existing.ip.is_unspecified() || addr.ip.is_unspecified()
+            } else if self.loopback_isolated {
+                !addr.ip.is_loopback()
+                    && !addr.ip.is_unspecified()
+                    && !existing.ip.is_loopback()
+                    && !existing.ip.is_unspecified()
+                    && existing.ip == addr.ip
+            } else {
+                existing.ip == addr.ip || existing.ip.is_unspecified() || addr.ip.is_unspecified()
+            }
         })
     }
 
-    fn alloc_ephemeral_addr(&mut self, ip: VirtIp, is_udp: bool) -> Result<VirtAddr, SocketErr> {
+    /// Resolves a bound TCP listener or UDP socket for traffic from `src_owner` to `dst`.
+    /// Under `loopback_isolated`, loopback traffic never crosses nodes and wildcards stay node-scoped.
+    fn lookup_bound(
+        &self,
+        map: &BTreeMap<(NodeId, VirtAddr), SocketId>,
+        src_owner: NodeId,
+        dst: VirtAddr,
+    ) -> Option<SocketId> {
+        let wildcard = VirtAddr {
+            ip: VirtIp::unspecified(dst.ip.is_v6()),
+            port: dst.port,
+        };
+        if self.loopback_isolated && dst.ip.is_loopback() {
+            return map
+                .get(&(src_owner, dst))
+                .or_else(|| map.get(&(src_owner, wildcard)))
+                .copied();
+        }
+        if let Some(&id) = map.get(&(src_owner, dst)) {
+            return Some(id);
+        }
+        if let Some((&_, &id)) = map.iter().find(|&(&(_, a), _)| a == dst) {
+            return Some(id);
+        }
+        if self.loopback_isolated {
+            if let Some(target_node) = Self::node_for_cluster_ip(dst.ip) {
+                return map.get(&(target_node, wildcard)).copied();
+            }
+            return None;
+        }
+        map.get(&(src_owner, wildcard))
+            .copied()
+            .or_else(|| {
+                Self::node_for_cluster_ip(dst.ip)
+                    .and_then(|target_node| map.get(&(target_node, wildcard)).copied())
+            })
+            .or_else(|| {
+                map.iter()
+                    .find(|&(&(_, a), _)| a == wildcard)
+                    .map(|(_, &id)| id)
+            })
+    }
+
+    fn alloc_ephemeral_addr(
+        &mut self,
+        owner: NodeId,
+        ip: VirtIp,
+        is_udp: bool,
+    ) -> Result<VirtAddr, SocketErr> {
         for _ in 0..16_384 {
             let port = self.next_ephemeral_port;
             self.next_ephemeral_port = if port == u16::MAX { 49152 } else { port + 1 };
             let addr = VirtAddr { ip, port };
             let used = if is_udp {
-                Self::addr_conflicts(&self.udp_bound, addr)
-                    || (self.loopback_isolated
-                        && self.local_udp_bound.keys().any(|&(_, a)| a == addr))
+                self.addr_conflicts(&self.udp_bound, owner, addr)
             } else {
-                Self::addr_conflicts(&self.bound_addrs, addr)
-                    || (self.loopback_isolated
-                        && self.local_bound_addrs.keys().any(|&(_, a)| a == addr))
+                self.addr_conflicts(&self.bound_addrs, owner, addr)
             };
             if !used {
                 return Ok(addr);
@@ -1497,6 +1810,8 @@ impl DetSocketHub {
                 peer_closed: false,
                 peer_reset: false,
                 last_activity_ns: self.last_now_ns,
+                pending_fin: None,
+                connect_ready_at: None,
                 options: TcpSocketOptions::default(),
             },
         );
@@ -1537,19 +1852,10 @@ impl DetSocketHub {
                 _ => return Err(SocketErr::InvalidState),
             }
         };
-        let scoped_loopback = self.loopback_isolated && req_addr.ip.is_loopback();
         let resolved = if req_addr.port == 0 {
-            self.alloc_ephemeral_addr(req_addr.ip, false)?
-        } else if scoped_loopback {
-            if self.local_bound_addrs.contains_key(&(owner, req_addr)) {
-                if let Some(st) = self.sockets.get_mut(&id) {
-                    st.phase = TcpPhase::Unbound;
-                }
-                return Err(SocketErr::AddressInUse);
-            }
-            req_addr
+            self.alloc_ephemeral_addr(owner, req_addr.ip, false)?
         } else {
-            if Self::addr_conflicts(&self.bound_addrs, req_addr) {
+            if self.addr_conflicts(&self.bound_addrs, owner, req_addr) {
                 if let Some(st) = self.sockets.get_mut(&id) {
                     st.phase = TcpPhase::Unbound;
                 }
@@ -1557,11 +1863,7 @@ impl DetSocketHub {
             }
             req_addr
         };
-        if scoped_loopback {
-            self.local_bound_addrs.insert((owner, resolved), id);
-        } else {
-            self.bound_addrs.insert(resolved, id);
-        }
+        self.bound_addrs.insert((owner, resolved), id);
         if let Some(st) = self.sockets.get_mut(&id) {
             st.phase = TcpPhase::Bound { local: resolved };
         }
@@ -1591,19 +1893,27 @@ impl DetSocketHub {
                 _ => return Err(SocketErr::InvalidState),
             }
         };
-        if self.loopback_isolated && local.ip.is_loopback() {
-            self.local_listeners.insert((owner, local), id);
-        } else {
-            self.listeners.insert(local, id);
-        }
+        self.listeners.insert((owner, local), id);
         if let Some(st) = self.sockets.get_mut(&id) {
             st.phase = TcpPhase::Listening { local, backlog };
         }
         Ok(())
     }
 
-    /// Begins the WASI two-phase TCP connect to `remote`.
+    /// Begins the WASI two-phase TCP connect to `remote` at the hub's current virtual time.
     pub fn start_connect(&mut self, id: SocketId, remote: VirtAddr) -> Result<(), SocketErr> {
+        self.start_connect_at(id, remote, SimTimeNs(self.last_now_ns))
+    }
+
+    /// Begins the WASI two-phase TCP connect to `remote` at virtual time `now`, scheduling
+    /// cross-node SYN/SYN-ACK RTT latency and respecting active link clogs.
+    pub fn start_connect_at(
+        &mut self,
+        id: SocketId,
+        remote: VirtAddr,
+        now: SimTimeNs,
+    ) -> Result<(), SocketErr> {
+        self.last_now_ns = self.last_now_ns.max(now.0);
         let (owner, is_v6, phase) = {
             let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
             if remote.ip.is_v6() != st.is_v6 {
@@ -1618,56 +1928,69 @@ impl DetSocketHub {
                 } else {
                     VirtIp::loopback(is_v6)
                 };
-                let addr = self.alloc_ephemeral_addr(src_ip, false)?;
-                if self.loopback_isolated && addr.ip.is_loopback() {
-                    self.local_bound_addrs.insert((owner, addr), id);
-                } else {
-                    self.bound_addrs.insert(addr, id);
-                }
+                let addr = self.alloc_ephemeral_addr(owner, src_ip, false)?;
+                self.bound_addrs.insert((owner, addr), id);
                 addr
             }
             TcpPhase::Bound { local } => local,
             _ => return Err(SocketErr::InvalidState),
         };
+        // Cross-node TCP handshake takes 1 RTT (SYN + SYN-ACK) plus any active link clog.
+        let ready_at = if let Some(lid) = self.lookup_bound(&self.listeners, owner, remote)
+            && let Some(l_owner) = self.sockets.get(&lid).map(|l| l.owner)
+            && l_owner != owner
+        {
+            let mut syn_at = now.saturating_add(self.default_delay_ns);
+            if let Some(&c) = self.clogged_links.get(&(owner, l_owner))
+                && c > syn_at
+            {
+                syn_at = c;
+            }
+            let mut syn_ack_at = syn_at.saturating_add(self.default_delay_ns);
+            if let Some(&c) = self.clogged_links.get(&(l_owner, owner))
+                && c > syn_ack_at
+            {
+                syn_ack_at = c;
+            }
+            syn_ack_at
+        } else {
+            now
+        };
         if let Some(st) = self.sockets.get_mut(&id) {
             st.phase = TcpPhase::Connecting { local, remote };
+            st.connect_ready_at = Some(ready_at);
         }
         Ok(())
     }
 
-    /// Completes TCP connect, enforcing family match, listener backlog, and partitions.
+    /// Completes TCP connect at the hub's current virtual time, enforcing family match,
+    /// listener backlog, partitions, clogs, and RTT handshake latency.
     pub fn finish_connect(&mut self, id: SocketId) -> Result<(VirtAddr, VirtAddr), SocketErr> {
-        let (client_owner, local, remote) = {
+        self.finish_connect_at(id, SimTimeNs(self.last_now_ns))
+    }
+
+    /// Completes TCP connect at virtual time `now`, returning `WouldBlock` while RTT latency
+    /// or a directional link clog is still in progress.
+    pub fn finish_connect_at(
+        &mut self,
+        id: SocketId,
+        now: SimTimeNs,
+    ) -> Result<(VirtAddr, VirtAddr), SocketErr> {
+        self.last_now_ns = self.last_now_ns.max(now.0);
+        let (client_owner, local, remote, ready_at) = {
             let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
             match st.phase {
-                TcpPhase::Connecting { local, remote } => (st.owner, local, remote),
+                TcpPhase::Connecting { local, remote } => {
+                    (st.owner, local, remote, st.connect_ready_at)
+                }
                 _ => return Err(SocketErr::InvalidState),
             }
         };
-        let wildcard = VirtAddr {
-            ip: VirtIp::unspecified(remote.ip.is_v6()),
-            port: remote.port,
-        };
-        let listener_opt = if self.loopback_isolated && remote.ip.is_loopback() {
-            self.local_listeners
-                .get(&(client_owner, remote))
-                .or_else(|| {
-                    self.listeners.get(&wildcard).filter(|&&lid| {
-                        self.sockets
-                            .get(&lid)
-                            .is_some_and(|lst| lst.owner == client_owner)
-                    })
-                })
-                .copied()
-        } else {
-            self.listeners
-                .get(&remote)
-                .or_else(|| self.listeners.get(&wildcard))
-                .copied()
-        };
+        let listener_opt = self.lookup_bound(&self.listeners, client_owner, remote);
         let Some(listener_id) = listener_opt else {
             if let Some(st) = self.sockets.get_mut(&id) {
                 st.phase = TcpPhase::Bound { local };
+                st.connect_ready_at = None;
             }
             return Err(SocketErr::ConnectionRefused);
         };
@@ -1681,8 +2004,15 @@ impl DetSocketHub {
         {
             if let Some(st) = self.sockets.get_mut(&id) {
                 st.phase = TcpPhase::Bound { local };
+                st.connect_ready_at = None;
             }
             return Err(SocketErr::ConnectionRefused);
+        }
+        if self.is_link_clogged(client_owner, listener_owner, now)
+            || self.is_link_clogged(listener_owner, client_owner, now)
+            || ready_at.is_some_and(|ready| now < ready)
+        {
+            return Err(SocketErr::WouldBlock);
         }
         let (listener_opts, backlog_full) = {
             let lst = self
@@ -1698,6 +2028,7 @@ impl DetSocketHub {
         if backlog_full {
             if let Some(st) = self.sockets.get_mut(&id) {
                 st.phase = TcpPhase::Bound { local };
+                st.connect_ready_at = None;
             }
             return Err(SocketErr::ConnectionRefused);
         }
@@ -1708,6 +2039,7 @@ impl DetSocketHub {
                 remote: local,
                 peer: id,
             };
+            srv.last_activity_ns = now.0;
             srv.options = listener_opts;
         }
         if let Some(cli) = self.sockets.get_mut(&id) {
@@ -1716,6 +2048,8 @@ impl DetSocketHub {
                 remote,
                 peer: server_sock,
             };
+            cli.connect_ready_at = None;
+            cli.last_activity_ns = now.0;
         }
         if let Some(lst) = self.sockets.get_mut(&listener_id) {
             lst.accept_queue.push_back(server_sock);
@@ -1884,17 +2218,12 @@ impl DetSocketHub {
                             last_refill_ns: now.0,
                             remainder_ns_bytes: 0,
                         });
-                let elapsed_ns = now.0.saturating_sub(bucket.last_refill_ns);
-                if elapsed_ns > 0 {
-                    let num = u128::from(elapsed_ns)
-                        * u128::from(self.grey_failure.bandwidth_bytes_per_sec)
-                        + u128::from(bucket.remainder_ns_bytes);
-                    let added = (num / 1_000_000_000u128) as u64;
-                    let rem = (num % 1_000_000_000u128) as u64;
-                    bucket.tokens = bucket.tokens.saturating_add(added).min(burst);
-                    bucket.remainder_ns_bytes = if bucket.tokens >= burst { 0 } else { rem };
-                    bucket.last_refill_ns = now.0;
-                }
+                Self::refill_bucket(
+                    bucket,
+                    now,
+                    self.grey_failure.bandwidth_bytes_per_sec,
+                    burst,
+                );
                 if bucket.tokens == 0 {
                     return Err(SocketErr::WouldBlock);
                 }
@@ -2010,9 +2339,67 @@ impl DetSocketHub {
         self.send_at(id, &bytes, now)
     }
 
-    /// Half-closes the read and/or write direction of a TCP socket (sequencing FIN after in-flight bytes).
+    /// Enqueues a TCP FIN from `src_owner` to `peer`, respecting partitions, clogs, and FIFO order.
+    fn queue_fin(&mut self, src_owner: NodeId, peer: SocketId, now: SimTimeNs) {
+        let Some((dst_owner, already_closed, last_inflight_at, inflight_empty)) =
+            self.sockets.get(&peer).map(|p| {
+                (
+                    p.owner,
+                    p.peer_closed,
+                    p.in_flight.back().map(|(at, _)| *at),
+                    p.in_flight.is_empty(),
+                )
+            })
+        else {
+            return;
+        };
+        if already_closed {
+            return;
+        }
+        let delay_ns = if src_owner == dst_owner {
+            0
+        } else {
+            self.default_delay_ns
+        };
+        let mut deliver_at = now.saturating_add(delay_ns);
+        if let Some(&clog_until) = self.clogged_links.get(&(src_owner, dst_owner))
+            && clog_until > deliver_at
+        {
+            deliver_at = clog_until;
+        }
+        if let Some(last_at) = last_inflight_at
+            && deliver_at < last_at
+        {
+            deliver_at = last_at;
+        }
+        let blocked = self.is_link_blocked(src_owner, dst_owner);
+        let clogged = self.is_link_clogged(src_owner, dst_owner, now);
+        if let Some(peer_st) = self.sockets.get_mut(&peer) {
+            if !blocked && !clogged && deliver_at <= now && inflight_empty {
+                peer_st.peer_closed = true;
+                peer_st.pending_fin = None;
+            } else {
+                peer_st.pending_fin = Some((deliver_at, src_owner));
+            }
+        }
+    }
+
+    /// Half-closes the read and/or write direction of a TCP socket at the hub's current virtual time.
     pub fn shutdown(&mut self, id: SocketId, read: bool, write: bool) -> Result<(), SocketErr> {
-        let peer = {
+        self.shutdown_at(id, read, write, SimTimeNs(self.last_now_ns))
+    }
+
+    /// Half-closes the read and/or write direction of a TCP socket at `now`, queuing FIN after
+    /// in-flight bytes and respecting active partitions and link clogs.
+    pub fn shutdown_at(
+        &mut self,
+        id: SocketId,
+        read: bool,
+        write: bool,
+        now: SimTimeNs,
+    ) -> Result<(), SocketErr> {
+        self.last_now_ns = self.last_now_ns.max(now.0);
+        let (src_owner, peer) = {
             let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
             let peer = match st.phase {
                 TcpPhase::Connected { peer, .. } => Some(peer),
@@ -2024,48 +2411,45 @@ impl DetSocketHub {
             if write {
                 st.write_shutdown = true;
             }
-            peer
+            (st.owner, peer)
         };
-        if write
-            && let Some(p) = peer
-            && let Some(peer_st) = self.sockets.get_mut(&p)
-        {
-            peer_st.peer_closed = true;
+        if write && let Some(p) = peer {
+            self.queue_fin(src_owner, p, now);
         }
         Ok(())
     }
 
-    /// Closes a TCP socket, releasing its bound port and signaling EOF/RST to its peer.
+    /// Closes a TCP socket at the hub's current virtual time, releasing its bound port and
+    /// queuing FIN/RST to its peer.
     pub fn close(&mut self, id: SocketId) {
+        self.close_at(id, SimTimeNs(self.last_now_ns));
+    }
+
+    /// Closes a TCP socket at virtual time `now`, releasing its bound port and queuing FIN
+    /// respecting active partitions and link clogs.
+    pub fn close_at(&mut self, id: SocketId, now: SimTimeNs) {
+        self.last_now_ns = self.last_now_ns.max(now.0);
         let Some(st) = self.sockets.get_mut(&id) else {
             return;
         };
         let owner = st.owner;
+        st.connect_ready_at = None;
         let old_phase = std::mem::replace(&mut st.phase, TcpPhase::Closed);
         let orphaned: Vec<SocketId> = st.accept_queue.drain(..).collect();
         match old_phase {
             TcpPhase::Bound { local }
             | TcpPhase::ListenPending { local, .. }
             | TcpPhase::Connecting { local, .. } => {
-                if self.bound_addrs.get(&local) == Some(&id) {
-                    self.bound_addrs.remove(&local);
-                }
-                if self.local_bound_addrs.get(&(owner, local)) == Some(&id) {
-                    self.local_bound_addrs.remove(&(owner, local));
+                if self.bound_addrs.get(&(owner, local)) == Some(&id) {
+                    self.bound_addrs.remove(&(owner, local));
                 }
             }
             TcpPhase::Listening { local, .. } => {
-                if self.listeners.get(&local) == Some(&id) {
-                    self.listeners.remove(&local);
+                if self.listeners.get(&(owner, local)) == Some(&id) {
+                    self.listeners.remove(&(owner, local));
                 }
-                if self.local_listeners.get(&(owner, local)) == Some(&id) {
-                    self.local_listeners.remove(&(owner, local));
-                }
-                if self.bound_addrs.get(&local) == Some(&id) {
-                    self.bound_addrs.remove(&local);
-                }
-                if self.local_bound_addrs.get(&(owner, local)) == Some(&id) {
-                    self.local_bound_addrs.remove(&(owner, local));
+                if self.bound_addrs.get(&(owner, local)) == Some(&id) {
+                    self.bound_addrs.remove(&(owner, local));
                 }
                 for srv_id in orphaned {
                     if let Some(srv) = self.sockets.get_mut(&srv_id) {
@@ -2079,15 +2463,10 @@ impl DetSocketHub {
                 }
             }
             TcpPhase::Connected { local, peer, .. } => {
-                if self.bound_addrs.get(&local) == Some(&id) {
-                    self.bound_addrs.remove(&local);
+                if self.bound_addrs.get(&(owner, local)) == Some(&id) {
+                    self.bound_addrs.remove(&(owner, local));
                 }
-                if self.local_bound_addrs.get(&(owner, local)) == Some(&id) {
-                    self.local_bound_addrs.remove(&(owner, local));
-                }
-                if let Some(peer_st) = self.sockets.get_mut(&peer) {
-                    peer_st.peer_closed = true;
-                }
+                self.queue_fin(owner, peer, now);
             }
             TcpPhase::Unbound | TcpPhase::Binding { .. } | TcpPhase::Closed => {}
         }
@@ -2097,10 +2476,26 @@ impl DetSocketHub {
     pub fn is_ready(&self, id: SocketId) -> bool {
         if let Some(st) = self.sockets.get(&id) {
             return match st.phase {
-                TcpPhase::Binding { .. }
-                | TcpPhase::ListenPending { .. }
-                | TcpPhase::Connecting { .. }
-                | TcpPhase::Closed => true,
+                TcpPhase::Binding { .. } | TcpPhase::ListenPending { .. } | TcpPhase::Closed => {
+                    true
+                }
+                TcpPhase::Connecting { remote, .. } => {
+                    let now = SimTimeNs(self.last_now_ns);
+                    let Some(lid) = self.lookup_bound(&self.listeners, st.owner, remote) else {
+                        return true;
+                    };
+                    let Some(l_owner) = self.sockets.get(&lid).map(|l| l.owner) else {
+                        return true;
+                    };
+                    if self.is_link_blocked(st.owner, l_owner)
+                        || self.is_link_blocked(l_owner, st.owner)
+                    {
+                        return true;
+                    }
+                    st.connect_ready_at.is_none_or(|ready| now >= ready)
+                        && !self.is_link_clogged(st.owner, l_owner, now)
+                        && !self.is_link_clogged(l_owner, st.owner, now)
+                }
                 TcpPhase::Listening { .. } => !st.accept_queue.is_empty(),
                 TcpPhase::Connected { .. } => {
                     !st.recv_buf.is_empty()
@@ -2197,23 +2592,10 @@ impl DetSocketHub {
                 _ => return Err(SocketErr::InvalidState),
             }
         };
-        let is_local_isolated = self.loopback_isolated && req_addr.ip.is_loopback();
         let resolved = if req_addr.port == 0 {
-            self.alloc_ephemeral_addr(req_addr.ip, true)?
+            self.alloc_ephemeral_addr(owner, req_addr.ip, true)?
         } else {
-            let conflict = if is_local_isolated {
-                self.local_udp_bound.keys().any(|&(n, existing)| {
-                    n == owner
-                        && existing.port == req_addr.port
-                        && existing.ip.is_v6() == req_addr.ip.is_v6()
-                        && (existing.ip == req_addr.ip
-                            || existing.ip.is_unspecified()
-                            || req_addr.ip.is_unspecified())
-                })
-            } else {
-                Self::addr_conflicts(&self.udp_bound, req_addr)
-            };
-            if conflict {
+            if self.addr_conflicts(&self.udp_bound, owner, req_addr) {
                 if let Some(st) = self.udp_sockets.get_mut(&id) {
                     st.phase = UdpPhase::Unbound;
                 }
@@ -2221,11 +2603,7 @@ impl DetSocketHub {
             }
             req_addr
         };
-        if is_local_isolated {
-            self.local_udp_bound.insert((owner, resolved), id);
-        } else {
-            self.udp_bound.insert(resolved, id);
-        }
+        self.udp_bound.insert((owner, resolved), id);
         if let Some(st) = self.udp_sockets.get_mut(&id) {
             st.phase = UdpPhase::Bound {
                 local: resolved,
@@ -2332,21 +2710,7 @@ impl DetSocketHub {
         if dst.ip.is_v6() != is_v6 || dst.ip.is_unspecified() || dst.port == 0 {
             return Err(SocketErr::InvalidArgument);
         }
-        let wildcard = VirtAddr {
-            ip: VirtIp::unspecified(is_v6),
-            port: dst.port,
-        };
-        let dst_id_opt = if self.loopback_isolated && dst.ip.is_loopback() {
-            self.local_udp_bound
-                .get(&(src_owner, dst))
-                .or_else(|| self.udp_bound.get(&wildcard))
-                .copied()
-        } else {
-            self.udp_bound
-                .get(&dst)
-                .or_else(|| self.udp_bound.get(&wildcard))
-                .copied()
-        };
+        let dst_id_opt = self.lookup_bound(&self.udp_bound, src_owner, dst);
         let Some(dst_id) = dst_id_opt else {
             // UDP datagram to unbound port is silently dropped (standard UDP semantics).
             return Ok(());
@@ -2401,17 +2765,12 @@ impl DetSocketHub {
                             last_refill_ns: now.0,
                             remainder_ns_bytes: 0,
                         });
-                let elapsed_ns = now.0.saturating_sub(bucket.last_refill_ns);
-                if elapsed_ns > 0 {
-                    let num = u128::from(elapsed_ns)
-                        * u128::from(self.grey_failure.bandwidth_bytes_per_sec)
-                        + u128::from(bucket.remainder_ns_bytes);
-                    let added = (num / 1_000_000_000u128) as u64;
-                    let rem = (num % 1_000_000_000u128) as u64;
-                    bucket.tokens = bucket.tokens.saturating_add(added).min(burst);
-                    bucket.remainder_ns_bytes = if bucket.tokens >= burst { 0 } else { rem };
-                    bucket.last_refill_ns = now.0;
-                }
+                Self::refill_bucket(
+                    bucket,
+                    now,
+                    self.grey_failure.bandwidth_bytes_per_sec,
+                    burst,
+                );
                 let cost = (data.len() as u64).max(1);
                 if bucket.tokens < cost {
                     return Ok(());
@@ -2427,7 +2786,11 @@ impl DetSocketHub {
         }
         let sender_addr = VirtAddr {
             ip: if local.ip.is_unspecified() {
-                VirtIp::loopback(is_v6)
+                if self.loopback_isolated && !dst.ip.is_loopback() && !is_v6 {
+                    VirtIp::node_cluster_ipv4(src_owner)
+                } else {
+                    VirtIp::loopback(is_v6)
+                }
             } else {
                 local.ip
             },
@@ -2483,13 +2846,10 @@ impl DetSocketHub {
         if let Some(st) = self.udp_sockets.get_mut(&id) {
             let owner = st.owner;
             let old = std::mem::replace(&mut st.phase, UdpPhase::Closed);
-            if let UdpPhase::Bound { local, .. } = old {
-                if self.udp_bound.get(&local) == Some(&id) {
-                    self.udp_bound.remove(&local);
-                }
-                if self.local_udp_bound.get(&(owner, local)) == Some(&id) {
-                    self.local_udp_bound.remove(&(owner, local));
-                }
+            if let UdpPhase::Bound { local, .. } = old
+                && self.udp_bound.get(&(owner, local)) == Some(&id)
+            {
+                self.udp_bound.remove(&(owner, local));
             }
         }
     }
@@ -2524,23 +2884,23 @@ impl DetSocketHub {
                 }
                 match st.phase {
                     TcpPhase::Listening { local, .. } => {
-                        self.listeners.remove(&local);
-                        self.bound_addrs.remove(&local);
-                        self.local_listeners.remove(&(node, local));
-                        self.local_bound_addrs.remove(&(node, local));
+                        if self.listeners.get(&(node, local)) == Some(&id) {
+                            self.listeners.remove(&(node, local));
+                        }
+                        if self.bound_addrs.get(&(node, local)) == Some(&id) {
+                            self.bound_addrs.remove(&(node, local));
+                        }
                     }
                     TcpPhase::Bound { local }
                     | TcpPhase::ListenPending { local, .. }
                     | TcpPhase::Connecting { local, .. } => {
-                        self.bound_addrs.remove(&local);
-                        self.local_bound_addrs.remove(&(node, local));
+                        if self.bound_addrs.get(&(node, local)) == Some(&id) {
+                            self.bound_addrs.remove(&(node, local));
+                        }
                     }
                     TcpPhase::Connected { local, peer, .. } => {
-                        if self.bound_addrs.get(&local) == Some(&id) {
-                            self.bound_addrs.remove(&local);
-                        }
-                        if self.local_bound_addrs.get(&(node, local)) == Some(&id) {
-                            self.local_bound_addrs.remove(&(node, local));
+                        if self.bound_addrs.get(&(node, local)) == Some(&id) {
+                            self.bound_addrs.remove(&(node, local));
                         }
                         if let Some(peer_st) = self.sockets.get_mut(&peer) {
                             peer_st.peer_reset = true;
@@ -2560,13 +2920,9 @@ impl DetSocketHub {
         for id in doomed_udp {
             if let Some(st) = self.udp_sockets.remove(&id)
                 && let UdpPhase::Bound { local, .. } = st.phase
+                && self.udp_bound.get(&(node, local)) == Some(&id)
             {
-                if self.udp_bound.get(&local) == Some(&id) {
-                    self.udp_bound.remove(&local);
-                }
-                if self.local_udp_bound.get(&(node, local)) == Some(&id) {
-                    self.local_udp_bound.remove(&(node, local));
-                }
+                self.udp_bound.remove(&(node, local));
             }
         }
     }
@@ -3046,7 +3402,6 @@ mod tests {
     fn tcp_delayed_fin_ordering_and_recv_buf_backpressure_drain() {
         let mut hub = DetSocketHub::new();
         hub.set_max_recv_buf_bytes(6);
-        hub.set_default_delay_ns(10_000_000); // 10 ms virtual TCP latency
 
         let srv = hub.create_tcp(NodeId(0));
         let cli = hub.create_tcp(NodeId(1));
@@ -3058,6 +3413,7 @@ mod tests {
         hub.start_connect(cli, addr).unwrap();
         hub.finish_connect(cli).unwrap();
         let accepted = hub.accept(srv).unwrap();
+        hub.set_default_delay_ns(10_000_000); // 10 ms virtual TCP latency
 
         // Backpressure: max_recv_buf_bytes=6 allows a partial 6-byte write, then WouldBlock.
         assert_eq!(
@@ -3296,6 +3652,8 @@ mod tests {
 
         let cli = hub.create_tcp(NodeId(1));
         hub.start_connect(cli, addr).unwrap();
+        let rtt_ns = hub.next_delivery_ns().unwrap();
+        hub.deliver_ready(SimTimeNs(rtt_ns));
         hub.finish_connect(cli).unwrap();
         let accepted = hub.accept(srv).unwrap();
 
@@ -3415,6 +3773,8 @@ mod tests {
 
         let cli = hub.create_tcp(NodeId(1));
         hub.start_connect(cli, addr).unwrap();
+        assert_eq!(hub.finish_connect(cli), Err(SocketErr::WouldBlock));
+        hub.deliver_ready(SimTimeNs(20));
         hub.finish_connect(cli).unwrap();
         let accepted = hub.accept(srv).unwrap();
 
@@ -3691,6 +4051,8 @@ mod tests {
 
         let cli = hub.create_tcp(NodeId(0));
         hub.start_connect(cli, srv_addr).unwrap();
+        // Handshake takes 1 RTT (2 * 5ms = 10ms) from t=6ms -> ready at t=16ms.
+        hub.deliver_ready(SimTimeNs(16_000_000));
         hub.finish_connect(cli).unwrap();
         let _acc = hub.accept(srv).unwrap();
         hub.set_tcp_keep_alive_enabled(cli, true).unwrap();
@@ -3699,10 +4061,425 @@ mod tests {
         hub.set_tcp_keep_alive_count(cli, 3).unwrap();
 
         hub.set_node_isolated(NodeId(1), true);
-        // Before deadline (6M + 10M + 6M = 22M): still connected.
-        assert!(hub.evaluate_keep_alives(SimTimeNs(21_000_000)).is_empty());
+        // Before deadline (16M + 10M + 6M = 32M): still connected.
+        assert!(hub.evaluate_keep_alives(SimTimeNs(31_000_000)).is_empty());
         // At deadline: keep-alive probes fail -> ConnectionReset.
-        assert_eq!(hub.evaluate_keep_alives(SimTimeNs(22_000_000)), vec![cli]);
+        assert_eq!(hub.evaluate_keep_alives(SimTimeNs(32_000_000)), vec![cli]);
         assert_eq!(hub.recv(cli, 16), Err(SocketErr::ConnectionReset));
+    }
+
+    #[test]
+    fn bandwidth_refill_in_deliver_ready_avoids_1ns_spin_livelock() {
+        let mut hub = DetSocketHub::new();
+        hub.set_grey_failure(GreyFailureConfig {
+            bandwidth_bytes_per_sec: 1_000,
+            burst_bytes: 10,
+            ..Default::default()
+        });
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([10, 0, 0, 1], 9101);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect(cli, addr).unwrap();
+        hub.finish_connect(cli).unwrap();
+        let _acc = hub.accept(srv).unwrap();
+
+        // Drain the 10-byte burst completely at t=0.
+        assert_eq!(hub.send_at(cli, &[1u8; 10], SimTimeNs(0)).unwrap(), 10);
+        assert_eq!(
+            hub.send_at(cli, b"x", SimTimeNs(0)),
+            Err(SocketErr::WouldBlock)
+        );
+
+        // Exact next refill for 1 byte at 1000 B/s is 1_000_000 ns (1 ms), never 1 ns spin.
+        assert_eq!(hub.next_bandwidth_refill_ns(SimTimeNs(0)), Some(1_000_000));
+        assert_eq!(
+            hub.next_bandwidth_refill_ns_for(SimTimeNs(0), 5),
+            Some(5_000_000)
+        );
+
+        // deliver_ready refills the bucket cleanly and clears the refill wakeup.
+        assert!(hub.deliver_ready(SimTimeNs(1_000_000)));
+        assert_eq!(hub.next_bandwidth_refill_ns(SimTimeNs(1_000_000)), None);
+        assert_eq!(hub.send_at(cli, b"x", SimTimeNs(1_000_000)).unwrap(), 1);
+
+        // Non-divisible rate (3 B/s): verify exact nanosecond advancement with remainder tracking.
+        let mut hub2 = DetSocketHub::new();
+        hub2.set_grey_failure(GreyFailureConfig {
+            bandwidth_bytes_per_sec: 3,
+            burst_bytes: 1,
+            ..Default::default()
+        });
+        let s2 = hub2.create_tcp(NodeId(0));
+        hub2.start_bind(s2, addr).unwrap();
+        hub2.finish_bind(s2).unwrap();
+        hub2.start_listen(s2, 4).unwrap();
+        hub2.finish_listen(s2).unwrap();
+        let c2 = hub2.create_tcp(NodeId(1));
+        hub2.start_connect(c2, addr).unwrap();
+        hub2.finish_connect(c2).unwrap();
+        let _a2 = hub2.accept(s2).unwrap();
+
+        let mut now = 0u64;
+        assert_eq!(hub2.send_at(c2, b"a", SimTimeNs(now)).unwrap(), 1);
+        for _ in 0..5 {
+            let next = hub2.next_bandwidth_refill_ns(SimTimeNs(now)).unwrap();
+            assert!(
+                next - now >= 333_333_333,
+                "must advance by full token interval, not 1ns spin (delta={})",
+                next - now
+            );
+            now = next;
+            assert!(hub2.deliver_ready(SimTimeNs(now)));
+            assert_eq!(hub2.next_bandwidth_refill_ns(SimTimeNs(now)), None);
+            assert_eq!(hub2.send_at(c2, b"b", SimTimeNs(now)).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn loopback_isolated_scopes_wildcard_and_prevents_udp_cross_node_leak() {
+        let mut hub = DetSocketHub::new();
+        hub.set_loopback_isolated(true);
+        let ns0 = hub.register_node_netns(NodeId(0));
+        let ns1 = hub.register_node_netns(NodeId(1));
+
+        let any_tcp = VirtAddr::v4([0, 0, 0, 0], 8080);
+        let any_udp = VirtAddr::v4([0, 0, 0, 0], 9090);
+        let lo_udp = VirtAddr::v4([127, 0, 0, 1], 9090);
+
+        // Node 0 and Node 1 can both bind 0.0.0.0:8080 (TCP) and 0.0.0.0:9090 (UDP) without collision.
+        let t0 = hub.create_tcp(NodeId(0));
+        hub.start_bind(t0, any_tcp).unwrap();
+        hub.finish_bind(t0).unwrap();
+        hub.start_listen(t0, 4).unwrap();
+        hub.finish_listen(t0).unwrap();
+
+        let t1 = hub.create_tcp(NodeId(1));
+        hub.start_bind(t1, any_tcp).unwrap();
+        hub.finish_bind(t1).unwrap();
+        hub.start_listen(t1, 4).unwrap();
+        hub.finish_listen(t1).unwrap();
+
+        // Same-node 127.0.0.1:8080 still conflicts with Node 0's 0.0.0.0:8080.
+        let t0_dup = hub.create_tcp(NodeId(0));
+        hub.start_bind(t0_dup, VirtAddr::v4([127, 0, 0, 1], 8080))
+            .unwrap();
+        assert_eq!(hub.finish_bind(t0_dup), Err(SocketErr::AddressInUse));
+
+        // Node 0 binds UDP 0.0.0.0:9090; Node 1 sends to 127.0.0.1:9090 before binding -> MUST NOT leak to Node 0!
+        let u0 = hub.create_udp(NodeId(0));
+        hub.udp_start_bind(u0, any_udp).unwrap();
+        hub.udp_finish_bind(u0).unwrap();
+
+        let u1_tx = hub.create_udp(NodeId(1));
+        hub.udp_start_bind(u1_tx, VirtAddr::v4([127, 0, 0, 1], 0))
+            .unwrap();
+        hub.udp_finish_bind(u1_tx).unwrap();
+        hub.udp_send(u1_tx, b"isolated-lo".to_vec(), Some(lo_udp))
+            .unwrap();
+        assert!(
+            hub.udp_recv(u0, 4).unwrap().is_empty(),
+            "Node 1 loopback UDP must never leak into Node 0's 0.0.0.0 listener"
+        );
+
+        // Node 1 binds its own UDP 0.0.0.0:9090 without collision and receives its own loopback traffic.
+        let u1_rx = hub.create_udp(NodeId(1));
+        hub.udp_start_bind(u1_rx, any_udp).unwrap();
+        hub.udp_finish_bind(u1_rx).unwrap();
+        hub.udp_send(u1_tx, b"node1-only".to_vec(), Some(lo_udp))
+            .unwrap();
+        assert!(hub.udp_recv(u0, 4).unwrap().is_empty());
+        let rx1 = hub.udp_recv(u1_rx, 4).unwrap();
+        assert_eq!(rx1.len(), 1);
+        assert_eq!(rx1[0].data, b"node1-only");
+
+        // Cross-node traffic to Node 0's cluster IP routes cleanly to Node 0's 0.0.0.0 bind.
+        let cluster_udp = VirtAddr {
+            ip: ns0.cluster_ip,
+            port: 9090,
+        };
+        hub.udp_send(u1_tx, b"cross-cluster".to_vec(), Some(cluster_udp))
+            .unwrap();
+        let rx0 = hub.udp_recv(u0, 4).unwrap();
+        assert_eq!(rx0.len(), 1);
+        assert_eq!(rx0[0].data, b"cross-cluster");
+
+        // Cross-node TCP connect to Node 1's cluster IP routes to Node 1's 0.0.0.0:8080 listener.
+        let cli0 = hub.create_tcp(NodeId(0));
+        hub.start_connect(
+            cli0,
+            VirtAddr {
+                ip: ns1.cluster_ip,
+                port: 8080,
+            },
+        )
+        .unwrap();
+        hub.finish_connect(cli0).unwrap();
+        assert!(hub.accept(t1).is_ok());
+        assert_eq!(hub.accept(t0), Err(SocketErr::WouldBlock));
+    }
+
+    #[test]
+    fn keep_alive_deadline_included_in_next_delivery_and_next_wakeup() {
+        let mut hub = DetSocketHub::new();
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([10, 0, 0, 1], 9200);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect_at(cli, addr, SimTimeNs(1_000_000))
+            .unwrap();
+        hub.finish_connect_at(cli, SimTimeNs(1_000_000)).unwrap();
+        let _acc = hub.accept(srv).unwrap();
+
+        hub.set_tcp_keep_alive_enabled(cli, true).unwrap();
+        hub.set_tcp_keep_alive_idle_time(cli, 10_000_000).unwrap();
+        hub.set_tcp_keep_alive_interval(cli, 2_000_000).unwrap();
+        hub.set_tcp_keep_alive_count(cli, 3).unwrap();
+
+        // While peer is reachable, keep-alive does not force spurious wakeups.
+        assert_eq!(hub.next_keep_alive_deadline_ns(), None);
+        assert_eq!(hub.next_delivery_ns(), None);
+
+        // Once peer is partitioned, wakeup scheduling surfaces exact deadline (1M + 10M + 6M = 17M).
+        hub.set_link_partition(NodeId(1), NodeId(0), true);
+        assert_eq!(hub.next_keep_alive_deadline_ns(), Some(17_000_000));
+        assert_eq!(hub.next_delivery_ns(), Some(17_000_000));
+        assert_eq!(hub.next_wakeup_ns(SimTimeNs(2_000_000)), Some(17_000_000));
+
+        assert!(hub.deliver_ready(SimTimeNs(17_000_000)));
+        assert_eq!(hub.recv(cli, 16), Err(SocketErr::ConnectionReset));
+        assert_eq!(hub.next_keep_alive_deadline_ns(), None);
+    }
+
+    #[test]
+    fn merkle_root_includes_token_bucket_remainder_ns_bytes() {
+        let mut hub_a = DetSocketHub::new();
+        hub_a.set_grey_failure(GreyFailureConfig {
+            bandwidth_bytes_per_sec: 3,
+            burst_bytes: 1,
+            ..Default::default()
+        });
+        let srv = hub_a.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([10, 0, 0, 1], 9300);
+        hub_a.start_bind(srv, addr).unwrap();
+        hub_a.finish_bind(srv).unwrap();
+        hub_a.start_listen(srv, 4).unwrap();
+        hub_a.finish_listen(srv).unwrap();
+        let cli = hub_a.create_tcp(NodeId(1));
+        hub_a.start_connect(cli, addr).unwrap();
+        hub_a.finish_connect(cli).unwrap();
+        let _acc = hub_a.accept(srv).unwrap();
+
+        assert_eq!(hub_a.send_at(cli, b"a", SimTimeNs(0)).unwrap(), 1);
+        let mut hub_b = hub_a.clone();
+        // Advance hub_a by 100ms (0 whole tokens added, remainder_ns_bytes = 300_000_000).
+        hub_a.deliver_ready(SimTimeNs(100_000_000));
+        // Advance hub_b to the exact same last_refill_ns & tokens=0 by zeroing remainder_ns_bytes.
+        hub_b.deliver_ready(SimTimeNs(100_000_000));
+        hub_b
+            .link_buckets
+            .get_mut(&(NodeId(1), NodeId(0)))
+            .unwrap()
+            .remainder_ns_bytes = 0;
+
+        assert_ne!(
+            hub_a.merkle_root(),
+            hub_b.merkle_root(),
+            "TokenBucketState::remainder_ns_bytes must affect merkle_root"
+        );
+    }
+
+    #[test]
+    fn tcp_rfc_state_tracks_outbound_in_flight_segments_and_fin() {
+        let mut hub = DetSocketHub::new();
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([10, 0, 0, 1], 9400);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect(cli, addr).unwrap();
+        hub.finish_connect(cli).unwrap();
+        let acc = hub.accept(srv).unwrap();
+
+        hub.set_default_delay_ns(10_000_000);
+        hub.send_at(cli, b"hello", SimTimeNs(0)).unwrap();
+        hub.shutdown_at(cli, false, true, SimTimeNs(0)).unwrap();
+
+        // Outbound data+FIN are in flight on `acc`, so `cli` must be FinWait1 (not FinWait2).
+        assert_eq!(hub.tcp_rfc_state(cli), Some(TcpRfcState::FinWait1));
+        assert_eq!(hub.tcp_rfc_state(acc), Some(TcpRfcState::Established));
+
+        assert!(hub.deliver_ready(SimTimeNs(10_000_000)));
+        assert_eq!(hub.tcp_rfc_state(cli), Some(TcpRfcState::FinWait2));
+        assert_eq!(hub.tcp_rfc_state(acc), Some(TcpRfcState::CloseWait));
+    }
+
+    #[test]
+    fn tcp_fin_respects_network_partitions_and_link_clogs() {
+        let mut hub = DetSocketHub::new();
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([10, 0, 0, 1], 9401);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect(cli, addr).unwrap();
+        hub.finish_connect(cli).unwrap();
+        let acc = hub.accept(srv).unwrap();
+
+        // Partition 1 -> 0 before close/shutdown: FIN must not arrive across the partition.
+        hub.set_link_partition(NodeId(1), NodeId(0), true);
+        hub.shutdown_at(cli, false, true, SimTimeNs(10)).unwrap();
+        assert!(!hub.deliver_ready(SimTimeNs(20)));
+        assert_eq!(hub.recv(acc, 16), Err(SocketErr::WouldBlock));
+
+        // Heal partition but clog 1 -> 0 until t=50: FIN waits for clog expiry.
+        hub.set_link_partition(NodeId(1), NodeId(0), false);
+        hub.clog_link(NodeId(1), NodeId(0), SimTimeNs(50));
+        assert_eq!(hub.next_delivery_ns(), Some(50));
+        assert!(!hub.deliver_ready(SimTimeNs(40)));
+        assert_eq!(hub.recv(acc, 16), Err(SocketErr::WouldBlock));
+
+        assert!(hub.deliver_ready(SimTimeNs(50)));
+        assert_eq!(hub.recv(acc, 16).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn finish_connect_respects_rtt_latency_and_link_clogs() {
+        let mut hub = DetSocketHub::new();
+        hub.set_default_delay_ns(5_000_000); // 5ms one-way => 10ms RTT
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([10, 0, 0, 1], 9402);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect_at(cli, addr, SimTimeNs(0)).unwrap();
+        assert!(!hub.is_ready(cli));
+        assert_eq!(hub.next_delivery_ns(), Some(10_000_000));
+        assert_eq!(
+            hub.finish_connect_at(cli, SimTimeNs(9_000_000)),
+            Err(SocketErr::WouldBlock)
+        );
+
+        // Clog reverse path until 25ms: handshake stalls until clog clears.
+        hub.clog_link(NodeId(0), NodeId(1), SimTimeNs(25_000_000));
+        assert_eq!(hub.next_delivery_ns(), Some(25_000_000));
+        assert_eq!(
+            hub.finish_connect_at(cli, SimTimeNs(10_000_000)),
+            Err(SocketErr::WouldBlock)
+        );
+        assert!(hub.deliver_ready(SimTimeNs(25_000_000)));
+        assert!(hub.is_ready(cli));
+        assert!(hub.finish_connect_at(cli, SimTimeNs(25_000_000)).is_ok());
+        assert!(hub.accept(srv).is_ok());
+    }
+
+    #[test]
+    fn asymmetric_drop_links_and_partitioned_links_share_canonical_state() {
+        let mut hub = DetSocketHub::new();
+        hub.set_link_partition(NodeId(1), NodeId(2), true);
+        assert!(
+            hub.grey_failure()
+                .asymmetric_drop_links
+                .contains(&(NodeId(1), NodeId(2)))
+        );
+        assert!(hub.is_link_blocked(NodeId(1), NodeId(2)));
+        assert!(!hub.is_link_blocked(NodeId(2), NodeId(1)));
+
+        hub.set_link_partition(NodeId(1), NodeId(2), false);
+        assert!(
+            !hub.grey_failure()
+                .asymmetric_drop_links
+                .contains(&(NodeId(1), NodeId(2)))
+        );
+        assert!(!hub.is_link_blocked(NodeId(1), NodeId(2)));
+    }
+
+    #[test]
+    fn det_http_rejects_rfc9112_smuggling_and_malformed_headers() {
+        // Conflicting Content-Length + Transfer-Encoding (CL.TE smuggling)
+        let cl_te =
+            b"POST / HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert_eq!(
+            DetHttpRequest::try_parse(cl_te),
+            Err(SocketErr::InvalidArgument)
+        );
+
+        // Multiple differing Content-Length headers
+        let diff_cl = b"POST / HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\nabcdefgh";
+        assert_eq!(
+            DetHttpRequest::try_parse(diff_cl),
+            Err(SocketErr::InvalidArgument)
+        );
+
+        // Comma-separated differing Content-Length
+        let comma_diff = b"POST / HTTP/1.1\r\nContent-Length: 4, 8\r\n\r\nabcdefgh";
+        assert_eq!(
+            DetHttpRequest::try_parse(comma_diff),
+            Err(SocketErr::InvalidArgument)
+        );
+
+        // Identical duplicate Content-Length is accepted per RFC 9112 §6.3
+        let same_cl = b"POST / HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\ntest";
+        let (req, consumed) = DetHttpRequest::try_parse(same_cl).unwrap().unwrap();
+        assert_eq!(req.body, b"test");
+        assert_eq!(consumed, same_cl.len());
+
+        // Signed Content-Length (+4) rejected
+        let signed_cl = b"POST / HTTP/1.1\r\nContent-Length: +4\r\n\r\ntest";
+        assert_eq!(
+            DetHttpRequest::try_parse(signed_cl),
+            Err(SocketErr::InvalidArgument)
+        );
+
+        // Whitespace before colon rejected (RFC 9112 §5.1)
+        let ws_colon = b"POST / HTTP/1.1\r\nContent-Length : 4\r\n\r\ntest";
+        assert_eq!(
+            DetHttpRequest::try_parse(ws_colon),
+            Err(SocketErr::InvalidArgument)
+        );
+
+        // Malformed header missing colon rejected
+        let no_colon = b"GET / HTTP/1.1\r\nBadHeaderLine\r\n\r\n";
+        assert_eq!(
+            DetHttpRequest::try_parse(no_colon),
+            Err(SocketErr::InvalidArgument)
+        );
+
+        // Obs-fold rejected
+        let obs_fold = b"GET / HTTP/1.1\r\nX-Test: a\r\n continued\r\n\r\n";
+        assert_eq!(
+            DetHttpRequest::try_parse(obs_fold),
+            Err(SocketErr::InvalidArgument)
+        );
+
+        // Invalid response status line & Transfer-Encoding smuggling on response
+        let bad_resp_te =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\nok";
+        assert_eq!(
+            DetHttpResponse::try_parse(bad_resp_te),
+            Err(SocketErr::InvalidArgument)
+        );
+        let bad_resp_status = b"HTTP/1.1 99 Bad\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(
+            DetHttpResponse::try_parse(bad_resp_status),
+            Err(SocketErr::InvalidArgument)
+        );
     }
 }
