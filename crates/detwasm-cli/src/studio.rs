@@ -428,6 +428,27 @@ impl StudioTimelineEngine {
         max_steps: u64,
         max_memory_bytes: usize,
     ) -> Result<Self, DetError> {
+        Self::new_with_chaos(
+            wasm_bytes,
+            seed,
+            num_nodes,
+            bug_mode,
+            max_steps,
+            max_memory_bytes,
+            ChaosConfig::default(),
+        )
+    }
+
+    /// Constructs a timeline engine with an explicit [`ChaosConfig`] (e.g. custom scheduler).
+    pub fn new_with_chaos(
+        wasm_bytes: &[u8],
+        seed: Seed64,
+        num_nodes: u32,
+        bug_mode: i32,
+        max_steps: u64,
+        max_memory_bytes: usize,
+        chaos: ChaosConfig,
+    ) -> Result<Self, DetError> {
         let blueprint =
             WasmActorBlueprint::compile(wasm_bytes, &DetEngineOptions::default(), false)?;
         let mut cluster = build_cluster_from_blueprint(
@@ -435,7 +456,7 @@ impl StudioTimelineEngine {
             seed,
             num_nodes,
             bug_mode,
-            ChaosConfig::default(),
+            chaos,
             FaultTapeMode::Record,
             max_memory_bytes,
         )?;
@@ -822,11 +843,27 @@ fn handle_client(
         drain_unread_nonblocking(&mut stream);
         return;
     }
+    let method = parts[0];
     let target = parts[1];
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    let header_deadline = Instant::now() + Duration::from_secs(5);
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     let mut total_header_bytes = 0usize;
     let mut header_count = 0usize;
     loop {
+        #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+        let now_inst = Instant::now();
+        if now_inst >= header_deadline {
+            let _ = write_http_response(
+                &mut stream,
+                "408 Request Timeout",
+                "text/plain; charset=utf-8",
+                b"header read timeout",
+            );
+            drain_unread_nonblocking(&mut stream);
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(header_deadline.saturating_duration_since(now_inst)));
         let remaining = STUDIO_MAX_TOTAL_HEADER_BYTES.saturating_sub(total_header_bytes);
         let line = match read_bounded_line(&mut reader, remaining.max(2)) {
             BoundedLineResult::Line(l) => l,
@@ -909,6 +946,34 @@ fn handle_client(
 
     let path = target.split('?').next().unwrap_or("/");
     if path == "/ws" {
+        if method != "GET" {
+            let _ = write_http_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                "text/plain",
+                b"GET required for WebSocket upgrade",
+            );
+            return;
+        }
+        let upgrade_ok = headers
+            .get("upgrade")
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+        let conn_ok = headers.get("connection").is_some_and(|v| {
+            v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        });
+        let ver_ok = headers
+            .get("sec-websocket-version")
+            .is_some_and(|v| v.trim() == "13");
+        if !upgrade_ok || !conn_ok || !ver_ok {
+            let _ = write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                "text/plain",
+                b"invalid RFC 6455 WebSocket upgrade headers",
+            );
+            return;
+        }
         if let Some(ws_key) = headers.get("sec-websocket-key") {
             let accept = ws_accept_key(ws_key);
             let upgrade = format!(
@@ -979,8 +1044,8 @@ fn handle_client(
         return;
     }
 
-    match path {
-        "/" | "/index.html" => {
+    match (method, path) {
+        ("GET", "/" | "/index.html") => {
             let _ = write_http_response(
                 &mut stream,
                 "200 OK",
@@ -988,7 +1053,7 @@ fn handle_client(
                 STUDIO_UI_HTML.as_bytes(),
             );
         }
-        "/api/state" => {
+        ("GET", "/api/state") => {
             let frame = latest_frame
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -997,7 +1062,7 @@ fn handle_client(
                 let _ = write_http_response(&mut stream, "200 OK", "application/json", &json);
             }
         }
-        "/api/scrub" => {
+        ("POST", "/api/scrub") => {
             let step = parse_query_param(target, "step")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
@@ -1033,6 +1098,14 @@ fn handle_client(
                 }
             }
         }
+        (_, "/" | "/index.html" | "/api/state" | "/api/scrub") => {
+            let _ = write_http_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                "text/plain",
+                b"method not allowed",
+            );
+        }
         _ => {
             let _ = write_http_response(&mut stream, "404 Not Found", "text/plain", b"not found");
         }
@@ -1057,19 +1130,28 @@ pub struct StudioConfig {
     pub port: u16,
     /// Per-actor linear memory limit in bytes.
     pub max_memory_bytes: usize,
+    /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
+    pub scheduler: String,
+    /// PCTCP bug depth when `scheduler == "pctcp"`.
+    pub pctcp_depth: usize,
 }
 
 /// Starts the localhost `detwasm studio` server and blocks until terminated.
 pub fn run_studio(cfg: StudioConfig) -> Result<ExitCode, DetError> {
     let safe_wasm = validate_workspace_path(&cfg.workspace_root, &cfg.wasm)?;
     let wasm_bytes = std::fs::read(&safe_wasm)?;
-    let mut engine = StudioTimelineEngine::new(
+    let chaos = ChaosConfig {
+        scheduler: crate::parse_scheduler_mode(&cfg.scheduler, cfg.pctcp_depth)?,
+        ..ChaosConfig::default()
+    };
+    let mut engine = StudioTimelineEngine::new_with_chaos(
         &wasm_bytes,
         Seed64(cfg.seed),
         cfg.nodes,
         cfg.bug_mode,
         cfg.steps,
         cfg.max_memory_bytes,
+        chaos,
     )?;
     let initial_frame = engine.scrub(0)?;
     let latest_frame = Arc::new(Mutex::new(initial_frame));
@@ -1247,7 +1329,7 @@ mod tests {
         let sd_srv = Arc::clone(&shutdown);
         let tx_srv = tx.clone();
         let srv = std::thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 if let Ok((conn, _)) = listener.accept() {
                     handle_client(conn, &tok_srv, &tx_srv, &latest_srv, &sd_srv);
                 }
@@ -1268,8 +1350,13 @@ mod tests {
         let wrong = send_req("GET /api/state?token=deadbeef HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(wrong.starts_with("HTTP/1.1 401 Unauthorized"));
 
-        let ok = send_req(&format!(
+        let method_err = send_req(&format!(
             "GET /api/scrub?step=50&token={token} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        ));
+        assert!(method_err.starts_with("HTTP/1.1 405 Method Not Allowed"));
+
+        let ok = send_req(&format!(
+            "POST /api/scrub?step=50&token={token} HTTP/1.1\r\nHost: localhost\r\n\r\n"
         ));
         assert!(ok.starts_with("HTTP/1.1 200 OK"));
         assert!(ok.contains("\"step\":50"));

@@ -500,6 +500,12 @@ pub enum Command {
         /// Maximum steps to execute.
         #[arg(long, default_value_t = 400)]
         steps: u64,
+        /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
+        #[arg(long, default_value = "fifo")]
+        scheduler: String,
+        /// PCTCP bug depth when `--scheduler pctcp` is enabled.
+        #[arg(long, default_value_t = 3)]
+        pctcp_depth: usize,
         /// Export an interactive HTML/SVG audit report for the bad run.
         #[arg(long)]
         html_report: Option<PathBuf>,
@@ -554,6 +560,12 @@ pub enum Command {
         /// Localhost port to listen on (`0` chooses an ephemeral port).
         #[arg(long, default_value_t = 7878)]
         port: u16,
+        /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
+        #[arg(long, default_value = "fifo")]
+        scheduler: String,
+        /// PCTCP bug depth when `--scheduler pctcp` is enabled.
+        #[arg(long, default_value_t = 3)]
+        pctcp_depth: usize,
     },
 }
 
@@ -719,7 +731,9 @@ pub fn exit_code_for_error(err: &DetError) -> u8 {
                 || m.starts_with("invalid len in --")
                 || m.starts_with("unsupported shell ")
                 || m.starts_with("--seeds must be")
-                || m.starts_with("invalid cluster manifest:");
+                || m.starts_with("--probe-mem")
+                || m.starts_with("invalid cluster manifest:")
+                || m.starts_with("parse cluster manifest:");
             if is_usage {
                 exit_codes::EXIT_USAGE
             } else {
@@ -774,6 +788,8 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             bug_mode,
             steps,
             port,
+            scheduler,
+            pctcp_depth,
         } => studio::run_studio(studio::StudioConfig {
             wasm: wasm.clone(),
             workspace_root: workspace_root.clone(),
@@ -783,6 +799,8 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
             steps: *steps,
             port: *port,
             max_memory_bytes: actor_memory_limit_bytes(mem_limit_mib),
+            scheduler: scheduler.clone(),
+            pctcp_depth: *pctcp_depth,
         }),
     }
 }

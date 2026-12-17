@@ -789,8 +789,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     c.run(0, true)
                 }
             })
-            .map(|r| r.cluster_merkle_root.to_hex())
-            .unwrap_or_else(|_| art.merkle_root.clone());
+            .map(|r| r.cluster_merkle_root.to_hex())?;
 
             let min_art = ReproArtifact {
                 schema_version: art.schema_version,

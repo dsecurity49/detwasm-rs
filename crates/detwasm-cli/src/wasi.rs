@@ -1402,14 +1402,61 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 return Ok(to_exit_code(EXIT_VIOLATION));
             }
 
-            if check_determinism {
-                let mut det_spec = spec.clone();
-                apply_fuzz_faults(&mut det_spec, fuzz_faults, fuzz_window_ms);
-                let (rep1, viol1) = check_manifest_violation(base_dir, &det_spec, check_isolation)?;
-                if !check_manifest_determinism(base_dir, &det_spec, check_isolation, &rep1, &viol1)?
+            let need_pass_exports = check_determinism
+                || export_elle.is_some()
+                || perfetto.is_some()
+                || html_report.is_some();
+            if need_pass_exports {
+                let mut rep_spec = spec.clone();
+                apply_fuzz_faults(&mut rep_spec, fuzz_faults, fuzz_window_ms);
+                let (rep1, viol1) = check_manifest_violation(base_dir, &rep_spec, check_isolation)?;
+                if check_determinism
+                    && !check_manifest_determinism(
+                        base_dir,
+                        &rep_spec,
+                        check_isolation,
+                        &rep1,
+                        &viol1,
+                    )?
                 {
-                    eprintln!("NON-DETERMINISM DETECTED on cluster seed={}", det_spec.seed);
+                    eprintln!("NON-DETERMINISM DETECTED on cluster seed={}", rep_spec.seed);
                     return Ok(to_exit_code(EXIT_NONDETERMINISM));
+                }
+                if let Some(ref elle_path) = export_elle {
+                    let txns = parse_elle_txns_from_outcomes(&rep1.outcomes);
+                    export_elle_history_json(elle_path, &txns)?;
+                    println!(
+                        "  elle history exported={} ({} ops)",
+                        elle_path.display(),
+                        txns.len()
+                    );
+                }
+                if let Some(ref pf_path) = perfetto {
+                    let (raw_b, zst_b) = export_perfetto_pftrace(pf_path, &rep1.trace_entries)?;
+                    println!(
+                        "  perfetto exported={} ({} entries, {}B proto -> {}B zstd)",
+                        pf_path.display(),
+                        rep1.trace_entries.len(),
+                        raw_b,
+                        zst_b
+                    );
+                }
+                if let Some(ref hp) = html_report {
+                    let bytes = export_html_report(
+                        hp,
+                        &HtmlReportInput {
+                            title: format!("WASI Cluster: {}", manifest.display()),
+                            seed: rep_spec.seed,
+                            status: ReportStatus::Passed,
+                            merkle_root: rep1.final_sockets_merkle.to_hex(),
+                            replay_cmd: Some(make_replay_cmd(rep_spec.seed)),
+                            entries: rep1.trace_entries.clone(),
+                            sometimes_counts: std::collections::BTreeMap::new(),
+                            missing_sometimes: Vec::new(),
+                            guidance: None,
+                        },
+                    )?;
+                    println!("  html_report exported={} ({bytes}B)", hp.display());
                 }
             }
             if let Some(ref sarif_path) = sarif {

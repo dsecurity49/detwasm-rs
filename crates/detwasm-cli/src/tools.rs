@@ -191,11 +191,16 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             bug_mode_good,
             bug_mode_bad,
             steps,
+            scheduler,
+            pctcp_depth,
             html_report,
         } => {
             let good_bytes = std::fs::read(&good_wasm)?;
             let bad_bytes = std::fs::read(&bad_wasm)?;
-            let chaos = ChaosConfig::default();
+            let chaos = ChaosConfig {
+                scheduler: crate::parse_scheduler_mode(&scheduler, pctcp_depth)?,
+                ..ChaosConfig::default()
+            };
 
             let good_bp =
                 WasmActorBlueprint::compile(&good_bytes, &DetEngineOptions::default(), false)?;
@@ -557,6 +562,7 @@ fn run_validate(manifest: &Path) -> Result<ExitCode, DetError> {
             "invalid cluster manifest: `nodes` must contain at least one node".to_string(),
         ));
     }
+    let base_dir = manifest.parent().unwrap_or_else(|| Path::new("."));
     let mut seen_ids = std::collections::BTreeSet::new();
     for node in &spec.nodes {
         if !seen_ids.insert(node.id) {
@@ -570,6 +576,104 @@ fn run_validate(manifest: &Path) -> Result<ExitCode, DetError> {
                 "invalid cluster manifest: node {} has empty component path",
                 node.id
             )));
+        }
+        let comp_path = base_dir.join(&node.component);
+        if !comp_path.is_file() {
+            eprintln!(
+                "warning: node {} component `{}` does not exist on disk yet",
+                node.id,
+                comp_path.display()
+            );
+        }
+    }
+    let check_ppm = |name: &str, val: u32| -> Result<(), DetError> {
+        if val > 1_000_000 {
+            return Err(DetError::Simulation(format!(
+                "invalid cluster manifest: `{name}` ({val}) exceeds 1_000_000 ppm"
+            )));
+        }
+        Ok(())
+    };
+    check_ppm(
+        "tcp_pathology.clog_prob_ppm",
+        spec.tcp_pathology.clog_prob_ppm,
+    )?;
+    check_ppm(
+        "tcp_pathology.rst_prob_ppm",
+        spec.tcp_pathology.rst_prob_ppm,
+    )?;
+    check_ppm("udp_pathology.loss_ppm", spec.udp_pathology.loss_ppm)?;
+    check_ppm(
+        "udp_pathology.duplicate_ppm",
+        spec.udp_pathology.duplicate_ppm,
+    )?;
+    check_ppm(
+        "disk_latency.slow_prob_ppm",
+        spec.disk_latency.slow_prob_ppm,
+    )?;
+    check_ppm(
+        "disk_faults.torn_write_prob_ppm",
+        spec.disk_faults.torn_write_prob_ppm,
+    )?;
+    check_ppm(
+        "disk_faults.fsync_eio_prob_ppm",
+        spec.disk_faults.fsync_eio_prob_ppm,
+    )?;
+    check_ppm(
+        "disk_faults.read_bitrot_prob_ppm",
+        spec.disk_faults.read_bitrot_prob_ppm,
+    )?;
+    check_ppm(
+        "disk_faults.write_misdirect_prob_ppm",
+        spec.disk_faults.write_misdirect_prob_ppm,
+    )?;
+    check_ppm(
+        "disk_faults.phantom_write_prob_ppm",
+        spec.disk_faults.phantom_write_prob_ppm,
+    )?;
+    check_ppm(
+        "disk_faults.crash_corrupt_prob_ppm",
+        spec.disk_faults.crash_corrupt_prob_ppm,
+    )?;
+    for (idx, fault) in spec.faults.iter().enumerate() {
+        let check_node = |field: &str, nid: detwasm_types::NodeId| -> Result<(), DetError> {
+            if !seen_ids.contains(&nid.0) {
+                return Err(DetError::Simulation(format!(
+                    "invalid cluster manifest: fault[{idx}] references unknown node {field}={}",
+                    nid.0
+                )));
+            }
+            Ok(())
+        };
+        match fault {
+            detwasm_runtime::wasi_p2::WasiClusterFault::PartitionNode { node, .. }
+            | detwasm_runtime::wasi_p2::WasiClusterFault::SetDiskQuota { node, .. }
+            | detwasm_runtime::wasi_p2::WasiClusterFault::InjectNextSyncEio { node, .. }
+            | detwasm_runtime::wasi_p2::WasiClusterFault::CorruptDiskSector { node, .. } => {
+                check_node("node", *node)?;
+            }
+            detwasm_runtime::wasi_p2::WasiClusterFault::PowerLossCrash {
+                node, disk_cfg, ..
+            } => {
+                check_node("node", *node)?;
+                check_ppm(
+                    "fault.disk_cfg.torn_write_prob_ppm",
+                    disk_cfg.torn_write_prob_ppm,
+                )?;
+                check_ppm(
+                    "fault.disk_cfg.fsync_eio_prob_ppm",
+                    disk_cfg.fsync_eio_prob_ppm,
+                )?;
+                check_ppm(
+                    "fault.disk_cfg.crash_corrupt_prob_ppm",
+                    disk_cfg.crash_corrupt_prob_ppm,
+                )?;
+            }
+            detwasm_runtime::wasi_p2::WasiClusterFault::LinkPartition { src, dst, .. }
+            | detwasm_runtime::wasi_p2::WasiClusterFault::ClogLink { src, dst, .. } => {
+                check_node("src", *src)?;
+                check_node("dst", *dst)?;
+            }
         }
     }
     println!(
