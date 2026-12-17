@@ -8,7 +8,7 @@ What `detwasm-rs` `0.4.0` supports across platforms, WASI versions, and CLI tool
 | :--- | :--- | :--- |
 | **Repeatability** | Verified | The same seed, `.wasm` binary, workload, and fault config always produce identical memory, disk, socket, and trace hashes. |
 | **Portable Replay** | Verified | Schema v2 `.detrepro` files (backward-compatible with v1) verify the exact BLAKE3 hash of the guest `.wasm` file before replaying; shrunk cluster manifests resolve paths from any working directory. |
-| **Cross-Platform Parity** | Verified in CI | Linux (`x86_64`, `aarch64`), macOS (Apple Silicon, Intel), and Windows (`x86_64`) produce matching canonical 4 KiB page-tree and state hashes. |
+| **Cross-Platform Parity** | Verified in CI | Linux (`x86_64`, `aarch64`), macOS (Apple Silicon in CI; Intel supported), and Windows (`x86_64`) produce matching canonical 4 KiB page-tree and state hashes. |
 
 ## Platform Snapshot Backends
 

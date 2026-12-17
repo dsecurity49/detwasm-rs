@@ -441,23 +441,26 @@ fn test_wasip3_unmodified_tokio_cluster_determinism() {
         .parent()
         .unwrap();
     let manifest = root.join("guests/wasip2_tokio_cluster/Cargo.toml");
+    let guest_target_dir = root.join("target/guest_builds/wasip3_tokio_cluster");
     let status = Command::new("cargo")
         .env_remove("CARGO_TARGET_DIR")
         .env("RUSTFLAGS", "--cfg tokio_unstable")
         .args([
             "build",
+            "--locked",
             "--manifest-path",
             manifest.to_str().unwrap(),
             "--target",
             "wasm32-wasip3",
+            "--target-dir",
+            guest_target_dir.to_str().unwrap(),
             "--release",
         ])
         .status()
         .expect("build wasip2_tokio_cluster for wasm32-wasip3");
     assert!(status.success(), "cargo build tokio wasm32-wasip3 failed");
 
-    let wasm_path = root
-        .join("guests/wasip2_tokio_cluster/target/wasm32-wasip3/release/wasip2-tokio-cluster.wasm");
+    let wasm_path = guest_target_dir.join("wasm32-wasip3/release/wasip2-tokio-cluster.wasm");
     let wasm_bytes = std::fs::read(&wasm_path).expect("read compiled p3 tokio wasm");
 
     for (addr, expected_peer) in [("127.0.0.1:8183", "127.0.0.1"), ("[::1]:8184", "::1")] {

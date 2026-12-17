@@ -454,22 +454,25 @@ fn test_7_sansio_rust_state_machine_cow_swarm_and_ddmin_shrink() {
         .parent()
         .unwrap();
     let manifest = root.join("guests/sansio_kv_core/Cargo.toml");
+    let guest_target_dir = root.join("target/guest_builds/sansio_kv_core");
     let status = std::process::Command::new("cargo")
         .env_remove("CARGO_TARGET_DIR")
         .args([
             "build",
+            "--locked",
             "--manifest-path",
             manifest.to_str().unwrap(),
             "--target",
             "wasm32-unknown-unknown",
+            "--target-dir",
+            guest_target_dir.to_str().unwrap(),
             "--release",
         ])
         .status()
         .expect("build sansio_kv_core");
     assert!(status.success(), "cargo build sansio_kv_core failed");
 
-    let wasm_path = root
-        .join("guests/sansio_kv_core/target/wasm32-unknown-unknown/release/sansio_kv_core.wasm");
+    let wasm_path = guest_target_dir.join("wasm32-unknown-unknown/release/sansio_kv_core.wasm");
     let wasm_bytes = std::fs::read(&wasm_path).expect("read sansio_kv_core.wasm");
 
     let chaos = ChaosConfig::default();

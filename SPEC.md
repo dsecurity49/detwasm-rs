@@ -11,19 +11,21 @@ This document describes how `detwasm-rs` is structured and how it guarantees det
 ## 1. Architecture & Crate Flow
 
 ```text
-detwasm-types  ──▶  detwasm-sansio (#![no_std] guest SDK + WIT contract)
+detwasm-sansio (#![no_std] zero-dependency guest SDK + WIT contract)
+
+detwasm-types
       │
       ├──▶ detwasm-snap (4 KiB page tree, dirty tracking, XOR deltas, store)
       ├──▶ detwasm-sim  (single-threaded event loop, clocks, schedulers, fault tape)
       │         │
-      │         └──▶ detwasm-verify (swarm, explore, shrink, oracles, reports)
+      ├─────────┴──▶ detwasm-runtime (Wasmtime + VFS + sockets + WASI 0.1/0.2/0.3)
       │                   │
-      └───────────────────┴──▶ detwasm-runtime (Wasmtime + VFS + sockets + WASI 0.1/0.2/0.3)
+      └───────────────────┴──▶ detwasm-verify (swarm, explore, shrink, oracles, reports)
                                     │
                                     └──▶ detwasm-cli (CLI subcommands, triage, SARIF, studio)
 ```
 
-- Only `detwasm-runtime` depends on `wasmtime`; all simulation, snapshot, verification, and guest crates stay decoupled from the Wasm runtime and host async runtimes.
+- `detwasm-types`, `detwasm-snap`, `detwasm-sim`, and `detwasm-sansio` stay decoupled from `wasmtime` and host async runtimes; `detwasm-runtime` owns Wasmtime execution, and `detwasm-verify` / `detwasm-cli` build higher-level verification and CLI workflows on top.
 - `detwasm-sansio` has zero dependencies and shares the ABI/WIT contract (`wit/detwasm-sim.wit`) with the host actor harness.
 
 ---
@@ -44,7 +46,7 @@ Given the same seed, `.wasm` binary, workload, and fault config, every run produ
 
 - **Full Wasm state capture:** Before compiling a core actor, `detwasm-runtime::instrument` exports private mutable globals (`__detwasm_g*`), tables (`__detwasm_t*`), and function references so stack pointers and indirect-call tables restore cleanly alongside linear memory. Compiled `Engine`, `Module`, and `InstancePre` are hoisted in `WasmActorBlueprint` and reused across swarm seeds, exploration branches, blame checkpoints, and shrink candidates.
 - **Canonical 4 KiB page tree:** Regardless of host page size (4 KiB on Linux/Windows, 16 KiB on Apple Silicon), linear memory maps into canonical 4 KiB (`SNAP_PAGE_SIZE = 4096`) BLAKE3 `PageTree` leaves with incremental 128-bit Zobrist hashes.
-- **3-tier dirty tracking & delta storage:** Linux uses `mprotect` + `SIGSEGV` (or `PAGEMAP_SCAN` when supported), macOS uses `mprotect` + `SIGBUS`, and Windows uses portable SIMD-accelerated 4 KiB chunk diffing without signal handlers. Modified pages are XOR-delta compressed in `CasSlabArena`, evicted with reference-counted GC (`PurgeTag` / cache tiers), and scheduled via `Revolve` checkpoints for fast interactive timeline scrubbing.
+- **3-tier dirty tracking & delta storage:** Linux uses `mprotect` + `SIGSEGV` (or `PAGEMAP_SCAN` when supported), macOS uses `mprotect` + `SIGBUS`, and Windows uses portable SIMD-accelerated 4 KiB chunk diffing without signal handlers. Modified pages are XOR-delta compressed (with opt-in `CasSlabArena` via `SnapshotStore::with_slab_arena()`), evicted with reference-counted GC (`PurgeTag` / cache tiers), and scheduled via `Revolve` checkpoints for fast interactive timeline scrubbing.
 - **Load-time coverage & symbolization:** Optional branch-edge probes and a bounded CmpLog ring run with automatic fuel headroom/refunds so guest fuel limits stay unchanged. Bytecode offsets are remapped back to the uninstrumented binary so DWARF (`gimli`) and Wasm `name` stack traces resolve accurately.
 
 ---
@@ -53,7 +55,7 @@ Given the same seed, `.wasm` binary, workload, and fault config, every run produ
 
 `detwasm-runtime` serves WASI Preview 1, Preview 2 (`wit/`), and 0.3 (`wit_p3/`) over shared pure-Rust virtual devices without `wasmtime-wasi` or `tokio`:
 
-- **Virtual filesystem (`vfs`):** Two-tier volatile page cache + durable storage modeling `StrictPosix`, `Ext4Ordered` (zero-filled un-fsynced appends), and `XfsReorder` crash semantics, parent-directory `fsync` ordering on hard links/renames, lying `fsync` phantom writes, torn 512-byte writes, quotas (`ENOSPC`), `EIO`, bitrot, misdirected writes, disk latency spikes, and offline double-crash `pathfinder` enumeration.
+- **Virtual filesystem (`vfs`):** Two-tier volatile page cache + durable storage modeling `StrictPosix`, `Ext4Ordered`, `Ext4Writeback` (zero-filled un-fsynced appends), and `XfsReorder` crash semantics, parent-directory `fsync` ordering on hard links/renames, lying `fsync` phantom writes, torn 512-byte writes, quotas (`ENOSPC`), `EIO`, bitrot, misdirected writes, disk latency spikes, and offline double-crash `pathfinder` enumeration.
 - **Virtual networking (`sockets`):** IPv4/IPv6 TCP, UDP, DNS, and deterministic HTTP/1.1 with per-node loopback isolation (`NodeNetNs`), RFC socket lifecycle/GC, rolling `SwizzleClog` clogs, and grey failures (asymmetric drops, deterministic Pareto tail latency, token-bucket bandwidth throttling, and slow-loris 1-byte reads). Idle-time advancement considers pending clog recovery timers so clusters never false-deadlock waiting on a clogged link.
 
 ---

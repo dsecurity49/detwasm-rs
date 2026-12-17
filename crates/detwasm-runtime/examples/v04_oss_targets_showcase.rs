@@ -1,4 +1,4 @@
-//! Landmark v0.4.0 Real OSS Target Harnesses Showcase:
+//! Landmark v0.4.0 Host-API Storage & Networking Harness Showcase (in-process Rust models):
 //!
 //! 1. **OpenRaft-style 3-Node Consensus Cluster** under HotOS '17 Grey Failure
 //!    (`GreyFailureConfig`: asymmetric drop + Pareto heavy-tail latency + slow-loris 1-byte TCP),

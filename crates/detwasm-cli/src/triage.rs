@@ -409,7 +409,7 @@ impl WasmSymbolizer {
 /// Stable SARIF 2.1.0 rule identifiers (`DETWASM001`–`DETWASM007`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SarifRuleId {
-    /// `DETWASM001` — Safety or `always!`/`unreachable!` invariant violation.
+    /// `DETWASM001` — Safety or `always!`/`det_unreachable!` invariant violation.
     DETWASM001,
     /// `DETWASM002` — Linearizability violation (`Porcupine` KV register oracle).
     DETWASM002,
@@ -934,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn sarif_2_1_0_contains_all_seven_rules_and_finding_metadata() {
+    fn sarif_2_1_0_contains_all_eight_rules_and_finding_metadata() {
         assert_eq!(
             SarifRuleId::classify("STALE_LEADER_SPLIT_BRAIN", "stale commit"),
             SarifRuleId::DETWASM001
