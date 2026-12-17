@@ -48,6 +48,17 @@ pub enum FaultTapeMode {
     ReplayAnchored(Vec<ScheduledFault>),
 }
 
+impl FaultTapeMode {
+    /// Stably sorts replay fault tapes so out-of-order entries never inject late.
+    pub fn normalize(&mut self) {
+        match self {
+            Self::Replay(tape) => tape.sort_by_key(|f| (f.trigger_step, f.deliver_at)),
+            Self::ReplayAnchored(tape) => tape.sort_by_key(|f| (f.deliver_at, f.target.0)),
+            Self::Record => {}
+        }
+    }
+}
+
 /// VOPR-style per-seed swarm fault regime (Groce et al., ISSTA '12).
 ///
 /// Samples a sparse subset of active fault axes and non-uniform multipliers from a seed

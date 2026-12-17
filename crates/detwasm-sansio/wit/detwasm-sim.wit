@@ -3,7 +3,8 @@ package detwasm:sim@0.4.0;
 /// Shared message and guidance types for the `detwasm:sim@0.4.0` component contract.
 interface types {
     /// Structured inter-node message carrying fast-path integer header fields
-    /// alongside an optional variable-length byte payload.
+    /// (`src`, `msg-type`, `term`, `key`, `val`) matching the core-Wasm `env::send_msg`
+    /// ABI, plus a reserved `payload` byte list (empty on the 5-i32 fast path).
     record net-msg {
         src: u32,
         msg-type: s32,
@@ -28,8 +29,11 @@ interface types {
 interface host {
     use types.{net-msg, assertion-delta};
 
-    /// Returns the deterministic logical clock in milliseconds for the calling node.
+    /// Returns the deterministic logical monotonic clock in milliseconds for the calling node.
     clock-now: func() -> s64;
+
+    /// Returns the deterministic per-node wall-clock (`REALTIME`) in nanoseconds (may jump under NTP steps).
+    clock-realtime-ns: func() -> s64;
 
     /// Draws a deterministic 64-bit pseudorandom integer from the node's isolated ChaCha8 stream.
     rand-u64: func() -> u64;
@@ -56,7 +60,11 @@ interface host {
     det-guide-numeric: func(id: string, maximize: bool, left: s64, right: s64);
 
     /// Emits a directed boolean assertion delta (`true-inc`, `false-inc`, `maximize-true`).
+    /// Core-Wasm guests use legacy v1 `env::det_guide_bool` (`maximize-true = true`) or `det-guide-bool-v2`.
     det-guide-bool: func(id: string, delta: assertion-delta);
+
+    /// Direct runtime-ABI mirror of `env::det_guide_bool_v2` with explicit `maximize-true` and clause counts.
+    det-guide-bool-v2: func(id: string, maximize-true: bool, true-count: u32, total-count: u32);
 }
 
 /// Core Sans-I/O protocol state-machine exports driven by `detwasm-sim`.

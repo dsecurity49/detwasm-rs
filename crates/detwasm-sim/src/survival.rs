@@ -596,6 +596,15 @@ pub struct EmergencyReproInput<'a> {
     pub recent_trace: &'a [TraceEntryV2],
 }
 
+/// Serializable snapshot of [`MemoryParachute`] deployment state for deterministic rollback.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryParachuteState {
+    /// Whether the parachute had been deployed at snapshot time.
+    pub deployed: bool,
+    /// Emergency `.detrepro` JSON flushed into the parachute buffer at snapshot time (if any).
+    pub flushed_json: String,
+}
+
 /// Dave Plummer / SQLite-style pre-allocated `256 KiB` emergency parachute.
 ///
 /// Holds a `256 KiB` heap reserve + a `64 KiB` pre-allocated formatting buffer and an optional
@@ -605,6 +614,7 @@ pub struct EmergencyReproInput<'a> {
 /// **zero heap allocations**.
 pub struct MemoryParachute {
     reserve: Option<Box<[u8]>>,
+    reserve_bytes: usize,
     format_buf: String,
     output_file: Option<File>,
     deployed: bool,
@@ -621,9 +631,34 @@ impl MemoryParachute {
     pub fn new(reserve_bytes: usize, output_file: Option<File>) -> Self {
         Self {
             reserve: Some(vec![0xA5u8; reserve_bytes].into_boxed_slice()),
+            reserve_bytes,
             format_buf: String::with_capacity(PARACHUTE_FORMAT_BUF_BYTES),
             output_file,
             deployed: false,
+        }
+    }
+
+    /// Captures the parachute's deployment state and flushed JSON buffer for snapshot rollback.
+    pub fn snapshot_state(&self) -> MemoryParachuteState {
+        MemoryParachuteState {
+            deployed: self.deployed,
+            flushed_json: if self.deployed {
+                self.format_buf.clone()
+            } else {
+                String::new()
+            },
+        }
+    }
+
+    /// Restores deployment state, flushed JSON buffer, and reserve arming from a snapshot.
+    pub fn restore_state(&mut self, state: &MemoryParachuteState) {
+        self.deployed = state.deployed;
+        self.format_buf.clear();
+        if state.deployed {
+            self.format_buf.push_str(&state.flushed_json);
+            let _ = self.reserve.take();
+        } else if self.reserve.is_none() {
+            self.reserve = Some(vec![0xA5u8; self.reserve_bytes].into_boxed_slice());
         }
     }
 

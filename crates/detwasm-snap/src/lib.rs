@@ -365,7 +365,7 @@ impl<S> SnapshotStore<S> {
             meta_bytes: 0,
             tracked_bytes: 0,
             memory_budget_bytes: None,
-            cgroup_high_water_ratio: Some(DEFAULT_CGROUP_HIGH_WATER_RATIO),
+            cgroup_high_water_ratio: None,
             slab: CasSlabArena::new(),
             slab_enabled: false,
             total_delta_pages: 0,
@@ -395,7 +395,7 @@ impl<S> SnapshotStore<S> {
         self.memory_budget_bytes
     }
 
-    /// Configures the cgroup memory utilization high-water threshold (default `0.82`).
+    /// Configures the cgroup memory utilization high-water threshold (opt-in; `None` by default).
     pub fn set_cgroup_high_water_ratio(&mut self, ratio: Option<f64>) {
         self.cgroup_high_water_ratio = ratio;
     }
@@ -639,7 +639,7 @@ impl<S> SnapshotStore<S> {
         {
             self.evict_to_budget_excluding(limit, Some(id));
         }
-        if id.0.is_multiple_of(256) {
+        if id.0.is_multiple_of(256) && self.cgroup_high_water_ratio.is_some() {
             self.enforce_memory_pressure_with_ratio(cgroup_memory_ratio(), Some(id));
         }
         id
@@ -665,9 +665,12 @@ impl<S> SnapshotStore<S> {
             self.slab.resolve_page(pid, &mut buf).ok()?;
             updates.push((page_idx, Some(Arc::new(buf))));
         }
-        Some(
-            PageTree::empty(node.memory.byte_len).apply_dirty_batch(node.memory.byte_len, &updates),
-        )
+        let rebuilt =
+            PageTree::empty(node.memory.byte_len).apply_dirty_batch(node.memory.byte_len, &updates);
+        if rebuilt.root_hash != node.memory.root_hash {
+            return None;
+        }
+        Some(rebuilt)
     }
 
     /// Returns total live bytes occupied inside the embedded [`CasSlabArena`].
@@ -796,6 +799,11 @@ impl<S> SnapshotStore<S> {
         self.entries.get(&id).map(|e| &e.snapshot)
     }
 
+    /// Returns `true` if `id` is currently live in the store.
+    pub fn contains(&self, id: SnapshotId) -> bool {
+        self.entries.contains_key(&id)
+    }
+
     /// Looks up the surviving [`EliteRecipe`] for a live or evicted snapshot.
     pub fn elite_recipe(&self, id: SnapshotId) -> Option<&EliteRecipe> {
         if let Some(e) = self.entries.get(&id) {
@@ -820,7 +828,11 @@ impl<S> SnapshotStore<S> {
         self.evict_cache_tier_excluding(None)
     }
 
-    fn evict_cache_tier_excluding(&mut self, exclude_id: Option<SnapshotId>) -> Vec<SnapshotId> {
+    /// Evicts unretained [`PurgeTag::Cache`] leaf snapshots except `exclude_id`, returning evicted IDs.
+    pub fn evict_cache_tier_excluding(
+        &mut self,
+        exclude_id: Option<SnapshotId>,
+    ) -> Vec<SnapshotId> {
         let mut evicted = Vec::new();
         loop {
             let victim = self
@@ -856,7 +868,8 @@ impl<S> SnapshotStore<S> {
         self.evict_to_budget_excluding(target_bytes, None)
     }
 
-    fn evict_to_budget_excluding(
+    /// Runs deterministic `BudgetDAG-GC` while protecting `exclude_id` from eviction, returning evicted IDs.
+    pub fn evict_to_budget_excluding(
         &mut self,
         target_bytes: usize,
         exclude_id: Option<SnapshotId>,
@@ -1718,11 +1731,18 @@ mod tests {
             PurgeTag::Cache,
             None,
         );
+        assert!(
+            store
+                .enforce_memory_pressure_with_ratio(Some(0.95), None)
+                .is_empty(),
+            "cgroup pressure shedding must be opt-in by default"
+        );
+        store.set_cgroup_high_water_ratio(Some(DEFAULT_CGROUP_HIGH_WATER_RATIO));
         let shed = store.enforce_memory_pressure_with_ratio(Some(0.95), None);
         assert_eq!(
             shed,
             vec![s4],
-            "pressure shed must evict Cache leaf s4 only"
+            "pressure shed must evict Cache leaf s4 only once enabled"
         );
         assert!(
             store.get(s0).is_some(),
@@ -1780,5 +1800,55 @@ mod tests {
         assert_eq!(diff.memory_diffs[0].right.len(), 16);
         assert_eq!(diff.memory_diffs[1].byte_offset, 200);
         assert_eq!(diff.memory_diffs[1].right, vec![0x22; 4]);
+    }
+
+    #[test]
+    fn reconstruct_node_page_tree_verifies_root_hash() {
+        let mut store: SnapshotStore<u64> = SnapshotStore::with_slab_arena();
+        let leaf = Arc::new([0x5Au8; SNAP_PAGE_SIZE]);
+        let mut node = sample_node(0, 0, 1);
+        node.memory =
+            PageTree::empty(SNAP_PAGE_SIZE).apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(leaf))]);
+        let s0 = store.insert(None, SimTimeNs(0), vec![node], 0);
+        assert!(store.reconstruct_node_page_tree(s0, 0).is_some());
+
+        // Corrupt expected root hash on the stripped snapshot; reconstruction must reject it.
+        let entry = store.entries.get_mut(&s0).unwrap();
+        let mut nodes = (*entry.snapshot.nodes).clone();
+        nodes[0].memory.root_hash.0[0] ^= 0xFF;
+        entry.snapshot.nodes = Arc::new(nodes);
+        assert!(
+            store.reconstruct_node_page_tree(s0, 0).is_none(),
+            "reconstruct_node_page_tree must return None on root_hash mismatch"
+        );
+    }
+
+    #[test]
+    fn cgroup_high_water_ratio_is_opt_in_by_default() {
+        let mut store: SnapshotStore<u64> = SnapshotStore::new();
+        assert_eq!(store.cgroup_high_water_ratio(), None);
+        let s0 = store.insert_with_tag(
+            None,
+            SimTimeNs(0),
+            vec![sample_node(0, 0, 1)],
+            0,
+            PurgeTag::Cache,
+            None,
+        );
+        assert!(
+            store
+                .enforce_memory_pressure_with_ratio(Some(0.99), None)
+                .is_empty()
+        );
+        assert!(store.contains(s0));
+
+        store.set_cgroup_high_water_ratio(Some(DEFAULT_CGROUP_HIGH_WATER_RATIO));
+        assert_eq!(
+            store.cgroup_high_water_ratio(),
+            Some(DEFAULT_CGROUP_HIGH_WATER_RATIO)
+        );
+        let evicted = store.enforce_memory_pressure_with_ratio(Some(0.99), None);
+        assert_eq!(evicted, vec![s0]);
+        assert!(!store.contains(s0));
     }
 }

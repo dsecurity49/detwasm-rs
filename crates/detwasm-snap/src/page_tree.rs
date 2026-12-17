@@ -266,7 +266,8 @@ impl PageTree {
 
     /// Returns `true` when non-zero leaf buffers have been offloaded to [`crate::CasSlabArena`].
     #[inline]
-    pub(crate) fn is_stripped(&self) -> bool {
+    /// Returns `true` if leaf buffers were stripped after offloading to [`crate::CasSlabArena`].
+    pub fn is_stripped(&self) -> bool {
         self.non_zero_pages > 0 && self.root.is_zero()
     }
 

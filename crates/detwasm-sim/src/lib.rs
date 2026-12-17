@@ -40,9 +40,9 @@ use scheduler::{DporState, PctcpState, PosState, QlState, UrwState};
 pub use scheduler::{EventKind, NodeLifecycle, ScheduledEvent, SchedulerMode, events_conflict};
 pub use survival::{
     DEFAULT_MAX_ARENA_BYTES, DEFAULT_PARACHUTE_RESERVE_BYTES, EmergencyReproInput,
-    MAX_NET_FRAME_BYTES, MAX_SPARSE_UNIVERSE, MemoryParachute, NetFrameArena, NetFrameRef,
-    NodeClockConfig, NodeClockState, PARACHUTE_FORMAT_BUF_BYTES, RadixTimingWheel, SparseSetU32,
-    SurvivalLadder, SurvivalTier, WorkerScratch,
+    MAX_NET_FRAME_BYTES, MAX_SPARSE_UNIVERSE, MemoryParachute, MemoryParachuteState, NetFrameArena,
+    NetFrameRef, NodeClockConfig, NodeClockState, PARACHUTE_FORMAT_BUF_BYTES, RadixTimingWheel,
+    SparseSetU32, SurvivalLadder, SurvivalTier, WorkerScratch,
 };
 
 /// Inter-node message routed through [`SimCluster`]'s simulated network.
@@ -476,10 +476,13 @@ pub struct SimStateSnapshot {
     trace_entries: Vec<TraceEntry>,
     #[serde(skip)]
     trace_entries_v2: Vec<TraceEntryV2>,
+    #[allow(dead_code)]
     #[serde(default)]
     net_frames_len: usize,
     #[serde(default)]
     parachute_deployed: bool,
+    #[serde(default)]
+    parachute_state: Option<MemoryParachuteState>,
     #[serde(default = "default_next_trace_seq")]
     next_trace_seq: u64,
     #[serde(default)]
@@ -687,9 +690,7 @@ impl<N: SimNode> SimCluster<N> {
             }
         }
         let mut fault_mode = fault_mode;
-        if let FaultTapeMode::ReplayAnchored(ref mut tape) = fault_mode {
-            tape.sort_by_key(|f| (f.deliver_at, f.target.0));
-        }
+        fault_mode.normalize();
         let num_nodes = nodes.len() as u32;
         let pctcp = match chaos.scheduler {
             SchedulerMode::Pctcp { depth, .. } => {
@@ -826,6 +827,7 @@ impl<N: SimNode> SimCluster<N> {
     /// [`Self::survival_ladder`] (Apollo `1202` 4-tier survival).
     pub fn set_memory_budget_bytes(&mut self, budget: Option<usize>) {
         self.snapshots.set_memory_budget_bytes(budget);
+        self.prune_trace_hashers();
         self.survival_ladder.set_budget_bytes(budget);
     }
 
@@ -858,12 +860,12 @@ impl<N: SimNode> SimCluster<N> {
     }
 
     /// Exports the learned Q-table from the [`SchedulerMode::Ql`] scheduler for persistence across runs.
-    pub fn export_ql_table(&self) -> BTreeMap<(u64, u32), i64> {
+    pub fn export_ql_table(&self) -> BTreeMap<(u64, u64), i64> {
         self.ql.export_q_table()
     }
 
     /// Imports a previously exported Q-table into the [`SchedulerMode::Ql`] scheduler.
-    pub fn import_ql_table(&mut self, table: &BTreeMap<(u64, u32), i64>) {
+    pub fn import_ql_table(&mut self, table: &BTreeMap<(u64, u64), i64>) {
         self.ql.import_q_table(table);
     }
 
@@ -887,15 +889,24 @@ impl<N: SimNode> SimCluster<N> {
         self.net_frames.get(handle)
     }
 
+    fn prune_trace_hashers(&mut self) {
+        self.trace_hashers
+            .retain(|id, _| self.snapshots.contains(*id));
+    }
+
     /// Computes strictly deterministic memory usage tracked by the simulator (never mixing live
     /// host OS RSS into simulation state) and runs [`Self::check_memory_pressure`].
     pub fn evaluate_survival_now(&mut self) -> SurvivalTier {
+        self.evaluate_survival_excluding(None)
+    }
+
+    fn evaluate_survival_excluding(&mut self, exclude_id: Option<SnapshotId>) -> SurvivalTier {
         let used = self
             .snapshots
             .tracked_bytes()
             .saturating_add(self.net_frames.len_bytes());
         let flag = self.emergency_stop_flag.clone();
-        self.check_memory_pressure(used, flag.as_deref())
+        self.check_memory_pressure_excluding(used, flag.as_deref(), exclude_id)
     }
 
     /// Evaluates Apollo `1202` memory pressure against `used_bytes`, shedding `PU_CACHE` on
@@ -906,11 +917,20 @@ impl<N: SimNode> SimCluster<N> {
         used_bytes: usize,
         emergency_flag: Option<&AtomicBool>,
     ) -> SurvivalTier {
+        self.check_memory_pressure_excluding(used_bytes, emergency_flag, None)
+    }
+
+    fn check_memory_pressure_excluding(
+        &mut self,
+        used_bytes: usize,
+        emergency_flag: Option<&AtomicBool>,
+        exclude_id: Option<SnapshotId>,
+    ) -> SurvivalTier {
         let tier = self.survival_ladder.evaluate(used_bytes, emergency_flag);
         match tier {
             SurvivalTier::Tier0Green => {}
             SurvivalTier::Tier1Yellow => {
-                for id in self.snapshots.evict_cache_tier_with_ids() {
+                for id in self.snapshots.evict_cache_tier_excluding(exclude_id) {
                     self.trace_hashers.remove(&id);
                 }
             }
@@ -920,7 +940,7 @@ impl<N: SimNode> SimCluster<N> {
                     .memory_budget_bytes()
                     .map(|b| b / 2)
                     .unwrap_or(0);
-                for id in self.snapshots.evict_to_budget_with_ids(target) {
+                for id in self.snapshots.evict_to_budget_excluding(target, exclude_id) {
                     self.trace_hashers.remove(&id);
                 }
                 self.record_trace_full(
@@ -933,7 +953,7 @@ impl<N: SimNode> SimCluster<N> {
                 );
             }
             SurvivalTier::Tier3Red => {
-                for id in self.snapshots.evict_cache_tier_with_ids() {
+                for id in self.snapshots.evict_cache_tier_excluding(exclude_id) {
                     self.trace_hashers.remove(&id);
                 }
                 self.parachute_deployed = true;
@@ -1099,9 +1119,7 @@ impl<N: SimNode> SimCluster<N> {
 
     /// Switches fault mode and resets `replay_cursor` to `0`.
     pub fn set_fault_mode(&mut self, mut mode: FaultTapeMode) {
-        if let FaultTapeMode::ReplayAnchored(ref mut tape) = mode {
-            tape.sort_by_key(|f| (f.deliver_at, f.target.0));
-        }
+        mode.normalize();
         self.fault_mode = mode;
         self.replay_cursor = 0;
     }
@@ -2219,7 +2237,15 @@ impl<N: SimNode> SimCluster<N> {
             }
         }
         let (snap_id, _) = self.snapshot(None)?;
-        let root = self.snapshots.get(snap_id).unwrap().cluster_hash;
+        let root = self
+            .snapshots
+            .get(snap_id)
+            .ok_or_else(|| {
+                DetError::Snapshot(format!(
+                    "final snapshot {snap_id:?} was evicted before reading cluster hash"
+                ))
+            })?
+            .cluster_hash;
         self.release_snapshot(snap_id);
 
         Ok(RunReport {
@@ -2311,6 +2337,10 @@ impl<N: SimNode> SimCluster<N> {
             },
             net_frames_len: self.net_frames.len_bytes(),
             parachute_deployed: self.parachute_deployed,
+            parachute_state: self
+                .memory_parachute
+                .as_ref()
+                .map(MemoryParachute::snapshot_state),
             next_trace_seq: self.next_trace_seq,
             msg_send_trace_seq: self.msg_send_trace_seq.clone(),
             msg_frame_refs: self.msg_frame_refs.clone(),
@@ -2326,8 +2356,10 @@ impl<N: SimNode> SimCluster<N> {
             self.last_merkle_root = snap.cluster_hash.0;
         }
         self.trace_hashers.insert(id, self.trace_hasher.clone());
+        self.prune_trace_hashers();
         if self.snapshots.memory_budget_bytes().is_some() {
-            let _ = self.evaluate_survival_now();
+            let _ = self.evaluate_survival_excluding(Some(id));
+            self.prune_trace_hashers();
         }
         Ok((id, total_dirty_pages))
     }
@@ -2493,8 +2525,22 @@ impl<N: SimNode> SimCluster<N> {
             .clone();
 
         let mut patched_pages = 0usize;
-        for (node, ns) in self.nodes.iter_mut().zip(snap.nodes.iter()) {
-            patched_pages += node.restore_snapshot(ns)?;
+        for (node_idx, (node, ns)) in self.nodes.iter_mut().zip(snap.nodes.iter()).enumerate() {
+            if ns.memory.is_stripped() {
+                let full_mem = self
+                    .snapshots
+                    .reconstruct_node_page_tree(target_id, node_idx)
+                    .ok_or_else(|| {
+                        DetError::Snapshot(format!(
+                            "failed to reconstruct slab PageTree for {target_id:?} / node {node_idx}"
+                        ))
+                    })?;
+                let mut full_ns = ns.clone();
+                full_ns.memory = full_mem;
+                patched_pages += node.restore_snapshot(&full_ns)?;
+            } else {
+                patched_pages += node.restore_snapshot(ns)?;
+            }
         }
 
         let st = snap.sim_state.as_ref();
@@ -2517,8 +2563,18 @@ impl<N: SimNode> SimCluster<N> {
         self.cov_edges
             .restore_from_iter(st.cov_edges.iter().copied());
         self.scratch.reset_for_branch();
-        self.net_frames.truncate_bytes(st.net_frames_len);
+        // Keep `net_frames` append-only across branches so frame refs in other live snapshots stay valid.
         self.parachute_deployed = st.parachute_deployed;
+        if let Some(ref mut parachute) = self.memory_parachute {
+            if let Some(ref pstate) = st.parachute_state {
+                parachute.restore_state(pstate);
+            } else {
+                parachute.restore_state(&MemoryParachuteState {
+                    deployed: st.parachute_deployed,
+                    flushed_json: String::new(),
+                });
+            }
+        }
         self.next_trace_seq = st.next_trace_seq;
         self.msg_send_trace_seq = st.msg_send_trace_seq.clone();
         self.msg_frame_refs = st.msg_frame_refs.clone();
@@ -4432,5 +4488,324 @@ mod tests {
             vec![777, 333, 111],
             "TraceEntryV2::fuel_consumed_le must be recorded on FuelExhausted, Trapped, and Completed"
         );
+    }
+
+    #[test]
+    fn run_with_probe_does_not_panic_under_tier2_survival_pressure() {
+        let seed = Seed64(4242);
+        let nodes = vec![
+            MockNode::new(NodeId(0), seed, 1),
+            MockNode::new(NodeId(1), seed, 2),
+        ];
+        let mut c = SimCluster::new(seed, nodes, quiet_chaos(), 0).unwrap();
+        // Set a tiny budget so the final snapshot inside run_with_probe immediately crosses Tier2Orange.
+        c.set_memory_budget_bytes(Some(1024));
+        let report = c.run_with_probe(5, false, |_, _, _, _| {}).unwrap();
+        assert_eq!(report.steps, 5);
+        assert_eq!(
+            c.snapshots.len(),
+            0,
+            "final snapshot should be released cleanly"
+        );
+    }
+
+    #[test]
+    fn trace_hashers_pruned_on_internal_snapshot_eviction() {
+        let seed = Seed64(5151);
+        let nodes = vec![
+            MockNode::new(NodeId(0), seed, 1),
+            MockNode::new(NodeId(1), seed, 2),
+        ];
+        let mut c = SimCluster::new(seed, nodes, quiet_chaos(), 0).unwrap();
+
+        let (s1, _) = c.snapshot(None).unwrap();
+        let (s2, _) = c.snapshot(None).unwrap();
+        let (s3, _) = c.snapshot(None).unwrap();
+        assert_eq!(c.trace_hashers.len(), 3);
+        assert_eq!(c.snapshots.len(), 3);
+
+        // Tightening the budget evicts old snapshots internally via SnapshotStore::set_memory_budget_bytes.
+        c.set_memory_budget_bytes(Some(1));
+        assert!(
+            c.snapshots.len() < 3,
+            "budget eviction must evict unretained Frontier leaves"
+        );
+        assert_eq!(
+            c.trace_hashers.len(),
+            c.snapshots.len(),
+            "trace_hashers must be pruned on set_memory_budget_bytes eviction"
+        );
+
+        // Further snapshot inserts under budget must keep trace_hashers synced with live snapshots.
+        let (s4, _) = c.snapshot(None).unwrap();
+        assert!(c.snapshots.contains(s4));
+        assert_eq!(
+            c.trace_hashers.len(),
+            c.snapshots.len(),
+            "trace_hashers must stay synced after insert budget/survival eviction"
+        );
+        let _ = (s1, s2, s3);
+    }
+
+    #[test]
+    fn restore_keeps_shared_net_frame_arena_valid_for_other_snapshots() {
+        let seed = Seed64(6161);
+        let nodes = vec![
+            MockNode::new(NodeId(0), seed, 1),
+            MockNode::new(NodeId(1), seed, 2),
+        ];
+        let mut c = SimCluster::new(seed, nodes, quiet_chaos(), 0).unwrap();
+
+        let (snap_a, _) = c.snapshot(None).unwrap();
+        let frame_b = c.push_net_frame(b"branch-b-payload").unwrap();
+        let (snap_b, _) = c.snapshot(Some(snap_a)).unwrap();
+
+        // Restore back to snap_a and push a different frame on branch C.
+        c.restore(snap_a).unwrap();
+        let frame_c = c.push_net_frame(b"branch-c-payload").unwrap();
+        assert_eq!(
+            c.get_net_frame(frame_c),
+            Some(b"branch-c-payload".as_slice())
+        );
+
+        // Frame from live sibling snap_b must still resolve intact.
+        assert_eq!(
+            c.get_net_frame(frame_b),
+            Some(b"branch-b-payload".as_slice()),
+            "restore must not truncate NetFrameArena and invalidate sibling snapshot frame refs"
+        );
+        c.restore(snap_b).unwrap();
+        assert_eq!(
+            c.get_net_frame(frame_b),
+            Some(b"branch-b-payload".as_slice())
+        );
+    }
+
+    #[test]
+    fn restore_reverts_memory_parachute_internal_state() {
+        let seed = Seed64(7171);
+        let nodes = vec![
+            MockNode::new(NodeId(0), seed, 1),
+            MockNode::new(NodeId(1), seed, 2),
+        ];
+        let mut c = SimCluster::new(seed, nodes, quiet_chaos(), 0).unwrap();
+        c.set_memory_budget_bytes(Some(1024));
+        c.set_memory_parachute(Some(MemoryParachute::new(4096, None)));
+
+        let (snap_before, _) = c.snapshot(None).unwrap();
+        assert!(!c.is_parachute_deployed());
+        assert!(c.last_emergency_repro_json().is_none());
+
+        // Trigger Tier3Red directly to deploy the parachute.
+        let tier = c.check_memory_pressure(1024, None);
+        assert_eq!(tier, SurvivalTier::Tier3Red);
+        assert!(c.is_parachute_deployed());
+        assert!(c.last_emergency_repro_json().is_some());
+        assert!(!c.memory_parachute.as_ref().unwrap().is_armed());
+
+        // Rollback must revert both cluster flag and MemoryParachute internal state.
+        c.restore(snap_before).unwrap();
+        assert!(!c.is_parachute_deployed());
+        assert!(!c.memory_parachute.as_ref().unwrap().is_deployed());
+        assert!(c.memory_parachute.as_ref().unwrap().is_armed());
+        assert!(c.last_emergency_repro_json().is_none());
+
+        // A subsequent Tier3Red after rollback must deploy cleanly again.
+        let tier2 = c.check_memory_pressure(1024, None);
+        assert_eq!(tier2, SurvivalTier::Tier3Red);
+        assert!(c.is_parachute_deployed());
+        assert!(c.last_emergency_repro_json().is_some());
+    }
+
+    #[test]
+    fn restore_reconstructs_slab_stripped_page_trees() {
+        use detwasm_snap::SNAP_PAGE_SIZE;
+
+        struct MemNode {
+            id: NodeId,
+            inc: IncarnationId,
+            rng: DetRng,
+            page0: [u8; SNAP_PAGE_SIZE],
+        }
+        impl SimNode for MemNode {
+            fn node_id(&self) -> NodeId {
+                self.id
+            }
+            fn incarnation(&self) -> IncarnationId {
+                self.inc
+            }
+            fn is_quiescent(&self) -> bool {
+                true
+            }
+            fn call_init(&mut self, _: u32, _: i32) -> Result<StepOutcome, DetError> {
+                Ok(StepOutcome::Completed { consumed_fuel: 1 })
+            }
+            fn call_tick(
+                &mut self,
+                _: SimTimeNs,
+                _: u64,
+            ) -> Result<(StepOutcome, HostOutbox), DetError> {
+                Ok((
+                    StepOutcome::Completed { consumed_fuel: 1 },
+                    HostOutbox::default(),
+                ))
+            }
+            fn call_msg(
+                &mut self,
+                _: SimTimeNs,
+                _: &NetMessage,
+                _: u64,
+            ) -> Result<(StepOutcome, HostOutbox), DetError> {
+                Ok((
+                    StepOutcome::Completed { consumed_fuel: 1 },
+                    HostOutbox::default(),
+                ))
+            }
+            fn call_client_write(
+                &mut self,
+                _: SimTimeNs,
+                _: i32,
+                _: i32,
+                _: u64,
+            ) -> Result<(StepOutcome, HostOutbox), DetError> {
+                Ok((
+                    StepOutcome::Completed { consumed_fuel: 1 },
+                    HostOutbox::default(),
+                ))
+            }
+            fn simulate_crash_and_restart(
+                &mut self,
+                new_inc: IncarnationId,
+                new_rng: DetRng,
+            ) -> Result<(), DetError> {
+                self.inc = new_inc;
+                self.rng = new_rng;
+                Ok(())
+            }
+            fn capture_snapshot(&mut self) -> Result<(NodeSnapshot, usize), DetError> {
+                let mem = PageTree::empty(SNAP_PAGE_SIZE)
+                    .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(self.page0)))]);
+                let globals = Arc::new(BTreeMap::new());
+                let tables = Arc::new(BTreeMap::new());
+                let rng = self.rng.snapshot();
+                let hash =
+                    NodeSnapshot::compute_hash(self.id, self.inc, &mem, &globals, &tables, &rng);
+                Ok((
+                    NodeSnapshot {
+                        node_id: self.id,
+                        incarnation: self.inc,
+                        memory: mem,
+                        globals,
+                        tables,
+                        rng,
+                        fault_rng: None,
+                        state_hash: hash,
+                    },
+                    1,
+                ))
+            }
+            fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError> {
+                assert!(
+                    !snap.memory.is_stripped(),
+                    "SimCluster::restore must reconstruct slab-stripped PageTree leaves before restore_snapshot"
+                );
+                let restored = snap.memory.get_page(0).expect("page 0 must be present");
+                self.page0.copy_from_slice(restored);
+                self.inc = snap.incarnation;
+                self.rng = DetRng::restore(&snap.rng);
+                Ok(1)
+            }
+        }
+
+        let seed = Seed64(8181);
+        let node = MemNode {
+            id: NodeId(0),
+            inc: IncarnationId(0),
+            rng: seed.derive_node_rng(NodeId(0), IncarnationId(0)),
+            page0: [0xAB; SNAP_PAGE_SIZE],
+        };
+        let mut c = SimCluster::new(seed, vec![node], quiet_chaos(), 0).unwrap();
+        c.snapshots = SnapshotStore::with_slab_arena();
+
+        let (s0, _) = c.snapshot(None).unwrap();
+        assert!(
+            c.snapshots.get(s0).unwrap().nodes[0].memory.is_stripped(),
+            "slab-enabled store must strip PageTree leaves"
+        );
+        c.nodes[0].page0.fill(0x00);
+        c.restore(s0).unwrap();
+        assert_eq!(c.nodes[0].page0, [0xAB; SNAP_PAGE_SIZE]);
+    }
+
+    #[test]
+    fn unsorted_replay_fault_tape_is_stably_sorted_on_enter() {
+        let seed = Seed64(9292);
+        let unsorted = vec![
+            ScheduledFault {
+                trigger_step: 5,
+                deliver_at: SimTimeNs::from_ms(50),
+                target: NodeId(1),
+                op: FaultOp::PartitionNode { isolated: true },
+            },
+            ScheduledFault {
+                trigger_step: 1,
+                deliver_at: SimTimeNs::from_ms(12),
+                target: NodeId(0),
+                op: FaultOp::PartitionNode { isolated: true },
+            },
+            ScheduledFault {
+                trigger_step: 1,
+                deliver_at: SimTimeNs::from_ms(12),
+                target: NodeId(1),
+                op: FaultOp::PartitionNode { isolated: false },
+            },
+        ];
+
+        // 1. Entering Replay via with_fault_mode must stably sort by (trigger_step, deliver_at).
+        let nodes = vec![
+            MockNode::new(NodeId(0), seed, 1),
+            MockNode::new(NodeId(1), seed, 2),
+        ];
+        let mut c = SimCluster::with_fault_mode(
+            seed,
+            nodes,
+            quiet_chaos(),
+            0,
+            FaultTapeMode::Replay(unsorted.clone()),
+        )
+        .unwrap();
+        if let FaultTapeMode::Replay(ref tape) = c.fault_mode {
+            assert_eq!(tape[0].trigger_step, 1);
+            assert_eq!(
+                tape[0].target,
+                NodeId(0),
+                "stable sort must preserve equal-key order"
+            );
+            assert_eq!(tape[1].trigger_step, 1);
+            assert_eq!(tape[1].target, NodeId(1));
+            assert_eq!(tape[2].trigger_step, 5);
+        } else {
+            panic!("expected Replay mode");
+        }
+
+        // Step 1 must enqueue the step-1 faults immediately rather than waiting for step 5.
+        assert!(c.step_once().unwrap());
+        assert!(c.step_once().unwrap());
+        assert_eq!(
+            c.replay_cursor, 2,
+            "both step-1 faults must be consumed by step 2, not blocked behind step 5"
+        );
+
+        // 2. Entering Replay via set_fault_mode must also stably sort.
+        c.set_fault_mode(FaultTapeMode::Replay(unsorted));
+        if let FaultTapeMode::Replay(ref tape) = c.fault_mode {
+            assert_eq!(tape[0].trigger_step, 1);
+            assert_eq!(tape[0].target, NodeId(0));
+            assert_eq!(tape[1].trigger_step, 1);
+            assert_eq!(tape[1].target, NodeId(1));
+            assert_eq!(tape[2].trigger_step, 5);
+        } else {
+            panic!("expected Replay mode");
+        }
     }
 }

@@ -708,8 +708,8 @@ impl DporState {
 pub(crate) struct QlState {
     /// Fixed-point Q-table (`q_value * 1000`) keyed by `(state_bucket, action_key)`.
     /// Bounded to `MAX_QL_ENTRIES` so state space never explodes.
-    q_table: BTreeMap<(u64, u32), i64>,
-    last_state_action: Option<(u64, u32)>,
+    q_table: BTreeMap<(u64, u64), i64>,
+    last_state_action: Option<(u64, u64)>,
     /// Per-node consecutive skip counter enforcing a strict starvation bound under greedy selection.
     #[serde(default)]
     defer_counts: BTreeMap<u32, u32>,
@@ -741,12 +741,12 @@ impl QlState {
     }
 
     /// Exports a snapshot of the learned Q-table for persistence across runs.
-    pub(crate) fn export_q_table(&self) -> BTreeMap<(u64, u32), i64> {
+    pub(crate) fn export_q_table(&self) -> BTreeMap<(u64, u64), i64> {
         self.q_table.clone()
     }
 
     /// Imports learned Q-values from a prior run (respecting `MAX_QL_ENTRIES`).
-    pub(crate) fn import_q_table(&mut self, table: &BTreeMap<(u64, u32), i64>) {
+    pub(crate) fn import_q_table(&mut self, table: &BTreeMap<(u64, u64), i64>) {
         for (&k, &v) in table {
             if self.q_table.len() >= MAX_QL_ENTRIES && !self.q_table.contains_key(&k) {
                 break;
@@ -781,8 +781,8 @@ impl QlState {
     }
 
     #[inline]
-    fn action_key(ev: &ScheduledEvent) -> u32 {
-        let tag: u32 = match ev.kind {
+    fn action_key(ev: &ScheduledEvent) -> u64 {
+        let tag: u64 = match ev.kind {
             EventKind::Tick => 0,
             EventKind::DeliverMsg(_) => 1,
             EventKind::ClientWrite { .. } => 2,
@@ -790,7 +790,7 @@ impl QlState {
             EventKind::RestartNode => 4,
             EventKind::PartitionNode { .. } => 5,
         };
-        (ev.target.0 << 3) | tag
+        (u64::from(ev.target.0) << 8) | tag
     }
 
     pub(crate) fn pick_index(
@@ -920,7 +920,7 @@ impl QlState {
         }
         let max_next_q = self
             .q_table
-            .range((next_state, 0)..=(next_state, u32::MAX))
+            .range((next_state, 0)..=(next_state, u64::MAX))
             .map(|(_, &q)| q)
             .max()
             .unwrap_or(0);
@@ -1334,5 +1334,33 @@ mod tests {
             max_streak_without_n1 <= QL_MAX_CONSECUTIVE_SKIPS,
             "node 1 skipped {max_streak_without_n1} times (> {QL_MAX_CONSECUTIVE_SKIPS})"
         );
+    }
+
+    #[test]
+    fn ql_action_key_does_not_collide_for_large_node_ids() {
+        let ev_low = ScheduledEvent {
+            deliver_at: SimTimeNs(10),
+            seq_id: SeqId(1),
+            target: NodeId(0),
+            target_incarnation: None,
+            kind: EventKind::Tick,
+        };
+        let ev_high = ScheduledEvent {
+            deliver_at: SimTimeNs(10),
+            seq_id: SeqId(2),
+            target: NodeId(1 << 29),
+            target_incarnation: None,
+            kind: EventKind::Tick,
+        };
+        let ev_max = ScheduledEvent {
+            deliver_at: SimTimeNs(10),
+            seq_id: SeqId(3),
+            target: NodeId(u32::MAX),
+            target_incarnation: None,
+            kind: EventKind::PartitionNode { isolated: true },
+        };
+        assert_ne!(QlState::action_key(&ev_low), QlState::action_key(&ev_high));
+        assert_ne!(QlState::action_key(&ev_high), QlState::action_key(&ev_max));
+        assert_eq!(QlState::action_key(&ev_high), (1u64 << 29) << 8);
     }
 }
