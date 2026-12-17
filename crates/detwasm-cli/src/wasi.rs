@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[allow(clippy::disallowed_types)]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 use std::time::Instant;
 
 use detwasm_runtime::run_wasi_manifest;
@@ -825,7 +825,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 cfg.max_memory_bytes = limit;
             }
 
-            #[allow(clippy::disallowed_types)]
+            #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
             let t0 = Instant::now();
             let mut vfs1 = DetVfs::new();
             let mut socks1 = DetSocketHub::new();
@@ -1045,7 +1045,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
 
             if seeds == 1 {
                 apply_fuzz_faults(&mut spec, fuzz_faults, fuzz_window_ms);
-                #[allow(clippy::disallowed_types)]
+                #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
                 let t0 = Instant::now();
                 let (rep1, viol1) = check_manifest_violation(base_dir, &spec, check_isolation)?;
                 let dt = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1216,13 +1216,17 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             > = Mutex::new(Vec::new());
             let first_err: Mutex<Option<DetError>> = Mutex::new(None);
 
-            #[allow(clippy::disallowed_types)]
+            #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
             let t0 = Instant::now();
             std::thread::scope(|s| {
                 for _ in 0..workers {
                     s.spawn(|| {
                         loop {
-                            if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                            if first_err
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_some()
+                            {
                                 break;
                             }
                             let offset = next_offset.fetch_add(1, Ordering::Relaxed);
@@ -1249,7 +1253,8 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                                     }
                                 }
                                 Err(e) => {
-                                    let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                    let mut guard =
+                                        first_err.lock().unwrap_or_else(|e| e.into_inner());
                                     if guard.is_none() {
                                         *guard = Some(e);
                                     }
@@ -1451,7 +1456,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 cfg.max_memory_bytes = limit;
             }
 
-            #[allow(clippy::disallowed_types)]
+            #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
             let t0 = Instant::now();
             let mut vfs1 = DetVfs::new();
             let r1 = run_wasip3_bytes(&wasm_bytes, cfg.clone(), &mut vfs1)?;
@@ -1511,7 +1516,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             let mut r_args = vec![prog];
             r_args.extend(recover_args);
 
-            #[allow(clippy::disallowed_types)]
+            #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
             let t0 = Instant::now();
             let rep = run_wasip2_pathfinder_with_mem_limit(
                 &wasm_bytes,

@@ -111,9 +111,9 @@ unsafe impl LinearMemory for TrackedLinearMemory {
             .checked_next_multiple_of(os_page)
             .ok_or_else(|| wasmtime::Error::msg(format!("detwasm grow_to({new_size}) overflow")))?;
         if aligned > self.region.active_len() {
-            self.region
-                .grow_to(aligned)
-                .map_err(|e| wasmtime::Error::msg(format!("detwasm grow_to({new_size}) failed: {e}")))?;
+            self.region.grow_to(aligned).map_err(|e| {
+                wasmtime::Error::msg(format!("detwasm grow_to({new_size}) failed: {e}"))
+            })?;
         }
         self.logical_byte_size = new_size;
         Ok(())
@@ -135,7 +135,9 @@ unsafe impl MemoryCreator for DetMemoryCreator {
         guard_size_in_bytes: usize,
     ) -> Result<Box<dyn LinearMemory>, String> {
         if ty.is_shared() {
-            return Err("DetMemoryCreator does not support shared multi-threaded linear memory".into());
+            return Err(
+                "DetMemoryCreator does not support shared multi-threaded linear memory".into(),
+            );
         }
         if ty.is_64() && minimum > MAX_PAGE_TREE_BYTES {
             return Err(format!(
@@ -165,9 +167,13 @@ unsafe impl MemoryCreator for DetMemoryCreator {
         let guard = align_up(guard_size_in_bytes.max(self.guard_bytes))?;
 
         let has_signal_handler = SIGNAL_TARGET.with(|cell| cell.borrow().is_some());
-        let region =
-            TrackedRegion::new_adaptive_with_signal_handler(init_len, cap, guard, has_signal_handler)
-                .map_err(|e| format!("TrackedRegion::new_adaptive_with_signal_handler failed: {e}"))?;
+        let region = TrackedRegion::new_adaptive_with_signal_handler(
+            init_len,
+            cap,
+            guard,
+            has_signal_handler,
+        )
+        .map_err(|e| format!("TrackedRegion::new_adaptive_with_signal_handler failed: {e}"))?;
 
         SIGNAL_TARGET.with(|cell| {
             if let Some(target) = cell.borrow().as_ref() {

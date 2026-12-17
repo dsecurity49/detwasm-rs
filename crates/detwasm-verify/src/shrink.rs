@@ -720,11 +720,7 @@ where
             if !cold.step_once()? {
                 break;
             }
-            if let Some(v) = cold
-                .violations
-                .iter()
-                .find(|v| target_sig.matches(v))
-            {
+            if let Some(v) = cold.violations.iter().find(|v| target_sig.matches(v)) {
                 hit = Some(v.clone());
                 break;
             }
@@ -750,11 +746,7 @@ where
             if !anchored.step_once()? {
                 break;
             }
-            if let Some(v) = anchored
-                .violations
-                .iter()
-                .find(|v| target_sig.matches(v))
-            {
+            if let Some(v) = anchored.violations.iter().find(|v| target_sig.matches(v)) {
                 hit = Some(v.clone());
                 break;
             }

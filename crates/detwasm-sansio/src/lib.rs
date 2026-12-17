@@ -465,7 +465,6 @@ impl<T> StateCell<T> {
 }
 
 impl<T: Default> StateCell<T> {
-
     #[inline]
     fn try_access<R>(&self, reset: bool, f: impl FnOnce(&mut T) -> R) -> Result<R, StateError> {
         use core::sync::atomic::Ordering;

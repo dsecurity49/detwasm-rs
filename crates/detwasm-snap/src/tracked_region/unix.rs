@@ -132,8 +132,7 @@ mod pagemap_scan {
                 unsafe { libc::close(uffd) };
                 return None;
             }
-            static SHARED_PAGEMAP_FD: std::sync::OnceLock<libc::c_int> =
-                std::sync::OnceLock::new();
+            static SHARED_PAGEMAP_FD: std::sync::OnceLock<libc::c_int> = std::sync::OnceLock::new();
             let pagemap_fd = *SHARED_PAGEMAP_FD.get_or_init(|| unsafe {
                 libc::open(
                     c"/proc/self/pagemap".as_ptr(),

@@ -574,7 +574,11 @@ impl WasmActorNode {
             .func_wrap(
                 "env",
                 "det_buggify",
-                move |mut caller: Caller<'_, ActorHostState>, ptr: i32, len: i32, ppm: i32| -> i32 {
+                move |mut caller: Caller<'_, ActorHostState>,
+                      ptr: i32,
+                      len: i32,
+                      ppm: i32|
+                      -> i32 {
                     let p = ppm.clamp(0, 1_000_000) as u32;
                     if p == 0 {
                         return 0;
@@ -824,7 +828,8 @@ impl WasmActorNode {
         let frng_digest = frng_h.finalize();
         let mut frng_seed_bytes = [0u8; 8];
         frng_seed_bytes.copy_from_slice(&frng_digest.as_bytes()[0..8]);
-        let fault_rng = detwasm_types::Seed64(u64::from_le_bytes(frng_seed_bytes)).derive_fault_rng();
+        let fault_rng =
+            detwasm_types::Seed64(u64::from_le_bytes(frng_seed_bytes)).derive_fault_rng();
         let host_state = ActorHostState {
             node_id,
             now: SimTimeNs::ZERO,
@@ -1051,7 +1056,9 @@ impl WasmActorNode {
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         let rem = self.store.get_fuel().unwrap_or(0);
         if total.saturating_sub(rem) > fuel {
-            return Err(DetError::Runtime("exported call exceeded fuel budget".into()));
+            return Err(DetError::Runtime(
+                "exported call exceeded fuel budget".into(),
+            ));
         }
         Ok(res)
     }
@@ -1083,7 +1090,9 @@ impl WasmActorNode {
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         let rem = self.store.get_fuel().unwrap_or(0);
         if total.saturating_sub(rem) > fuel {
-            return Err(DetError::Runtime("exported call exceeded fuel budget".into()));
+            return Err(DetError::Runtime(
+                "exported call exceeded fuel budget".into(),
+            ));
         }
         Ok(res)
     }
@@ -1109,7 +1118,9 @@ impl WasmActorNode {
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         let rem = self.store.get_fuel().unwrap_or(0);
         if total.saturating_sub(rem) > fuel {
-            return Err(DetError::Runtime("exported call exceeded fuel budget".into()));
+            return Err(DetError::Runtime(
+                "exported call exceeded fuel budget".into(),
+            ));
         }
         Ok(())
     }
@@ -1465,8 +1476,9 @@ impl SimNode for WasmActorNode {
             ));
         }
         // SAFETY: `&mut self` guarantees exclusive quiescent access to the Wasm store.
-        let (new_tree, dirty_4k) = unsafe { self.tracked.snapshot_into_tree(&self.current_tree) }
-            .map_err(|e| DetError::Snapshot(format!("snapshot_into_tree: {e}")))?;
+        let (new_tree, dirty_4k) =
+            unsafe { self.tracked.snapshot_into_tree(&self.current_tree) }
+                .map_err(|e| DetError::Snapshot(format!("snapshot_into_tree: {e}")))?;
         self.current_tree = new_tree.clone();
         let globals = self.read_globals();
         let tables = self.read_tables()?;
@@ -1555,8 +1567,11 @@ impl SimNode for WasmActorNode {
                     .map_err(|e| DetError::Snapshot(format!("restore memory.grow: {e}")))?;
             }
             // SAFETY: `&mut self` guarantees exclusive quiescent access to the Wasm store.
-            unsafe { self.tracked.restore_in_place(&self.current_tree, &snap.memory) }
-                .map_err(|e| DetError::Snapshot(format!("restore_in_place: {e}")))?
+            unsafe {
+                self.tracked
+                    .restore_in_place(&self.current_tree, &snap.memory)
+            }
+            .map_err(|e| DetError::Snapshot(format!("restore_in_place: {e}")))?
         };
 
         self.current_tree = snap.memory.clone();

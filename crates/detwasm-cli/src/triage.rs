@@ -628,7 +628,10 @@ pub fn build_sarif_2_1_0(findings: &[SarifFinding]) -> serde_json::Value {
     let normalize_sarif_uri = |raw: &str| -> String {
         let slashed = raw.replace('\\', "/");
         let trimmed = slashed.strip_prefix("./").unwrap_or(&slashed);
-        let encoded = trimmed.replace(' ', "%20").replace('#', "%23").replace('?', "%3F");
+        let encoded = trimmed
+            .replace(' ', "%20")
+            .replace('#', "%23")
+            .replace('?', "%3F");
         if encoded.starts_with('/') {
             format!("file://{encoded}")
         } else {

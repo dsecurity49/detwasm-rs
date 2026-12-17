@@ -2043,7 +2043,9 @@ impl<N: SimNode> SimCluster<N> {
                     .rev()
                     .find(|e| u64::from_le_bytes(e.seq_id_le) == step_seq.0)
                 {
-                    v2.fuel_consumed_le = u32::try_from(*consumed_fuel).unwrap_or(u32::MAX).to_le_bytes();
+                    v2.fuel_consumed_le = u32::try_from(*consumed_fuel)
+                        .unwrap_or(u32::MAX)
+                        .to_le_bytes();
                 }
             }
             StepOutcome::FuelExhausted { consumed_fuel } => {

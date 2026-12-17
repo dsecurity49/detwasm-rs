@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 #![allow(clippy::disallowed_types)]
 
 use std::path::PathBuf;

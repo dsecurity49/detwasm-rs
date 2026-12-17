@@ -2539,8 +2539,11 @@ impl DetVfs {
                                     .entry((ino, sec))
                                     .or_insert_with(|| {
                                         if disk_rng.chance_ppm(cfg.crash_corrupt_prob_ppm) {
-                                            let byte_in_sec =
-                                                disk_rng.gen_range_u64(0, (sec_len as u64).saturating_sub(1)) as usize;
+                                            let byte_in_sec = disk_rng.gen_range_u64(
+                                                0,
+                                                (sec_len as u64).saturating_sub(1),
+                                            )
+                                                as usize;
                                             let bit_mask = 1u8 << ((disk_rng.next_u64() as u8) & 7);
                                             Some((byte_in_sec, bit_mask))
                                         } else {
@@ -2571,8 +2574,11 @@ impl DetVfs {
                                     .entry((ino, sec))
                                     .or_insert_with(|| {
                                         if disk_rng.chance_ppm(cfg.crash_corrupt_prob_ppm) {
-                                            let byte_in_sec =
-                                                disk_rng.gen_range_u64(0, (sec_len as u64).saturating_sub(1)) as usize;
+                                            let byte_in_sec = disk_rng.gen_range_u64(
+                                                0,
+                                                (sec_len as u64).saturating_sub(1),
+                                            )
+                                                as usize;
                                             let bit_mask = 1u8 << ((disk_rng.next_u64() as u8) & 7);
                                             Some((byte_in_sec, bit_mask))
                                         } else {

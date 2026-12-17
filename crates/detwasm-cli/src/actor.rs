@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-#[allow(clippy::disallowed_types)]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 use std::time::Instant;
 
 use detwasm_runtime::{DetEngineOptions, WasmActorBlueprint, WasmActorNode};
@@ -113,7 +113,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             let blueprint =
                 WasmActorBlueprint::compile(&wasm_bytes, &DetEngineOptions::default(), false)?;
 
-            #[allow(clippy::disallowed_types)]
+            #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
             let t0 = Instant::now();
             let mut c1 = build_cluster_from_blueprint(
                 &blueprint,
@@ -210,7 +210,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 required_sometimes: require_sometimes,
             };
 
-            #[allow(clippy::disallowed_types)]
+            #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
             let t0 = Instant::now();
             let (failures, missing_sometimes) = if guided {
                 let gcfg = GuidedSwarmConfig {
@@ -490,7 +490,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             let blueprint =
                 WasmActorBlueprint::compile(&wasm_bytes, &DetEngineOptions::default(), false)?;
 
-            #[allow(clippy::disallowed_types)]
+            #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
             let t0 = Instant::now();
             let mut c = build_cluster_from_blueprint_with_rng_version(
                 &blueprint,
@@ -726,7 +726,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             let blueprint =
                 WasmActorBlueprint::compile(&wasm_bytes, &DetEngineOptions::default(), false)?;
 
-            #[allow(clippy::disallowed_types)]
+            #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
             let t0 = Instant::now();
             let res = shrink_fault_tape_with_branches(
                 |mode| {

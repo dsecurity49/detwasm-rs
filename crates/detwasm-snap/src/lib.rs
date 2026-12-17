@@ -436,87 +436,87 @@ impl<S> SnapshotStore<S> {
         let mut incremental_slab_bytes = 0usize;
 
         if self.slab_enabled {
-        for (node_idx, node) in nodes.iter().enumerate() {
-            let parent_entry = parent.and_then(|pid| self.entries.get(&pid));
-            let parent_node = parent_entry.and_then(|e| e.snapshot.nodes.get(node_idx));
-            let parent_handles = parent_entry.and_then(|e| e.slab_pages.get(node_idx));
+            for (node_idx, node) in nodes.iter().enumerate() {
+                let parent_entry = parent.and_then(|pid| self.entries.get(&pid));
+                let parent_node = parent_entry.and_then(|e| e.snapshot.nodes.get(node_idx));
+                let parent_handles = parent_entry.and_then(|e| e.slab_pages.get(node_idx));
 
-            let mut node_handles = Vec::new();
-            if let (Some(pnode), Some(phandles)) = (parent_node, parent_handles) {
-                // O(D_diff) incremental update: only pages differing between parent and child
-                // are encoded into CasSlabArena; unchanged parent handles are retained directly
-                // without walking 0..num_4k or re-counting shared bytes in incremental_slab_bytes.
-                let mut diff_pages = Vec::new();
-                pnode.memory.diff_to(&node.memory, &mut diff_pages);
-                diff_pages.sort_unstable_by_key(|(idx, _)| *idx);
-                let new_max_pages = node.memory.byte_len.div_ceil(SNAP_PAGE_SIZE);
+                let mut node_handles = Vec::new();
+                if let (Some(pnode), Some(phandles)) = (parent_node, parent_handles) {
+                    // O(D_diff) incremental update: only pages differing between parent and child
+                    // are encoded into CasSlabArena; unchanged parent handles are retained directly
+                    // without walking 0..num_4k or re-counting shared bytes in incremental_slab_bytes.
+                    let mut diff_pages = Vec::new();
+                    pnode.memory.diff_to(&node.memory, &mut diff_pages);
+                    diff_pages.sort_unstable_by_key(|(idx, _)| *idx);
+                    let new_max_pages = node.memory.byte_len.div_ceil(SNAP_PAGE_SIZE);
 
-                node_handles.reserve(phandles.len().saturating_add(diff_pages.len()));
-                let mut pi = 0usize;
-                let mut di = 0usize;
-                while pi < phandles.len() || di < diff_pages.len() {
-                    let next_p = phandles.get(pi).copied();
-                    let next_d = diff_pages.get(di);
-                    match (next_p, next_d) {
-                        (Some((p_idx, p_pid)), Some((d_idx, d_opt))) if p_idx < *d_idx => {
-                            if p_idx < new_max_pages {
-                                self.slab.retain(p_pid);
-                                node_handles.push((p_idx, p_pid));
-                            }
-                            pi += 1;
-                        }
-                        (Some((p_idx, p_pid)), Some((d_idx, d_opt))) if p_idx == *d_idx => {
-                            if p_idx < new_max_pages
-                                && let Some(page_bytes) = d_opt.as_deref()
-                            {
-                                let pid = self
-                                    .slab
-                                    .store_delta_or_keyframe(p_pid, page_bytes)
-                                    .unwrap_or_else(|_| self.slab.store_keyframe(page_bytes));
-                                if pid.is_delta() {
-                                    delta_page_count += 1;
+                    node_handles.reserve(phandles.len().saturating_add(diff_pages.len()));
+                    let mut pi = 0usize;
+                    let mut di = 0usize;
+                    while pi < phandles.len() || di < diff_pages.len() {
+                        let next_p = phandles.get(pi).copied();
+                        let next_d = diff_pages.get(di);
+                        match (next_p, next_d) {
+                            (Some((p_idx, p_pid)), Some((d_idx, d_opt))) if p_idx < *d_idx => {
+                                if p_idx < new_max_pages {
+                                    self.slab.retain(p_pid);
+                                    node_handles.push((p_idx, p_pid));
                                 }
-                                if pid != p_pid {
+                                pi += 1;
+                            }
+                            (Some((p_idx, p_pid)), Some((d_idx, d_opt))) if p_idx == *d_idx => {
+                                if p_idx < new_max_pages
+                                    && let Some(page_bytes) = d_opt.as_deref()
+                                {
+                                    let pid = self
+                                        .slab
+                                        .store_delta_or_keyframe(p_pid, page_bytes)
+                                        .unwrap_or_else(|_| self.slab.store_keyframe(page_bytes));
+                                    if pid.is_delta() {
+                                        delta_page_count += 1;
+                                    }
+                                    if pid != p_pid {
+                                        incremental_slab_bytes = incremental_slab_bytes
+                                            .saturating_add(SLAB_CLASS_SIZES[pid.size_class()]);
+                                    }
+                                    node_handles.push((p_idx, pid));
+                                }
+                                pi += 1;
+                                di += 1;
+                            }
+                            (_, Some((d_idx, d_opt))) => {
+                                if *d_idx < new_max_pages
+                                    && let Some(page_bytes) = d_opt.as_deref()
+                                {
+                                    let pid = self.slab.store_keyframe(page_bytes);
                                     incremental_slab_bytes = incremental_slab_bytes
                                         .saturating_add(SLAB_CLASS_SIZES[pid.size_class()]);
+                                    node_handles.push((*d_idx, pid));
                                 }
-                                node_handles.push((p_idx, pid));
+                                di += 1;
                             }
-                            pi += 1;
-                            di += 1;
-                        }
-                        (_, Some((d_idx, d_opt))) => {
-                            if *d_idx < new_max_pages
-                                && let Some(page_bytes) = d_opt.as_deref()
-                            {
-                                let pid = self.slab.store_keyframe(page_bytes);
-                                incremental_slab_bytes = incremental_slab_bytes
-                                    .saturating_add(SLAB_CLASS_SIZES[pid.size_class()]);
-                                node_handles.push((*d_idx, pid));
+                            (Some((p_idx, p_pid)), None) => {
+                                if p_idx < new_max_pages {
+                                    self.slab.retain(p_pid);
+                                    node_handles.push((p_idx, p_pid));
+                                }
+                                pi += 1;
                             }
-                            di += 1;
+                            (None, None) => break,
                         }
-                        (Some((p_idx, p_pid)), None) => {
-                            if p_idx < new_max_pages {
-                                self.slab.retain(p_pid);
-                                node_handles.push((p_idx, p_pid));
-                            }
-                            pi += 1;
-                        }
-                        (None, None) => break,
                     }
+                } else {
+                    // Root snapshot (no live parent): visit ONLY non-zero leaves in O(non-zero pages).
+                    node.memory.for_each_non_zero_page(|page_idx, page_bytes| {
+                        let pid = self.slab.store_keyframe(page_bytes);
+                        incremental_slab_bytes = incremental_slab_bytes
+                            .saturating_add(SLAB_CLASS_SIZES[pid.size_class()]);
+                        node_handles.push((page_idx, pid));
+                    });
                 }
-            } else {
-                // Root snapshot (no live parent): visit ONLY non-zero leaves in O(non-zero pages).
-                node.memory.for_each_non_zero_page(|page_idx, page_bytes| {
-                    let pid = self.slab.store_keyframe(page_bytes);
-                    incremental_slab_bytes =
-                        incremental_slab_bytes.saturating_add(SLAB_CLASS_SIZES[pid.size_class()]);
-                    node_handles.push((page_idx, pid));
-                });
+                slab_pages.push(node_handles);
             }
-            slab_pages.push(node_handles);
-        }
 
         // Track metadata + globals/tables + newly allocated incremental slab bytes (never double-
         // counting unchanged pages already retained from the parent snapshot).
@@ -534,8 +534,11 @@ impl<S> SnapshotStore<S> {
                     incremental_slab_bytes = incremental_slab_bytes
                         .saturating_add(dirty_nonzero.saturating_mul(SNAP_PAGE_SIZE));
                 } else {
-                    incremental_slab_bytes = incremental_slab_bytes
-                        .saturating_add(node.memory.non_zero_page_count().saturating_mul(SNAP_PAGE_SIZE));
+                    incremental_slab_bytes = incremental_slab_bytes.saturating_add(
+                        node.memory
+                            .non_zero_page_count()
+                            .saturating_mul(SNAP_PAGE_SIZE),
+                    );
                 }
             }
         }
@@ -1478,8 +1481,7 @@ mod tests {
         );
 
         // Restore live region from s1 -> s0 through SnapshotStore::restore_node_memory (XOR delta fast path).
-        let restored = unsafe { store.restore_node_memory(Some(s1), s0, 0, &t1, &region) }
-            .unwrap();
+        let restored = unsafe { store.restore_node_memory(Some(s1), s0, 0, &t1, &region) }.unwrap();
         assert_eq!(restored, 1);
         let (t_check, d_check) = unsafe { region.snapshot_into_tree(&t0) }.unwrap();
         assert_eq!(d_check, 0);

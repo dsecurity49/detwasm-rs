@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-#[allow(clippy::disallowed_types)]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 use std::time::{Duration, Instant};
 
 use detwasm_runtime::{DetEngineOptions, WasmActorBlueprint, WasmActorNode};
@@ -241,7 +241,7 @@ pub fn generate_session_token() -> String {
         hasher.update(&FALLBACK_NONCE.fetch_add(1, Ordering::Relaxed).to_le_bytes());
         let ptr_addr = (&raw as *const [u8; 16] as usize).to_le_bytes();
         hasher.update(&ptr_addr);
-        #[allow(clippy::disallowed_types)]
+        #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
@@ -554,7 +554,7 @@ impl StudioTimelineEngine {
 
     /// Scrubs the timeline deterministically to `target_step`, restoring the closest CoW checkpoint `<= target_step`.
     pub fn scrub(&mut self, target_step: u64) -> Result<StudioFrame, DetError> {
-        #[allow(clippy::disallowed_types)]
+        #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
         let t0 = Instant::now();
         let clamped = target_step.min(self.max_steps);
 
@@ -860,7 +860,12 @@ fn handle_client(
             return;
         }
         let Some((k, v)) = line.split_once(':') else {
-            let _ = write_http_response(&mut stream, "400 Bad Request", "text/plain", b"malformed header");
+            let _ = write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                "text/plain",
+                b"malformed header",
+            );
             drain_unread_nonblocking(&mut stream);
             return;
         };
@@ -869,14 +874,24 @@ fn handle_client(
     if let Some(host) = headers.get("host")
         && !is_loopback_host(host)
     {
-        let _ = write_http_response(&mut stream, "403 Forbidden", "text/plain", b"invalid Host header");
+        let _ = write_http_response(
+            &mut stream,
+            "403 Forbidden",
+            "text/plain",
+            b"invalid Host header",
+        );
         drain_unread_nonblocking(&mut stream);
         return;
     }
     if let Some(origin) = headers.get("origin")
         && !is_loopback_origin(origin)
     {
-        let _ = write_http_response(&mut stream, "403 Forbidden", "text/plain", b"cross-origin request rejected");
+        let _ = write_http_response(
+            &mut stream,
+            "403 Forbidden",
+            "text/plain",
+            b"cross-origin request rejected",
+        );
         drain_unread_nonblocking(&mut stream);
         return;
     }
@@ -908,7 +923,10 @@ fn handle_client(
             let mut last_sent_seq_id: Option<u64> = None;
             let mut idle_ticks = 0u32;
             while !shutdown.load(Ordering::Acquire) {
-                let frame = latest_frame.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let frame = latest_frame
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 if last_sent_step != Some(frame.step) {
                     heartbeat_seq = heartbeat_seq.saturating_add(1);
                     let delta = StudioWsDelta::from_frame(
@@ -971,7 +989,10 @@ fn handle_client(
             );
         }
         "/api/state" => {
-            let frame = latest_frame.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let frame = latest_frame
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             if let Ok(json) = serde_json::to_vec(&frame) {
                 let _ = write_http_response(&mut stream, "200 OK", "application/json", &json);
             }

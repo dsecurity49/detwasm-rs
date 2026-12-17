@@ -1,8 +1,8 @@
-#![allow(clippy::disallowed_types)] // Wall-clock benchmark binary intentionally uses Instant.
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)] // Wall-clock benchmark binary intentionally uses Instant.
 //! Landmark v0.3.0 Benchmark: Guided Swarm (`always_lt!` + Champion Prefix Branching) vs
 //! Unguided Swarm, `ProbDd` (ESEC/FSE '21) vs `Ddmin` Shrinking, and 4 KiB CoW Restore Latency.
 
-#[allow(clippy::disallowed_types)]
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 use std::time::Instant;
 
 use detwasm_sim::{

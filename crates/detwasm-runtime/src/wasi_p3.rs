@@ -497,8 +497,8 @@ impl VfsWriteConsumer {
     fn commit_chunk(&mut self, chunk: &[u8]) -> Poll<wasmtime::Result<StreamResult>> {
         let write_res = {
             let wall_ns = self.shared.lock().unwrap_or_else(|e| e.into_inner()).now.0;
-        let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
-        vfs.set_clock_ns(wall_ns);
+            let mut vfs = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
+            vfs.set_clock_ns(wall_ns);
             if let Some(ino) = self.ino {
                 if self.append {
                     vfs.append_inode(ino, chunk)

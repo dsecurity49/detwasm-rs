@@ -349,7 +349,10 @@ impl ClusterTestHarness {
                     && a.vfs_merkle_root == b.vfs_merkle_root
                     && a.sockets_merkle_root == b.sockets_merkle_root
             });
-        if !same_nodes || r1.final_sockets_merkle != r2.final_sockets_merkle || r1.trace_entries != r2.trace_entries {
+        if !same_nodes
+            || r1.final_sockets_merkle != r2.final_sockets_merkle
+            || r1.trace_entries != r2.trace_entries
+        {
             return Err(DetError::Simulation(format!(
                 "cluster non-determinism detected on seed={}",
                 self.seed.0

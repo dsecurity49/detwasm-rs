@@ -468,7 +468,9 @@ impl DetHttpRequest {
             }
         }
         let body_start = hdr_end + 4;
-        let Some(end) = body_start.checked_add(content_len) else { return Err(SocketErr::InvalidArgument); };
+        let Some(end) = body_start.checked_add(content_len) else {
+            return Err(SocketErr::InvalidArgument);
+        };
         if buf.len() < end {
             return Ok(None);
         }
@@ -555,7 +557,9 @@ impl DetHttpResponse {
             }
         }
         let body_start = hdr_end + 4;
-        let Some(end) = body_start.checked_add(content_len) else { return Err(SocketErr::InvalidArgument); };
+        let Some(end) = body_start.checked_add(content_len) else {
+            return Err(SocketErr::InvalidArgument);
+        };
         if buf.len() < end {
             return Ok(None);
         }
@@ -1019,7 +1023,10 @@ impl DetSocketHub {
             if pairs.is_empty() {
                 break;
             }
-            let idx = self.pathology_rng.gen_range_u64(0, (pairs.len() as u64).saturating_sub(1)) as usize;
+            let idx = self
+                .pathology_rng
+                .gen_range_u64(0, (pairs.len() as u64).saturating_sub(1))
+                as usize;
             let (src, dst) = pairs.swap_remove(idx);
             self.clog_link(src, dst, until);
             chosen.push((src, dst));
@@ -1669,7 +1676,9 @@ impl DetSocketHub {
         }
         if src_owner != dst_owner
             && self.tcp_pathology.rst_prob_ppm > 0
-            && self.pathology_rng.chance_ppm(self.tcp_pathology.rst_prob_ppm)
+            && self
+                .pathology_rng
+                .chance_ppm(self.tcp_pathology.rst_prob_ppm)
         {
             if let Some(st) = self.sockets.get_mut(&id) {
                 st.peer_reset = true;

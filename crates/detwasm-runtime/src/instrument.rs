@@ -525,10 +525,10 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
                 .saturating_sub(self.base_code_section_base)
                 .saturating_add(self.orig_code_section_base);
             const CMP_UNSIGNED_FLAG: u32 = 0x8000_0000;
-/// Bit 30 of `site_id` marks unary `i32.eqz`/`i64.eqz` probes (6 active instructions instead of 7).
-const CMP_UNARY_FLAG: u32 = 0x4000_0000;
-/// Lower 30 bits carry the clean CmpLog site ID.
-const CMP_SITE_ID_MASK: u32 = 0x3FFF_FFFF;
+            /// Bit 30 of `site_id` marks unary `i32.eqz`/`i64.eqz` probes (6 active instructions instead of 7).
+            const CMP_UNARY_FLAG: u32 = 0x4000_0000;
+            /// Lower 30 bits carry the clean CmpLog site ID.
+            const CMP_SITE_ID_MASK: u32 = 0x3FFF_FFFF;
             let is_i32_cmp = matches!(
                 op,
                 wasmparser::Operator::I32Eq
@@ -637,7 +637,12 @@ const CMP_SITE_ID_MASK: u32 = 0x3FFF_FFFF;
 
             if let wasmparser::Operator::BrTable { ref targets } = op {
                 let num_arms = targets.len();
-                let base_edge = if (self.next_edge_id & 0x7FFF_FFFF).saturating_add(num_arms) >= 0x8000_0000 { 0 } else { self.next_edge_id & 0x7FFF_FFFF };
+                let base_edge =
+                    if (self.next_edge_id & 0x7FFF_FFFF).saturating_add(num_arms) >= 0x8000_0000 {
+                        0
+                    } else {
+                        self.next_edge_id & 0x7FFF_FFFF
+                    };
                 self.next_edge_id = self.next_edge_id.saturating_add(num_arms.saturating_add(1));
                 // Stack-invariant BrTable arm capture: [idx] -> [idx] (exactly 10 instructions).
                 // Encodes COV_BR_TABLE_FLAG in bit 31 so the host refunds all 10 instructions.

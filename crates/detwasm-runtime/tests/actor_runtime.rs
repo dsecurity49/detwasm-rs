@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 #![allow(clippy::disallowed_types)] // Benchmark timing in integration tests intentionally reads wall-clock Instant.
 use std::path::PathBuf;
 use std::time::Instant;
