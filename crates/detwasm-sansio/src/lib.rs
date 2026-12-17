@@ -193,6 +193,9 @@ impl<H: DetHost + ?Sized> DetHost for &mut H {
     ) {
         (**self).guide_bool_directed(id, maximize_true, true_count, total_count);
     }
+    fn guide_assertion_delta(&mut self, id: &str, delta: AssertionDelta) {
+        (**self).guide_assertion_delta(id, delta);
+    }
 }
 
 /// Pure, single-threaded Sans-I/O protocol state machine.
@@ -413,7 +416,7 @@ impl DetHost for WasmHost {
     }
 }
 
-#[cfg(any(test, feature = "std"))]
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
 #[inline]
 fn current_thread_tag() -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -424,41 +427,54 @@ fn current_thread_tag() -> u64 {
     THREAD_TAG.with(|t| *t)
 }
 
-/// Atomic 3-state container used by [`export_det_state_machine!`].
+/// Atomic state container used by [`export_det_state_machine!`].
 ///
-/// Transitions atomically between `IDLE (0)`, `BORROWED (1)`, and `POISONED (2)` via
-/// a single CAS loop so re-entrant borrows on the same thread fail cleanly with
-/// [`StateError::Reentrant`] instead of deadlocking.
+/// Transitions atomically between `IDLE`, `BORROWED`, and `POISONED` via a single CAS loop so
+/// re-entrant borrows on the same thread fail cleanly with [`StateError::Reentrant`] instead of
+/// deadlocking.
 ///
-/// - Under `std` / `test`, cross-thread contention yields cleanly until the owning thread
+/// - Under native `std` / `test`, cross-thread contention yields cleanly until the owning thread
 ///   releases the cell (zero spurious panics), and panics that unwind through `extern "C-unwind"`
 ///   entrypoints mark the cell `POISONED` until recovered by `init` (`reset_and_with`).
-/// - On `wasm32` (`panic=abort`), unwinding destructors do not run: a trapped Wasm call leaves
-///   the cell `BORROWED` so accidental re-entry fails fast instead of reading half-mutated state,
-///   while `detwasm-runtime` recovers cleanly by restoring a snapshot or restarting the instance.
+/// - On `wasm32` (`panic=abort`) or `no_std`, unwinding destructors do not run: a trapped Wasm
+///   call leaves the cell `BORROWED` so accidental non-reset re-entry fails fast instead of reading
+///   half-mutated state, while calling `init` (`reset == true`) clears the stale `BORROWED` state
+///   and reinitializes cleanly so guests under non-crash `TrapPolicy` are never permanently bricked.
 #[doc(hidden)]
 pub struct StateCell<T> {
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
+    state: core::sync::atomic::AtomicU64,
+    #[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
     state: core::sync::atomic::AtomicU8,
-    #[cfg(any(test, feature = "std"))]
-    owner: core::sync::atomic::AtomicU64,
     value: core::cell::UnsafeCell<Option<T>>,
 }
 
 // SAFETY: Exclusive mutable access to `value` is strictly enforced by the Acquire/Release
-// CAS transition into `BORROWED` in `StateCell::try_access`.
+// CAS transition into the borrowed state in `StateCell::try_access`.
 unsafe impl<T: Send> Sync for StateCell<T> {}
 
 impl<T> StateCell<T> {
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
+    const IDLE: u64 = 0;
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
+    const STALE_BORROWED: u64 = u64::MAX - 1;
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
+    const POISONED: u64 = u64::MAX;
+
+    #[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
     const IDLE: u8 = 0;
+    #[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
     const BORROWED: u8 = 1;
+    #[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
     const POISONED: u8 = 2;
 
     /// Creates an uninitialized cell that lazily instantiates `T::default()` on first access.
     pub const fn new() -> Self {
         Self {
+            #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
+            state: core::sync::atomic::AtomicU64::new(Self::IDLE),
+            #[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
             state: core::sync::atomic::AtomicU8::new(Self::IDLE),
-            #[cfg(any(test, feature = "std"))]
-            owner: core::sync::atomic::AtomicU64::new(0),
             value: core::cell::UnsafeCell::new(None),
         }
     }
@@ -469,69 +485,101 @@ impl<T: Default> StateCell<T> {
     fn try_access<R>(&self, reset: bool, f: impl FnOnce(&mut T) -> R) -> Result<R, StateError> {
         use core::sync::atomic::Ordering;
 
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
         struct StateGuard<'a> {
-            state: &'a core::sync::atomic::AtomicU8,
-            #[cfg(any(test, feature = "std"))]
-            owner: &'a core::sync::atomic::AtomicU64,
+            state: &'a core::sync::atomic::AtomicU64,
             armed: bool,
         }
 
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
         impl Drop for StateGuard<'_> {
             fn drop(&mut self) {
-                if self.armed {
-                    // Clear `owner` BEFORE publishing `POISONED` so contending threads observe cleanly.
-                    #[cfg(any(test, feature = "std"))]
-                    self.owner.store(0, Ordering::Release);
-                    self.state
-                        .store(StateCell::<()>::POISONED, Ordering::Release);
-                }
+                let next = if self.armed {
+                    StateCell::<()>::POISONED
+                } else {
+                    StateCell::<()>::IDLE
+                };
+                self.state.store(next, Ordering::Release);
             }
         }
 
-        #[cfg(any(test, feature = "std"))]
-        let me = current_thread_tag();
+        #[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
+        struct StateGuard<'a> {
+            state: &'a core::sync::atomic::AtomicU8,
+            armed: bool,
+        }
 
-        // Single atomic CAS loop eliminates TOCTOU between checking IDLE and POISONED on `reset=true`.
-        loop {
-            let cur = self.state.load(Ordering::Acquire);
-            if cur == Self::IDLE || (reset && cur == Self::POISONED) {
-                if self
-                    .state
-                    .compare_exchange_weak(cur, Self::BORROWED, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
+        #[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
+        impl Drop for StateGuard<'_> {
+            fn drop(&mut self) {
+                let next = if self.armed {
+                    StateCell::<()>::POISONED
+                } else {
+                    StateCell::<()>::IDLE
+                };
+                self.state.store(next, Ordering::Release);
+            }
+        }
+
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
+        {
+            let me = current_thread_tag();
+            loop {
+                let cur = self.state.load(Ordering::Acquire);
+                if cur == Self::IDLE
+                    || (reset && (cur == Self::POISONED || cur == Self::STALE_BORROWED))
                 {
-                    break;
+                    if self
+                        .state
+                        .compare_exchange_weak(cur, me, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if cur == Self::POISONED {
-                return Err(StateError::Poisoned);
-            }
-            // `cur == Self::BORROWED`: distinguish same-thread re-entrancy from cross-thread contention.
-            #[cfg(any(test, feature = "std"))]
-            {
-                let holder = self.owner.load(Ordering::Acquire);
-                if holder == me {
+                if cur == Self::POISONED {
+                    return Err(StateError::Poisoned);
+                }
+                if cur == me || cur == Self::STALE_BORROWED {
                     return Err(StateError::Reentrant);
                 }
                 std::thread::yield_now();
             }
-            #[cfg(not(any(test, feature = "std")))]
-            {
+        }
+
+        #[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
+        {
+            loop {
+                let cur = self.state.load(Ordering::Acquire);
+                if cur == Self::IDLE || (reset && (cur == Self::POISONED || cur == Self::BORROWED))
+                {
+                    if self
+                        .state
+                        .compare_exchange_weak(
+                            cur,
+                            Self::BORROWED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                if cur == Self::POISONED {
+                    return Err(StateError::Poisoned);
+                }
                 return Err(StateError::Reentrant);
             }
         }
 
-        #[cfg(any(test, feature = "std"))]
-        self.owner.store(me, Ordering::Release);
-
         let mut guard = StateGuard {
             state: &self.state,
-            #[cfg(any(test, feature = "std"))]
-            owner: &self.owner,
             armed: true,
         };
-        // SAFETY: `self.state == BORROWED` guarantees exclusive mutable access until release.
+        // SAFETY: Atomic ownership transition guarantees exclusive mutable access until `guard` drops.
         let slot = unsafe { &mut *self.value.get() };
         let val = if reset {
             slot.insert(T::default())
@@ -540,9 +588,7 @@ impl<T: Default> StateCell<T> {
         };
         let out = f(val);
         guard.armed = false;
-        #[cfg(any(test, feature = "std"))]
-        self.owner.store(0, Ordering::Release);
-        self.state.store(Self::IDLE, Ordering::Release);
+        drop(guard);
         Ok(out)
     }
 
@@ -760,10 +806,10 @@ impl IntoGuidanceI64 for f64 {
 #[macro_export]
 macro_rules! always_lt {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __host = &mut *($host);
         let __id: &str = $id;
         let __l = $left;
         let __r = $right;
+        let __host = &mut *($host);
         $crate::DetHost::always(__host, __id, __l < __r);
         if let (Some(__gl), Some(__gr)) = (
             $crate::IntoGuidanceI64::into_guidance_i64(__l),
@@ -778,10 +824,10 @@ macro_rules! always_lt {
 #[macro_export]
 macro_rules! always_le {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __host = &mut *($host);
         let __id: &str = $id;
         let __l = $left;
         let __r = $right;
+        let __host = &mut *($host);
         $crate::DetHost::always(__host, __id, __l <= __r);
         if let (Some(__gl), Some(__gr)) = (
             $crate::IntoGuidanceI64::into_guidance_i64(__l),
@@ -796,10 +842,10 @@ macro_rules! always_le {
 #[macro_export]
 macro_rules! always_gt {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __host = &mut *($host);
         let __id: &str = $id;
         let __l = $left;
         let __r = $right;
+        let __host = &mut *($host);
         $crate::DetHost::always(__host, __id, __l > __r);
         if let (Some(__gl), Some(__gr)) = (
             $crate::IntoGuidanceI64::into_guidance_i64(__l),
@@ -814,10 +860,10 @@ macro_rules! always_gt {
 #[macro_export]
 macro_rules! always_ge {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __host = &mut *($host);
         let __id: &str = $id;
         let __l = $left;
         let __r = $right;
+        let __host = &mut *($host);
         $crate::DetHost::always(__host, __id, __l >= __r);
         if let (Some(__gl), Some(__gr)) = (
             $crate::IntoGuidanceI64::into_guidance_i64(__l),
@@ -832,10 +878,10 @@ macro_rules! always_ge {
 #[macro_export]
 macro_rules! sometimes_gt {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __host = &mut *($host);
         let __id: &str = $id;
         let __l = $left;
         let __r = $right;
+        let __host = &mut *($host);
         $crate::DetHost::sometimes(__host, __id, __l > __r);
         if let (Some(__gl), Some(__gr)) = (
             $crate::IntoGuidanceI64::into_guidance_i64(__l),
@@ -850,10 +896,10 @@ macro_rules! sometimes_gt {
 #[macro_export]
 macro_rules! sometimes_lt {
     ($host:expr, $id:expr, $left:expr, $right:expr) => {{
-        let __host = &mut *($host);
         let __id: &str = $id;
         let __l = $left;
         let __r = $right;
+        let __host = &mut *($host);
         $crate::DetHost::sometimes(__host, __id, __l < __r);
         if let (Some(__gl), Some(__gr)) = (
             $crate::IntoGuidanceI64::into_guidance_i64(__l),
@@ -868,7 +914,6 @@ macro_rules! sometimes_lt {
 #[macro_export]
 macro_rules! sometimes_all {
     ($host:expr, $id:expr, $($cond:expr),+ $(,)?) => {{
-        let __host = &mut *($host);
         let __id: &str = $id;
         let mut __true_cnt: u32 = 0;
         let mut __false_cnt: u32 = 0;
@@ -879,6 +924,7 @@ macro_rules! sometimes_all {
                 __false_cnt += 1;
             }
         )+
+        let __host = &mut *($host);
         $crate::DetHost::sometimes(__host, __id, __false_cnt == 0);
         $crate::DetHost::guide_assertion_delta(
             __host,
@@ -896,7 +942,6 @@ macro_rules! sometimes_all {
 #[macro_export]
 macro_rules! always_some {
     ($host:expr, $id:expr, $($cond:expr),+ $(,)?) => {{
-        let __host = &mut *($host);
         let __id: &str = $id;
         let mut __true_cnt: u32 = 0;
         let mut __false_cnt: u32 = 0;
@@ -907,6 +952,7 @@ macro_rules! always_some {
                 __false_cnt += 1;
             }
         )+
+        let __host = &mut *($host);
         $crate::DetHost::always(__host, __id, __true_cnt > 0);
         // Report truthful true_inc/false_inc counts and set maximize_true = false so the
         // explorer maximizes unsatisfied clauses toward the all-false violation state.
@@ -1547,5 +1593,92 @@ mod tests {
         assert!(f64_to_ordered_i64(f64::NAN).is_none());
         assert!(f32_to_ordered_i64(f32::NAN).is_none());
         assert!(WIT_CONTRACT.contains("detwasm:sim@0.4.0"));
+    }
+
+    #[test]
+    fn state_cell_reset_recovers_stale_borrowed_state_after_aborted_trap() {
+        use core::sync::atomic::Ordering;
+        let cell: StateCell<EchoActor> = StateCell::new();
+        cell.with(|a| a.init(3, 5, 0));
+
+        // Simulate a wasm32 panic=abort trap leaving `StateCell` in a stale borrowed state
+        // without running Drop.
+        cell.state
+            .store(StateCell::<EchoActor>::STALE_BORROWED, Ordering::Release);
+
+        // Non-reset access still fails fast to protect against half-mutated state.
+        assert_eq!(cell.try_with(|a| a.id), Err(StateError::Reentrant));
+
+        // Reset (`init()`) clears stale borrowed state and reinitializes cleanly.
+        let recovered = cell.try_reset_and_with(|a| {
+            a.init(9, 4, 0);
+            (a.id, a.num_nodes, a.ticks)
+        });
+        assert_eq!(recovered, Ok((9, 4, 0)));
+        assert_eq!(cell.try_with(|a| a.id), Ok(9));
+
+        // Live same-thread re-entrancy on reset must still be rejected to prevent `&mut T` aliasing.
+        let live_reentrant = cell.with(|_| cell.try_reset_and_with(|_| ()));
+        assert_eq!(live_reentrant, Err(StateError::Reentrant));
+    }
+
+    #[test]
+    fn guidance_macros_allow_operands_that_borrow_host() {
+        let mut host = MockHost::new(123);
+        host.now_ms = 50;
+
+        always_lt!(&mut host, "lt_clock", host.now_ms(), 100);
+        always_le!(&mut host, "le_clock", host.now_ms(), 50);
+        always_gt!(&mut host, "gt_clock", host.now_ms(), 10);
+        always_ge!(&mut host, "ge_clock", host.now_ms(), 50);
+        sometimes_gt!(&mut host, "sgt_clock", host.now_ms(), 25);
+        sometimes_lt!(&mut host, "slt_clock", host.now_ms(), 75);
+        sometimes_all!(
+            &mut host,
+            "sall_host",
+            host.now_ms() == 50,
+            host.rand_u64() != 0
+        );
+        always_some!(
+            &mut host,
+            "asome_host",
+            host.now_ms() < 0,
+            host.now_ms() == 50
+        );
+
+        assert!(host.always_failures.is_empty());
+        assert_eq!(host.guidance_numeric.len(), 6);
+        assert_eq!(host.guidance_bool_deltas.len(), 2);
+        assert_eq!(host.sometimes_hits.get("sall_host"), Some(&1));
+    }
+
+    #[test]
+    fn det_host_mut_ref_forwards_guide_assertion_delta() {
+        let mut host = MockHost::new(7);
+        let mut host_ref: &mut MockHost = &mut host;
+        sometimes_all!(&mut host_ref, "fwd_all", true, false);
+        always_some!(&mut host_ref, "fwd_some", false, false);
+
+        assert_eq!(
+            host.guidance_bool_deltas,
+            std::vec![
+                (
+                    std::string::String::from("fwd_all"),
+                    AssertionDelta {
+                        true_inc: 1,
+                        false_inc: 1,
+                        maximize_true: true,
+                    },
+                ),
+                (
+                    std::string::String::from("fwd_some"),
+                    AssertionDelta {
+                        true_inc: 0,
+                        false_inc: 2,
+                        maximize_true: false,
+                    },
+                ),
+            ]
+        );
     }
 }

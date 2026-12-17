@@ -491,6 +491,9 @@ impl TraceEntryV2 {
     }
 
     /// Projects this v2 record into a legacy 80-byte [`TraceEntry`] for backward-compatible tools.
+    ///
+    /// Because v2 records do not store a legacy zstd sidecar byte offset, `payload_ref` is set to
+    /// `0` (unused) rather than conflating `payload_len` with a sidecar offset.
     #[inline]
     pub const fn to_legacy_v1(&self, state_merkle_root: [u8; 32]) -> TraceEntry {
         TraceEntry {
@@ -499,7 +502,7 @@ impl TraceEntryV2 {
             node_id: node_sentinel::to_legacy_u16(self.node_id()),
             event_kind: self.kind(),
             flags: self.flags() as u32,
-            payload_ref: self.payload_len() as u64,
+            payload_ref: 0,
             payload_hash: self.payload_or_hash,
             state_merkle_root,
         }
@@ -1188,6 +1191,17 @@ mod tests {
         );
         assert_eq!(decoded.payload_len(), 128);
         assert_eq!(decoded.payload_or_hash, [0xAB; 16]);
+
+        let legacy = decoded.to_legacy_v1([0x11; 32]);
+        assert_eq!(
+            legacy.payload_ref, 0,
+            "to_legacy_v1 must not put payload_len into payload_ref"
+        );
+        assert_eq!(legacy.seq_id, 42);
+        assert_eq!(legacy.sim_time_ns, 1_234_567_890);
+        assert_eq!(legacy.event_kind, trace_kind::GUEST_TRAP);
+        assert_eq!(legacy.payload_hash, [0xAB; 16]);
+        assert_eq!(legacy.state_merkle_root, [0x11; 32]);
     }
 
     #[test]

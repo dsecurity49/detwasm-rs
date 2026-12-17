@@ -73,6 +73,8 @@ pub struct RadixTimingWheel {
     /// by `(deliver_at, seq_id)` so `deferred.last()` is always the strictly minimum event.
     /// Avoids O(N log N) full-wheel rebuilds under non-FIFO window schedulers.
     deferred: Vec<ScheduledEvent>,
+    /// Reusable scratch buffer for cascading buckets without dropping/reallocating bucket capacity.
+    cascade_scratch: Vec<EventId>,
 }
 
 impl Default for RadixTimingWheel {
@@ -94,6 +96,7 @@ impl RadixTimingWheel {
                 .map(|_| Vec::new())
                 .collect(),
             deferred: Vec::with_capacity(64),
+            cascade_scratch: Vec::with_capacity(64),
         }
     }
 
@@ -190,6 +193,7 @@ impl RadixTimingWheel {
         self.pool.clear();
         self.free_head = FREE_NONE;
         self.deferred.clear();
+        self.cascade_scratch.clear();
     }
 
     /// Peeks the minimum `(deliver_at, seq_id)` timestamp without popping.
@@ -257,11 +261,12 @@ impl RadixTimingWheel {
         let src_bkt = self.occ[src_lvl].trailing_zeros() as usize;
         self.occ[src_lvl] &= !(1u64 << src_bkt);
         let bidx = Self::bucket_idx(src_lvl, src_bkt);
-        let ids = std::mem::take(&mut self.buckets[bidx]);
-        debug_assert!(!ids.is_empty());
+        self.cascade_scratch.clear();
+        self.cascade_scratch.append(&mut self.buckets[bidx]);
+        debug_assert!(!self.cascade_scratch.is_empty());
 
         let mut min_t = u64::MAX;
-        for &id in &ids {
+        for &id in &self.cascade_scratch {
             let t = self.pool[id.0 as usize]
                 .event
                 .as_ref()
@@ -273,7 +278,8 @@ impl RadixTimingWheel {
             }
         }
         self.cur_time = min_t;
-        for id in ids {
+        for i in 0..self.cascade_scratch.len() {
+            let id = self.cascade_scratch[i];
             let t = self.pool[id.0 as usize]
                 .event
                 .as_ref()
@@ -282,6 +288,7 @@ impl RadixTimingWheel {
                 .0;
             self.insert_id(id, t);
         }
+        self.cascade_scratch.clear();
         // If items dropped into an intermediate level (e.g. level 4 -> level 2), cascade again
         // until level 0 holds `min_t`!
         debug_assert!(self.occ[0] != 0);
@@ -498,7 +505,7 @@ pub enum SurvivalTier {
 
 /// Evaluates [`SurvivalTier`] transitions against a configured memory budget and an optional
 /// async-signal-safe emergency stop flag.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SurvivalLadder {
     budget_bytes: Option<usize>,
     last_tier: SurvivalTier,
@@ -1145,5 +1152,37 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 499);
+    }
+
+    #[test]
+    fn radix_timing_wheel_cascade_reuses_bucket_capacity() {
+        let mut wheel = RadixTimingWheel::new();
+        // Push events into a higher-level bucket (t = 10_000..10_016) so a cascade is required.
+        for i in 0..16u64 {
+            wheel.push(ScheduledEvent {
+                deliver_at: SimTimeNs(10_000 + i),
+                seq_id: SeqId(i + 1),
+                target: NodeId(0),
+                target_incarnation: None,
+                kind: EventKind::Tick,
+            });
+        }
+        let (lvl, bkt) = wheel.level_and_bucket(10_000);
+        assert!(lvl >= 1, "expected higher-level bucket before cascade");
+        let bidx = RadixTimingWheel::bucket_idx(lvl, bkt);
+        let cap_before = wheel.buckets[bidx].capacity();
+        assert!(cap_before >= 16);
+
+        let first = wheel.pop().unwrap();
+        assert_eq!(first.deliver_at.0, 10_000);
+        assert!(
+            wheel.buckets[bidx].is_empty(),
+            "cascaded bucket should be drained"
+        );
+        assert_eq!(
+            wheel.buckets[bidx].capacity(),
+            cap_before,
+            "cascade must retain bucket Vec capacity instead of deallocating"
+        );
     }
 }
