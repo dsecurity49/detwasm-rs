@@ -468,7 +468,8 @@ impl DetHttpRequest {
             }
         }
         let body_start = hdr_end + 4;
-        if buf.len() < body_start + content_len {
+        let Some(end) = body_start.checked_add(content_len) else { return Err(SocketErr::InvalidArgument); };
+        if buf.len() < end {
             return Ok(None);
         }
         let body = buf[body_start..body_start + content_len].to_vec();
@@ -479,7 +480,7 @@ impl DetHttpRequest {
                 headers,
                 body,
             },
-            body_start + content_len,
+            end,
         )))
     }
 }
@@ -554,7 +555,8 @@ impl DetHttpResponse {
             }
         }
         let body_start = hdr_end + 4;
-        if buf.len() < body_start + content_len {
+        let Some(end) = body_start.checked_add(content_len) else { return Err(SocketErr::InvalidArgument); };
+        if buf.len() < end {
             return Ok(None);
         }
         let body = buf[body_start..body_start + content_len].to_vec();
@@ -564,7 +566,7 @@ impl DetHttpResponse {
                 headers,
                 body,
             },
-            body_start + content_len,
+            end,
         )))
     }
 }
@@ -804,9 +806,9 @@ impl DetSocketHub {
                 h.update(seg);
             }
             h.update(&(st.recv_buf.len() as u64).to_le_bytes());
-            for &b in &st.recv_buf {
-                h.update(&[b]);
-            }
+            let (a, b) = st.recv_buf.as_slices();
+            h.update(a);
+            h.update(b);
             h.update(&[
                 u8::from(st.read_shutdown),
                 u8::from(st.write_shutdown),
@@ -1017,7 +1019,7 @@ impl DetSocketHub {
             if pairs.is_empty() {
                 break;
             }
-            let idx = (self.pathology_rng.next_u64() as usize) % pairs.len();
+            let idx = self.pathology_rng.gen_range_u64(0, (pairs.len() as u64).saturating_sub(1)) as usize;
             let (src, dst) = pairs.swap_remove(idx);
             self.clog_link(src, dst, until);
             chosen.push((src, dst));
@@ -1289,6 +1291,8 @@ impl DetSocketHub {
                 Self::addr_conflicts(&self.udp_bound, addr)
             } else {
                 Self::addr_conflicts(&self.bound_addrs, addr)
+                    || (self.loopback_isolated
+                        && self.local_bound_addrs.keys().any(|&(_, a)| a == addr))
             };
             if !used {
                 return Ok(addr);
@@ -1665,7 +1669,7 @@ impl DetSocketHub {
         }
         if src_owner != dst_owner
             && self.tcp_pathology.rst_prob_ppm > 0
-            && self.pathology_rng.next_u32() % 1_000_000 < self.tcp_pathology.rst_prob_ppm
+            && self.pathology_rng.chance_ppm(self.tcp_pathology.rst_prob_ppm)
         {
             if let Some(st) = self.sockets.get_mut(&id) {
                 st.peer_reset = true;
@@ -2219,20 +2223,35 @@ impl DetSocketHub {
             .map(|(&id, _)| id)
             .collect();
         for id in doomed_tcp {
-            if let Some(st) = self.sockets.remove(&id) {
+            if let Some(mut st) = self.sockets.remove(&id) {
+                // Drain queued server-side sockets so connected clients receive RST immediately.
+                while let Some(queued_srv_id) = st.accept_queue.pop_front() {
+                    if let Some(srv_st) = self.sockets.remove(&queued_srv_id)
+                        && let TcpPhase::Connected { peer, .. } = srv_st.phase
+                        && let Some(client_st) = self.sockets.get_mut(&peer)
+                    {
+                        client_st.peer_reset = true;
+                    }
+                }
                 match st.phase {
                     TcpPhase::Listening { local, .. } => {
                         self.listeners.remove(&local);
                         self.bound_addrs.remove(&local);
+                        self.local_listeners.remove(&(node, local));
+                        self.local_bound_addrs.remove(&(node, local));
                     }
                     TcpPhase::Bound { local }
                     | TcpPhase::ListenPending { local, .. }
                     | TcpPhase::Connecting { local, .. } => {
                         self.bound_addrs.remove(&local);
+                        self.local_bound_addrs.remove(&(node, local));
                     }
                     TcpPhase::Connected { local, peer, .. } => {
                         if self.bound_addrs.get(&local) == Some(&id) {
                             self.bound_addrs.remove(&local);
+                        }
+                        if self.local_bound_addrs.get(&(node, local)) == Some(&id) {
+                            self.local_bound_addrs.remove(&(node, local));
                         }
                         if let Some(peer_st) = self.sockets.get_mut(&peer) {
                             peer_st.peer_reset = true;
@@ -2372,11 +2391,12 @@ impl DetSocketHub {
         if matches!(st.phase, TcpPhase::Closed) {
             return Err(SocketErr::InvalidState);
         }
-        st.options.listen_backlog_size = size.min(4096);
+        let capped = size.min(4096);
+        st.options.listen_backlog_size = capped;
         if let TcpPhase::Listening { backlog, .. } | TcpPhase::ListenPending { backlog, .. } =
             &mut st.phase
         {
-            *backlog = (size as usize).max(1);
+            *backlog = (capped as usize).max(1);
         }
         Ok(())
     }

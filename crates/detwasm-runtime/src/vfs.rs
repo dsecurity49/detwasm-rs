@@ -117,9 +117,12 @@ pub enum PersistenceProfile {
     /// follow `torn_write_prob_ppm`.
     #[default]
     StrictPosix,
-    /// Linux `ext4` `data=ordered`: file size extensions (appends) can persist metadata while
-    /// un-fsynced appended data blocks revert to zero-filled extents on crash.
+    /// Linux `ext4` `data=ordered`: flushes data blocks before committing metadata transactions,
+    /// preventing un-fsynced appends from exposing zero-filled extents on power loss.
     Ext4Ordered,
+    /// Linux `ext4` `data=writeback`: file size extensions (appends) can persist metadata while
+    /// un-fsynced appended data blocks revert to zero-filled extents on crash.
+    Ext4Writeback,
     /// `XFS`-style aggressive writeback reordering: a deterministic seed-sampled subset of dirty
     /// 512-byte sectors across un-fsynced writes may persist out of write order before `fsync`.
     XfsReorder,
@@ -1056,6 +1059,7 @@ impl DetVfs {
                 PersistenceProfile::StrictPosix => 0,
                 PersistenceProfile::Ext4Ordered => 1,
                 PersistenceProfile::XfsReorder => 2,
+                PersistenceProfile::Ext4Writeback => 3,
             },
         ]);
         h.update(&self.disk_faults.read_bitrot_prob_ppm.to_le_bytes());
@@ -1084,6 +1088,13 @@ impl DetVfs {
             detwasm_types::RngVersion::V1LegacyModulo => 1,
             detwasm_types::RngVersion::V2LemireUnbiased => 2,
         }]);
+        h.update(&[u8::from(self.persistence_log_enabled)]);
+        h.update(&(self.persistence_log.len() as u64).to_le_bytes());
+        for op in &self.persistence_log {
+            let repr = format!("{op:?}");
+            h.update(&(repr.len() as u64).to_le_bytes());
+            h.update(repr.as_bytes());
+        }
         PageHash(*h.finalize().as_bytes())
     }
 
@@ -2018,13 +2029,10 @@ impl DetVfs {
                     let times = self.times.remove(&src);
                     self.unlink(&src)?;
                     let mut moved = cf;
-                    moved.created_unfsynced = true;
+                    // POSIX rename of a directory updates directory entries only; already-synced
+                    // descendant file data blocks are NOT rewritten or dirtied on crash.
                     moved.dir_entry_synced = false;
                     moved.unlinked_unfsynced = false;
-                    moved.size_dirty = true;
-                    for s in 0..moved.data.len().div_ceil(SECTOR_SIZE) {
-                        moved.dirty_sectors.insert(s);
-                    }
                     if let Some(i) = ino {
                         self.inodes.insert(dst.clone(), i);
                     } else {
@@ -2132,10 +2140,22 @@ impl DetVfs {
         {
             self.orphan_inodes.insert(dst_ino, dst_cf);
         }
+        let saved_corrupt: Vec<((u64, usize), (usize, u8))> = old_ino
+            .map(|ino| {
+                self.corrupted_sectors
+                    .iter()
+                    .filter(|((c_ino, _), _)| *c_ino == ino)
+                    .map(|(&k, &v)| (k, v))
+                    .collect()
+            })
+            .unwrap_or_default();
         self.unlink(&old_p)?;
         if let Some(ino) = old_ino {
-            // `old_ino` is being re-linked at `new_p`, not orphaned.
+            // `old_ino` is being re-linked at `new_p`, not orphaned; restore latent bitrot.
             self.orphan_inodes.remove(&ino);
+            for (k, v) in saved_corrupt {
+                self.corrupted_sectors.insert(k, v);
+            }
         }
         let dst_was_durable = self.durable_files.contains_key(&new_p);
         let mut moved = cf;
@@ -2187,7 +2207,7 @@ impl DetVfs {
             .filter(|f| !f.unlinked_unfsynced)
             .ok_or(VfsError::NotFound)?;
         let prob_eio = self.disk_faults.fsync_eio_prob_ppm > 0
-            && !f.dirty_sectors.is_empty()
+            && (!f.dirty_sectors.is_empty() || f.size_dirty)
             && self
                 .fault_rng
                 .chance_ppm(self.disk_faults.fsync_eio_prob_ppm);
@@ -2227,6 +2247,21 @@ impl DetVfs {
             f.dirty_sectors.clear();
             f.size_dirty = false;
             f.phantom_discarded = true;
+            if let Some(&ino) = self.inodes.get(&p) {
+                let peers: Vec<String> = self
+                    .inodes
+                    .iter()
+                    .filter(|(other, o_ino)| **o_ino == ino && *other != &p)
+                    .map(|(other, _)| other.clone())
+                    .collect();
+                for peer in peers {
+                    if let Some(pf) = self.cache_files.get_mut(&peer) {
+                        pf.dirty_sectors.clear();
+                        pf.size_dirty = false;
+                        pf.phantom_discarded = true;
+                    }
+                }
+            }
             self.record_op(PersistenceOp::SyncFile { path: p });
             return Ok(());
         }
@@ -2438,9 +2473,20 @@ impl DetVfs {
             if cf.phantom_discarded {
                 report.phantom_writes_dropped += 1;
             }
-            // Under Ext4Ordered, an un-fsynced append can commit extended inode size to the
+            // Prevent cross-inode Frankenfile splicing: if `path` was replaced by a different
+            // un-fsynced inode while `durable_files` still holds an older inode's data, never
+            // splice new-inode sectors onto the old inode's durable bytes.
+            if cf.created_unfsynced
+                && self.durable_files.contains_key(path)
+                && let Some(&cur_ino) = self.inodes.get(path)
+                && !self.durable_inodes.contains_key(&cur_ino)
+            {
+                report.dirty_sectors_lost += cf.dirty_sectors.len();
+                continue;
+            }
+            // Under Ext4Writeback, an un-fsynced append can commit extended inode size to the
             // metadata journal while appended data extents remain zero-filled on disk.
-            if cfg.persistence_profile == PersistenceProfile::Ext4Ordered {
+            if cfg.persistence_profile == PersistenceProfile::Ext4Writeback {
                 let prev_len = self.durable_files.get(path).map_or(0, Vec::len);
                 if cf.data.len() > prev_len {
                     let durable = self.durable_files.entry(path.clone()).or_default();
@@ -2494,7 +2540,7 @@ impl DetVfs {
                                     .or_insert_with(|| {
                                         if disk_rng.chance_ppm(cfg.crash_corrupt_prob_ppm) {
                                             let byte_in_sec =
-                                                (disk_rng.next_u64() as usize) % sec_len;
+                                                disk_rng.gen_range_u64(0, (sec_len as u64).saturating_sub(1)) as usize;
                                             let bit_mask = 1u8 << ((disk_rng.next_u64() as u8) & 7);
                                             Some((byte_in_sec, bit_mask))
                                         } else {
@@ -2526,7 +2572,7 @@ impl DetVfs {
                                     .or_insert_with(|| {
                                         if disk_rng.chance_ppm(cfg.crash_corrupt_prob_ppm) {
                                             let byte_in_sec =
-                                                (disk_rng.next_u64() as usize) % sec_len;
+                                                disk_rng.gen_range_u64(0, (sec_len as u64).saturating_sub(1)) as usize;
                                             let bit_mask = 1u8 << ((disk_rng.next_u64() as u8) & 7);
                                             Some((byte_in_sec, bit_mask))
                                         } else {
@@ -3522,7 +3568,7 @@ mod tests {
             &mut rng,
             &DiskFaultConfig {
                 torn_write_prob_ppm: 0,
-                persistence_profile: PersistenceProfile::Ext4Ordered,
+                persistence_profile: PersistenceProfile::Ext4Writeback,
                 ..Default::default()
             },
         );
