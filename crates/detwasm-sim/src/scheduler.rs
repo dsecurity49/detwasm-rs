@@ -197,7 +197,7 @@ impl Default for UrwState {
 
 impl UrwState {
     pub(crate) fn new(seed: Seed64, num_nodes: usize, horizon_per_node: u64) -> Self {
-        let rng = seed.derive_node_rng(NodeId(u32::MAX - 2), IncarnationId(0));
+        let rng = seed.derive_stream_v2(b"sched:urw", &[]);
         Self {
             remaining_per_node: vec![horizon_per_node.max(16); num_nodes.max(1)],
             rng_state: rng.snapshot(),
@@ -239,7 +239,7 @@ impl UrwState {
             return *per_node.values().next().unwrap_or(&0);
         }
         let mut rng = DetRng::restore(&self.rng_state);
-        let mut r = rng.next_u64() % total_weight;
+        let mut r = rng.gen_range_u64(0, total_weight - 1);
         self.rng_state = rng.snapshot();
         for (&node_idx, &cand_idx) in &per_node {
             let w = self
@@ -295,7 +295,7 @@ impl PctcpState {
         base_step: u64,
         horizon_steps: u64,
     ) -> Self {
-        let mut rng = seed.derive_node_rng(NodeId(u32::MAX - 1), IncarnationId(0));
+        let mut rng = seed.derive_stream_v2(b"sched:pctcp", &[]);
         let n = num_nodes.max(1);
         let d = depth.max(1);
         let mut prios: Vec<u32> = (0..n).map(|i| (d + i) as u32).collect();
@@ -406,7 +406,7 @@ impl Default for PosState {
 
 impl PosState {
     pub(crate) fn new(seed: Seed64) -> Self {
-        let rng = seed.derive_node_rng(NodeId(u32::MAX - 3), IncarnationId(0));
+        let rng = seed.derive_stream_v2(b"sched:pos", &[]);
         Self {
             priorities: BTreeMap::new(),
             defer_ages: BTreeMap::new(),
@@ -518,7 +518,7 @@ impl Default for DporState {
 
 impl DporState {
     pub(crate) fn new(seed: Seed64, num_nodes: usize) -> Self {
-        let rng = seed.derive_node_rng(NodeId(u32::MAX - 4), IncarnationId(0));
+        let rng = seed.derive_stream_v2(b"sched:dpor", &[]);
         Self {
             last_node_seq: vec![0; num_nodes.max(1)],
             sleep_set: std::collections::BTreeSet::new(),
@@ -634,11 +634,18 @@ impl DporState {
 
         // Wake any slept event that conflicts with `chosen`; sleep independent siblings we skipped
         // earlier in canonical order so we never re-explore symmetric interleavings.
+        let msg_src = match &chosen.kind {
+            EventKind::DeliverMsg(m) => Some(m.src.0),
+            _ => None,
+        };
         self.sleep_set.retain(|&(node, _)| {
             node != chosen.target.0
+                && msg_src != Some(node)
                 && !matches!(
                     chosen.kind,
-                    EventKind::PartitionNode { .. } | EventKind::CrashNode { .. }
+                    EventKind::PartitionNode { .. }
+                        | EventKind::CrashNode { .. }
+                        | EventKind::RestartNode
                 )
         });
         for &idx in pool {
@@ -678,7 +685,7 @@ impl Default for QlState {
 
 impl QlState {
     pub(crate) fn new(seed: Seed64) -> Self {
-        let rng = seed.derive_node_rng(NodeId(u32::MAX - 5), IncarnationId(0));
+        let rng = seed.derive_stream_v2(b"sched:ql", &[]);
         Self {
             q_table: BTreeMap::new(),
             last_state_action: None,
@@ -747,13 +754,9 @@ impl QlState {
             let pick = rng.gen_range_u64(0, (eligible.len() - 1) as u64) as usize;
             eligible[pick]
         } else {
-            let mut best = eligible[0];
-            let mut best_q = self
-                .q_table
-                .get(&(state, Self::action_key(&candidates[best])))
-                .copied()
-                .unwrap_or(0);
-            for &idx in &eligible[1..] {
+            let mut best_q = i64::MIN;
+            let mut best_ties: Vec<usize> = Vec::new();
+            for &idx in &eligible {
                 let q = self
                     .q_table
                     .get(&(state, Self::action_key(&candidates[idx])))
@@ -761,10 +764,14 @@ impl QlState {
                     .unwrap_or(0);
                 if q > best_q {
                     best_q = q;
-                    best = idx;
+                    best_ties.clear();
+                    best_ties.push(idx);
+                } else if q == best_q {
+                    best_ties.push(idx);
                 }
             }
-            best
+            let pick = rng.gen_range_u64(0, (best_ties.len() as u64).saturating_sub(1)) as usize;
+            best_ties[pick]
         };
 
         self.last_state_action = Some((state, Self::action_key(&candidates[chosen_idx])));

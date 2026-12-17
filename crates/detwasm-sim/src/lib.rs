@@ -891,7 +891,9 @@ impl<N: SimNode> SimCluster<N> {
         match tier {
             SurvivalTier::Tier0Green => {}
             SurvivalTier::Tier1Yellow => {
-                self.snapshots.evict_cache_tier();
+                for id in self.snapshots.evict_cache_tier_with_ids() {
+                    self.trace_hashers.remove(&id);
+                }
             }
             SurvivalTier::Tier2Orange => {
                 let target = self
@@ -899,7 +901,9 @@ impl<N: SimNode> SimCluster<N> {
                     .memory_budget_bytes()
                     .map(|b| b / 2)
                     .unwrap_or(0);
-                self.snapshots.evict_to_budget(target);
+                for id in self.snapshots.evict_to_budget_with_ids(target) {
+                    self.trace_hashers.remove(&id);
+                }
                 self.record_trace_full(
                     NodeId(node_sentinel::CLUSTER),
                     trace_kind::BAILOUT_1202,
@@ -910,7 +914,9 @@ impl<N: SimNode> SimCluster<N> {
                 );
             }
             SurvivalTier::Tier3Red => {
-                self.snapshots.evict_cache_tier();
+                for id in self.snapshots.evict_cache_tier_with_ids() {
+                    self.trace_hashers.remove(&id);
+                }
                 self.parachute_deployed = true;
                 if let Some(ref mut parachute) = self.memory_parachute
                     && !parachute.is_deployed()
@@ -1339,7 +1345,7 @@ impl<N: SimNode> SimCluster<N> {
             }
             let _ = commit_seq;
             let replace = match self.highest_committed_term_by_key.get(&key) {
-                Some(&(hi_term, _, _)) => term >= hi_term,
+                Some(&(hi_term, _, hi_val)) => term > hi_term || (term == hi_term && val > hi_val),
                 None => true,
             };
             if replace {
@@ -1519,7 +1525,6 @@ impl<N: SimNode> SimCluster<N> {
         };
         let window_end = first
             .deliver_at
-            .max(self.now)
             .saturating_add(window_ms.saturating_mul(1_000_000));
         self.scratch.candidates.clear();
         self.scratch.scratch_u32.clear();
@@ -1758,9 +1763,12 @@ impl<N: SimNode> SimCluster<N> {
                         StepOutcome::Trapped { .. } | StepOutcome::FuelExhausted { .. }
                     );
                 self.account_fuel(step_seq, ev.target, &outcome, &outbox.trap_frames);
-                if !suppress_outbox {
-                    self.drain_outbox(ev.target, step_seq, outbox);
+                if suppress_outbox {
+                    // Node trapped under TrapPolicy::CrashNode; do not re-arm Tick or inject
+                    // further workload/faults for the doomed incarnation.
+                    return Ok(true);
                 }
+                self.drain_outbox(ev.target, step_seq, outbox);
 
                 let inc = self.nodes[idx].incarnation();
                 let next_tick = self
@@ -2016,7 +2024,7 @@ impl<N: SimNode> SimCluster<N> {
 
     fn account_fuel(
         &mut self,
-        _step_seq: SeqId,
+        step_seq: SeqId,
         target: NodeId,
         outcome: &StepOutcome,
         trap_frames: &[WasmTrapFrame],
@@ -2028,6 +2036,14 @@ impl<N: SimNode> SimCluster<N> {
                 if let Some(b) = self.node_fuel_budgets.get_mut(idx) {
                     b.remaining = b.remaining.saturating_sub(*consumed_fuel);
                     b.consumed_total = b.consumed_total.saturating_add(*consumed_fuel);
+                }
+                if let Some(v2) = self
+                    .trace_entries_v2
+                    .iter_mut()
+                    .rev()
+                    .find(|e| u64::from_le_bytes(e.seq_id_le) == step_seq.0)
+                {
+                    v2.fuel_consumed_le = u32::try_from(*consumed_fuel).unwrap_or(u32::MAX).to_le_bytes();
                 }
             }
             StepOutcome::FuelExhausted { consumed_fuel } => {

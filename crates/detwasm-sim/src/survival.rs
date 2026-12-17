@@ -652,8 +652,33 @@ impl MemoryParachute {
         let cap = self.format_buf.capacity();
         let _ = write!(
             self.format_buf,
-            "{{\"schema_version\":2,\"emergency_parachute\":true,\"reason\":\"{}\",\"seed\":{},\"steps_executed\":{},\"sim_time_ns\":{},\"branch_hash\":{},\"recent_trace\":[",
-            input.reason, input.seed, input.steps_executed, input.sim_time_ns, input.branch_hash,
+            "{{\"schema_version\":2,\"emergency_parachute\":true,\"reason\":\"",
+        );
+        for ch in input.reason.chars().take(128) {
+            if self.format_buf.len() + 256 >= cap {
+                break;
+            }
+            match ch {
+                '\\' | '"' => {
+                    let _ = self.format_buf.write_char('\\');
+                    let _ = self.format_buf.write_char(ch);
+                }
+                '\n' => {
+                    let _ = self.format_buf.write_str("\\n");
+                }
+                '\r' => {
+                    let _ = self.format_buf.write_str("\\r");
+                }
+                c if c.is_control() => {}
+                c => {
+                    let _ = self.format_buf.write_char(c);
+                }
+            }
+        }
+        let _ = write!(
+            self.format_buf,
+            "\",\"seed\":{},\"steps_executed\":{},\"sim_time_ns\":{},\"branch_hash\":{},\"recent_trace\":[",
+            input.seed, input.steps_executed, input.sim_time_ns, input.branch_hash,
         );
 
         let tail = if input.recent_trace.len() > 256 {
@@ -729,7 +754,9 @@ impl NodeClockState {
 
     #[inline]
     fn affine_raw_ns(&self, cluster_now: SimTimeNs) -> i128 {
-        let rate = 1_000_000i128 + i128::from(self.config.drift_ppm);
+        // Clamp drift to [-500_000, +500_000] ppm so clock rate stays strictly positive.
+        let clamped_ppm = self.config.drift_ppm.clamp(-500_000, 500_000);
+        let rate = 1_000_000i128 + i128::from(clamped_ppm);
         let scaled = (i128::from(cluster_now.0) * rate) / 1_000_000i128;
         scaled + i128::from(self.config.offset_ns)
     }
