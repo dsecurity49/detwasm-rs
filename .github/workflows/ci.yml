@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -35,6 +42,7 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked -p detwasm-cli --all-targets --features studio -- -D warnings
           cargo check --locked -p detwasm-sansio --target wasm32-unknown-unknown --no-default-features
+          cargo check --locked -p detwasm-sansio --all-features
 
       - name: Check rustdoc (zero warnings)
         env:
@@ -44,7 +52,7 @@ jobs:
       - name: Run full workspace test suite
         run: |
           cargo test --locked --workspace -- --nocapture
-          cargo test --locked -p detwasm-cli --lib --features studio -- --nocapture
+          cargo test --locked -p detwasm-cli --features studio -- --nocapture
 
       - name: Run runnable examples
         run: |

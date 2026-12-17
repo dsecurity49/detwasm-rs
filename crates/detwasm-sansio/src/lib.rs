@@ -16,7 +16,7 @@
 pub const WIT_CONTRACT: &str = include_str!("../wit/detwasm-sim.wit");
 
 /// Fixed-layout wire message delivered between actors in `SimCluster`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Msg {
     /// Sender node ID.
     pub src: i32,
@@ -37,6 +37,10 @@ pub struct Msg {
 pub trait DetHost {
     /// Returns the current deterministic logical clock in milliseconds.
     fn now_ms(&mut self) -> i64;
+    /// Returns the node's deterministic wall-clock timestamp in nanoseconds (defaults to `now_ms() * 1_000_000`).
+    fn realtime_ns(&mut self) -> i64 {
+        self.now_ms().saturating_mul(1_000_000)
+    }
     /// Draws a deterministic 64-bit pseudorandom integer from the node's isolated stream.
     fn rand_u64(&mut self) -> u64;
     /// Enqueues a wire message for delivery to `dst` through the simulated network.
@@ -106,7 +110,7 @@ pub trait DetHost {
 /// `true_inc` and `false_inc` always report the truthful counts of satisfied and unsatisfied
 /// clauses; `maximize_true` controls whether the explorer rewards more `true` clauses
 /// (`sometimes_all!`) or more `false` clauses toward violation (`always_some!`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AssertionDelta {
     /// Count of sub-conditions that evaluated to `true`.
     pub true_inc: u32,
@@ -127,12 +131,68 @@ impl Default for AssertionDelta {
 }
 
 /// Error returned by [`StateCell::try_with`] and [`StateCell::try_reset_and_with`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StateError {
     /// Re-entrant mutable borrow detected on the same [`StateCell`].
     Reentrant,
     /// A previous borrow panicked while holding exclusive access, leaving state poisoned.
     Poisoned,
+}
+
+impl core::fmt::Display for StateError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Reentrant => f.write_str("re-entrant mutable borrow on StateCell"),
+            Self::Poisoned => f.write_str("StateCell poisoned by prior panic"),
+        }
+    }
+}
+
+impl core::error::Error for StateError {}
+
+impl<H: DetHost + ?Sized> DetHost for &mut H {
+    fn now_ms(&mut self) -> i64 {
+        (**self).now_ms()
+    }
+    fn realtime_ns(&mut self) -> i64 {
+        (**self).realtime_ns()
+    }
+    fn rand_u64(&mut self) -> u64 {
+        (**self).rand_u64()
+    }
+    fn send(&mut self, dst: i32, msg_type: i32, term: i32, key: i32, val: i32) {
+        (**self).send(dst, msg_type, term, key, val);
+    }
+    fn commit(&mut self, term: i32, key: i32, val: i32) {
+        (**self).commit(term, key, val);
+    }
+    fn always(&mut self, id: &str, cond: bool) {
+        (**self).always(id, cond);
+    }
+    fn sometimes(&mut self, id: &str, cond: bool) {
+        (**self).sometimes(id, cond);
+    }
+    fn unreachable(&mut self, id: &str) {
+        (**self).unreachable(id);
+    }
+    fn buggify(&mut self, id: &str, ppm: u32) -> bool {
+        (**self).buggify(id, ppm)
+    }
+    fn guide_numeric(&mut self, id: &str, maximize: bool, left: i64, right: i64) {
+        (**self).guide_numeric(id, maximize, left, right);
+    }
+    fn guide_bool(&mut self, id: &str, true_count: u32, total_count: u32) {
+        (**self).guide_bool(id, true_count, total_count);
+    }
+    fn guide_bool_directed(
+        &mut self,
+        id: &str,
+        maximize_true: bool,
+        true_count: u32,
+        total_count: u32,
+    ) {
+        (**self).guide_bool_directed(id, maximize_true, true_count, total_count);
+    }
 }
 
 /// Pure, single-threaded Sans-I/O protocol state machine.
@@ -151,7 +211,7 @@ pub trait DetStateMachine: Default {
 ///
 /// On non-`wasm32` targets all methods compile to harmless no-ops so crates that invoke
 /// [`export_det_state_machine!`] still build under native `cargo test`.
-#[derive(Default)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WasmHost;
 
 #[cfg(target_arch = "wasm32")]
@@ -159,6 +219,7 @@ mod ffi {
     #[link(wasm_import_module = "env")]
     unsafe extern "C" {
         pub fn clock_now() -> i64;
+        pub fn clock_realtime_ns() -> i64;
         pub fn rand_u64() -> i64;
         pub fn send_msg(dst: i32, msg_type: i32, term: i32, key: i32, val: i32) -> i32;
         pub fn log_commit(term: i32, key: i32, val: i32);
@@ -184,6 +245,18 @@ impl DetHost for WasmHost {
         #[cfg(target_arch = "wasm32")]
         unsafe {
             ffi::clock_now()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            0
+        }
+    }
+
+    #[inline]
+    fn realtime_ns(&mut self) -> i64 {
+        #[cfg(target_arch = "wasm32")]
+        unsafe {
+            ffi::clock_realtime_ns()
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -375,7 +448,7 @@ pub struct StateCell<T> {
 // CAS transition into `BORROWED` in `StateCell::try_access`.
 unsafe impl<T: Send> Sync for StateCell<T> {}
 
-impl<T: Default> StateCell<T> {
+impl<T> StateCell<T> {
     const IDLE: u8 = 0;
     const BORROWED: u8 = 1;
     const POISONED: u8 = 2;
@@ -389,6 +462,9 @@ impl<T: Default> StateCell<T> {
             value: core::cell::UnsafeCell::new(None),
         }
     }
+}
+
+impl<T: Default> StateCell<T> {
 
     #[inline]
     fn try_access<R>(&self, reset: bool, f: impl FnOnce(&mut T) -> R) -> Result<R, StateError> {

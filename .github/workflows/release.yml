@@ -32,6 +32,8 @@ jobs:
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked -p detwasm-cli --all-targets --features studio -- -D warnings
+          cargo check --locked -p detwasm-sansio --target wasm32-unknown-unknown --no-default-features
+          cargo check --locked -p detwasm-sansio --all-features
 
       - name: Check rustdoc (zero warnings)
         env:

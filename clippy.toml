@@ -4,3 +4,7 @@ disallowed-types = [
     { path = "std::time::SystemTime", reason = "Use SimTimeNs for deterministic simulation time" },
     { path = "std::time::Instant", reason = "Use SimTimeNs inside simulation logic" },
 ]
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "Use SimTimeNs for deterministic simulation time" },
+    { path = "std::time::Instant::now", reason = "Use SimTimeNs inside simulation logic" },
+]
