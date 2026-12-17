@@ -116,6 +116,8 @@ enum PollableBacking {
     Timer { deadline_ns: u64 },
     Socket { sock: SocketId },
     TcpWritable { sock: SocketId },
+    FileIn { stream_rep: u32 },
+    FileOut { stream_rep: u32 },
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +143,7 @@ enum OutputStreamBacking {
         ino: Option<u64>,
         offset: u64,
         append: bool,
+        ready_at_ns: u64,
     },
     Socket {
         sock: SocketId,
@@ -378,15 +381,196 @@ impl DetWasiP2Host {
                     .tcp_send_avail_at(*sock, now)
                     .map_or(true, |a| a > 0)
             }
+            Some(PollableBacking::FileIn { stream_rep }) => match self.in_streams.get(stream_rep) {
+                Some(InputStreamBacking::File { ready_at_ns, .. }) => sh.now.0 >= *ready_at_ns,
+                _ => true,
+            },
+            Some(PollableBacking::FileOut { stream_rep }) => {
+                match self.out_streams.get(stream_rep) {
+                    Some(OutputStreamBacking::File { ready_at_ns, .. }) => sh.now.0 >= *ready_at_ns,
+                    _ => true,
+                }
+            }
         }
     }
 
     fn pollable_deadline(&self, rep: u32) -> Option<u64> {
         match self.pollables.get(&rep) {
             Some(PollableBacking::Timer { deadline_ns }) => Some(*deadline_ns),
+            Some(PollableBacking::FileIn { stream_rep }) => match self.in_streams.get(stream_rep) {
+                Some(InputStreamBacking::File { ready_at_ns, .. }) if *ready_at_ns > 0 => {
+                    Some(*ready_at_ns)
+                }
+                _ => None,
+            },
+            Some(PollableBacking::FileOut { stream_rep }) => {
+                match self.out_streams.get(stream_rep) {
+                    Some(OutputStreamBacking::File { ready_at_ns, .. }) if *ready_at_ns > 0 => {
+                        Some(*ready_at_ns)
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
+
+    fn write_file_stream_inner(
+        &mut self,
+        rep: u32,
+        contents: Vec<u8>,
+        sample_latency: bool,
+    ) -> Result<(), io::streams::StreamError> {
+        let Some(OutputStreamBacking::File {
+            path,
+            ino,
+            offset,
+            append,
+            ready_at_ns,
+        }) = self.out_streams.get(&rep).cloned()
+        else {
+            return Err(io::streams::StreamError::Closed);
+        };
+        let now = self.now_ns();
+        let next_ready = if sample_latency && !contents.is_empty() {
+            let lat_ns = self
+                .vfs
+                .lock()
+                .unwrap()
+                .sample_io_latency_ns(crate::vfs::DiskOpKind::Write);
+            if lat_ns > 0 {
+                ready_at_ns.max(now).saturating_add(lat_ns)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let wall_ns = self.wall_clock_ns();
+        let res = {
+            let mut vfs = self.vfs.lock().unwrap();
+            vfs.set_clock_ns(wall_ns);
+            if let Some(inode) = ino {
+                if append {
+                    vfs.append_inode(inode, &contents)
+                } else {
+                    vfs.write_at_inode(inode, offset, &contents)
+                }
+            } else if append {
+                vfs.append(&path, &contents)
+            } else {
+                vfs.write_at(&path, offset, &contents)
+            }
+        };
+        match res {
+            Ok(n) => {
+                self.shared.lock().unwrap().record_trace(
+                    self.node_id,
+                    detwasm_types::trace_kind::DISK_WRITE,
+                    n as u32,
+                    [0u8; 32],
+                );
+                let next_offset = if append { offset } else { offset + n as u64 };
+                self.out_streams.insert(
+                    rep,
+                    OutputStreamBacking::File {
+                        path,
+                        ino,
+                        offset: next_offset,
+                        append,
+                        ready_at_ns: next_ready,
+                    },
+                );
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(OutputStreamBacking::File {
+                    ino: Some(inode), ..
+                }) = self.out_streams.remove(&rep)
+                {
+                    self.vfs.lock().unwrap().release_open_inode(inode);
+                }
+                let err = self.push_fs_error(e, format!("vfs write error: {e:?}"));
+                Err(io::streams::StreamError::LastOperationFailed(err))
+            }
+        }
+    }
+}
+
+/// Checks whether canonical `resolved` stays within capability root `base_dir`.
+fn is_within_base_dir(base_dir: &str, resolved: &str) -> bool {
+    if base_dir == "/" {
+        resolved.starts_with('/')
+    } else {
+        resolved == base_dir
+            || resolved
+                .strip_prefix(base_dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+/// Resolves guest path `rel` strictly within capability directory `base_dir`.
+/// Rejects leading `/`, `..` escaping above `base_dir`, and symlinks resolving outside `base_dir`.
+pub(crate) fn resolve_contained_path(
+    vfs: &DetVfs,
+    base_dir: &str,
+    rel: &str,
+    follow_final: bool,
+) -> Result<String, VfsError> {
+    if rel.contains('\0') {
+        return Err(VfsError::InvalidPath);
+    }
+    if rel.is_empty() {
+        return Err(VfsError::NotFound);
+    }
+    if rel.starts_with('/') {
+        return Err(VfsError::NotPermitted);
+    }
+    let has_trailing_slash = rel.ends_with('/');
+    let mut rel_parts: Vec<&str> = Vec::new();
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if rel_parts.pop().is_none() {
+                    return Err(VfsError::NotPermitted);
+                }
+            }
+            s => rel_parts.push(s),
+        }
+    }
+    let mut parts: Vec<&str> = base_dir
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    parts.extend(rel_parts);
+    let mut lexical = if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    };
+    if has_trailing_slash && lexical != "/" {
+        lexical.push('/');
+    }
+    let resolved = vfs.resolve_path_following(&lexical, follow_final)?;
+    if !is_within_base_dir(base_dir, &resolved) {
+        return Err(VfsError::NotPermitted);
+    }
+    Ok(resolved)
+}
+
+/// Validates a WASI `symlink_at` target: rejects absolute paths, empty targets, and NUL bytes.
+pub(crate) fn validate_symlink_target(target: &str) -> Result<(), VfsError> {
+    if target.contains('\0') {
+        return Err(VfsError::InvalidPath);
+    }
+    if target.is_empty() {
+        return Err(VfsError::NotFound);
+    }
+    if target.starts_with('/') {
+        return Err(VfsError::NotPermitted);
+    }
+    Ok(())
 }
 
 fn map_vfs_err(e: VfsError) -> filesystem::types::ErrorCode {
@@ -788,12 +972,21 @@ impl io::streams::HostInputStream for DetWasiP2Host {
         self_: Resource<ResInputStream>,
     ) -> wasmtime::Result<Resource<ResPollable>> {
         let now = self.now_ns();
-        let p = match self.in_streams.get(&self_.rep()) {
+        let rep = self_.rep();
+        let p = match self.in_streams.get_mut(&rep) {
             Some(InputStreamBacking::Socket { sock }) => PollableBacking::Socket { sock: *sock },
-            Some(InputStreamBacking::File { ready_at_ns, .. }) if *ready_at_ns > now => {
-                PollableBacking::Timer {
-                    deadline_ns: *ready_at_ns,
+            Some(InputStreamBacking::File { ready_at_ns, .. }) => {
+                if *ready_at_ns == 0 {
+                    let lat_ns = self
+                        .vfs
+                        .lock()
+                        .unwrap()
+                        .sample_io_latency_ns(crate::vfs::DiskOpKind::Read);
+                    if lat_ns > 0 {
+                        *ready_at_ns = now.saturating_add(lat_ns);
+                    }
                 }
+                PollableBacking::FileIn { stream_rep: rep }
             }
             _ => PollableBacking::AlwaysReady,
         };
@@ -835,6 +1028,14 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
                     }
                 }
             }
+            Some(OutputStreamBacking::File { ready_at_ns, .. }) => {
+                let now = self.now_ns();
+                if *ready_at_ns > now {
+                    Ok(Ok(0))
+                } else {
+                    Ok(Ok(65536))
+                }
+            }
             Some(_) => Ok(Ok(65536)),
             None => Ok(Err(io::streams::StreamError::Closed)),
         }
@@ -857,60 +1058,8 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
                 self.stderr_buf.extend_from_slice(&contents);
                 Ok(Ok(()))
             }
-            OutputStreamBacking::File {
-                path,
-                ino,
-                offset,
-                append,
-            } => {
-                let wall_ns = self.wall_clock_ns();
-                let res = {
-                    let mut vfs = self.vfs.lock().unwrap();
-                    vfs.set_clock_ns(wall_ns);
-                    if let Some(inode) = ino {
-                        if append {
-                            vfs.append_inode(inode, &contents)
-                        } else {
-                            vfs.write_at_inode(inode, offset, &contents)
-                        }
-                    } else if append {
-                        vfs.append(&path, &contents)
-                    } else {
-                        vfs.write_at(&path, offset, &contents)
-                    }
-                };
-                match res {
-                    Ok(n) => {
-                        self.shared.lock().unwrap().record_trace(
-                            self.node_id,
-                            detwasm_types::trace_kind::DISK_WRITE,
-                            n as u32,
-                            [0u8; 32],
-                        );
-                        if !append {
-                            self.out_streams.insert(
-                                self_.rep(),
-                                OutputStreamBacking::File {
-                                    path,
-                                    ino,
-                                    offset: offset + n as u64,
-                                    append: false,
-                                },
-                            );
-                        }
-                        Ok(Ok(()))
-                    }
-                    Err(e) => {
-                        if let Some(OutputStreamBacking::File {
-                            ino: Some(inode), ..
-                        }) = self.out_streams.remove(&self_.rep())
-                        {
-                            self.vfs.lock().unwrap().release_open_inode(inode);
-                        }
-                        let err = self.push_fs_error(e, format!("vfs write error: {e:?}"));
-                        Ok(Err(io::streams::StreamError::LastOperationFailed(err)))
-                    }
-                }
+            OutputStreamBacking::File { .. } => {
+                Ok(self.write_file_stream_inner(self_.rep(), contents, true))
             }
             OutputStreamBacking::Socket { sock } => {
                 let res = {
@@ -998,13 +1147,18 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
             }
             return Ok(Ok(()));
         }
-        if matches!(backing, OutputStreamBacking::File { .. }) {
+        if let OutputStreamBacking::File { ready_at_ns, .. } = backing {
+            let now = self.now_ns();
+            if ready_at_ns > now {
+                self.wait_disk_latency(ready_at_ns - now).await;
+            }
             let lat_ns = self
                 .vfs
                 .lock()
                 .unwrap()
                 .sample_io_latency_ns(crate::vfs::DiskOpKind::Write);
             self.wait_disk_latency(lat_ns).await;
+            return Ok(self.write_file_stream_inner(self_.rep(), contents, false));
         }
         self.write(self_, contents)
     }
@@ -1027,10 +1181,12 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
         &mut self,
         self_: Resource<ResOutputStream>,
     ) -> wasmtime::Result<Resource<ResPollable>> {
-        let backing = match self.out_streams.get(&self_.rep()) {
+        let rep = self_.rep();
+        let backing = match self.out_streams.get(&rep) {
             Some(OutputStreamBacking::Socket { sock }) => {
                 PollableBacking::TcpWritable { sock: *sock }
             }
+            Some(OutputStreamBacking::File { .. }) => PollableBacking::FileOut { stream_rep: rep },
             _ => PollableBacking::AlwaysReady,
         };
         Ok(self.push_pollable(backing))
@@ -1411,6 +1567,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             ino: d.ino,
             offset,
             append: false,
+            ready_at_ns: 0,
         })))
     }
 
@@ -1435,6 +1592,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             ino: d.ino,
             offset: 0,
             append: true,
+            ready_at_ns: 0,
         })))
     }
 
@@ -1717,11 +1875,12 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d.mutate_directory {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
-        let full = match DetVfs::resolve_path(&d.path, &path) {
+        let mut vfs = self.vfs.lock().unwrap();
+        let full = match resolve_contained_path(&vfs, &d.path, &path, false) {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        Ok(self.vfs.lock().unwrap().mkdir(&full).map_err(map_vfs_err))
+        Ok(vfs.mkdir(&full).map_err(map_vfs_err))
     }
 
     fn stat(
@@ -1773,12 +1932,12 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d.is_dir {
             return Ok(Err(filesystem::types::ErrorCode::NotDirectory));
         }
-        let full = match DetVfs::resolve_path(&d.path, &path) {
-            Ok(p) => p,
-            Err(e) => return Ok(Err(map_vfs_err(e))),
-        };
         let follow = path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
-        let stat_res = self.vfs.lock().unwrap().stat_with_follow(&full, follow);
+        let stat_res = {
+            let vfs = self.vfs.lock().unwrap();
+            resolve_contained_path(&vfs, &d.path, &path, follow)
+                .and_then(|full| vfs.stat_with_follow(&full, follow))
+        };
         match stat_res {
             Ok(st) => {
                 let ty = match st.file_type {
@@ -1816,15 +1975,15 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d.mutate_directory && !d.writable {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
-        let full = match DetVfs::resolve_path(&d.path, &path) {
-            Ok(p) => p,
-            Err(e) => return Ok(Err(map_vfs_err(e))),
-        };
         let follow = path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
         let wall_ns = self.wall_clock_ns();
         let atime = resolve_p2_new_ts(data_access_timestamp, wall_ns);
         let mtime = resolve_p2_new_ts(data_modification_timestamp, wall_ns);
         let mut vfs = self.vfs.lock().unwrap();
+        let full = match resolve_contained_path(&vfs, &d.path, &path, follow) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(map_vfs_err(e))),
+        };
         vfs.set_clock_ns(wall_ns);
         Ok(vfs
             .set_times(&full, atime, mtime, follow)
@@ -1851,15 +2010,17 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !new_d.mutate_directory {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
-        let (Ok(old_full), Ok(new_full)) = (
-            DetVfs::resolve_path(&old_d.path, &old_path),
-            DetVfs::resolve_path(&new_d.path, &new_path),
-        ) else {
-            return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
-        };
         let follow = old_path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
         let wall_ns = self.wall_clock_ns();
         let mut vfs = self.vfs.lock().unwrap();
+        let old_full = match resolve_contained_path(&vfs, &old_d.path, &old_path, follow) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(map_vfs_err(e))),
+        };
+        let new_full = match resolve_contained_path(&vfs, &new_d.path, &new_path, false) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(map_vfs_err(e))),
+        };
         vfs.set_clock_ns(wall_ns);
         Ok(vfs.link_at(&old_full, &new_full, follow).map_err(|e| {
             if e == VfsError::IsDirectory {
@@ -1884,11 +2045,14 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d.is_dir {
             return Ok(Err(filesystem::types::ErrorCode::NotDirectory));
         }
-        let full = match DetVfs::resolve_path(&d.path, &path) {
-            Ok(p) => p,
-            Err(e) => return Ok(Err(map_vfs_err(e))),
-        };
         let follow = path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
+        let full = {
+            let vfs = self.vfs.lock().unwrap();
+            match resolve_contained_path(&vfs, &d.path, &path, follow) {
+                Ok(p) => p,
+                Err(e) => return Ok(Err(map_vfs_err(e))),
+            }
+        };
         let req_read = flags.contains(filesystem::types::DescriptorFlags::READ);
         let req_write = flags.contains(filesystem::types::DescriptorFlags::WRITE);
         let req_mutate_dir = flags.contains(filesystem::types::DescriptorFlags::MUTATE_DIRECTORY);
@@ -1999,16 +2163,12 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d.is_dir {
             return Ok(Err(filesystem::types::ErrorCode::NotDirectory));
         }
-        let full = match DetVfs::resolve_path(&d.path, &path) {
+        let vfs = self.vfs.lock().unwrap();
+        let full = match resolve_contained_path(&vfs, &d.path, &path, false) {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        Ok(self
-            .vfs
-            .lock()
-            .unwrap()
-            .readlink(&full)
-            .map_err(map_vfs_err))
+        Ok(vfs.readlink(&full).map_err(map_vfs_err))
     }
 
     fn remove_directory_at(
@@ -2025,11 +2185,12 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d.mutate_directory {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
-        let full = match DetVfs::resolve_path(&d.path, &path) {
+        let mut vfs = self.vfs.lock().unwrap();
+        let full = match resolve_contained_path(&vfs, &d.path, &path, false) {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        Ok(self.vfs.lock().unwrap().rmdir(&full).map_err(map_vfs_err))
+        Ok(vfs.rmdir(&full).map_err(map_vfs_err))
     }
 
     fn rename_at(
@@ -2051,20 +2212,16 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d_old.mutate_directory || !d_new.mutate_directory {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
-        let old_full = match DetVfs::resolve_path(&d_old.path, &old_path) {
+        let mut vfs = self.vfs.lock().unwrap();
+        let old_full = match resolve_contained_path(&vfs, &d_old.path, &old_path, false) {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        let new_full = match DetVfs::resolve_path(&d_new.path, &new_path) {
+        let new_full = match resolve_contained_path(&vfs, &d_new.path, &new_path, false) {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        Ok(self
-            .vfs
-            .lock()
-            .unwrap()
-            .rename(&old_full, &new_full)
-            .map_err(map_vfs_err))
+        Ok(vfs.rename(&old_full, &new_full).map_err(map_vfs_err))
     }
 
     fn symlink_at(
@@ -2082,12 +2239,15 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d.mutate_directory {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
-        let full = match DetVfs::resolve_path(&d.path, &new_path) {
+        if let Err(e) = validate_symlink_target(&old_path) {
+            return Ok(Err(map_vfs_err(e)));
+        }
+        let wall_ns = self.wall_clock_ns();
+        let mut vfs = self.vfs.lock().unwrap();
+        let full = match resolve_contained_path(&vfs, &d.path, &new_path, false) {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        let wall_ns = self.wall_clock_ns();
-        let mut vfs = self.vfs.lock().unwrap();
         vfs.set_clock_ns(wall_ns);
         Ok(vfs.symlink(&old_path, &full).map_err(map_vfs_err))
     }
@@ -2106,11 +2266,12 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d.mutate_directory {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
-        let full = match DetVfs::resolve_path(&d.path, &path) {
+        let mut vfs = self.vfs.lock().unwrap();
+        let full = match resolve_contained_path(&vfs, &d.path, &path, false) {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        Ok(self.vfs.lock().unwrap().unlink(&full).map_err(map_vfs_err))
+        Ok(vfs.unlink(&full).map_err(map_vfs_err))
     }
 
     fn is_same_object(
@@ -2171,12 +2332,12 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         if !d.is_dir {
             return Ok(Err(filesystem::types::ErrorCode::NotDirectory));
         }
-        let full = match DetVfs::resolve_path(&d.path, &path) {
-            Ok(p) => p,
-            Err(e) => return Ok(Err(map_vfs_err(e))),
-        };
         let follow = path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
-        let stat_res = self.vfs.lock().unwrap().stat_with_follow(&full, follow);
+        let stat_res = {
+            let vfs = self.vfs.lock().unwrap();
+            resolve_contained_path(&vfs, &d.path, &path, follow)
+                .and_then(|full| vfs.stat_with_follow(&full, follow))
+        };
         match stat_res {
             Ok(st) => Ok(Ok(filesystem::types::MetadataHashValue {
                 lower: st.ino,
@@ -2292,12 +2453,11 @@ impl sockets::tcp::HostTcpSocket for DetWasiP2Host {
             Ok(a) => a,
             Err(e) => return Ok(Err(e)),
         };
-        let res = self
-            .shared
-            .lock()
-            .unwrap()
-            .sockets
-            .start_connect(sock_id, addr);
+        let res = {
+            let mut sh = self.shared.lock().unwrap();
+            let now = sh.now;
+            sh.sockets.start_connect_at(sock_id, addr, now)
+        };
         Ok(res.map_err(map_sock_err))
     }
 
@@ -2312,7 +2472,8 @@ impl sockets::tcp::HostTcpSocket for DetWasiP2Host {
         };
         let res = {
             let mut sh = self.shared.lock().unwrap();
-            let r = sh.sockets.finish_connect(sock_id);
+            let now = sh.now;
+            let r = sh.sockets.finish_connect_at(sock_id, now);
             if r.is_ok() {
                 sh.io_progress = true;
             }
@@ -3066,7 +3227,8 @@ impl sockets::udp::HostOutgoingDatagramStream for DetWasiP2Host {
             };
             let res = {
                 let mut sh = self.shared.lock().unwrap();
-                let r = sh.sockets.udp_send(sock_id, d.data, dest);
+                let now = sh.now;
+                let r = sh.sockets.udp_send_at(sock_id, d.data, dest, now);
                 if r.is_ok() {
                     sh.io_progress = true;
                 }
@@ -3099,7 +3261,14 @@ impl sockets::ip_name_lookup::Host for DetWasiP2Host {
         _network: Resource<ResNetwork>,
         name: String,
     ) -> wasmtime::Result<Result<Resource<ResResolveStream>, sockets::network::ErrorCode>> {
-        let resolved = match self.shared.lock().unwrap().sockets.resolve_dns(&name) {
+        let node_id = self.node_id;
+        let resolved = match self
+            .shared
+            .lock()
+            .unwrap()
+            .sockets
+            .resolve_dns_for_node(node_id, &name)
+        {
             Ok(ips) => ips,
             Err(_) => return Ok(Err(sockets::network::ErrorCode::NameUnresolvable)),
         };
@@ -3290,12 +3459,10 @@ impl DetWasiP2Cluster {
         max_rounds: usize,
     ) -> Result<(Vec<WasiP2RunOutcome>, Vec<DetVfs>, DetSocketHub), DetError> {
         let mut linker: Linker<DetWasiP2Host> = Linker::new(&self.engine);
-        bindings::Command::add_to_linker::<_, HasSelf<_>>(
-            &mut linker,
-            &bindings::LinkOptions::default(),
-            |state| state,
-        )
-        .map_err(|e| DetError::Runtime(format!("link wasi p2: {e}")))?;
+        let mut link_opts = bindings::LinkOptions::default();
+        link_opts.clocks_timezone(true).network_error_code(true);
+        bindings::Command::add_to_linker::<_, HasSelf<_>>(&mut linker, &link_opts, |state| state)
+            .map_err(|e| DetError::Runtime(format!("link wasi p2: {e}")))?;
         let linker = Arc::new(linker);
 
         self.faults.sort_by_key(WasiClusterFault::at_ns);
@@ -3629,14 +3796,8 @@ impl DetWasiP2Cluster {
             {
                 let sh = self.shared.lock().unwrap();
                 let now = sh.now;
-                if let Some(net_at) = sh.sockets.next_delivery_ns() {
+                if let Some(net_at) = sh.sockets.next_wakeup_ns(now) {
                     earliest = earliest.min(net_at);
-                }
-                if let Some(unclog_at) = sh.sockets.next_clog_expiry_ns(now) {
-                    earliest = earliest.min(unclog_at);
-                }
-                if let Some(refill_at) = sh.sockets.next_bandwidth_refill_ns(now) {
-                    earliest = earliest.min(refill_at);
                 }
             }
             if earliest != NO_DEADLINE
@@ -4502,5 +4663,401 @@ mod tests {
             Poll::Ready(Ok(Ok(bytes))) => assert_eq!(bytes, b"hello-io"),
             other => panic!("expected Ready(Ok(Ok(bytes))), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wasip2_capability_containment_blocks_escape_and_absolute_symlinks() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/secret.txt", true, false, true).unwrap();
+        vfs.write_at("/secret.txt", 0, b"top-secret").unwrap();
+        vfs.mkdir("/sandbox").unwrap();
+        vfs.mkdir("/sandbox/sub").unwrap();
+        vfs.open_file("/sandbox/sub/ok.txt", true, false, true)
+            .unwrap();
+        vfs.write_at("/sandbox/sub/ok.txt", 0, b"allowed").unwrap();
+        vfs.symlink("../secret.txt", "/sandbox/escape_rel").unwrap();
+        vfs.symlink("/secret.txt", "/sandbox/escape_abs").unwrap();
+        vfs.symlink("sub/ok.txt", "/sandbox/ok_link").unwrap();
+
+        let shared = Arc::new(Mutex::new(ClusterShared::new(
+            SimTimeNs::ZERO,
+            DetSocketHub::new(),
+        )));
+        let mut host = DetWasiP2Host::new(
+            DetWasiP2Config::default(),
+            Arc::new(Mutex::new(vfs)),
+            shared,
+            Arc::new(NodeWaitHandle::default()),
+        );
+        let root = host.get_directories().unwrap().remove(0).0;
+        let sandbox = host
+            .open_at(
+                Resource::new_borrow(root.rep()),
+                PathFlags::empty(),
+                "sandbox".into(),
+                OpenFlags::DIRECTORY,
+                DescriptorFlags::READ | DescriptorFlags::WRITE | DescriptorFlags::MUTATE_DIRECTORY,
+            )
+            .unwrap()
+            .expect("open sandbox dir");
+
+        // Leading `/` and escaping `..` must be rejected across *_at operations.
+        for bad in ["/secret.txt", "../secret.txt", "sub/../../secret.txt"] {
+            assert_eq!(
+                host.open_at(
+                    Resource::new_borrow(sandbox.rep()),
+                    PathFlags::empty(),
+                    bad.into(),
+                    OpenFlags::empty(),
+                    DescriptorFlags::READ,
+                )
+                .unwrap()
+                .unwrap_err(),
+                ErrorCode::NotPermitted,
+                "open_at must reject {bad}"
+            );
+            assert_eq!(
+                host.stat_at(
+                    Resource::new_borrow(sandbox.rep()),
+                    PathFlags::empty(),
+                    bad.into(),
+                )
+                .unwrap()
+                .unwrap_err(),
+                ErrorCode::NotPermitted,
+                "stat_at must reject {bad}"
+            );
+            assert_eq!(
+                host.unlink_file_at(Resource::new_borrow(sandbox.rep()), bad.into())
+                    .unwrap()
+                    .unwrap_err(),
+                ErrorCode::NotPermitted,
+                "unlink_file_at must reject {bad}"
+            );
+            assert_eq!(
+                host.create_directory_at(Resource::new_borrow(sandbox.rep()), bad.into())
+                    .unwrap()
+                    .unwrap_err(),
+                ErrorCode::NotPermitted,
+                "create_directory_at must reject {bad}"
+            );
+        }
+
+        // Symlinks resolving outside the capability root must be rejected when followed.
+        for link in ["escape_rel", "escape_abs"] {
+            assert_eq!(
+                host.open_at(
+                    Resource::new_borrow(sandbox.rep()),
+                    PathFlags::SYMLINK_FOLLOW,
+                    link.into(),
+                    OpenFlags::empty(),
+                    DescriptorFlags::READ,
+                )
+                .unwrap()
+                .unwrap_err(),
+                ErrorCode::NotPermitted,
+                "following {link} must fail"
+            );
+            assert_eq!(
+                host.stat_at(
+                    Resource::new_borrow(sandbox.rep()),
+                    PathFlags::SYMLINK_FOLLOW,
+                    link.into(),
+                )
+                .unwrap()
+                .unwrap_err(),
+                ErrorCode::NotPermitted,
+                "stat_at following {link} must fail"
+            );
+        }
+
+        // symlink_at must reject leading `/` in target path.
+        assert_eq!(
+            host.symlink_at(
+                Resource::new_borrow(sandbox.rep()),
+                "/secret.txt".into(),
+                "bad_link".into(),
+            )
+            .unwrap()
+            .unwrap_err(),
+            ErrorCode::NotPermitted
+        );
+
+        // In-bounds relative paths and in-bounds symlinks must succeed.
+        assert!(
+            host.open_at(
+                Resource::new_borrow(sandbox.rep()),
+                PathFlags::SYMLINK_FOLLOW,
+                "ok_link".into(),
+                OpenFlags::empty(),
+                DescriptorFlags::READ,
+            )
+            .unwrap()
+            .is_ok()
+        );
+        assert!(
+            host.stat_at(
+                Resource::new_borrow(sandbox.rep()),
+                PathFlags::empty(),
+                "sub/../sub/ok.txt".into(),
+            )
+            .unwrap()
+            .is_ok()
+        );
+        assert!(
+            host.symlink_at(
+                Resource::new_borrow(sandbox.rep()),
+                "sub/ok.txt".into(),
+                "good_link".into(),
+            )
+            .unwrap()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn wasip2_dns_per_node_isolation_and_udp_send_at_timestamp() {
+        use bindings::wasi::sockets::ip_name_lookup::Host as HostDns;
+        use bindings::wasi::sockets::network::{
+            ErrorCode as NetErr, IpAddress, IpAddressFamily, IpSocketAddress, Ipv4SocketAddress,
+        };
+        use bindings::wasi::sockets::udp::{
+            HostOutgoingDatagramStream, HostUdpSocket, OutgoingDatagram,
+        };
+
+        let mut hub = DetSocketHub::new();
+        hub.set_default_delay_ns(5_000_000);
+        hub.register_dns_host("db.internal", vec![VirtIp::V4([10, 0, 0, 5])]);
+        hub.set_node_isolated(NodeId(0), true);
+
+        let shared = Arc::new(Mutex::new(ClusterShared::new(SimTimeNs(10_000_000), hub)));
+
+        let cfg0 = DetWasiP2Config {
+            node_id: NodeId(0),
+            ..Default::default()
+        };
+        let mut host0 = DetWasiP2Host::new(
+            cfg0,
+            Arc::new(Mutex::new(DetVfs::new())),
+            shared.clone(),
+            Arc::new(NodeWaitHandle::default()),
+        );
+        let cfg1 = DetWasiP2Config {
+            node_id: NodeId(1),
+            ..Default::default()
+        };
+        let mut host1 = DetWasiP2Host::new(
+            cfg1,
+            Arc::new(Mutex::new(DetVfs::new())),
+            shared.clone(),
+            Arc::new(NodeWaitHandle::default()),
+        );
+
+        // Node 0 is isolated -> non-local DNS fails, localhost still resolves.
+        assert_eq!(
+            HostDns::resolve_addresses(&mut host0, Resource::new_own(1), "db.internal".into())
+                .unwrap()
+                .unwrap_err(),
+            NetErr::NameUnresolvable
+        );
+        assert!(
+            HostDns::resolve_addresses(&mut host0, Resource::new_own(1), "localhost".into())
+                .unwrap()
+                .is_ok()
+        );
+        // Node 1 is not isolated -> resolves db.internal.
+        assert!(
+            HostDns::resolve_addresses(&mut host1, Resource::new_own(1), "db.internal".into())
+                .unwrap()
+                .is_ok()
+        );
+
+        // Bind a UDP receiver on Node 1 and sender on Node 1; verify udp_send_at uses shared.now (10ms + 5ms = 15ms).
+        let srv_sock = shared
+            .lock()
+            .unwrap()
+            .sockets
+            .create_udp_with_family(NodeId(1), false);
+        let srv_addr = VirtAddr::v4([127, 0, 0, 1], 9200);
+        shared
+            .lock()
+            .unwrap()
+            .sockets
+            .udp_start_bind(srv_sock, srv_addr)
+            .unwrap();
+        shared
+            .lock()
+            .unwrap()
+            .sockets
+            .udp_finish_bind(srv_sock)
+            .unwrap();
+
+        let cli_sock_id = shared
+            .lock()
+            .unwrap()
+            .sockets
+            .create_udp_with_family(NodeId(1), false);
+        let cli_rep = host1.alloc_rep();
+        host1.udp_sockets.insert(cli_rep, cli_sock_id);
+        let cli_res = Resource::new_borrow(cli_rep);
+        HostUdpSocket::start_bind(
+            &mut host1,
+            Resource::new_borrow(cli_res.rep()),
+            Resource::new_own(1),
+            IpSocketAddress::Ipv4(Ipv4SocketAddress {
+                port: 0,
+                address: (127, 0, 0, 1),
+            }),
+        )
+        .unwrap()
+        .expect("start_bind");
+        HostUdpSocket::finish_bind(&mut host1, Resource::new_borrow(cli_res.rep()))
+            .unwrap()
+            .expect("finish_bind");
+        let (_in_s, out_s) = HostUdpSocket::stream(&mut host1, cli_res, None)
+            .unwrap()
+            .expect("udp stream");
+        let sent = HostOutgoingDatagramStream::send(
+            &mut host1,
+            out_s,
+            vec![OutgoingDatagram {
+                data: b"ping".to_vec(),
+                remote_address: Some(IpSocketAddress::Ipv4(Ipv4SocketAddress {
+                    port: 9200,
+                    address: (127, 0, 0, 1),
+                })),
+            }],
+        )
+        .unwrap()
+        .expect("udp send");
+        assert_eq!(sent, 1);
+        assert_eq!(
+            shared.lock().unwrap().sockets.next_delivery_ns(),
+            Some(15_000_000)
+        );
+        let _ = (IpAddress::Ipv4((127, 0, 0, 1)), IpAddressFamily::Ipv4);
+    }
+
+    #[test]
+    fn wasip2_file_stream_subscribe_and_write_honor_disk_latency_without_spin() {
+        use bindings::wasi::io::poll::HostPollable;
+        use bindings::wasi::io::streams::{HostInputStream, HostOutputStream};
+
+        let mut vfs = DetVfs::new();
+        vfs.set_disk_latency(crate::vfs::DiskLatencyModel {
+            base_read_ns: 2_000_000,
+            base_write_ns: 3_000_000,
+            base_sync_ns: 0,
+            slow_prob_ppm: 0,
+            slow_multiplier: 1,
+        });
+        vfs.open_file("/lat.bin", true, false, true).unwrap();
+        vfs.write_at("/lat.bin", 0, b"abcdef").unwrap();
+
+        let shared = Arc::new(Mutex::new(ClusterShared::new(
+            SimTimeNs(1_000_000),
+            DetSocketHub::new(),
+        )));
+        let mut host = DetWasiP2Host::new(
+            DetWasiP2Config::default(),
+            Arc::new(Mutex::new(vfs)),
+            shared.clone(),
+            Arc::new(NodeWaitHandle::default()),
+        );
+        let root = host.get_directories().unwrap().remove(0).0;
+        let fd = host
+            .open_at(
+                Resource::new_borrow(root.rep()),
+                PathFlags::empty(),
+                "lat.bin".into(),
+                OpenFlags::empty(),
+                DescriptorFlags::READ | DescriptorFlags::WRITE,
+            )
+            .unwrap()
+            .expect("open lat.bin");
+
+        // Input stream subscribe() must schedule readiness at now + base_read_ns (3ms) without spinning.
+        let in_stream = host
+            .read_via_stream(Resource::new_borrow(fd.rep()), 0)
+            .unwrap()
+            .expect("read_via_stream");
+        let in_poll =
+            HostInputStream::subscribe(&mut host, Resource::new_borrow(in_stream.rep())).unwrap();
+        assert!(!HostPollable::ready(&mut host, Resource::new_borrow(in_poll.rep())).unwrap());
+        assert_eq!(host.pollable_deadline(in_poll.rep()), Some(3_000_000));
+
+        shared.lock().unwrap().now = SimTimeNs(3_000_000);
+        assert!(HostPollable::ready(&mut host, Resource::new_borrow(in_poll.rep())).unwrap());
+        let data = HostInputStream::read(&mut host, Resource::new_borrow(in_stream.rep()), 16)
+            .unwrap()
+            .expect("read after deadline");
+        assert_eq!(data, b"abcdef");
+
+        // Output stream write() must honor DiskLatencyModel: check_write returns 0 and subscribe schedules now + base_write_ns (6ms).
+        let out_stream = host
+            .write_via_stream(Resource::new_borrow(fd.rep()), 0)
+            .unwrap()
+            .expect("write_via_stream");
+        assert_eq!(
+            HostOutputStream::check_write(&mut host, Resource::new_borrow(out_stream.rep()))
+                .unwrap()
+                .unwrap(),
+            65536
+        );
+        HostOutputStream::write(
+            &mut host,
+            Resource::new_borrow(out_stream.rep()),
+            b"xyz".to_vec(),
+        )
+        .unwrap()
+        .expect("write");
+        assert_eq!(
+            HostOutputStream::check_write(&mut host, Resource::new_borrow(out_stream.rep()))
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let out_poll =
+            HostOutputStream::subscribe(&mut host, Resource::new_borrow(out_stream.rep())).unwrap();
+        assert!(!HostPollable::ready(&mut host, Resource::new_borrow(out_poll.rep())).unwrap());
+        assert_eq!(host.pollable_deadline(out_poll.rep()), Some(6_000_000));
+
+        shared.lock().unwrap().now = SimTimeNs(6_000_000);
+        assert!(HostPollable::ready(&mut host, Resource::new_borrow(out_poll.rep())).unwrap());
+        assert_eq!(
+            HostOutputStream::check_write(&mut host, Resource::new_borrow(out_stream.rep()))
+                .unwrap()
+                .unwrap(),
+            65536
+        );
+    }
+
+    #[test]
+    fn wasip2_cluster_wakes_idle_partitioned_keep_alive_socket_without_deadlock() {
+        let mut hub = DetSocketHub::new();
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([127, 0, 0, 1], 9300);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect_at(cli, addr, SimTimeNs(1_000_000))
+            .unwrap();
+        hub.finish_connect_at(cli, SimTimeNs(1_000_000)).unwrap();
+        let _acc = hub.accept(srv).unwrap();
+
+        hub.set_tcp_keep_alive_enabled(cli, true).unwrap();
+        hub.set_tcp_keep_alive_idle_time(cli, 5_000_000).unwrap();
+        hub.set_tcp_keep_alive_interval(cli, 1_000_000).unwrap();
+        hub.set_tcp_keep_alive_count(cli, 2).unwrap();
+        hub.set_link_partition(NodeId(1), NodeId(0), true);
+
+        // Idle partitioned keep-alive socket must produce a concrete wakeup at 1ms + 5ms + 2*1ms = 8ms.
+        let wake = hub.next_wakeup_ns(SimTimeNs(1_000_000));
+        assert_eq!(wake, Some(8_000_000));
+        assert!(hub.deliver_ready(SimTimeNs(8_000_000)));
+        assert_eq!(hub.recv(cli, 16), Err(SocketErr::ConnectionReset));
     }
 }

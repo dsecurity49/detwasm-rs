@@ -756,12 +756,12 @@ fn test_wasip2_unmodified_tokio_cluster_determinism() {
         let cli_out = String::from_utf8_lossy(&rep.outcomes[1].stdout);
         assert!(
             srv_out.contains(&format!(
-                "TOKIO_SERVER_OK msg=HELLO-TOKIO-WASI peer={expected_peer} elapsed_ms=62"
+                "TOKIO_SERVER_OK msg=HELLO-TOKIO-WASI peer={expected_peer} elapsed_ms=66"
             )),
             "unexpected tokio server stdout ({addr}): {srv_out}"
         );
         assert!(
-            cli_out.contains("TOKIO_CLIENT_OK reply=TOKIO_ECHO:HELLO-TOKIO-WASI elapsed_ms=64"),
+            cli_out.contains("TOKIO_CLIENT_OK reply=TOKIO_ECHO:HELLO-TOKIO-WASI elapsed_ms=68"),
             "unexpected tokio client stdout ({addr}): {cli_out}"
         );
     }

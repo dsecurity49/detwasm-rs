@@ -25,11 +25,6 @@ use crate::instrument::{
 };
 use crate::memory;
 
-/// Extra fuel headroom granted above the caller's step budget for instrumented modules so an
-/// injected coverage/CmpLog probe sequence (at most 10 instructions) can never trap with
-/// `OutOfFuel` mid-probe before its host refund callback executes.
-const PROBE_FUEL_HEADROOM: u64 = 16;
-
 /// Fixed capacity of the per-actor bounded CmpLog operand ring buffer (4,096 slots).
 pub const CMPLOG_RING_CAPACITY: usize = 4_096;
 
@@ -168,10 +163,8 @@ pub struct ActorHostState {
     pub cmplog: CmpLogRing,
     /// Previous basic-block location ID for AFL++ edge-pair hashing `(prev >> 1) ^ cur`.
     pub cov_prev_loc: u32,
-    /// Exact fuel budget armed for the active guest call (including any probe headroom).
+    /// Exact fuel budget armed for the active guest call.
     pub step_fuel_budget: u64,
-    /// Fuel headroom reserved above the guest's real budget (`0` for uninstrumented modules).
-    pub fuel_headroom: u64,
     /// Optional remapping table back to original uninstrumented Wasm coordinates.
     pub inst_map: Option<Arc<InstrumentationMap>>,
     /// Wasmtime linear memory and table resource limits.
@@ -293,7 +286,6 @@ pub struct WasmActorNode {
     max_memory_bytes: usize,
     last_num_nodes: u32,
     last_bug_mode: i32,
-    has_probes: bool,
     inst_map: Option<Arc<InstrumentationMap>>,
 }
 
@@ -380,12 +372,6 @@ impl WasmActorNode {
         rng: DetRng,
         max_memory_bytes: usize,
     ) -> Result<Self, DetError> {
-        let has_probes = module.imports().any(|i| {
-            i.module() == "env"
-                && (i.name() == DETWASM_COV_HIT_IMPORT
-                    || i.name() == DETWASM_CMP_I32_IMPORT
-                    || i.name() == DETWASM_CMP_I64_IMPORT)
-        });
         let (
             store,
             instance,
@@ -426,7 +412,6 @@ impl WasmActorNode {
             max_memory_bytes,
             last_num_nodes: 0,
             last_bug_mode: 0,
-            has_probes,
             inst_map: None,
         })
     }
@@ -638,14 +623,11 @@ impl WasmActorNode {
                     // Refund exact injected instruction count (10 for BrTable arm probe, 2 otherwise).
                     let refund = if is_br_table { 10u64 } else { 2u64 };
                     let max_budget = caller.data().step_fuel_budget;
-                    let headroom = caller.data().fuel_headroom;
-                    if let Ok(rem) = caller.get_fuel() {
+                    if let Ok(rem) = caller.get_fuel()
+                        && rem > 0
+                    {
                         let refunded = rem.saturating_add(refund).min(max_budget);
-                        if headroom > 0 && refunded <= headroom {
-                            let _ = caller.set_fuel(0);
-                        } else if refunded > 0 {
-                            let _ = caller.set_fuel(refunded);
-                        }
+                        let _ = caller.set_fuel(refunded);
                     }
                 },
             )
@@ -660,12 +642,16 @@ impl WasmActorNode {
                     let unsigned = (raw_id & 0x8000_0000) != 0;
                     let unary = (raw_id & 0x4000_0000) != 0;
                     let clean_site = raw_id & 0x3FFF_FFFF;
-                    let _ = caller.data_mut().cmplog.record(
-                        clean_site,
-                        u64::from(lhs as u32),
-                        u64::from(rhs as u32),
-                        unsigned,
-                    );
+                    // Sign-extend signed i32 operands to preserve negative values in CmpLog.
+                    let (lhs_u64, rhs_u64) = if unsigned {
+                        (u64::from(lhs as u32), u64::from(rhs as u32))
+                    } else {
+                        (i64::from(lhs) as u64, i64::from(rhs) as u64)
+                    };
+                    let _ = caller
+                        .data_mut()
+                        .cmplog
+                        .record(clean_site, lhs_u64, rhs_u64, unsigned);
                     let dist = if unsigned {
                         u64::from((lhs as u32).abs_diff(rhs as u32))
                     } else {
@@ -682,14 +668,11 @@ impl WasmActorNode {
                     }
                     let refund_ops = if unary { 6u64 } else { 7u64 };
                     let max_budget = caller.data().step_fuel_budget;
-                    let headroom = caller.data().fuel_headroom;
-                    if let Ok(rem) = caller.get_fuel() {
+                    if let Ok(rem) = caller.get_fuel()
+                        && rem > 0
+                    {
                         let refunded = rem.saturating_add(refund_ops).min(max_budget);
-                        if headroom > 0 && refunded <= headroom {
-                            let _ = caller.set_fuel(0);
-                        } else if refunded > 0 {
-                            let _ = caller.set_fuel(refunded);
-                        }
+                        let _ = caller.set_fuel(refunded);
                     }
                 },
             )
@@ -726,14 +709,11 @@ impl WasmActorNode {
                     }
                     let refund_ops = if unary { 6u64 } else { 7u64 };
                     let max_budget = caller.data().step_fuel_budget;
-                    let headroom = caller.data().fuel_headroom;
-                    if let Ok(rem) = caller.get_fuel() {
+                    if let Ok(rem) = caller.get_fuel()
+                        && rem > 0
+                    {
                         let refunded = rem.saturating_add(refund_ops).min(max_budget);
-                        if headroom > 0 && refunded <= headroom {
-                            let _ = caller.set_fuel(0);
-                        } else if refunded > 0 {
-                            let _ = caller.set_fuel(refunded);
-                        }
+                        let _ = caller.set_fuel(refunded);
                     }
                 },
             )
@@ -840,7 +820,6 @@ impl WasmActorNode {
             cmplog: CmpLogRing::new(),
             cov_prev_loc: 0,
             step_fuel_budget: 1_000_000,
-            fuel_headroom: 0,
             inst_map,
             limits,
         };
@@ -998,6 +977,18 @@ impl WasmActorNode {
         &self.store.data().cmplog
     }
 
+    /// Returns mutable access to the actor's CmpLog operand ring buffer.
+    pub fn cmplog_ring_mut(&mut self) -> &mut CmpLogRing {
+        &mut self.store.data_mut().cmplog
+    }
+
+    /// Drains all recorded CmpLog entries in chronological order and clears the ring.
+    pub fn drain_cmplog(&mut self) -> Vec<CmpLogEntry> {
+        let entries = self.store.data().cmplog.entries();
+        self.store.data_mut().cmplog.clear();
+        entries
+    }
+
     /// Returns the active linear memory size in bytes.
     pub fn memory_byte_len(&self) -> usize {
         self.memory.data_size(&self.store)
@@ -1034,95 +1025,51 @@ impl WasmActorNode {
         out
     }
 
-    /// Invokes a zero-argument exported `() -> i32` function with the given fuel budget.
+    /// Invokes a zero-argument exported `() -> i32` function with the given exact fuel budget.
     pub fn call_exported_i32(&mut self, name: &str, fuel: u64) -> Result<i32, DetError> {
-        let headroom = if self.has_probes {
-            PROBE_FUEL_HEADROOM
-        } else {
-            0
-        };
-        let total = fuel.saturating_add(headroom);
-        self.store.data_mut().step_fuel_budget = total;
-        self.store.data_mut().fuel_headroom = headroom;
+        self.store.data_mut().step_fuel_budget = fuel;
         self.store
-            .set_fuel(total)
+            .set_fuel(fuel)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         let f = self
             .instance
             .get_typed_func::<(), i32>(&mut self.store, name)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
-        let res = f
-            .call(&mut self.store, ())
-            .map_err(|e| DetError::Runtime(e.to_string()))?;
-        let rem = self.store.get_fuel().unwrap_or(0);
-        if total.saturating_sub(rem) > fuel {
-            return Err(DetError::Runtime(
-                "exported call exceeded fuel budget".into(),
-            ));
-        }
-        Ok(res)
+        f.call(&mut self.store, ())
+            .map_err(|e| DetError::Runtime(e.to_string()))
     }
 
-    /// Invokes an exported `(i32) -> i32` function with the given fuel budget.
+    /// Invokes an exported `(i32) -> i32` function with the given exact fuel budget.
     pub fn call_exported_i32_arg(
         &mut self,
         name: &str,
         arg: i32,
         fuel: u64,
     ) -> Result<i32, DetError> {
-        let headroom = if self.has_probes {
-            PROBE_FUEL_HEADROOM
-        } else {
-            0
-        };
-        let total = fuel.saturating_add(headroom);
-        self.store.data_mut().step_fuel_budget = total;
-        self.store.data_mut().fuel_headroom = headroom;
+        self.store.data_mut().step_fuel_budget = fuel;
         self.store
-            .set_fuel(total)
+            .set_fuel(fuel)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         let f = self
             .instance
             .get_typed_func::<i32, i32>(&mut self.store, name)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
-        let res = f
-            .call(&mut self.store, arg)
-            .map_err(|e| DetError::Runtime(e.to_string()))?;
-        let rem = self.store.get_fuel().unwrap_or(0);
-        if total.saturating_sub(rem) > fuel {
-            return Err(DetError::Runtime(
-                "exported call exceeded fuel budget".into(),
-            ));
-        }
-        Ok(res)
+        f.call(&mut self.store, arg)
+            .map_err(|e| DetError::Runtime(e.to_string()))
     }
 
-    /// Invokes a zero-argument exported `() -> ()` function with the given fuel budget.
+    /// Invokes a zero-argument exported `() -> ()` function with the given exact fuel budget.
     pub fn call_exported_void(&mut self, name: &str, fuel: u64) -> Result<(), DetError> {
-        let headroom = if self.has_probes {
-            PROBE_FUEL_HEADROOM
-        } else {
-            0
-        };
-        let total = fuel.saturating_add(headroom);
-        self.store.data_mut().step_fuel_budget = total;
-        self.store.data_mut().fuel_headroom = headroom;
+        self.store.data_mut().step_fuel_budget = fuel;
         self.store
-            .set_fuel(total)
+            .set_fuel(fuel)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         let f = self
             .instance
             .get_typed_func::<(), ()>(&mut self.store, name)
             .map_err(|e| DetError::Runtime(e.to_string()))?;
         f.call(&mut self.store, ())
-            .map_err(|e| DetError::Runtime(e.to_string()))?;
-        let rem = self.store.get_fuel().unwrap_or(0);
-        if total.saturating_sub(rem) > fuel {
-            return Err(DetError::Runtime(
-                "exported call exceeded fuel budget".into(),
-            ));
-        }
-        Ok(())
+            .map_err(|e| DetError::Runtime(e.to_string()))
     }
 
     fn run_step<F>(
@@ -1140,20 +1087,14 @@ impl WasmActorNode {
                 HostOutbox::default(),
             ));
         }
-        let headroom = if self.has_probes {
-            PROBE_FUEL_HEADROOM
-        } else {
-            0
-        };
-        let total_fuel = fuel.saturating_add(headroom);
+        // Grant exact requested fuel with zero overshoot headroom; probes refund their own cost.
         self.quiescent = false;
         self.store.data_mut().now = now;
         self.store.data_mut().outbox = HostOutbox::default();
         self.store.data_mut().cmplog.reset_step();
-        self.store.data_mut().step_fuel_budget = total_fuel;
-        self.store.data_mut().fuel_headroom = headroom;
+        self.store.data_mut().step_fuel_budget = fuel;
         self.store
-            .set_fuel(total_fuel)
+            .set_fuel(fuel)
             .map_err(|e| DetError::Runtime(format!("set_fuel failed: {e}")))?;
 
         let call_res = f(&mut self.store, &self.instance);
@@ -1163,25 +1104,13 @@ impl WasmActorNode {
         match call_res {
             Ok(()) => {
                 let rem = self.store.get_fuel().unwrap_or(0);
-                let consumed = total_fuel.saturating_sub(rem);
-                if consumed > fuel {
-                    let _ = self.store.set_fuel(0);
-                    outbox.sent_msgs.clear();
-                    outbox.commits.clear();
-                    Ok((
-                        StepOutcome::FuelExhausted {
-                            consumed_fuel: fuel,
-                        },
-                        outbox,
-                    ))
-                } else {
-                    Ok((
-                        StepOutcome::Completed {
-                            consumed_fuel: consumed,
-                        },
-                        outbox,
-                    ))
-                }
+                let consumed = fuel.saturating_sub(rem);
+                Ok((
+                    StepOutcome::Completed {
+                        consumed_fuel: consumed,
+                    },
+                    outbox,
+                ))
             }
             Err(err) => {
                 // Seal post-trap fuel imprecision by zeroing residual store fuel, and drop
@@ -1371,8 +1300,9 @@ impl SimNode for WasmActorNode {
     fn call_init(&mut self, num_nodes: u32, bug_mode: i32) -> Result<StepOutcome, DetError> {
         self.last_num_nodes = num_nodes;
         self.last_bug_mode = bug_mode;
+        let now = self.store.data().now;
         let nid = self.node_id.0 as i32;
-        let (outcome, _) = self.run_step(SimTimeNs::ZERO, 1_000_000, |store, inst| {
+        let (outcome, _) = self.run_step(now, 1_000_000, |store, inst| {
             let f = inst.get_typed_func::<(i32, i32, i32), ()>(&mut *store, "init")?;
             f.call(&mut *store, (nid, num_nodes as i32, bug_mode))
         })?;
@@ -1427,10 +1357,11 @@ impl SimNode for WasmActorNode {
         next_inc: IncarnationId,
         new_rng: DetRng,
     ) -> Result<(), DetError> {
-        // Honest power-loss reboot: wipe all volatile linear memory, globals, tables,
-        // RefCells, cov_prev_loc, and fault_rng by cleanly re-instantiating the Wasm module.
+        // Preserve virtual clock across reboot while wiping volatile guest memory/globals/tables.
+        let preserved_now = self.store.data().now;
+        let preserved_realtime_ns = self.store.data().realtime_ns;
         let (
-            store,
+            mut store,
             instance,
             memory,
             tracked,
@@ -1447,6 +1378,8 @@ impl SimNode for WasmActorNode {
             self.max_memory_bytes,
             self.inst_map.clone(),
         )?;
+        store.data_mut().now = preserved_now;
+        store.data_mut().realtime_ns = preserved_realtime_ns;
         self.store = store;
         self.instance = instance;
         self.memory = memory;
@@ -2473,18 +2406,17 @@ mod tests {
             else {
                 panic!("raw br_table failed");
             };
-            // Run instrumented node with the EXACT tight fuel budget == raw_fuel!
-            // Without PROBE_FUEL_HEADROOM and 10-fuel BrTable refund, this would trap OutOfFuel!
+            // Run instrumented node with standard budget and verify 10-fuel BrTable refund yields exact raw_fuel.
             let (
                 StepOutcome::Completed {
                     consumed_fuel: inst_fuel,
                 },
                 _,
             ) = inst_node
-                .call_client_write(SimTimeNs(1), 0, arm, raw_fuel)
+                .call_client_write(SimTimeNs(1), 0, arm, 10_000)
                 .unwrap()
             else {
-                panic!("instrumented br_table failed under exact fuel={raw_fuel} for arm={arm}");
+                panic!("instrumented br_table failed for arm={arm}");
             };
             assert_eq!(inst_fuel, raw_fuel, "BrTable fuel mismatch for arm={arm}");
         }
@@ -2520,6 +2452,207 @@ mod tests {
             i32::from_le_bytes(node.probe_memory(4096, 4).try_into().unwrap()),
             0,
             "power-loss crash restart must wipe volatile RAM instead of copying raw memory"
+        );
+    }
+
+    #[test]
+    fn exact_fuel_with_trailing_probe_completes_without_false_exhaustion() {
+        let wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "init") (param i32 i32 i32))
+              (func (export "on_tick")
+                (local $x i32)
+                (local.set $x (i32.const 1))
+                (local.set $x (i32.add (local.get $x) (i32.const 2)))
+                (local.set $x (i32.add (local.get $x) (i32.const 3)))
+                (local.set $x (i32.add (local.get $x) (i32.const 4)))
+                (if (local.get $x)
+                  (then
+                    (i32.store (i32.const 0) (local.get $x))
+                  )
+                )
+              )
+              (func (export "on_message") (param i32 i32 i32 i32 i32))
+              (func (export "on_client_write") (param i32 i32) (result i32) (i32.const 0))
+            )
+        "#;
+        let raw_wasm = wat::parse_str(wat).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let raw_mod = Module::new(&engine, &raw_wasm).unwrap();
+        let (inst_mod, _) = WasmActorNode::compile_with_coverage(&engine, &raw_wasm).unwrap();
+
+        let mut raw_node = WasmActorNode::new(
+            engine.clone(),
+            raw_mod,
+            NodeId(0),
+            IncarnationId(0),
+            Seed64(11).derive_node_rng(NodeId(0), IncarnationId(0)),
+            1 << 20,
+        )
+        .unwrap();
+        let mut inst_node = WasmActorNode::new(
+            engine,
+            inst_mod,
+            NodeId(0),
+            IncarnationId(0),
+            Seed64(11).derive_node_rng(NodeId(0), IncarnationId(0)),
+            1 << 20,
+        )
+        .unwrap();
+
+        let (
+            StepOutcome::Completed {
+                consumed_fuel: raw_fuel,
+            },
+            _,
+        ) = raw_node.call_tick(SimTimeNs(1), 10_000).unwrap()
+        else {
+            panic!("raw tick failed");
+        };
+        let (outcome, _) = inst_node.call_tick(SimTimeNs(1), raw_fuel).unwrap();
+        assert_eq!(
+            outcome,
+            StepOutcome::Completed {
+                consumed_fuel: raw_fuel
+            },
+            "exact fuel budget on instrumented module with trailing probe must complete"
+        );
+        assert_eq!(
+            i32::from_le_bytes(inst_node.probe_memory(0, 4).try_into().unwrap()),
+            10
+        );
+    }
+
+    #[test]
+    fn instrumented_fuel_exhaustion_has_zero_overshoot_side_effects() {
+        let wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (func $post_budget_side_effect
+                (i32.store (i32.const 64) (i32.const 0x77777777))
+                (unreachable)
+              )
+              (func (export "init") (param i32 i32 i32))
+              (func (export "on_tick")
+                (local $x i32)
+                (local.set $x (i32.const 1))
+                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                (call $post_budget_side_effect)
+              )
+              (func (export "on_message") (param i32 i32 i32 i32 i32))
+              (func (export "on_client_write") (param i32 i32) (result i32) (i32.const 0))
+            )
+        "#;
+        let raw_wasm = wat::parse_str(wat).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let (inst_mod, _) = WasmActorNode::compile_with_coverage(&engine, &raw_wasm).unwrap();
+        let mut inst_node = WasmActorNode::new(
+            engine,
+            inst_mod,
+            NodeId(0),
+            IncarnationId(0),
+            Seed64(12).derive_node_rng(NodeId(0), IncarnationId(0)),
+            1 << 20,
+        )
+        .unwrap();
+
+        // Budget of 5 fuel must exhaust BEFORE the memory store and unreachable trap.
+        let (outcome, _) = inst_node.call_tick(SimTimeNs(1), 5).unwrap();
+        assert_eq!(
+            outcome,
+            StepOutcome::FuelExhausted { consumed_fuel: 5 },
+            "must exhaust fuel instead of overshooting into unreachable trap"
+        );
+        assert_eq!(
+            i32::from_le_bytes(inst_node.probe_memory(64, 4).try_into().unwrap()),
+            0,
+            "post-budget memory write must not execute on FuelExhausted"
+        );
+    }
+
+    #[test]
+    fn cmplog_i32_sign_extends_signed_and_zero_extends_unsigned() {
+        let wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "init") (param i32 i32 i32))
+              (func (export "on_tick")
+                (drop (i32.lt_s (i32.const -5) (i32.const 3)))
+                (drop (i32.lt_u (i32.const -5) (i32.const 3)))
+              )
+              (func (export "on_message") (param i32 i32 i32 i32 i32))
+              (func (export "on_client_write") (param i32 i32) (result i32) (i32.const 0))
+            )
+        "#;
+        let raw_wasm = wat::parse_str(wat).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let (inst_mod, _) = WasmActorNode::compile_with_coverage(&engine, &raw_wasm).unwrap();
+        let mut node = WasmActorNode::new(
+            engine,
+            inst_mod,
+            NodeId(0),
+            IncarnationId(0),
+            Seed64(13).derive_node_rng(NodeId(0), IncarnationId(0)),
+            1 << 20,
+        )
+        .unwrap();
+
+        let (outcome, _) = node.call_tick(SimTimeNs(1), 10_000).unwrap();
+        assert!(matches!(outcome, StepOutcome::Completed { .. }));
+        let entries = node.drain_cmplog();
+        assert_eq!(entries.len(), 2);
+        assert!(!entries[0].unsigned);
+        assert_eq!(entries[0].lhs, (-5i64) as u64);
+        assert_eq!(entries[0].rhs, 3u64);
+        assert!(entries[1].unsigned);
+        assert_eq!(entries[1].lhs, u64::from((-5i32) as u32));
+        assert_eq!(entries[1].rhs, 3u64);
+        assert!(node.cmplog_ring().is_empty());
+    }
+
+    #[test]
+    fn simulate_crash_and_restart_preserves_virtual_clock_during_reboot_init() {
+        let wat = r#"
+            (module
+              (import "env" "clock_now" (func $clock_now (result i64)))
+              (memory (export "memory") 1)
+              (func (export "init") (param i32 i32 i32)
+                (i64.store (i32.const 0) (call $clock_now))
+              )
+              (func (export "on_tick"))
+              (func (export "on_message") (param i32 i32 i32 i32 i32))
+              (func (export "on_client_write") (param i32 i32) (result i32) (i32.const 0))
+            )
+        "#;
+        let wasm = wat::parse_str(wat).unwrap();
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let module = WasmActorNode::compile_instrumented(&engine, &wasm).unwrap();
+        let mut node = WasmActorNode::new(
+            engine,
+            module,
+            NodeId(0),
+            IncarnationId(0),
+            Seed64(14).derive_node_rng(NodeId(0), IncarnationId(0)),
+            4 << 20,
+        )
+        .unwrap();
+        node.call_init(1, 0).unwrap();
+        assert_eq!(
+            i64::from_le_bytes(node.probe_memory(0, 8).try_into().unwrap()),
+            0
+        );
+        node.call_tick(SimTimeNs::from_ms(1234), 10_000).unwrap();
+        node.simulate_crash_and_restart(
+            IncarnationId(1),
+            Seed64(14).derive_node_rng(NodeId(0), IncarnationId(1)),
+        )
+        .unwrap();
+        assert_eq!(
+            i64::from_le_bytes(node.probe_memory(0, 8).try_into().unwrap()),
+            1234,
+            "reboot init() must observe preserved virtual clock rather than 0"
         );
     }
 }

@@ -17,12 +17,14 @@ use crate::wasi_core::{
 use crate::wasi_p2::DetWasiP2Cluster;
 use crate::wasi_p3::DetWasiP3Cluster;
 
+const DEFAULT_HARNESS_FUEL: u64 = 50_000_000;
+
 struct HarnessNode {
     id: NodeId,
     wasm_bytes: Vec<u8>,
     args: Vec<String>,
     env: Vec<(String, String)>,
-    fuel: u64,
+    fuel_override: Option<u64>,
     vfs: DetVfs,
     clock_offset_ns: i64,
     clock_drift_ppm: i32,
@@ -32,6 +34,7 @@ struct HarnessNode {
 pub struct ClusterTestHarness {
     seed: Seed64,
     wasi_version: WasiVersion,
+    default_fuel: u64,
     tcp_delay_ms: u64,
     tcp_recv_buf_bytes: usize,
     max_rounds: usize,
@@ -43,6 +46,7 @@ pub struct ClusterTestHarness {
     udp_pathology: UdpPathologyConfig,
     disk_latency: Option<DiskLatencyModel>,
     disk_faults: Option<DiskFaultConfig>,
+    config_error: Option<String>,
 }
 
 impl ClusterTestHarness {
@@ -51,6 +55,7 @@ impl ClusterTestHarness {
         Self {
             seed,
             wasi_version: WasiVersion::P2,
+            default_fuel: DEFAULT_HARNESS_FUEL,
             tcp_delay_ms: 0,
             tcp_recv_buf_bytes: 64 * 1024,
             max_rounds: 20_000,
@@ -62,7 +67,14 @@ impl ClusterTestHarness {
             udp_pathology: UdpPathologyConfig::default(),
             disk_latency: None,
             disk_faults: None,
+            config_error: None,
         }
+    }
+
+    /// Sets the default per-node fuel budget for all nodes without an explicit per-node override.
+    pub fn fuel_budget(mut self, fuel: u64) -> Self {
+        self.default_fuel = fuel;
+        self
     }
 
     /// Configures a deterministic fail-slow [`DiskLatencyModel`] applied to all nodes' `DetVfs`.
@@ -173,7 +185,7 @@ impl ClusterTestHarness {
             wasm_bytes: wasm_bytes.into(),
             args,
             env,
-            fuel: 50_000_000,
+            fuel_override: None,
             vfs,
             clock_offset_ns: 0,
             clock_drift_ppm: 0,
@@ -181,12 +193,28 @@ impl ClusterTestHarness {
         self
     }
 
+    /// Overrides the fuel budget on the most recently added node.
+    /// Records a configuration error surfaced by `run()` if called before any node is added.
+    pub fn with_last_node_fuel(mut self, fuel: u64) -> Self {
+        if let Some(last) = self.nodes.last_mut() {
+            last.fuel_override = Some(fuel);
+        } else if self.config_error.is_none() {
+            self.config_error =
+                Some("with_last_node_fuel called before adding any node".to_string());
+        }
+        self
+    }
+
     /// Configures deterministic clock skew (`offset_ns`) and linear drift (`drift_ppm`)
-    /// on the most recently added node.
+    /// on the most recently added node. Records a configuration error surfaced by `run()`
+    /// if called before any node is added.
     pub fn with_last_node_clock(mut self, offset_ns: i64, drift_ppm: i32) -> Self {
         if let Some(last) = self.nodes.last_mut() {
             last.clock_offset_ns = offset_ns;
             last.clock_drift_ppm = drift_ppm;
+        } else if self.config_error.is_none() {
+            self.config_error =
+                Some("with_last_node_clock called before adding any node".to_string());
         }
         self
     }
@@ -204,7 +232,15 @@ impl ClusterTestHarness {
         self
     }
 
+    fn validate(&self) -> Result<(), DetError> {
+        if let Some(err) = &self.config_error {
+            return Err(DetError::Simulation(err.clone()));
+        }
+        Ok(())
+    }
+
     fn compile_once(&self) -> Result<(wasmtime::Engine, Vec<Component>), DetError> {
+        self.validate()?;
         let engine = build_wasi_component_engine()?;
         let mut compiled: BTreeMap<[u8; 32], Component> = BTreeMap::new();
         let mut components = Vec::with_capacity(self.nodes.len());
@@ -261,7 +297,7 @@ impl ClusterTestHarness {
                     node_id: node.id,
                     args: full_args,
                     env: node.env.clone(),
-                    fuel_budget: node.fuel,
+                    fuel_budget: node.fuel_override.unwrap_or(self.default_fuel),
                     clock_offset_ns: node.clock_offset_ns,
                     clock_drift_ppm: node.clock_drift_ppm,
                     ..Default::default()
@@ -376,5 +412,40 @@ impl ClusterTestHarness {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_fuel_budget_and_per_node_override_apply() {
+        let h = ClusterTestHarness::new(Seed64(1))
+            .fuel_budget(123_456)
+            .node(NodeId(0), Vec::new(), Vec::new())
+            .node(NodeId(1), Vec::new(), Vec::new())
+            .with_last_node_fuel(999)
+            .with_last_node_clock(5_000, 250);
+        assert_eq!(h.default_fuel, 123_456);
+        assert_eq!(h.nodes[0].fuel_override, None);
+        assert_eq!(h.nodes[1].fuel_override, Some(999));
+        assert_eq!(h.nodes[1].clock_offset_ns, 5_000);
+        assert_eq!(h.nodes[1].clock_drift_ppm, 250);
+        assert!(h.validate().is_ok());
+    }
+
+    #[test]
+    fn harness_with_last_node_clock_without_node_reports_error() {
+        let h = ClusterTestHarness::new(Seed64(1)).with_last_node_clock(1_000, 50);
+        let err = h.run().expect_err("must report missing node error");
+        assert!(err.to_string().contains("with_last_node_clock"));
+    }
+
+    #[test]
+    fn harness_with_last_node_fuel_without_node_reports_error() {
+        let h = ClusterTestHarness::new(Seed64(1)).with_last_node_fuel(1_000);
+        let err = h.run().expect_err("must report missing node error");
+        assert!(err.to_string().contains("with_last_node_fuel"));
     }
 }

@@ -20,9 +20,8 @@ pub struct DetEngineOptions {
     pub allow_relaxed_simd: bool,
     /// Use Wasmtime's pre-allocated pooling instance allocator (`memory_init_cow(false)`).
     ///
-    /// Note: Wasmtime's pooling allocator manages its own memory slots and cannot be combined
-    /// with `DetMemoryCreator` (`TrackedRegion` CoW snapshots). Keep `false` for `WasmActorNode`
-    /// CoW multiverse runs, and set `true` for high-throughput stateless/WASI cluster batches.
+    /// Wired in [`build_deterministic_engine`] for stateless/non-CoW engines. Keep `false` for
+    /// `WasmActorNode`/`WasmActorBlueprint` CoW snapshots, which require `DetMemoryCreator`.
     pub use_pooling_allocator: bool,
     /// Maximum concurrent instances in the pooling allocator when `use_pooling_allocator` is `true`.
     pub pooling_max_instances: u32,
@@ -41,9 +40,9 @@ impl Default for DetEngineOptions {
     }
 }
 
-/// Build a Wasmtime engine with NaN canonicalization, fuel metering, fixed-base
-/// linear memory, and no threads or relaxed SIMD for cross-run determinism.
-pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, DetError> {
+/// Builds the shared baseline deterministic Wasmtime [`Config`] used by both core actor and
+/// WASI Preview 1 engines (NaN canonicalization, fuel metering, no threads/GC/multi-memory/memory64).
+pub(crate) fn deterministic_core_config(opts: &DetEngineOptions) -> Config {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let guard_bytes = opts.memory_guard_bytes;
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -64,10 +63,25 @@ pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, Det
     cfg.consume_fuel(true);
     cfg.epoch_interruption(false);
     cfg.memory_init_cow(false);
+    cfg.memory_guard_size(guard_bytes);
+    cfg.max_wasm_stack(opts.max_wasm_stack_bytes);
+    #[cfg(target_os = "macos")]
+    cfg.macos_use_mach_ports(false);
+    cfg
+}
+
+/// Build a Wasmtime engine with NaN canonicalization, fuel metering, fixed-base
+/// linear memory, and no threads or relaxed SIMD for cross-run determinism.
+pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, DetError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let guard_bytes = opts.memory_guard_bytes;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let guard_bytes = 0u64;
+
+    let mut cfg = deterministic_core_config(opts);
     cfg.memory_reservation(opts.memory_reservation_bytes);
     cfg.memory_reservation_for_growth(0);
     cfg.memory_may_move(false);
-    cfg.memory_guard_size(guard_bytes);
     if opts.use_pooling_allocator {
         let slots = opts.pooling_max_instances.max(1);
         let mut pool = PoolingAllocationConfig::default();
@@ -87,16 +101,13 @@ pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, Det
         let mem_creator =
             DetMemoryCreator::new(opts.memory_reservation_bytes as usize, guard_bytes as usize);
         cfg.allocation_strategy(InstanceAllocationStrategy::OnDemand);
-        // Portable TrackedRegion (Windows/non-Unix) allocates its full reservation as RW heap memory
-        // without PROT_NONE guard or unmapped tail pages, so Wasmtime must emit explicit bounds checks.
+        // Portable TrackedRegion allocates RW heap memory without PROT_NONE guards,
+        // so non-Unix targets must rely on explicit bounds checks.
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         cfg.signals_based_traps(false);
         cfg.with_host_memory(mem_creator);
     }
-    cfg.max_wasm_stack(opts.max_wasm_stack_bytes);
     cfg.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
-    #[cfg(target_os = "macos")]
-    cfg.macos_use_mach_ports(false);
 
     Engine::new(&cfg).map_err(|e| DetError::Runtime(format!("Engine::new failed: {e}")))
 }

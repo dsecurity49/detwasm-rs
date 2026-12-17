@@ -421,6 +421,125 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
         })
     }
 
+    fn parse_custom_section(
+        &mut self,
+        module: &mut wasm_encoder::Module,
+        section: wasmparser::CustomSectionReader<'_>,
+    ) -> Result<(), wasm_encoder::reencode::Error<Self::Error>> {
+        if section.name() != "name" {
+            return wasm_encoder::reencode::utils::parse_custom_section(self, module, section);
+        }
+        // Shift defined function indices by +3 in the "name" section to match injected imports.
+        let reader = wasmparser::NameSectionReader::new(wasmparser::BinaryReader::new(
+            section.data(),
+            section.data_offset(),
+        ));
+        let mut names = wasm_encoder::NameSection::new();
+        for sub in reader {
+            let Ok(sub) = sub else {
+                return wasm_encoder::reencode::utils::parse_custom_section(self, module, section);
+            };
+            match sub {
+                wasmparser::Name::Module { name, .. } => names.module(name),
+                wasmparser::Name::Function(map) => {
+                    let mut out = wasm_encoder::NameMap::new();
+                    for naming in map.into_iter().flatten() {
+                        let idx = self.function_index(naming.index)?;
+                        out.append(idx, naming.name);
+                    }
+                    names.functions(&out);
+                }
+                wasmparser::Name::Local(indirect) => {
+                    let mut out = wasm_encoder::IndirectNameMap::new();
+                    for item in indirect.into_iter().flatten() {
+                        let func_idx = self.function_index(item.index)?;
+                        let mut inner = wasm_encoder::NameMap::new();
+                        for naming in item.names.into_iter().flatten() {
+                            inner.append(naming.index, naming.name);
+                        }
+                        out.append(func_idx, &inner);
+                    }
+                    names.locals(&out);
+                }
+                wasmparser::Name::Label(indirect) => {
+                    let mut out = wasm_encoder::IndirectNameMap::new();
+                    for item in indirect.into_iter().flatten() {
+                        let func_idx = self.function_index(item.index)?;
+                        let mut inner = wasm_encoder::NameMap::new();
+                        for naming in item.names.into_iter().flatten() {
+                            inner.append(naming.index, naming.name);
+                        }
+                        out.append(func_idx, &inner);
+                    }
+                    names.labels(&out);
+                }
+                wasmparser::Name::Type(map) => {
+                    let mut out = wasm_encoder::NameMap::new();
+                    for naming in map.into_iter().flatten() {
+                        out.append(naming.index, naming.name);
+                    }
+                    names.types(&out);
+                }
+                wasmparser::Name::Table(map) => {
+                    let mut out = wasm_encoder::NameMap::new();
+                    for naming in map.into_iter().flatten() {
+                        out.append(naming.index, naming.name);
+                    }
+                    names.tables(&out);
+                }
+                wasmparser::Name::Memory(map) => {
+                    let mut out = wasm_encoder::NameMap::new();
+                    for naming in map.into_iter().flatten() {
+                        out.append(naming.index, naming.name);
+                    }
+                    names.memories(&out);
+                }
+                wasmparser::Name::Global(map) => {
+                    let mut out = wasm_encoder::NameMap::new();
+                    for naming in map.into_iter().flatten() {
+                        out.append(naming.index, naming.name);
+                    }
+                    names.globals(&out);
+                }
+                wasmparser::Name::Element(map) => {
+                    let mut out = wasm_encoder::NameMap::new();
+                    for naming in map.into_iter().flatten() {
+                        out.append(naming.index, naming.name);
+                    }
+                    names.elements(&out);
+                }
+                wasmparser::Name::Data(map) => {
+                    let mut out = wasm_encoder::NameMap::new();
+                    for naming in map.into_iter().flatten() {
+                        out.append(naming.index, naming.name);
+                    }
+                    names.data(&out);
+                }
+                wasmparser::Name::Tag(map) => {
+                    let mut out = wasm_encoder::NameMap::new();
+                    for naming in map.into_iter().flatten() {
+                        out.append(naming.index, naming.name);
+                    }
+                    names.tag(&out);
+                }
+                wasmparser::Name::Field(indirect) => {
+                    let mut out = wasm_encoder::IndirectNameMap::new();
+                    for item in indirect.into_iter().flatten() {
+                        let mut inner = wasm_encoder::NameMap::new();
+                        for naming in item.names.into_iter().flatten() {
+                            inner.append(naming.index, naming.name);
+                        }
+                        out.append(item.index, &inner);
+                    }
+                    names.fields(&out);
+                }
+                wasmparser::Name::Unknown { .. } => {}
+            }
+        }
+        module.section(&names);
+        Ok(())
+    }
+
     fn parse_type_section(
         &mut self,
         types: &mut wasm_encoder::TypeSection,
@@ -1097,5 +1216,52 @@ mod tests {
         .expect("capped");
         assert_eq!(capped.total_cmp_sites, 2);
         assert_eq!(capped.total_edges, full.total_edges);
+    }
+
+    #[test]
+    fn coverage_reencoder_shifts_name_section_defined_function_indices_by_three() {
+        let mut m = wasm_encoder::Module::new();
+        let mut types = wasm_encoder::TypeSection::new();
+        types.ty().function([], []);
+        m.section(&types);
+
+        let mut imports = wasm_encoder::ImportSection::new();
+        imports.import("env", "host_fn", wasm_encoder::EntityType::Function(0));
+        m.section(&imports);
+
+        let mut funcs = wasm_encoder::FunctionSection::new();
+        funcs.function(0);
+        funcs.function(0);
+        m.section(&funcs);
+
+        let mut exports = wasm_encoder::ExportSection::new();
+        exports.export("f1", ExportKind::Func, 1);
+        m.section(&exports);
+
+        let mut code = wasm_encoder::CodeSection::new();
+        let mut f1 = wasm_encoder::Function::new([]);
+        f1.instruction(&wasm_encoder::Instruction::End);
+        code.function(&f1);
+        let mut f2 = wasm_encoder::Function::new([]);
+        f2.instruction(&wasm_encoder::Instruction::End);
+        code.function(&f2);
+        m.section(&code);
+
+        let mut names = wasm_encoder::NameSection::new();
+        let mut fn_names = wasm_encoder::NameMap::new();
+        fn_names.append(0, "host_fn");
+        fn_names.append(1, "defined_one");
+        fn_names.append(2, "defined_two");
+        names.functions(&fn_names);
+        m.section(&names);
+
+        let raw = m.finish();
+        let res = instrument_edge_coverage(&raw).expect("instrument with name section");
+        let shifted = scan_orig_func_names(&res.wasm);
+        assert_eq!(shifted.get(&0).map(String::as_str), Some("host_fn"));
+        assert_eq!(shifted.get(&4).map(String::as_str), Some("defined_one"));
+        assert_eq!(shifted.get(&5).map(String::as_str), Some("defined_two"));
+        assert!(!shifted.contains_key(&1));
+        assert!(!shifted.contains_key(&2));
     }
 }
