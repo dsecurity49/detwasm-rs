@@ -728,10 +728,17 @@ where
                         .then_with(|| a.prefix_step.cmp(&b.prefix_step))
                         .then_with(|| a.branch_chain.len().cmp(&b.branch_chain.len()))
                 });
-                pool.dedup_by(|a, b| {
-                    a.base_seed == b.base_seed
-                        && a.prefix_step == b.prefix_step
-                        && a.branch_chain == b.branch_chain
+                let mut seen_recipes = std::collections::BTreeSet::new();
+                pool.retain(|r| {
+                    let key = (
+                        r.base_seed.0,
+                        r.prefix_step,
+                        r.branch_chain
+                            .iter()
+                            .map(|b| (b.at_step, b.branch_seed.0))
+                            .collect::<Vec<_>>(),
+                    );
+                    seen_recipes.insert(key)
                 });
                 pool.truncate(k_cap);
             }
@@ -760,10 +767,17 @@ where
                         .then_with(|| a.prefix_step.cmp(&b.prefix_step))
                         .then_with(|| a.branch_chain.len().cmp(&b.branch_chain.len()))
                 });
-                pool.dedup_by(|a, b| {
-                    a.base_seed == b.base_seed
-                        && a.prefix_step == b.prefix_step
-                        && a.branch_chain == b.branch_chain
+                let mut seen_recipes = std::collections::BTreeSet::new();
+                pool.retain(|r| {
+                    let key = (
+                        r.base_seed.0,
+                        r.prefix_step,
+                        r.branch_chain
+                            .iter()
+                            .map(|b| (b.at_step, b.branch_seed.0))
+                            .collect::<Vec<_>>(),
+                    );
+                    seen_recipes.insert(key)
                 });
                 pool.truncate(k_cap);
             }

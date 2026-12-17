@@ -296,10 +296,11 @@ impl LinearizabilityOracle {
         for (part_idx, part_indices) in partitions.iter().enumerate() {
             let part_ops: Vec<HistoryOp<M::Input, M::Output>> =
                 part_indices.iter().map(|&i| ops[i].clone()).collect();
-            let remaining_memo = cfg.max_memo_bytes.saturating_sub(total_memo_bytes);
+            // Each partition's `visited` map is freed on return, so peak memo budget applies
+            // per partition rather than cumulatively across independent keys.
             let part_cfg = LinearizabilityConfig {
                 max_states: cfg.max_states,
-                max_memo_bytes: remaining_memo,
+                max_memo_bytes: cfg.max_memo_bytes,
             };
             let (res, used_bytes, witness) =
                 Self::check_single_partition(model, &part_ops, part_cfg);
@@ -385,7 +386,10 @@ impl LinearizabilityOracle {
         let n = ops.len();
         let mut completed_indices = Vec::new();
         for (i, op) in ops.iter().enumerate() {
-            if op.return_ns.is_some() {
+            // Timed-out / indeterminate ops (`output: None`) may or may not have taken effect
+            // under Herlihy & Wing (1990) and Porcupine semantics; only definite completions
+            // (`return_ns.is_some() && output.is_some()`) are forced to linearize.
+            if op.return_ns.is_some() && op.output.is_some() {
                 completed_indices.push(i);
             }
         }
@@ -940,7 +944,9 @@ impl FairRecoveryLivenessOracle {
     ) -> Option<LivenessViolation> {
         self.last_observed = Some(now);
         self.last_condition = condition_met;
-        if fault_active {
+        let paused = fault_active && self.config.pause_during_active_faults;
+        let mut early_viol = None;
+        if paused {
             self.healthy_tail_start = None;
             self.last_false_in_tail = None;
             self.last_true_in_tail = None;
@@ -955,7 +961,7 @@ impl FairRecoveryLivenessOracle {
                 if matches!(self.property, LivenessProperty::EventuallyAlways { .. }) {
                     let elapsed = now.0.saturating_sub(tail_start.0);
                     if elapsed > self.config.convergence_bound_ns {
-                        return Some(LivenessViolation {
+                        early_viol = Some(LivenessViolation {
                             property: self.property.name().to_string(),
                             bound_ns: self.config.convergence_bound_ns,
                             healthy_elapsed_ns: elapsed,
@@ -965,7 +971,8 @@ impl FairRecoveryLivenessOracle {
                 }
             }
         }
-        self.inner.observe(now, condition_met, fault_active)
+        let inner_viol = self.inner.observe(now, condition_met, fault_active);
+        early_viol.or(inner_viol)
     }
 
     /// Finalizes verification at the end of the simulation's fault-free healing tail.
@@ -2371,7 +2378,12 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
                         }
                     }
                     None => {
-                        if let Some(writers) = key_all_writers.get(key) {
+                        // Only emit initial-nil anti-dependency edges for explicitly committed
+                        // transactions; promoted `:info` transactions use `Read { value: None }`
+                        // for unobserved pre-timeout reads and must not fabricate `rw` storms.
+                        if txns[ti].status == ElleTxnStatus::Ok
+                            && let Some(writers) = key_all_writers.get(key)
+                        {
                             for &w_ti in writers {
                                 if effective_ok[w_ti] && w_ti != ti {
                                     raw_edges.push((ti as u32, w_ti as u32, EDGE_RW));
@@ -2442,69 +2454,87 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
         cycle
     };
 
+    // Track which vertices are already explained by a stronger anomaly class so orthogonal
+    // anomalies in disjoint SCCs are NEVER masked, while avoiding redundant alerts on the same SCC.
+    let mut explained = vec![false; total_nodes];
+
     let ww_sccs = find_all_nontrivial_sccs_csr(&dsg, n, EDGE_WW);
-    if !ww_sccs.is_empty() {
-        for scc in &ww_sccs {
-            if let Some((cycle, _, _)) = find_shortest_cycle_in_scc(&dsg, n, scc, EDGE_WW) {
-                anomalies.push(IsolationAnomaly::G0DirtyWrite { cycle });
+    for scc in &ww_sccs {
+        if let Some((cycle, _, _)) = find_shortest_cycle_in_scc(&dsg, n, scc, EDGE_WW) {
+            for &v in scc {
+                explained[v] = true;
             }
+            anomalies.push(IsolationAnomaly::G0DirtyWrite { cycle });
         }
-    } else {
-        let g1c_sccs = find_all_nontrivial_sccs_csr(&dsg, n, EDGE_WW | EDGE_WR);
-        if !g1c_sccs.is_empty() {
-            for scc in &g1c_sccs {
-                if let Some((cycle, _, _)) =
-                    find_shortest_cycle_in_scc(&dsg, n, scc, EDGE_WW | EDGE_WR)
-                {
-                    anomalies.push(IsolationAnomaly::G1cCircularInfoFlow { cycle });
-                }
+    }
+
+    let g1c_sccs = find_all_nontrivial_sccs_csr(&dsg, n, EDGE_WW | EDGE_WR);
+    for scc in &g1c_sccs {
+        if scc.iter().any(|&v| explained[v]) {
+            continue;
+        }
+        if let Some((cycle, _, _)) = find_shortest_cycle_in_scc(&dsg, n, scc, EDGE_WW | EDGE_WR) {
+            for &v in scc {
+                explained[v] = true;
             }
-        } else {
-            let ser_sccs = find_all_nontrivial_sccs_csr(&dsg, n, EDGE_WW | EDGE_WR | EDGE_RW);
-            if !ser_sccs.is_empty() {
-                for scc in &ser_sccs {
-                    if let Some((cycle, _, union_mask)) =
-                        find_single_rw_cycle_in_scc(&dsg, n, scc, EDGE_WW | EDGE_WR | EDGE_RW)
-                    {
-                        if (union_mask & EDGE_WR) != 0 {
-                            anomalies.push(IsolationAnomaly::GSIbMissedVersion {
-                                cycle: cycle.clone(),
-                            });
-                            anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
-                        } else if (union_mask & EDGE_WW) != 0 {
-                            anomalies.push(IsolationAnomaly::GSIaInterference {
-                                cycle: cycle.clone(),
-                            });
-                            anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
-                        } else {
-                            anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
-                        }
-                    } else if let Some(cycle) = find_nonadjacent_rw_cycle_in_scc(&dsg, n, scc) {
-                        anomalies.push(IsolationAnomaly::GNonAdjacent { cycle });
-                    } else if let Some((cycle, _, _)) =
-                        find_shortest_cycle_in_scc(&dsg, n, scc, EDGE_WW | EDGE_WR | EDGE_RW)
-                    {
-                        anomalies.push(IsolationAnomaly::G2ItemWriteSkew { cycle });
-                    }
-                }
+            anomalies.push(IsolationAnomaly::G1cCircularInfoFlow { cycle });
+        }
+    }
+
+    let ser_sccs = find_all_nontrivial_sccs_csr(&dsg, n, EDGE_WW | EDGE_WR | EDGE_RW);
+    for scc in &ser_sccs {
+        if scc.iter().any(|&v| explained[v]) {
+            continue;
+        }
+        if let Some((cycle, _, union_mask)) =
+            find_single_rw_cycle_in_scc(&dsg, n, scc, EDGE_WW | EDGE_WR | EDGE_RW)
+        {
+            for &v in scc {
+                explained[v] = true;
+            }
+            if (union_mask & EDGE_WR) != 0 {
+                anomalies.push(IsolationAnomaly::GSIbMissedVersion {
+                    cycle: cycle.clone(),
+                });
+                anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
+            } else if (union_mask & EDGE_WW) != 0 {
+                anomalies.push(IsolationAnomaly::GSIaInterference {
+                    cycle: cycle.clone(),
+                });
+                anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
             } else {
-                let sser_sccs = find_all_nontrivial_sccs_csr(
-                    &dsg,
-                    total_nodes,
-                    EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT,
-                );
-                for scc in &sser_sccs {
-                    if let Some((cycle, _, _)) = find_shortest_cycle_in_scc(
-                        &dsg,
-                        total_nodes,
-                        scc,
-                        EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT,
-                    ) {
-                        anomalies.push(IsolationAnomaly::StrictSerializability {
-                            cycle: strip_spine(cycle),
-                        });
-                    }
-                }
+                anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
+            }
+        } else if let Some(cycle) = find_nonadjacent_rw_cycle_in_scc(&dsg, n, scc) {
+            for &v in scc {
+                explained[v] = true;
+            }
+            anomalies.push(IsolationAnomaly::GNonAdjacent { cycle });
+        } else if let Some((cycle, _, _)) =
+            find_shortest_cycle_in_scc(&dsg, n, scc, EDGE_WW | EDGE_WR | EDGE_RW)
+        {
+            for &v in scc {
+                explained[v] = true;
+            }
+            anomalies.push(IsolationAnomaly::G2ItemWriteSkew { cycle });
+        }
+    }
+
+    let sser_sccs =
+        find_all_nontrivial_sccs_csr(&dsg, total_nodes, EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT);
+    for scc in &sser_sccs {
+        if scc.iter().any(|&v| v < n && explained[v]) {
+            continue;
+        }
+        if let Some((cycle, _, _)) = find_shortest_cycle_in_scc(
+            &dsg,
+            total_nodes,
+            scc,
+            EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT,
+        ) {
+            let stripped = strip_spine(cycle);
+            if stripped.len() >= 2 {
+                anomalies.push(IsolationAnomaly::StrictSerializability { cycle: stripped });
             }
         }
     }

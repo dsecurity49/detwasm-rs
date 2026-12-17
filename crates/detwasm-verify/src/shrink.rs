@@ -581,12 +581,12 @@ where
                     probs[order[0]] = 1.0;
                     proven_essential[order[0]] = true;
                 } else {
+                    // Only single-element removals (`best_k == 1`) prove an element essential;
+                    // clamping a multi-element batch probability to 1.0 must NOT skip the final
+                    // 1-minimal sweep or 1-minimality is violated.
                     let denom = (1.0 - best_prod).max(1e-9);
                     for &idx in &order[..best_k] {
                         probs[idx] = (probs[idx] / denom).min(1.0);
-                        if probs[idx] >= 1.0 {
-                            proven_essential[idx] = true;
-                        }
                     }
                 }
             }
@@ -723,7 +723,7 @@ where
             if let Some(v) = cold
                 .violations
                 .iter()
-                .find(|v| FailureSignature::from_violation(v) == target_sig)
+                .find(|v| target_sig.matches(v))
             {
                 hit = Some(v.clone());
                 break;
@@ -753,7 +753,7 @@ where
             if let Some(v) = anchored
                 .violations
                 .iter()
-                .find(|v| FailureSignature::from_violation(v) == target_sig)
+                .find(|v| target_sig.matches(v))
             {
                 hit = Some(v.clone());
                 break;

@@ -939,7 +939,8 @@ where
                     // Ensure room for the transient child snapshot without exceeding `max_live_snaps`.
                     let active_parents = current_level.len() + 1;
                     let candidate_cap = max_live_snaps
-                        .saturating_sub(active_parents + 1)
+                        .saturating_sub(active_parents)
+                        .max(usize::from(beam_width > 0))
                         .min(beam_width);
 
                     let (child_id, _) = cluster.snapshot(Some(snap_id))?;
