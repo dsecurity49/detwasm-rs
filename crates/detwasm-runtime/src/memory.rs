@@ -58,9 +58,14 @@ pub fn take_created_regions() -> Vec<Arc<TrackedRegion>> {
     CREATED_REGIONS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
 }
 
-/// Takes and clears the most recently allocated [`TrackedRegion`] on the current thread.
+/// Takes the most recently allocated [`TrackedRegion`] on the current thread and clears any earlier entries.
 pub fn take_last_created_region() -> Option<Arc<TrackedRegion>> {
-    CREATED_REGIONS.with(|cell| cell.borrow_mut().pop())
+    CREATED_REGIONS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let last = guard.pop();
+        guard.clear();
+        last
+    })
 }
 
 /// Custom Wasmtime [`MemoryCreator`] backed by `detwasm-snap::TrackedRegion`.
@@ -81,14 +86,19 @@ impl DetMemoryCreator {
     }
 }
 
+/// Maximum linear memory addressable by `detwasm-snap`'s 4-level 64-way `PageTree` (64 GiB).
+const MAX_PAGE_TREE_BYTES: usize = 64usize * 1024 * 1024 * 1024;
+
 struct TrackedLinearMemory {
     region: Arc<TrackedRegion>,
+    /// Exact logical Wasm byte size required by Wasmtime's `LinearMemory::byte_size` contract.
+    logical_byte_size: usize,
 }
 
 // SAFETY: `TrackedRegion` guarantees fixed `base_ptr()`, proper OS alignment, and `PROT_NONE` guard pages.
 unsafe impl LinearMemory for TrackedLinearMemory {
     fn byte_size(&self) -> usize {
-        self.region.active_len()
+        self.logical_byte_size
     }
 
     fn byte_capacity(&self) -> usize {
@@ -96,9 +106,17 @@ unsafe impl LinearMemory for TrackedLinearMemory {
     }
 
     fn grow_to(&mut self, new_size: usize) -> wasmtime::Result<()> {
-        self.region
-            .grow_to(new_size)
-            .map_err(|e| wasmtime::Error::msg(format!("detwasm grow_to({new_size}) failed: {e}")))
+        let os_page = detwasm_snap::host_os_page_size();
+        let aligned = new_size
+            .checked_next_multiple_of(os_page)
+            .ok_or_else(|| wasmtime::Error::msg(format!("detwasm grow_to({new_size}) overflow")))?;
+        if aligned > self.region.active_len() {
+            self.region
+                .grow_to(aligned)
+                .map_err(|e| wasmtime::Error::msg(format!("detwasm grow_to({new_size}) failed: {e}")))?;
+        }
+        self.logical_byte_size = new_size;
+        Ok(())
     }
 
     fn as_ptr(&self) -> *mut u8 {
@@ -110,12 +128,21 @@ unsafe impl LinearMemory for TrackedLinearMemory {
 unsafe impl MemoryCreator for DetMemoryCreator {
     fn new_memory(
         &self,
-        _ty: MemoryType,
+        ty: MemoryType,
         minimum: usize,
         maximum: Option<usize>,
         reserved_size_in_bytes: Option<usize>,
         guard_size_in_bytes: usize,
     ) -> Result<Box<dyn LinearMemory>, String> {
+        if ty.is_shared() {
+            return Err("DetMemoryCreator does not support shared multi-threaded linear memory".into());
+        }
+        if ty.is_64() && minimum > MAX_PAGE_TREE_BYTES {
+            return Err(format!(
+                "DetMemoryCreator memory64 minimum ({minimum} bytes) exceeds 64 GiB PageTree limit"
+            ));
+        }
+
         let os_page = detwasm_snap::host_os_page_size();
         let align_up = |n: usize| -> Result<usize, String> {
             n.checked_next_multiple_of(os_page)
@@ -123,22 +150,24 @@ unsafe impl MemoryCreator for DetMemoryCreator {
         };
 
         let init_len = align_up(minimum)?;
-        // Never shrink the virtual PROT_NONE reservation below Wasmtime's `reserved_size_in_bytes`:
-        // Cranelift omits explicit bounds checks within `[0, reserved + guard)` and relies on
-        // `PROT_NONE` faults to trap out-of-bounds accesses cleanly.
-        let mut cap = reserved_size_in_bytes
+        // Treat `Some(0)` (dynamic reservation) as unspecified so `memory.grow` still has headroom
+        // up to `default_reservation_bytes` / `maximum`.
+        let effective_reserved = reserved_size_in_bytes.filter(|&r| r > 0);
+        let mut cap = effective_reserved
             .unwrap_or(self.default_reservation_bytes)
             .max(init_len);
         if let Some(max_b) = maximum
-            && reserved_size_in_bytes.is_none()
+            && effective_reserved.is_none()
         {
             cap = cap.min(align_up(max_b)?).max(init_len);
         }
         cap = align_up(cap)?;
         let guard = align_up(guard_size_in_bytes.max(self.guard_bytes))?;
 
-        let region = TrackedRegion::new_adaptive(init_len, cap, guard)
-            .map_err(|e| format!("TrackedRegion::new_adaptive failed: {e}"))?;
+        let has_signal_handler = SIGNAL_TARGET.with(|cell| cell.borrow().is_some());
+        let region =
+            TrackedRegion::new_adaptive_with_signal_handler(init_len, cap, guard, has_signal_handler)
+                .map_err(|e| format!("TrackedRegion::new_adaptive_with_signal_handler failed: {e}"))?;
 
         SIGNAL_TARGET.with(|cell| {
             if let Some(target) = cell.borrow().as_ref() {
@@ -149,7 +178,10 @@ unsafe impl MemoryCreator for DetMemoryCreator {
             cell.borrow_mut().push(Arc::clone(&region));
         });
 
-        Ok(Box::new(TrackedLinearMemory { region }))
+        Ok(Box::new(TrackedLinearMemory {
+            region,
+            logical_byte_size: minimum,
+        }))
     }
 }
 
@@ -171,7 +203,7 @@ mod tests {
         let mut mem = creator
             .new_memory(mem_ty, 100, Some(4 * ps), None, 0)
             .expect("new_memory");
-        assert_eq!(mem.byte_size(), ps);
+        assert_eq!(mem.byte_size(), 100);
         assert_eq!(mem.byte_capacity(), 4 * ps);
 
         let region = take_last_created_region().expect("TLS slot must hold region");

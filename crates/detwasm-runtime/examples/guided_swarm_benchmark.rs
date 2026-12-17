@@ -289,7 +289,7 @@ fn main() {
     let mem_bytes = 4 * 1024 * 1024;
     let region = TrackedRegion::new(mem_bytes, mem_bytes, 0).unwrap();
     let base_tree = PageTree::empty(mem_bytes);
-    let (snap0, _) = region.snapshot_into_tree(&base_tree).unwrap();
+    let (snap0, _) = unsafe { region.snapshot_into_tree(&base_tree) }.unwrap();
 
     let iters = 200u32;
     let t2 = Instant::now();
@@ -302,8 +302,8 @@ fn main() {
             *region.base_ptr() = (i & 0xFF) as u8;
             *region.base_ptr().add(1024 * 1024) = ((i + 1) & 0xFF) as u8;
         }
-        let (snap_i, _) = region.snapshot_into_tree(&snap0).unwrap();
-        region.restore_in_place(&snap_i, &snap0).unwrap();
+        let (snap_i, _) = unsafe { region.snapshot_into_tree(&snap0) }.unwrap();
+        unsafe { region.restore_in_place(&snap_i, &snap0) }.unwrap();
     }
     let avg_us = (t2.elapsed().as_secs_f64() * 1_000_000.0) / f64::from(iters);
     println!(

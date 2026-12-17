@@ -185,7 +185,10 @@ impl PageTree {
         }
     }
 
-    fn get_page_from_root(root: &TrieNode, page_idx: usize) -> Option<&[u8; SNAP_PAGE_SIZE]> {
+    fn get_page_arc_from_root(
+        root: &TrieNode,
+        page_idx: usize,
+    ) -> Option<&Arc<[u8; SNAP_PAGE_SIZE]>> {
         if page_idx >= (1usize << (TREE_DEPTH * RADIX_BITS)) {
             return None;
         }
@@ -203,9 +206,13 @@ impl PageTree {
         }
         match cur {
             TrieNode::Zero(_) => None,
-            TrieNode::Leaf(leaf) => Some(leaf.data.as_ref()),
+            TrieNode::Leaf(leaf) => Some(&leaf.data),
             TrieNode::Branch(_) => unreachable!("branch at leaf level"),
         }
+    }
+
+    fn get_page_from_root(root: &TrieNode, page_idx: usize) -> Option<&[u8; SNAP_PAGE_SIZE]> {
+        Self::get_page_arc_from_root(root, page_idx).map(|arc| arc.as_ref())
     }
 
     /// Looks up the 4 KiB slice for `page_idx` (`None` means canonically all-zero or out of bounds).
@@ -214,6 +221,14 @@ impl PageTree {
             return None;
         }
         Self::get_page_from_root(self.root.as_ref(), page_idx)
+    }
+
+    /// Looks up the shared `Arc` for `page_idx` in O(1) without copying 4 KiB.
+    pub fn get_page_arc(&self, page_idx: usize) -> Option<Arc<[u8; SNAP_PAGE_SIZE]>> {
+        if page_idx >= self.byte_len.div_ceil(SNAP_PAGE_SIZE) {
+            return None;
+        }
+        Self::get_page_arc_from_root(self.root.as_ref(), page_idx).map(Arc::clone)
     }
 
     /// Visits every non-zero 4 KiB leaf page in ascending `page_idx` order in O(non-zero pages).
@@ -253,31 +268,43 @@ impl PageTree {
             Arc::clone(&self.root)
         };
         if !updates.is_empty() {
-            let mut clean: Vec<(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)> = updates
-                .iter()
-                .filter(|(idx, _)| *idx < new_pages)
-                .map(|(idx, data)| (*idx, data.as_ref().map(Arc::clone)))
-                .collect();
-            clean.sort_by_key(|(idx, _)| *idx);
-            let mut deduped: Vec<(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)> =
-                Vec::with_capacity(clean.len());
-            for item in clean {
-                if let Some(last) = deduped.last_mut()
-                    && last.0 == item.0
-                {
-                    *last = item;
-                    continue;
-                }
-                deduped.push(item);
-            }
-            if !deduped.is_empty() {
+            let already_clean = updates.iter().all(|(idx, _)| *idx < new_pages)
+                && updates.windows(2).all(|w| w[0].0 < w[1].0);
+            if already_clean {
                 root = apply_batch_rec(
                     &root,
                     TREE_DEPTH as u8,
-                    &deduped,
+                    updates,
                     &mut zobrist_hash,
                     &mut non_zero_pages,
                 );
+            } else {
+                let mut clean: Vec<(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)> = updates
+                    .iter()
+                    .filter(|(idx, _)| *idx < new_pages)
+                    .map(|(idx, data)| (*idx, data.as_ref().map(Arc::clone)))
+                    .collect();
+                clean.sort_by_key(|(idx, _)| *idx);
+                let mut deduped: Vec<(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)> =
+                    Vec::with_capacity(clean.len());
+                for item in clean {
+                    if let Some(last) = deduped.last_mut()
+                        && last.0 == item.0
+                    {
+                        *last = item;
+                        continue;
+                    }
+                    deduped.push(item);
+                }
+                if !deduped.is_empty() {
+                    root = apply_batch_rec(
+                        &root,
+                        TREE_DEPTH as u8,
+                        &deduped,
+                        &mut zobrist_hash,
+                        &mut non_zero_pages,
+                    );
+                }
             }
         }
         let rem = new_byte_len % SNAP_PAGE_SIZE;

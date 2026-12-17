@@ -1399,9 +1399,8 @@ impl SimNode for WasmActorNode {
                 "cannot snapshot non-quiescent node".into(),
             ));
         }
-        let (new_tree, dirty_4k) = self
-            .tracked
-            .snapshot_into_tree(&self.current_tree)
+        // SAFETY: `&mut self` guarantees exclusive quiescent access to the Wasm store.
+        let (new_tree, dirty_4k) = unsafe { self.tracked.snapshot_into_tree(&self.current_tree) }
             .map_err(|e| DetError::Snapshot(format!("snapshot_into_tree: {e}")))?;
         self.current_tree = new_tree.clone();
         let globals = self.read_globals();
@@ -1479,8 +1478,8 @@ impl SimNode for WasmActorNode {
                     .map_err(|e| DetError::Snapshot(format!("re-instantiate memory.grow: {e}")))?;
             }
             let empty_tree = PageTree::empty(self.tracked.active_len());
-            self.tracked
-                .restore_in_place(&empty_tree, &snap.memory)
+            // SAFETY: `&mut self` guarantees exclusive quiescent access to the Wasm store.
+            unsafe { self.tracked.restore_in_place(&empty_tree, &snap.memory) }
                 .map_err(|e| DetError::Snapshot(format!("re-instantiate restore: {e}")))?
         } else {
             if self.tracked.active_len() < snap.memory.byte_len {
@@ -1490,8 +1489,8 @@ impl SimNode for WasmActorNode {
                     .grow(&mut self.store, delta_pages)
                     .map_err(|e| DetError::Snapshot(format!("restore memory.grow: {e}")))?;
             }
-            self.tracked
-                .restore_in_place(&self.current_tree, &snap.memory)
+            // SAFETY: `&mut self` guarantees exclusive quiescent access to the Wasm store.
+            unsafe { self.tracked.restore_in_place(&self.current_tree, &snap.memory) }
                 .map_err(|e| DetError::Snapshot(format!("restore_in_place: {e}")))?
         };
 

@@ -134,6 +134,16 @@ impl TrackedRegion {
         Self::new(initial_len, reserved_capacity, guard_size)
     }
 
+    /// Creates a portable [`TrackedRegion`] (`has_signal_handler` is unused on portable hosts).
+    pub fn new_adaptive_with_signal_handler(
+        initial_len: usize,
+        reserved_capacity: usize,
+        guard_size: usize,
+        _has_signal_handler: bool,
+    ) -> io::Result<Arc<Self>> {
+        Self::new(initial_len, reserved_capacity, guard_size)
+    }
+
     /// Returns [`DirtyBackendTier::SimdPageDiff`] on portable hosts.
     pub fn active_tier(&self) -> DirtyBackendTier {
         DirtyBackendTier::SimdPageDiff
@@ -219,7 +229,9 @@ impl TrackedRegion {
     }
 
     /// Captures a canonical 4 KiB [`PageTree`] snapshot by diffing active chunks against `prev_tree`.
-    pub fn snapshot_into_tree(&self, prev_tree: &PageTree) -> io::Result<(PageTree, usize)> {
+    /// # Safety
+    /// Caller must guarantee the Wasm store is quiescent (no concurrent guest or host writes).
+    pub unsafe fn snapshot_into_tree(&self, prev_tree: &PageTree) -> io::Result<(PageTree, usize)> {
         let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
         let active_len = self.active_len();
         let num_pages = active_len / SNAP_PAGE_SIZE;
@@ -248,16 +260,20 @@ impl TrackedRegion {
     }
 
     /// Restores live memory in-place to match `target` when `self.active_len() <= target.byte_len`.
-    pub fn restore_in_place(
+    /// # Safety
+    /// Caller must guarantee the Wasm store is quiescent (no concurrent guest or host access).
+    pub unsafe fn restore_in_place(
         &self,
         current_tree: &PageTree,
         target: &PageTree,
     ) -> io::Result<usize> {
-        self.restore_in_place_with_delta(current_tree, target, |_, _| false)
+        unsafe { self.restore_in_place_with_delta(current_tree, target, |_, _| false) }
     }
 
     /// Restores live memory in-place with an optional Depth-1 `XorDelta4K` fast path.
-    pub fn restore_in_place_with_delta<F>(
+    /// # Safety
+    /// Caller must guarantee the Wasm store is quiescent (no concurrent guest or host access).
+    pub unsafe fn restore_in_place_with_delta<F>(
         &self,
         current_tree: &PageTree,
         target: &PageTree,
@@ -336,20 +352,20 @@ mod tests {
             std::ptr::write_bytes(region.base_ptr(), 0xAB, 64);
             std::ptr::write_bytes(region.base_ptr().add(SNAP_PAGE_SIZE), 0xCD, 32);
         }
-        let (t1, dirty1) = region.snapshot_into_tree(&empty).unwrap();
+        let (t1, dirty1) = unsafe { region.snapshot_into_tree(&empty) }.unwrap();
         assert_eq!(dirty1, 2);
 
         // Mutate page 0 and verify restore_in_place reverts bit-identically
         unsafe {
             std::ptr::write_bytes(region.base_ptr(), 0xFF, 64);
         }
-        let (t2, dirty2) = region.snapshot_into_tree(&t1).unwrap();
+        let (t2, dirty2) = unsafe { region.snapshot_into_tree(&t1) }.unwrap();
         assert_eq!(dirty2, 1);
         assert_ne!(t1.root_hash, t2.root_hash);
 
-        let restored = region.restore_in_place(&t2, &t1).unwrap();
+        let restored = unsafe { region.restore_in_place(&t2, &t1) }.unwrap();
         assert_eq!(restored, 1);
-        let (t3, dirty3) = region.snapshot_into_tree(&t1).unwrap();
+        let (t3, dirty3) = unsafe { region.snapshot_into_tree(&t1) }.unwrap();
         assert_eq!(dirty3, 0);
         assert_eq!(t3.root_hash, t1.root_hash);
     }

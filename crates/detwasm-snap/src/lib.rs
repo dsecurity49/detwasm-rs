@@ -332,6 +332,9 @@ fn estimate_snapshot_bytes(nodes: &[NodeSnapshot]) -> usize {
     total
 }
 
+/// Maximum evicted [`EliteRecipe`] entries retained before pruning oldest IDs.
+const MAX_EVICTED_RECIPES: usize = 65_536;
+
 /// Deterministic `BTreeMap`-backed CoW snapshot store with refcounted pruning,
 /// Doom [`PurgeTag`] tiers, [`EliteRecipe`] eviction survival, `BudgetDAG-GC`,
 /// and an embedded 256-bit BLAKE3-deduplicated Depth-1 `XorDelta4K` [`CasSlabArena`].
@@ -342,6 +345,7 @@ pub struct SnapshotStore<S> {
     tracked_bytes: usize,
     memory_budget_bytes: Option<usize>,
     slab: CasSlabArena,
+    slab_enabled: bool,
     total_delta_pages: usize,
 }
 
@@ -353,6 +357,10 @@ impl<S> Default for SnapshotStore<S> {
 
 impl<S> SnapshotStore<S> {
     /// Creates an empty snapshot store starting IDs at `SnapshotId(1)`.
+    ///
+    /// By default, the secondary [`CasSlabArena`] is disabled to avoid duplicating `PageTree`
+    /// pages and re-hashing with BLAKE3 when restores go directly through [`PageTree`]. Use
+    /// [`Self::with_slab_arena`] to opt into Depth-1 `XorDelta4K` slab storage.
     pub fn new() -> Self {
         Self {
             next_id: 1,
@@ -361,8 +369,16 @@ impl<S> SnapshotStore<S> {
             tracked_bytes: 0,
             memory_budget_bytes: None,
             slab: CasSlabArena::new(),
+            slab_enabled: false,
             total_delta_pages: 0,
         }
+    }
+
+    /// Creates an empty snapshot store with the Depth-1 `XorDelta4K` [`CasSlabArena`] enabled.
+    pub fn with_slab_arena() -> Self {
+        let mut store = Self::new();
+        store.slab_enabled = true;
+        store
     }
 
     /// Configures a soft/hard memory budget in bytes for `BudgetDAG-GC` eviction.
@@ -419,6 +435,7 @@ impl<S> SnapshotStore<S> {
         let mut delta_page_count = 0usize;
         let mut incremental_slab_bytes = 0usize;
 
+        if self.slab_enabled {
         for (node_idx, node) in nodes.iter().enumerate() {
             let parent_entry = parent.and_then(|pid| self.entries.get(&pid));
             let parent_node = parent_entry.and_then(|e| e.snapshot.nodes.get(node_idx));
@@ -503,6 +520,25 @@ impl<S> SnapshotStore<S> {
 
         // Track metadata + globals/tables + newly allocated incremental slab bytes (never double-
         // counting unchanged pages already retained from the parent snapshot).
+        } else {
+            // Without secondary CasSlabArena duplication, account incremental dirty pages
+            // directly from PageTree diff against the parent snapshot.
+            for (node_idx, node) in nodes.iter().enumerate() {
+                let parent_node = parent
+                    .and_then(|pid| self.entries.get(&pid))
+                    .and_then(|e| e.snapshot.nodes.get(node_idx));
+                if let Some(pnode) = parent_node {
+                    let mut diff_pages = Vec::new();
+                    pnode.memory.diff_to(&node.memory, &mut diff_pages);
+                    let dirty_nonzero = diff_pages.iter().filter(|(_, d)| d.is_some()).count();
+                    incremental_slab_bytes = incremental_slab_bytes
+                        .saturating_add(dirty_nonzero.saturating_mul(SNAP_PAGE_SIZE));
+                } else {
+                    incremental_slab_bytes = incremental_slab_bytes
+                        .saturating_add(node.memory.non_zero_page_count().saturating_mul(SNAP_PAGE_SIZE));
+                }
+            }
+        }
         let meta_bytes = 512usize.saturating_add(
             nodes
                 .iter()
@@ -603,7 +639,10 @@ impl<S> SnapshotStore<S> {
     /// Restores a live [`TrackedRegion`] for `node_idx` to `target_snap`, automatically taking
     /// the [`CasSlabArena`] Depth-1 `XorDelta4K` in-place fast path when `resident_snap` is known
     /// and a page has not been dirtied since `resident_snap`.
-    pub fn restore_node_memory(
+    /// # Safety
+    /// Caller must guarantee the Wasm store owning `region` is quiescent (no concurrent guest or
+    /// host memory access during in-place restoration).
+    pub unsafe fn restore_node_memory(
         &self,
         resident_snap: Option<SnapshotId>,
         target_snap: SnapshotId,
@@ -621,13 +660,19 @@ impl<S> SnapshotStore<S> {
                     format!("target snapshot {target_snap:?} / node {node_idx} not found"),
                 )
             })?;
-        region.restore_in_place_with_delta(current_tree, &target_node.memory, |page_idx, live| {
-            let Some(res_id) = resident_snap else {
-                return false;
-            };
-            self.try_restore_page_inplace(res_id, target_snap, node_idx, page_idx, live)
-                .unwrap_or(false)
-        })
+        unsafe {
+            region.restore_in_place_with_delta(
+                current_tree,
+                &target_node.memory,
+                |page_idx, live| {
+                    let Some(res_id) = resident_snap else {
+                        return false;
+                    };
+                    self.try_restore_page_inplace(res_id, target_snap, node_idx, page_idx, live)
+                        .unwrap_or(false)
+                },
+            )
+        }
     }
 
     /// Updates the Doom [`PurgeTag`] for an existing snapshot.
@@ -666,25 +711,34 @@ impl<S> SnapshotStore<S> {
     /// Evicts unretained (`refcount <= 1`) [`PurgeTag::Cache`] snapshots (Apollo Tier-1 shed),
     /// keeping their [`EliteRecipe`]s. Returns the number of evicted snapshots.
     pub fn evict_cache_tier(&mut self) -> usize {
+        self.evict_cache_tier_with_ids().len()
+    }
+
+    /// Evicts unretained [`PurgeTag::Cache`] snapshots and returns the evicted [`SnapshotId`]s.
+    pub fn evict_cache_tier_with_ids(&mut self) -> Vec<SnapshotId> {
         let victims: Vec<SnapshotId> = self
             .entries
             .iter()
             .filter(|(_, e)| e.tag == PurgeTag::Cache && e.refcount <= 1)
             .map(|(id, _)| *id)
             .collect();
-        for id in &victims {
-            self.evict_entry(*id);
+        let mut evicted = Vec::with_capacity(victims.len());
+        for id in victims {
+            if self.evict_entry(id) {
+                evicted.push(id);
+            }
         }
-        victims.len()
+        evicted
     }
 
     /// Runs deterministic `BudgetDAG-GC` until `tracked_bytes <= target_bytes` or only
     /// [`PurgeTag::Pinned`] or externally retained (`refcount > 1`) entries remain.
-    ///
-    /// Evicts oldest unretained [`PurgeTag::Cache`] snapshots first, then oldest unretained
-    /// [`PurgeTag::Frontier`] snapshots if still over budget. Never evicts [`PurgeTag::Pinned`]
-    /// or entries with `refcount > 1`.
     pub fn evict_to_budget(&mut self, target_bytes: usize) -> usize {
+        self.evict_to_budget_with_ids(target_bytes).len()
+    }
+
+    /// Runs deterministic `BudgetDAG-GC` and returns the evicted [`SnapshotId`]s.
+    pub fn evict_to_budget_with_ids(&mut self, target_bytes: usize) -> Vec<SnapshotId> {
         self.evict_to_budget_excluding(target_bytes, None)
     }
 
@@ -692,8 +746,8 @@ impl<S> SnapshotStore<S> {
         &mut self,
         target_bytes: usize,
         exclude_id: Option<SnapshotId>,
-    ) -> usize {
-        let mut evicted = 0usize;
+    ) -> Vec<SnapshotId> {
+        let mut evicted = Vec::new();
         for tier in [PurgeTag::Cache, PurgeTag::Frontier] {
             if self.tracked_bytes <= target_bytes {
                 break;
@@ -709,7 +763,7 @@ impl<S> SnapshotStore<S> {
                     break;
                 }
                 if self.evict_entry(id) {
-                    evicted += 1;
+                    evicted.push(id);
                 }
             }
         }
@@ -734,6 +788,11 @@ impl<S> SnapshotStore<S> {
         self.tracked_bytes = self.tracked_bytes.saturating_sub(entry.estimated_bytes);
         self.release_entry_slab_pages(&entry);
         if let Some(recipe) = entry.recipe {
+            if self.evicted_recipes.len() >= MAX_EVICTED_RECIPES
+                && let Some(&oldest) = self.evicted_recipes.keys().next()
+            {
+                self.evicted_recipes.remove(&oldest);
+            }
             self.evicted_recipes.insert(id, recipe);
         }
         true
@@ -1237,7 +1296,7 @@ mod tests {
 
     #[test]
     fn snapshot_store_wires_cas_slab_arena_xor_delta_and_reclaims_on_release() {
-        let mut store: SnapshotStore<u64> = SnapshotStore::new();
+        let mut store: SnapshotStore<u64> = SnapshotStore::with_slab_arena();
         let mut base_page = [0x11u8; SNAP_PAGE_SIZE];
         let t0 = PageTree::empty(SNAP_PAGE_SIZE)
             .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(base_page)))]);
@@ -1387,7 +1446,7 @@ mod tests {
         let region =
             TrackedRegion::new_with_tier(2 * ps, 4 * ps, 0, DirtyBackendTier::SimdPageDiff)
                 .unwrap();
-        let mut store: SnapshotStore<u64> = SnapshotStore::new();
+        let mut store: SnapshotStore<u64> = SnapshotStore::with_slab_arena();
 
         // Populate 2 non-zero pages in live memory and capture s0.
         unsafe {
@@ -1395,7 +1454,7 @@ mod tests {
             std::ptr::write_bytes(region.base_ptr().add(ps), 0x22, SNAP_PAGE_SIZE);
         }
         let empty = PageTree::empty(2 * ps);
-        let (t0, _) = region.snapshot_into_tree(&empty).unwrap();
+        let (t0, _) = unsafe { region.snapshot_into_tree(&empty) }.unwrap();
         let mut n0 = sample_node(0, 0, 1);
         n0.memory = t0.clone();
         let s0 = store.insert(None, SimTimeNs(0), vec![n0], 0);
@@ -1407,7 +1466,7 @@ mod tests {
                 *region.base_ptr().add(i) ^= 0x5A;
             }
         }
-        let (t1, _) = region.snapshot_into_tree(&t0).unwrap();
+        let (t1, _) = unsafe { region.snapshot_into_tree(&t0) }.unwrap();
         let mut n1 = sample_node(0, 0, 2);
         n1.memory = t1.clone();
         let s1 = store.insert(Some(s0), SimTimeNs(10), vec![n1], 1);
@@ -1419,11 +1478,10 @@ mod tests {
         );
 
         // Restore live region from s1 -> s0 through SnapshotStore::restore_node_memory (XOR delta fast path).
-        let restored = store
-            .restore_node_memory(Some(s1), s0, 0, &t1, &region)
+        let restored = unsafe { store.restore_node_memory(Some(s1), s0, 0, &t1, &region) }
             .unwrap();
         assert_eq!(restored, 1);
-        let (t_check, d_check) = region.snapshot_into_tree(&t0).unwrap();
+        let (t_check, d_check) = unsafe { region.snapshot_into_tree(&t0) }.unwrap();
         assert_eq!(d_check, 0);
         assert_eq!(t_check.root_hash, t0.root_hash);
     }
