@@ -1222,7 +1222,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 for _ in 0..workers {
                     s.spawn(|| {
                         loop {
-                            if first_err.lock().unwrap().is_some() {
+                            if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                                 break;
                             }
                             let offset = next_offset.fetch_add(1, Ordering::Relaxed);
@@ -1249,7 +1249,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                                     }
                                 }
                                 Err(e) => {
-                                    let mut guard = first_err.lock().unwrap();
+                                    let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
                                     if guard.is_none() {
                                         *guard = Some(e);
                                     }

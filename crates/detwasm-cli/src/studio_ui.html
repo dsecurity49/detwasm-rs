@@ -145,8 +145,11 @@
     if (frame.frame_type === "heartbeat") {
       return;
     }
+    const prevStep = currentStep;
     currentStep = frame.step;
-    maxSteps = Math.max(maxSteps, frame.max_steps || 100);
+    if (typeof frame.max_steps === "number" && frame.max_steps > 0) {
+      maxSteps = frame.max_steps;
+    }
     $("step").textContent = frame.step;
     $("maxStep").textContent = maxSteps;
     $("timeMs").textContent = (frame.sim_time_ns / 1e6).toFixed(2) + "ms";
@@ -190,7 +193,7 @@
     svg.innerHTML = html;
 
     if (frame.frame_type === "delta") {
-      if (frame.step < currentStep) return;
+      if (frame.step < prevStep) return;
       const seen = new Set(eventRows.map((ev) => ev.seq_id));
       for (const ev of (frame.delta_events || [])) {
         if (!seen.has(ev.seq_id)) {
@@ -203,9 +206,17 @@
       eventRows = (frame.delta_events || frame.recent_events || []).slice(-32);
     }
     const list = $("events");
-    list.innerHTML = eventRows.map((ev) =>
-      `<li><span>#${ev.seq_id} N${ev.node_id} ${ev.kind}</span><span>${(ev.sim_time_ns / 1e6).toFixed(2)}ms</span></li>`
-    ).join("");
+    list.textContent = "";
+    for (const ev of eventRows) {
+      const li = document.createElement("li");
+      const left = document.createElement("span");
+      left.textContent = `#${ev.seq_id} N${ev.node_id} ${ev.kind}`;
+      const right = document.createElement("span");
+      right.textContent = `${(ev.sim_time_ns / 1e6).toFixed(2)}ms`;
+      li.appendChild(left);
+      li.appendChild(right);
+      list.appendChild(li);
+    }
   }
 
   async function scrubTo(step) {

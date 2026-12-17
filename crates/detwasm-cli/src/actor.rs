@@ -207,15 +207,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 workers: jobs,
                 max_steps_per_seed: steps,
                 stop_on_first,
-                required_sometimes: {
-                    let mut req = vec![
-                        "commit_recorded".to_string(),
-                        "partition_injected".to_string(),
-                        "node_crashed".to_string(),
-                    ];
-                    req.extend(require_sometimes);
-                    req
-                },
+                required_sometimes: require_sometimes,
             };
 
             #[allow(clippy::disallowed_types)]

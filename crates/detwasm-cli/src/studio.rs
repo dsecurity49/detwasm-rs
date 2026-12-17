@@ -660,12 +660,30 @@ enum WorkerCommand {
 fn parse_query_param(target: &str, key: &str) -> Option<String> {
     let (_, query) = target.split_once('?')?;
     for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if k == key {
             return Some(v.to_string());
         }
     }
     None
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let host_only = h.split(':').next().unwrap_or("");
+    matches!(host_only, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    let rest = o
+        .strip_prefix("http://")
+        .or_else(|| o.strip_prefix("https://"))
+        .unwrap_or("");
+    let authority = rest.split('/').next().unwrap_or("");
+    !authority.is_empty() && is_loopback_host(authority)
 }
 
 fn write_http_response(
@@ -822,7 +840,7 @@ fn handle_client(
                 drain_unread_nonblocking(&mut stream);
                 return;
             }
-            BoundedLineResult::Eof | BoundedLineResult::IoErr => break,
+            BoundedLineResult::Eof | BoundedLineResult::IoErr => return,
         };
         if line.trim().is_empty() {
             break;
@@ -841,9 +859,26 @@ fn handle_client(
             drain_unread_nonblocking(&mut stream);
             return;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
+        let Some((k, v)) = line.split_once(':') else {
+            let _ = write_http_response(&mut stream, "400 Bad Request", "text/plain", b"malformed header");
+            drain_unread_nonblocking(&mut stream);
+            return;
+        };
+        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+    }
+    if let Some(host) = headers.get("host")
+        && !is_loopback_host(host)
+    {
+        let _ = write_http_response(&mut stream, "403 Forbidden", "text/plain", b"invalid Host header");
+        drain_unread_nonblocking(&mut stream);
+        return;
+    }
+    if let Some(origin) = headers.get("origin")
+        && !is_loopback_origin(origin)
+    {
+        let _ = write_http_response(&mut stream, "403 Forbidden", "text/plain", b"cross-origin request rejected");
+        drain_unread_nonblocking(&mut stream);
+        return;
     }
 
     let provided_token = parse_query_param(target, "token");
@@ -873,7 +908,7 @@ fn handle_client(
             let mut last_sent_seq_id: Option<u64> = None;
             let mut idle_ticks = 0u32;
             while !shutdown.load(Ordering::Acquire) {
-                let frame = latest_frame.lock().unwrap().clone();
+                let frame = latest_frame.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if last_sent_step != Some(frame.step) {
                     heartbeat_seq = heartbeat_seq.saturating_add(1);
                     let delta = StudioWsDelta::from_frame(
@@ -936,7 +971,7 @@ fn handle_client(
             );
         }
         "/api/state" => {
-            let frame = latest_frame.lock().unwrap().clone();
+            let frame = latest_frame.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Ok(json) = serde_json::to_vec(&frame) {
                 let _ = write_http_response(&mut stream, "200 OK", "application/json", &json);
             }
@@ -956,7 +991,7 @@ fn handle_client(
             {
                 match res {
                     Ok(frame) => {
-                        *latest_frame.lock().unwrap() = frame.clone();
+                        *latest_frame.lock().unwrap_or_else(|e| e.into_inner()) = frame.clone();
                         if let Ok(json) = serde_json::to_vec(&frame) {
                             let _ = write_http_response(
                                 &mut stream,

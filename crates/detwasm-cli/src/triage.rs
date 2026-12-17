@@ -134,9 +134,36 @@ impl ModuleSymInfo {
                 if addr <= code_offset {
                     let file_name = row
                         .file(line_header)
-                        .and_then(|f| dwarf.attr_string(&unit, f.path_name()).ok())
-                        .and_then(|s| s.to_string().ok())
-                        .map(|s| s.to_string())
+                        .and_then(|f| {
+                            let base = dwarf
+                                .attr_string(&unit, f.path_name())
+                                .ok()
+                                .and_then(|s| s.to_string().ok())?
+                                .to_string();
+                            let dir = f
+                                .directory(line_header)
+                                .and_then(|d| dwarf.attr_string(&unit, d).ok())
+                                .and_then(|s| s.to_string().ok())
+                                .map(|s| s.to_string());
+                            let comp_dir = unit
+                                .comp_dir
+                                .as_ref()
+                                .and_then(|s| s.to_string().ok())
+                                .map(|s| s.to_string());
+                            let mut full = String::new();
+                            if let Some(d) = dir.filter(|d| !d.is_empty()) {
+                                if !d.starts_with('/')
+                                    && let Some(cd) = comp_dir.filter(|cd| !cd.is_empty())
+                                {
+                                    full.push_str(cd.trim_end_matches('/'));
+                                    full.push('/');
+                                }
+                                full.push_str(d.trim_end_matches('/'));
+                                full.push('/');
+                            }
+                            full.push_str(&base);
+                            Some(full)
+                        })
                         .unwrap_or_else(|| "<unknown>".to_string());
                     let line = row.line().map(|n| n.get());
                     let col = match row.column() {
@@ -598,37 +625,74 @@ pub fn build_sarif_2_1_0(findings: &[SarifFinding]) -> serde_json::Value {
         })
         .collect();
 
+    let normalize_sarif_uri = |raw: &str| -> String {
+        let slashed = raw.replace('\\', "/");
+        let trimmed = slashed.strip_prefix("./").unwrap_or(&slashed);
+        let encoded = trimmed.replace(' ', "%20").replace('#', "%23").replace('?', "%3F");
+        if encoded.starts_with('/') {
+            format!("file://{encoded}")
+        } else {
+            encoded
+        }
+    };
+
     let results: Vec<serde_json::Value> = findings
         .iter()
         .map(|f| {
-            let (uri, start_line, start_col) = match &f.location {
-                Some(loc) if loc.file.is_some() => (
-                    loc.file.clone().unwrap_or_else(|| f.artifact_uri.clone()),
-                    loc.line.unwrap_or(1),
-                    loc.column.unwrap_or(1),
-                ),
-                _ => (f.artifact_uri.clone(), 1, 1),
+            let rule_index = SarifRuleId::ALL
+                .iter()
+                .position(|r| *r == f.rule_id)
+                .unwrap_or(0);
+            let has_source = f.location.as_ref().and_then(|l| l.file.as_ref()).is_some();
+            let raw_uri = match &f.location {
+                Some(loc) if loc.file.is_some() => {
+                    loc.file.clone().unwrap_or_else(|| f.artifact_uri.clone())
+                }
+                _ => f.artifact_uri.clone(),
             };
-            let mut region = serde_json::json!({ "startLine": start_line });
-            if start_col > 1 {
-                region["startColumn"] = serde_json::json!(start_col);
+            let uri = normalize_sarif_uri(&raw_uri);
+            let mut phys = serde_json::json!({
+                "artifactLocation": { "uri": uri }
+            });
+            if has_source && let Some(loc) = &f.location {
+                let mut region = serde_json::json!({ "startLine": loc.line.unwrap_or(1) });
+                if let Some(col) = loc.column
+                    && col > 1
+                {
+                    region["startColumn"] = serde_json::json!(col);
+                }
+                phys["region"] = region;
+            }
+            let fp_input = format!(
+                "{}|{}|{}",
+                f.rule_id.as_str(),
+                uri,
+                f.location
+                    .as_ref()
+                    .map(|l| l.display_short())
+                    .unwrap_or_default()
+            );
+            let fp_hex = blake3::hash(fp_input.as_bytes()).to_hex().to_string();
+            let mut props = serde_json::json!({
+                "seed": f.seed,
+                "merkleRoot": f.merkle_root,
+                "replayCommand": f.replay_command,
+            });
+            if let Some(sym) = f.location.as_ref().map(|l| l.display_short()) {
+                props["symbol"] = serde_json::json!(sym);
             }
             serde_json::json!({
                 "ruleId": f.rule_id.as_str(),
+                "ruleIndex": rule_index,
                 "level": "error",
                 "message": { "text": f.message },
+                "partialFingerprints": {
+                    "primaryLocationLineHash": &fp_hex[..32]
+                },
                 "locations": [{
-                    "physicalLocation": {
-                        "artifactLocation": { "uri": uri },
-                        "region": region
-                    }
+                    "physicalLocation": phys
                 }],
-                "properties": {
-                    "seed": f.seed,
-                    "merkleRoot": f.merkle_root,
-                    "replayCommand": f.replay_command,
-                    "symbol": f.location.as_ref().map(|l| l.display_short()),
-                }
+                "properties": props
             })
         })
         .collect();
@@ -645,6 +709,9 @@ pub fn build_sarif_2_1_0(findings: &[SarifFinding]) -> serde_json::Value {
                     "rules": rules
                 }
             },
+            "invocations": [{
+                "executionSuccessful": true
+            }],
             "results": results
         }]
     })
