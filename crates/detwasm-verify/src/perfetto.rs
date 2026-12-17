@@ -35,8 +35,9 @@ const TRACK_EVENT_TYPE_INSTANT: u64 = 3;
 /// Fixed Perfetto track UUIDs for cluster-level hierarchy.
 const ROOT_CLUSTER_TRACK_UUID: u64 = 1;
 const FAULT_ORACLE_TRACK_UUID: u64 = 2;
-const NODE_TRACK_UUID_BASE: u64 = 100;
-const PARTITION_TRACK_UUID_BASE: u64 = 10_000;
+/// High-bit namespace bases guarantee zero UUID collisions across the entire `u32` node-ID space.
+const NODE_TRACK_UUID_BASE: u64 = 1u64 << 40;
+const PARTITION_TRACK_UUID_BASE: u64 = 2u64 << 40;
 const TRUSTED_PACKET_SEQ_ID: u32 = 1;
 
 // Interned EventCategory IIDs (Perfetto requires non-zero IIDs).
@@ -55,7 +56,13 @@ const NAME_NODE_RESTART: u64 = 6;
 const NAME_COMMIT: u64 = 7;
 const NAME_VIOLATION: u64 = 8;
 const NAME_STALE_DROPPED: u64 = 9;
-const NAME_UNKNOWN: u64 = 10;
+const NAME_MSG_DROPPED: u64 = 10;
+const NAME_DISK_WRITE: u64 = 11;
+const NAME_SYNC_COMMIT: u64 = 12;
+const NAME_GUEST_TRAP: u64 = 13;
+const NAME_FUEL_EXHAUSTED: u64 = 14;
+const NAME_BAILOUT_1202: u64 = 15;
+const NAME_UNKNOWN: u64 = 16;
 
 /// Minimal zero-dependency protobuf wire-format encoder.
 #[derive(Default)]
@@ -135,8 +142,45 @@ fn event_category_and_name(kind: u16) -> (u64, u64) {
         trace_kind::NODE_RESTART => (CAT_FAULT, NAME_NODE_RESTART),
         trace_kind::COMMIT => (CAT_SIM, NAME_COMMIT),
         trace_kind::VIOLATION => (CAT_ORACLE, NAME_VIOLATION),
+        trace_kind::MSG_DROPPED => (CAT_NET, NAME_MSG_DROPPED),
+        trace_kind::DISK_WRITE => (CAT_SIM, NAME_DISK_WRITE),
+        trace_kind::SYNC_COMMIT => (CAT_SIM, NAME_SYNC_COMMIT),
+        trace_kind::GUEST_TRAP => (CAT_FAULT, NAME_GUEST_TRAP),
+        trace_kind::FUEL_EXHAUSTED => (CAT_FAULT, NAME_FUEL_EXHAUSTED),
+        trace_kind::BAILOUT_1202 => (CAT_FAULT, NAME_BAILOUT_1202),
         trace_kind::STALE_DROPPED => (CAT_FAULT, NAME_STALE_DROPPED),
         _ => (CAT_SIM, NAME_UNKNOWN),
+    }
+}
+
+fn write_interned_tables(id: &mut ProtoWriter) {
+    for (iid, name) in [
+        (CAT_SIM, "sim"),
+        (CAT_NET, "net"),
+        (CAT_FAULT, "fault"),
+        (CAT_ORACLE, "oracle"),
+    ] {
+        write_interned_entry(id, 1, iid, name);
+    }
+    for (iid, name) in [
+        (NAME_TICK, "Tick"),
+        (NAME_DELIVER_MSG, "DeliverMsg"),
+        (NAME_CLIENT_WRITE, "ClientWrite"),
+        (NAME_PARTITION, "Partition"),
+        (NAME_NODE_CRASH, "NodeCrash"),
+        (NAME_NODE_RESTART, "NodeRestart"),
+        (NAME_COMMIT, "Commit"),
+        (NAME_VIOLATION, "Violation"),
+        (NAME_STALE_DROPPED, "StaleDropped"),
+        (NAME_MSG_DROPPED, "MsgDropped"),
+        (NAME_DISK_WRITE, "DiskWrite"),
+        (NAME_SYNC_COMMIT, "SyncCommit"),
+        (NAME_GUEST_TRAP, "GuestTrap"),
+        (NAME_FUEL_EXHAUSTED, "FuelExhausted"),
+        (NAME_BAILOUT_1202, "Bailout1202"),
+        (NAME_UNKNOWN, "Unknown"),
+    ] {
+        write_interned_entry(id, 2, iid, name);
     }
 }
 
@@ -191,30 +235,7 @@ pub fn encode_perfetto_protobuf(entries: &[TraceEntry]) -> Vec<u8> {
         pkt.write_uint32(10, TRUSTED_PACKET_SEQ_ID);
         pkt.write_uint32(13, SEQ_INCREMENTAL_STATE_CLEARED);
         // TracePacket.interned_data = 12
-        pkt.write_message(12, |id| {
-            for (iid, name) in [
-                (CAT_SIM, "sim"),
-                (CAT_NET, "net"),
-                (CAT_FAULT, "fault"),
-                (CAT_ORACLE, "oracle"),
-            ] {
-                write_interned_entry(id, 1, iid, name);
-            }
-            for (iid, name) in [
-                (NAME_TICK, "Tick"),
-                (NAME_DELIVER_MSG, "DeliverMsg"),
-                (NAME_CLIENT_WRITE, "ClientWrite"),
-                (NAME_PARTITION, "Partition"),
-                (NAME_NODE_CRASH, "NodeCrash"),
-                (NAME_NODE_RESTART, "NodeRestart"),
-                (NAME_COMMIT, "Commit"),
-                (NAME_VIOLATION, "Violation"),
-                (NAME_STALE_DROPPED, "StaleDropped"),
-                (NAME_UNKNOWN, "Unknown"),
-            ] {
-                write_interned_entry(id, 2, iid, name);
-            }
-        });
+        pkt.write_message(12, write_interned_tables);
     });
 
     // Discover all distinct node IDs in deterministic sorted order.
@@ -380,30 +401,7 @@ pub fn encode_perfetto_protobuf_v2(entries: &[TraceEntryV2]) -> Vec<u8> {
     trace.write_message(1, |pkt| {
         pkt.write_uint32(10, TRUSTED_PACKET_SEQ_ID);
         pkt.write_uint32(13, SEQ_INCREMENTAL_STATE_CLEARED);
-        pkt.write_message(12, |id| {
-            for (iid, name) in [
-                (CAT_SIM, "sim"),
-                (CAT_NET, "net"),
-                (CAT_FAULT, "fault"),
-                (CAT_ORACLE, "oracle"),
-            ] {
-                write_interned_entry(id, 1, iid, name);
-            }
-            for (iid, name) in [
-                (NAME_TICK, "Tick"),
-                (NAME_DELIVER_MSG, "DeliverMsg"),
-                (NAME_CLIENT_WRITE, "ClientWrite"),
-                (NAME_PARTITION, "Partition"),
-                (NAME_NODE_CRASH, "NodeCrash"),
-                (NAME_NODE_RESTART, "NodeRestart"),
-                (NAME_COMMIT, "Commit"),
-                (NAME_VIOLATION, "Violation"),
-                (NAME_STALE_DROPPED, "StaleDropped"),
-                (NAME_UNKNOWN, "Unknown"),
-            ] {
-                write_interned_entry(id, 2, iid, name);
-            }
-        });
+        pkt.write_message(12, write_interned_tables);
     });
 
     // Discover all distinct node IDs and causal parent -> child flow edges.
@@ -508,6 +506,13 @@ pub fn encode_perfetto_protobuf_v2(entries: &[TraceEntryV2]) -> Vec<u8> {
             _ => (node_track, TRACK_EVENT_TYPE_INSTANT, true),
         };
 
+        let incoming_flow = (parent_seq_id != 0
+            && parent_seq_id != seq_id
+            && present_seqs.contains(&parent_seq_id))
+        .then_some(seq_id);
+        let outgoing_slice = outgoing_flows.get(&seq_id);
+        let has_flows = incoming_flow.is_some() || outgoing_slice.is_some();
+
         trace.write_message(1, |pkt| {
             pkt.write_uint64(8, sim_time_ns);
             pkt.write_uint32(10, TRUSTED_PACKET_SEQ_ID);
@@ -520,18 +525,16 @@ pub fn encode_perfetto_protobuf_v2(entries: &[TraceEntryV2]) -> Vec<u8> {
                 te.write_uint64(9, event_type);
                 te.write_uint64(11, track_uuid);
 
-                // Emit paired causal `flow_ids` (TrackEvent field 47, fixed64):
-                // - incoming edge from `parent_seq_id` uses flow_id = `seq_id`
-                // - outgoing edges to each child `child_seq` use flow_id = `child_seq`
-                if parent_seq_id != 0
-                    && parent_seq_id != seq_id
-                    && present_seqs.contains(&parent_seq_id)
-                {
-                    te.write_fixed64(47, seq_id);
-                }
-                if let Some(children) = outgoing_flows.get(&seq_id) {
-                    for &child_seq in children {
-                        te.write_fixed64(47, child_seq);
+                // Perfetto only permits `flow_ids` (field 47) on SLICE_BEGIN and INSTANT events;
+                // SLICE_END events emit their flows on a companion INSTANT packet below.
+                if event_type != TRACK_EVENT_TYPE_SLICE_END {
+                    if let Some(in_id) = incoming_flow {
+                        te.write_fixed64(47, in_id);
+                    }
+                    if let Some(children) = outgoing_slice {
+                        for &child_seq in children {
+                            te.write_fixed64(47, child_seq);
+                        }
                     }
                 }
 
@@ -556,6 +559,29 @@ pub fn encode_perfetto_protobuf_v2(entries: &[TraceEntryV2]) -> Vec<u8> {
                 }
             });
         });
+
+        if event_type == TRACK_EVENT_TYPE_SLICE_END && has_flows {
+            trace.write_message(1, |pkt| {
+                pkt.write_uint64(8, sim_time_ns);
+                pkt.write_uint32(10, TRUSTED_PACKET_SEQ_ID);
+                pkt.write_uint32(13, SEQ_NEEDS_INCREMENTAL_STATE);
+                pkt.write_message(11, |te| {
+                    te.write_uint64(3, cat_iid);
+                    te.write_uint64(10, name_iid);
+                    te.write_uint64(9, TRACK_EVENT_TYPE_INSTANT);
+                    te.write_uint64(11, track_uuid);
+                    if let Some(in_id) = incoming_flow {
+                        te.write_fixed64(47, in_id);
+                    }
+                    if let Some(children) = outgoing_slice {
+                        for &child_seq in children {
+                            te.write_fixed64(47, child_seq);
+                        }
+                    }
+                    write_debug_uint(te, "seq_id", seq_id);
+                });
+            });
+        }
     }
 
     for nid in active_partitions {
@@ -922,5 +948,143 @@ mod tests {
         }
         assert_eq!(reassembled, raw);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn perfetto_maps_all_trace_kinds_avoids_high_nid_uuid_collision_and_keeps_flows_off_slice_end()
+    {
+        // 1. All 6 previously-Unknown trace_kind variants map to distinct non-Unknown names.
+        for kind in [
+            trace_kind::MSG_DROPPED,
+            trace_kind::DISK_WRITE,
+            trace_kind::SYNC_COMMIT,
+            trace_kind::GUEST_TRAP,
+            trace_kind::FUEL_EXHAUSTED,
+            trace_kind::BAILOUT_1202,
+        ] {
+            let (_cat, name_iid) = event_category_and_name(kind);
+            assert_ne!(
+                name_iid, NAME_UNKNOWN,
+                "trace_kind {kind} must not map to Unknown"
+            );
+        }
+
+        // 2. High node IDs (nid >= 9900, e.g. 9900 and 0) must never collide between node and
+        //    partition track UUIDs.
+        let entries = vec![
+            TraceEntryV2::new(1, 0, 100, 0, 0, 0, trace_kind::NODE_CRASH, 0, 0, [0; 16]),
+            // NODE_RESTART closes the crash slice (SLICE_END) AND has incoming flow from seq 1
+            // and outgoing flow to seq 3!
+            TraceEntryV2::new(2, 1, 200, 1, 0, 0, trace_kind::NODE_RESTART, 0, 0, [0; 16]),
+            TraceEntryV2::new(3, 2, 300, 0, 9900, 0, trace_kind::GUEST_TRAP, 0, 0, [0; 16]),
+            TraceEntryV2::new(
+                4,
+                3,
+                400,
+                0,
+                9900,
+                0,
+                trace_kind::BAILOUT_1202,
+                0,
+                0,
+                [0; 16],
+            ),
+        ];
+        let raw = encode_perfetto_protobuf_v2(&entries);
+        let packets = decode_wire_fields(&raw);
+
+        let mut track_uuids: BTreeSet<u64> = BTreeSet::new();
+        let mut track_count = 0usize;
+        let mut slice_end_flows = 0usize;
+        let mut instant_or_begin_flows: Vec<u64> = Vec::new();
+        let mut interned_names: BTreeMap<u64, String> = BTreeMap::new();
+
+        for (fnum, wt, bytes, _) in packets {
+            if fnum != 1 || wt != 2 {
+                continue;
+            }
+            for (pf, pwt, pbytes, _) in decode_wire_fields(&bytes) {
+                if pf == 12 && pwt == 2 {
+                    for (ifnum, iwt, ibytes, _) in decode_wire_fields(&pbytes) {
+                        if ifnum == 2 && iwt == 2 {
+                            let mut iid = 0u64;
+                            let mut s = String::new();
+                            for (ef, _, ebytes, eval) in decode_wire_fields(&ibytes) {
+                                if ef == 1 {
+                                    iid = eval;
+                                } else if ef == 2 {
+                                    s = String::from_utf8(ebytes).unwrap();
+                                }
+                            }
+                            interned_names.insert(iid, s);
+                        }
+                    }
+                } else if pf == 60 && pwt == 2 {
+                    for (tf, _, _, tval) in decode_wire_fields(&pbytes) {
+                        if tf == 1 {
+                            track_count += 1;
+                            assert!(
+                                track_uuids.insert(tval),
+                                "duplicate track UUID {tval:#x} detected!"
+                            );
+                        }
+                    }
+                } else if pf == 11 && pwt == 2 {
+                    let mut ev_type = 0u64;
+                    let mut flows = Vec::new();
+                    for (tef, _, _, teval) in decode_wire_fields(&pbytes) {
+                        if tef == 9 {
+                            ev_type = teval;
+                        } else if tef == 47 {
+                            flows.push(teval);
+                        }
+                    }
+                    if ev_type == TRACK_EVENT_TYPE_SLICE_END {
+                        slice_end_flows += flows.len();
+                    } else if ev_type == TRACK_EVENT_TYPE_SLICE_BEGIN
+                        || ev_type == TRACK_EVENT_TYPE_INSTANT
+                    {
+                        instant_or_begin_flows.extend(flows);
+                    }
+                }
+            }
+        }
+
+        assert!(
+            track_count >= 6,
+            "expected root + fault + 2 nodes * 2 tracks"
+        );
+        assert_eq!(
+            slice_end_flows, 0,
+            "SLICE_END packets must never carry flow_ids"
+        );
+        assert!(
+            instant_or_begin_flows.contains(&2) && instant_or_begin_flows.contains(&3),
+            "causal flows from SLICE_END event must be emitted on companion INSTANT/SLICE_BEGIN packets: {instant_or_begin_flows:?}"
+        );
+        assert_eq!(
+            interned_names.get(&NAME_GUEST_TRAP).map(String::as_str),
+            Some("GuestTrap")
+        );
+        assert_eq!(
+            interned_names.get(&NAME_BAILOUT_1202).map(String::as_str),
+            Some("Bailout1202")
+        );
+        assert_eq!(
+            interned_names.get(&NAME_MSG_DROPPED).map(String::as_str),
+            Some("MsgDropped")
+        );
+        assert_eq!(
+            interned_names.get(&NAME_DISK_WRITE).map(String::as_str),
+            Some("DiskWrite")
+        );
+        assert_eq!(
+            interned_names.get(&NAME_SYNC_COMMIT).map(String::as_str),
+            Some("SyncCommit")
+        );
+        assert_eq!(
+            interned_names.get(&NAME_FUEL_EXHAUSTED).map(String::as_str),
+            Some("FuelExhausted")
+        );
     }
 }

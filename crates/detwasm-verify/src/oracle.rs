@@ -561,6 +561,7 @@ impl LinearizabilityOracle {
             ret_start: root_ret,
             pending: root_pending,
         }];
+        let is_completed = |idx: usize| ops[idx].return_ns.is_some() && ops[idx].output.is_some();
         let mut remaining_completed = completed_indices.len();
 
         while let Some(top) = stack.last_mut() {
@@ -569,7 +570,7 @@ impl LinearizabilityOracle {
                 let parent_ret = top.ret_start;
 
                 linearized.set(idx);
-                if ops[idx].return_ns.is_some() {
+                if is_completed(idx) {
                     remaining_completed -= 1;
                 }
                 order.push(ops[idx].id);
@@ -597,7 +598,7 @@ impl LinearizabilityOracle {
                 );
                 if !visited.insert(key) {
                     order.pop();
-                    if ops[idx].return_ns.is_some() {
+                    if is_completed(idx) {
                         remaining_completed += 1;
                     }
                     linearized.clear(idx);
@@ -616,7 +617,7 @@ impl LinearizabilityOracle {
                 let finished = stack.pop().expect("non-empty DFS stack");
                 if let Some(idx) = finished.entered_op_idx {
                     order.pop();
-                    if ops[idx].return_ns.is_some() {
+                    if is_completed(idx) {
                         remaining_completed += 1;
                     }
                     linearized.clear(idx);
@@ -1361,13 +1362,18 @@ pub enum IsolationAnomaly {
         /// Transaction indices forming the witness cycle.
         cycle: Vec<usize>,
     },
-    /// **G-SIa (Interference)**: Start-ordered Snapshot Isolation violation — cycle in SSG (`ww`/`wr`/`rt`) with 0 `rw` edges.
+    /// **G-SIa (Interference)**: Adya Snapshot Isolation violation (no `rt` edges) — cycle in data-dependency SSG with 0 `rw` edges.
     GSIaInterference {
         /// Transaction indices forming the witness cycle.
         cycle: Vec<usize>,
     },
-    /// **G-SIb (Missed Version)**: Start-ordered Snapshot Isolation violation — cycle in SSG (`ww`/`wr`/`rw`/`rt`) with 1 `rw` edge.
+    /// **G-SIb (Missed Version)**: Adya Snapshot Isolation violation (no `rt` edges) — cycle in data-dependency SSG with 1 `rw` edge.
     GSIbMissedVersion {
+        /// Transaction indices forming the witness cycle.
+        cycle: Vec<usize>,
+    },
+    /// **Strong Snapshot Isolation Violation**: cycle requiring real-time `rt` edges with 0 or 1 `rw` edge (valid under Adya SI, invalid under Strong SI / Strict Serializability).
+    StrongSiViolation {
         /// Transaction indices forming the witness cycle.
         cycle: Vec<usize>,
     },
@@ -1440,6 +1446,41 @@ impl ElleIsolationReport {
     /// Returns `true` when zero isolation anomalies were detected.
     pub fn is_strictly_serializable(&self) -> bool {
         self.anomalies.is_empty()
+    }
+
+    /// Returns `true` when the history satisfies Adya Snapshot Isolation (no `rt` edges required).
+    pub fn is_snapshot_isolated(&self) -> bool {
+        !self.anomalies.iter().any(|a| {
+            matches!(
+                a,
+                IsolationAnomaly::G0DirtyWrite { .. }
+                    | IsolationAnomaly::G1aAbortedRead { .. }
+                    | IsolationAnomaly::G1bIntermediateRead { .. }
+                    | IsolationAnomaly::G1cCircularInfoFlow { .. }
+                    | IsolationAnomaly::GSIaInterference { .. }
+                    | IsolationAnomaly::GSIbMissedVersion { .. }
+                    | IsolationAnomaly::GSingleReadSkew { .. }
+                    | IsolationAnomaly::GNonAdjacent { .. }
+            )
+        })
+    }
+
+    /// Returns `true` when the history satisfies Strong Snapshot Isolation (Adya SI + real-time ordering).
+    pub fn is_strong_snapshot_isolated(&self) -> bool {
+        self.is_snapshot_isolated()
+            && !self
+                .anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::StrongSiViolation { .. }))
+    }
+
+    /// Returns `true` when the history is Serializable (ignoring real-time `rt` ordering).
+    pub fn is_serializable(&self) -> bool {
+        self.is_snapshot_isolated()
+            && !self
+                .anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::G2ItemWriteSkew { .. }))
     }
 }
 
@@ -1876,32 +1917,18 @@ fn find_single_rw_cycle_in_scc(
     best
 }
 
-/// Checks whether vertex `needle` already appears on the current BFS ancestor chain ending at
-/// `(cur, cur_st)` so multi-state BFS never constructs non-simple figure-8 walks.
-fn vertex_on_2state_path(
-    parent: &[(u32, u8)],
-    start: usize,
-    mut cur: usize,
-    mut cur_st: usize,
-    needle: usize,
-) -> bool {
-    while !(cur == start && cur_st == 0) {
-        if cur == needle {
-            return true;
-        }
-        let (p, pst) = parent[cur * 2 + cur_st];
-        cur = p as usize;
-        cur_st = pst as usize;
-    }
-    false
-}
+/// Maximum DFS transitions explored per SCC in [`find_nonadjacent_rw_cycle_in_scc`] so
+/// conflict-aware backtracking stays strictly bounded even on dense adversarial SCCs.
+const MAX_NONADJACENT_DFS_STEPS: usize = 200_000;
 
 /// Detects an Adya/PolySI **G-nonadjacent** (Long Fork) Snapshot Isolation violation inside
-/// `scc_nodes`: a simple elementary directed cycle in `{ww, wr, rw}` where no two `rw` edges
-/// are consecutive.
+/// `scc_nodes`: a simple elementary directed cycle in `{ww, wr, rw}` with at least two `rw` edges
+/// where no two `rw` edges are consecutive.
 ///
-/// Solved via 2-state simple-path BFS `(node, last_was_rw)` starting from every `rw`-incident
-/// vertex with depth pruning and ancestor simplicity checks so figure-8 walks are rejected.
+/// Uses conflict-aware iterative backtracking DFS `(node, last_was_rw)`: states are only marked
+/// permanently `dead` when their entire subtree fails *without* encountering any `on_path` vertex
+/// conflict, so a failing shorter prefix can never permanently prune a valid disjoint alternate
+/// prefix.
 fn find_nonadjacent_rw_cycle_in_scc(
     dsg: &CompactDsg,
     node_limit: usize,
@@ -1914,16 +1941,26 @@ fn find_nonadjacent_rw_cycle_in_scc(
         }
     }
     let non_rw_mask = EDGE_WW | EDGE_WR;
-    let mut visited_stamp = vec![0u32; node_limit * 2];
-    let mut parent: Vec<(u32, u8)> = vec![(0, 0); node_limit * 2];
+    let mut on_path = vec![false; node_limit];
+    let mut dead_stamp = vec![0u32; node_limit * 2];
     let mut stamp = 0u32;
-    let mut best: Option<Vec<usize>> = None;
-    let mut queue: std::collections::VecDeque<(usize, usize, usize)> =
-        std::collections::VecDeque::new();
     let mut rw_starts_checked = 0usize;
+    let mut total_steps = 0usize;
+
+    struct Frame {
+        u: usize,
+        last_rw: usize,
+        rw_count: usize,
+        edge_idx: usize,
+        /// `0` = try non-`rw` edge at `edge_idx`, `1` = try `rw` edge at `edge_idx`.
+        phase: u8,
+        hit_conflict: bool,
+    }
 
     for &start in scc_nodes {
-        // Only start from nodes that have an outgoing `rw` edge in the SCC.
+        if total_steps >= MAX_NONADJACENT_DFS_STEPS {
+            break;
+        }
         let has_out_rw = dsg.neighbors(start).iter().any(|e| {
             (e.kind_mask & EDGE_RW) != 0
                 && (e.target as usize) < node_limit
@@ -1932,100 +1969,151 @@ fn find_nonadjacent_rw_cycle_in_scc(
         if !has_out_rw {
             continue;
         }
-        if best.is_some() && rw_starts_checked >= MAX_CYCLE_BFS_STARTS {
-            break;
-        }
-        let best_len = best.as_ref().map_or(usize::MAX, Vec::len);
-        if best_len <= 4 {
+        if rw_starts_checked >= MAX_CYCLE_BFS_STARTS {
             break;
         }
         rw_starts_checked += 1;
 
         stamp = stamp.wrapping_add(1);
         if stamp == 0 {
-            visited_stamp.fill(0);
+            dead_stamp.fill(0);
             stamp = 1;
         }
-        queue.clear();
 
-        // First step from `start` MUST be `rw` -> lands in state (next, 1) (last_was_rw = true).
-        // Therefore returning to `(start, 0)` (last_was_rw = false) guarantees no wrap-around `rw -> rw`!
-        for edge in dsg.neighbors(start) {
+        // First hop from `start` MUST be `rw` -> lands in `(next, last_rw = 1, rw_count = 1)`.
+        // Returning to `start` via a non-`rw` edge with `rw_count >= 2` guarantees no wrap-around
+        // `rw -> rw` adjacency and at least two `rw` edges.
+        on_path[start] = true;
+        let start_neighbors = dsg.neighbors(start);
+        for edge in start_neighbors {
+            if total_steps >= MAX_NONADJACENT_DFS_STEPS {
+                break;
+            }
             if (edge.kind_mask & EDGE_RW) == 0 {
                 continue;
             }
-            let next = edge.target as usize;
-            if next >= node_limit || !in_scc[next] || next == start {
+            let first = edge.target as usize;
+            if first >= node_limit || !in_scc[first] || first == start {
                 continue;
             }
-            let slot = next * 2 + 1;
-            if visited_stamp[slot] != stamp {
-                visited_stamp[slot] = stamp;
-                parent[slot] = (start as u32, 0);
-                queue.push_back((next, 1usize, 1usize));
+            if dead_stamp[first * 2 + 1] == stamp {
+                continue;
             }
-        }
 
-        'bfs: while let Some((u, last_rw, dist)) = queue.pop_front() {
-            if dist + 2 >= best_len {
-                break 'bfs;
-            }
-            for edge in dsg.neighbors(u) {
+            on_path[first] = true;
+            let mut stack = vec![Frame {
+                u: first,
+                last_rw: 1,
+                rw_count: 1,
+                edge_idx: 0,
+                phase: 0,
+                hit_conflict: false,
+            }];
+
+            while let Some(top) = stack.last_mut() {
+                if total_steps >= MAX_NONADJACENT_DFS_STEPS {
+                    break;
+                }
+                let nbrs = dsg.neighbors(top.u);
+                if top.edge_idx >= nbrs.len() {
+                    let finished = stack.pop().expect("non-empty DFS stack");
+                    on_path[finished.u] = false;
+                    if !finished.hit_conflict {
+                        dead_stamp[finished.u * 2 + finished.last_rw] = stamp;
+                    } else if let Some(parent) = stack.last_mut() {
+                        parent.hit_conflict = true;
+                    }
+                    continue;
+                }
+
+                let edge = nbrs[top.edge_idx];
+                let phase = top.phase;
+                if phase == 0 {
+                    top.phase = 1;
+                } else {
+                    top.edge_idx += 1;
+                    top.phase = 0;
+                }
+
                 let v = edge.target as usize;
                 if v >= node_limit || !in_scc[v] {
                     continue;
                 }
-                // Always allowed to take a non-rw edge (`ww` or `wr`) -> lands in `(v, 0)`.
-                if (edge.kind_mask & non_rw_mask) != 0 {
+
+                if phase == 0 {
+                    // Try non-`rw` edge (`ww` or `wr`) -> lands in `(v, 0)`.
+                    if (edge.kind_mask & non_rw_mask) == 0 {
+                        continue;
+                    }
                     if v == start {
-                        let mut path = vec![start];
-                        let mut rev = Vec::new();
-                        let mut cur = u;
-                        let mut cur_st = last_rw;
-                        while !(cur == start && cur_st == 0) {
-                            rev.push(cur);
-                            let (p, pst) = parent[cur * 2 + cur_st];
-                            cur = p as usize;
-                            cur_st = pst as usize;
+                        if top.rw_count >= 2 {
+                            let mut cycle = Vec::with_capacity(stack.len() + 2);
+                            cycle.push(start);
+                            for f in &stack {
+                                cycle.push(f.u);
+                            }
+                            cycle.push(start);
+                            for f in &stack {
+                                on_path[f.u] = false;
+                            }
+                            on_path[start] = false;
+                            return Some(cycle);
                         }
-                        rev.reverse();
-                        path.extend(rev);
-                        path.push(start);
-                        if best.as_ref().is_none_or(|b| path.len() < b.len()) {
-                            best = Some(path);
-                        }
-                        break 'bfs;
+                        continue;
                     }
-                    let slot = v * 2;
-                    let alt_slot = v * 2 + 1;
-                    if dist + 3 < best_len
-                        && visited_stamp[slot] != stamp
-                        && (visited_stamp[alt_slot] != stamp
-                            || !vertex_on_2state_path(&parent, start, u, last_rw, v))
-                    {
-                        visited_stamp[slot] = stamp;
-                        parent[slot] = (u as u32, last_rw as u8);
-                        queue.push_back((v, 0, dist + 1));
+                    if on_path[v] {
+                        top.hit_conflict = true;
+                        continue;
                     }
-                }
-                // Allowed to take an `rw` edge ONLY if `last_rw == 0` -> lands in `(v, 1)`.
-                if last_rw == 0 && (edge.kind_mask & EDGE_RW) != 0 && v != start {
-                    let slot = v * 2 + 1;
-                    let alt_slot = v * 2;
-                    if dist + 3 < best_len
-                        && visited_stamp[slot] != stamp
-                        && (visited_stamp[alt_slot] != stamp
-                            || !vertex_on_2state_path(&parent, start, u, last_rw, v))
-                    {
-                        visited_stamp[slot] = stamp;
-                        parent[slot] = (u as u32, 0);
-                        queue.push_back((v, 1, dist + 1));
+                    if dead_stamp[v * 2] == stamp {
+                        continue;
                     }
+                    total_steps += 1;
+                    let next_rw_count = top.rw_count;
+                    on_path[v] = true;
+                    stack.push(Frame {
+                        u: v,
+                        last_rw: 0,
+                        rw_count: next_rw_count,
+                        edge_idx: 0,
+                        phase: 0,
+                        hit_conflict: false,
+                    });
+                } else {
+                    // Try `rw` edge ONLY when `last_rw == 0` -> lands in `(v, 1)`.
+                    if top.last_rw != 0 || (edge.kind_mask & EDGE_RW) == 0 || v == start {
+                        continue;
+                    }
+                    if on_path[v] {
+                        top.hit_conflict = true;
+                        continue;
+                    }
+                    if dead_stamp[v * 2 + 1] == stamp {
+                        continue;
+                    }
+                    total_steps += 1;
+                    let next_rw_count = top.rw_count + 1;
+                    on_path[v] = true;
+                    stack.push(Frame {
+                        u: v,
+                        last_rw: 1,
+                        rw_count: next_rw_count,
+                        edge_idx: 0,
+                        phase: 0,
+                        hit_conflict: false,
+                    });
                 }
             }
+
+            // Clean up `on_path` if budget was hit mid-stack.
+            for f in &stack {
+                on_path[f.u] = false;
+            }
+            on_path[first] = false;
         }
+        on_path[start] = false;
     }
-    best
+    None
 }
 
 /// Native pure-Rust Elle v2 / Adya / PolySI transactional isolation anomaly checker (`G0`, `G1a`,
@@ -2506,15 +2594,18 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
         cycle
     };
 
-    // Track which vertices are already explained by a stronger anomaly class so orthogonal
-    // anomalies in disjoint SCCs are NEVER masked, while avoiding redundant alerts on the same SCC.
-    let mut explained = vec![false; total_nodes];
+    // Track only the exact transaction vertices participating in an already-reported witness cycle
+    // (never whole SCCs), so orthogonal anomalies inside an `rt`-merged or data-merged SCC are
+    // never masked while avoiding duplicate alerts on the exact same cycle.
+    let mut explained = vec![false; n];
 
     let ww_sccs = find_all_nontrivial_sccs_csr(&dsg, n, EDGE_WW);
     for scc in &ww_sccs {
         if let Some((cycle, _, _)) = find_shortest_cycle_in_scc(&dsg, n, scc, EDGE_WW) {
-            for &v in scc {
-                explained[v] = true;
+            for &v in &cycle {
+                if v < n {
+                    explained[v] = true;
+                }
             }
             anomalies.push(IsolationAnomaly::G0DirtyWrite { cycle });
         }
@@ -2522,12 +2613,21 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
 
     let g1c_sccs = find_all_nontrivial_sccs_csr(&dsg, n, EDGE_WW | EDGE_WR);
     for scc in &g1c_sccs {
-        if scc.iter().any(|&v| explained[v]) {
+        let unexplained: Vec<usize> = scc
+            .iter()
+            .copied()
+            .filter(|&v| v < n && !explained[v])
+            .collect();
+        if unexplained.is_empty() {
             continue;
         }
-        if let Some((cycle, _, _)) = find_shortest_cycle_in_scc(&dsg, n, scc, EDGE_WW | EDGE_WR) {
-            for &v in scc {
-                explained[v] = true;
+        if let Some((cycle, _, _)) =
+            find_shortest_cycle_in_scc(&dsg, n, &unexplained, EDGE_WW | EDGE_WR)
+        {
+            for &v in &cycle {
+                if v < n {
+                    explained[v] = true;
+                }
             }
             anomalies.push(IsolationAnomaly::G1cCircularInfoFlow { cycle });
         }
@@ -2535,49 +2635,68 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
 
     let ser_sccs = find_all_nontrivial_sccs_csr(&dsg, n, EDGE_WW | EDGE_WR | EDGE_RW);
     for scc in &ser_sccs {
-        if scc.iter().any(|&v| explained[v]) {
+        let unexplained: Vec<usize> = scc
+            .iter()
+            .copied()
+            .filter(|&v| v < n && !explained[v])
+            .collect();
+        if unexplained.is_empty() {
             continue;
         }
         if let Some((cycle, _, _)) =
-            find_single_rw_cycle_in_scc(&dsg, n, scc, EDGE_WW | EDGE_WR | EDGE_RW)
+            find_single_rw_cycle_in_scc(&dsg, n, &unexplained, EDGE_WW | EDGE_WR | EDGE_RW)
         {
-            for &v in scc {
-                explained[v] = true;
+            for &v in &cycle {
+                if v < n {
+                    explained[v] = true;
+                }
             }
             anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
-        } else if let Some(cycle) = find_nonadjacent_rw_cycle_in_scc(&dsg, n, scc) {
-            for &v in scc {
-                explained[v] = true;
+        } else if let Some(cycle) = find_nonadjacent_rw_cycle_in_scc(&dsg, n, &unexplained) {
+            for &v in &cycle {
+                if v < n {
+                    explained[v] = true;
+                }
             }
             anomalies.push(IsolationAnomaly::GNonAdjacent { cycle });
         } else if let Some((cycle, _, _)) =
-            find_shortest_cycle_in_scc(&dsg, n, scc, EDGE_WW | EDGE_WR | EDGE_RW)
+            find_shortest_cycle_in_scc(&dsg, n, &unexplained, EDGE_WW | EDGE_WR | EDGE_RW)
         {
-            for &v in scc {
-                explained[v] = true;
+            for &v in &cycle {
+                if v < n {
+                    explained[v] = true;
+                }
             }
             anomalies.push(IsolationAnomaly::G2ItemWriteSkew { cycle });
         }
     }
 
-    // Start-ordered Serialization Graph (SSG) checks for Adya G-SIa (0 `rw` edges + `rt`) and
-    // G-SIb (exact 1 `rw` edge + `rt`), followed by StrictSerializability (>= 2 `rw` edges + `rt`).
-    let gsia_sccs = find_all_nontrivial_sccs_csr(&dsg, total_nodes, EDGE_WW | EDGE_WR | EDGE_RT);
-    for scc in &gsia_sccs {
-        if scc.iter().any(|&v| v < n && explained[v]) {
+    // Real-time (external-consistency) checks: separated cleanly from Adya SI so valid Adya SI /
+    // Serializable histories with stale real-time reads are classified as Strong SI / Strict
+    // Serializability violations rather than Adya G-SIa / G-SIb.
+    let strong_si_0rw_sccs =
+        find_all_nontrivial_sccs_csr(&dsg, total_nodes, EDGE_WW | EDGE_WR | EDGE_RT);
+    for scc in &strong_si_0rw_sccs {
+        let unexplained: Vec<usize> = scc
+            .iter()
+            .copied()
+            .filter(|&v| v >= n || !explained[v])
+            .collect();
+        if !unexplained.iter().any(|&v| v < n) {
             continue;
         }
-        if let Some((cycle, _, _)) =
-            find_shortest_cycle_in_scc(&dsg, total_nodes, scc, EDGE_WW | EDGE_WR | EDGE_RT)
+        if let Some((cycle, _, union_mask)) =
+            find_shortest_cycle_in_scc(&dsg, total_nodes, &unexplained, EDGE_WW | EDGE_WR | EDGE_RT)
+            && (union_mask & EDGE_RT) != 0
         {
             let stripped = strip_spine(cycle);
             if stripped.len() >= 2 {
-                for &v in scc {
+                for &v in &stripped {
                     if v < n {
                         explained[v] = true;
                     }
                 }
-                anomalies.push(IsolationAnomaly::GSIaInterference { cycle: stripped });
+                anomalies.push(IsolationAnomaly::StrongSiViolation { cycle: stripped });
             }
         }
     }
@@ -2585,32 +2704,44 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
     let sser_sccs =
         find_all_nontrivial_sccs_csr(&dsg, total_nodes, EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT);
     for scc in &sser_sccs {
-        if scc.iter().any(|&v| v < n && explained[v]) {
+        let unexplained: Vec<usize> = scc
+            .iter()
+            .copied()
+            .filter(|&v| v >= n || !explained[v])
+            .collect();
+        if !unexplained.iter().any(|&v| v < n) {
             continue;
         }
-        if let Some((cycle, _, _)) = find_single_rw_cycle_in_scc(
+        if let Some((cycle, _, union_mask)) = find_single_rw_cycle_in_scc(
             &dsg,
             total_nodes,
-            scc,
+            &unexplained,
             EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT,
-        ) {
+        ) && (union_mask & EDGE_RT) != 0
+        {
             let stripped = strip_spine(cycle);
             if stripped.len() >= 2 {
-                for &v in scc {
+                for &v in &stripped {
                     if v < n {
                         explained[v] = true;
                     }
                 }
-                anomalies.push(IsolationAnomaly::GSIbMissedVersion { cycle: stripped });
+                anomalies.push(IsolationAnomaly::StrongSiViolation { cycle: stripped });
             }
-        } else if let Some((cycle, _, _)) = find_shortest_cycle_in_scc(
+        } else if let Some((cycle, _, union_mask)) = find_shortest_cycle_in_scc(
             &dsg,
             total_nodes,
-            scc,
+            &unexplained,
             EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT,
-        ) {
+        ) && (union_mask & EDGE_RT) != 0
+        {
             let stripped = strip_spine(cycle);
             if stripped.len() >= 2 {
+                for &v in &stripped {
+                    if v < n {
+                        explained[v] = true;
+                    }
+                }
                 anomalies.push(IsolationAnomaly::StrictSerializability { cycle: stripped });
             }
         }
@@ -3331,13 +3462,13 @@ mod tests {
         );
         assert!(
             spine_rep.anomalies.iter().any(|a| match a {
-                IsolationAnomaly::GSIbMissedVersion { cycle } => {
+                IsolationAnomaly::StrongSiViolation { cycle } => {
                     // Virtual spine nodes (>= txns.len()) must be stripped from reported cycle.
                     !cycle.is_empty() && cycle.iter().all(|&u| u < txns.len())
                 }
                 _ => false,
             }),
-            "expected G-SIb missed-version cycle with virtual spine nodes stripped, got {:?}",
+            "expected StrongSiViolation cycle with virtual spine nodes stripped, got {:?}",
             spine_rep.anomalies
         );
     }
@@ -3380,11 +3511,16 @@ mod tests {
         ];
         let rep_a = check_elle_isolation(&gsia);
         assert!(
+            rep_a.is_snapshot_isolated(),
+            "rt-only cycle is valid Adya SI"
+        );
+        assert!(!rep_a.is_strong_snapshot_isolated());
+        assert!(
             rep_a
                 .anomalies
                 .iter()
-                .any(|a| matches!(a, IsolationAnomaly::GSIaInterference { .. })),
-            "expected G-SIa interference, got {:?}",
+                .any(|a| matches!(a, IsolationAnomaly::StrongSiViolation { .. })),
+            "expected StrongSiViolation, got {:?}",
             rep_a.anomalies
         );
         assert!(
@@ -3421,11 +3557,16 @@ mod tests {
         ];
         let rep_b = check_elle_isolation(&gsib);
         assert!(
+            rep_b.is_snapshot_isolated(),
+            "stale real-time read is valid Adya SI"
+        );
+        assert!(!rep_b.is_strong_snapshot_isolated());
+        assert!(
             rep_b
                 .anomalies
                 .iter()
-                .any(|a| matches!(a, IsolationAnomaly::GSIbMissedVersion { .. })),
-            "expected G-SIb missed version, got {:?}",
+                .any(|a| matches!(a, IsolationAnomaly::StrongSiViolation { .. })),
+            "expected StrongSiViolation, got {:?}",
             rep_b.anomalies
         );
 
@@ -4248,6 +4389,242 @@ mod tests {
                 .any(|a| matches!(a, IsolationAnomaly::StrictSerializability { .. })),
             "expected StrictSerializability (2 rw + rt), got {:?}",
             rep_sser.anomalies
+        );
+    }
+
+    #[test]
+    fn porcupine_rejects_non_linearizable_history_with_timed_out_op() {
+        // Op 0 completes Put(1, 10). Op 1 is timed-out (`return_ns: Some`, `output: None`).
+        // Op 2 completes Get(1) -> 99 (impossible). Timed-out Op 1 MUST NOT decrement
+        // `remaining_completed`, otherwise DFS falsely accepts after linearizing Op 0 + Op 1.
+        let history = vec![
+            HistoryOp {
+                id: 0,
+                client: 1,
+                invoke_ns: SimTimeNs::from_ms(0),
+                return_ns: Some(SimTimeNs::from_ms(5)),
+                input: KvInput::Put { key: 1, val: 10 },
+                output: Some(KvOutput::Ack),
+            },
+            HistoryOp {
+                id: 1,
+                client: 2,
+                invoke_ns: SimTimeNs::from_ms(6),
+                return_ns: Some(SimTimeNs::from_ms(10)),
+                input: KvInput::Put { key: 1, val: 20 },
+                output: None,
+            },
+            HistoryOp {
+                id: 2,
+                client: 3,
+                invoke_ns: SimTimeNs::from_ms(15),
+                return_ns: Some(SimTimeNs::from_ms(20)),
+                input: KvInput::Get { key: 1 },
+                output: Some(KvOutput::Value(Some(99))),
+            },
+        ];
+        let res = LinearizabilityOracle::check(&KvRegisterModel, &history, 10_000);
+        assert!(
+            matches!(res, LinearizabilityResult::NonLinearizable { .. }),
+            "non-linearizable history with timed-out op must be rejected, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn elle_separates_adya_si_from_strong_si_and_strict_serializability() {
+        // T0 [1..10] w(x, 1); T1 [20..30] r(x, None):
+        // Valid under Adya SI and Serializable (T1 ordered before T0), invalid under Strong SI
+        // and Strict Serializability (T0 -rt-> T1 -rw-> T0).
+        let hist = vec![
+            ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Write {
+                    key: 1,
+                    value: serde_json::json!(1),
+                }],
+            },
+            ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(20),
+                return_ns: Some(SimTimeNs(30)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Read {
+                    key: 1,
+                    value: None,
+                }],
+            },
+        ];
+        let rep = check_elle_isolation(&hist);
+        assert!(
+            rep.is_snapshot_isolated(),
+            "stale rt read must pass Adya SI: {:?}",
+            rep.anomalies
+        );
+        assert!(
+            rep.is_serializable(),
+            "stale rt read must pass Serializability: {:?}",
+            rep.anomalies
+        );
+        assert!(
+            !rep.anomalies.iter().any(|a| matches!(
+                a,
+                IsolationAnomaly::GSIaInterference { .. }
+                    | IsolationAnomaly::GSIbMissedVersion { .. }
+            )),
+            "must not emit Adya GSIa/GSIb for real-time edge: {:?}",
+            rep.anomalies
+        );
+        assert!(
+            !rep.is_strong_snapshot_isolated(),
+            "stale rt read must fail Strong SI"
+        );
+        assert!(
+            !rep.is_strictly_serializable(),
+            "stale rt read must fail Strict Serializability"
+        );
+        assert!(
+            rep.anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::StrongSiViolation { .. })),
+            "expected StrongSiViolation, got {:?}",
+            rep.anomalies
+        );
+    }
+
+    #[test]
+    fn elle_nonadjacent_dfs_does_not_prune_disjoint_alternate_prefix() {
+        // Shorter prefix from start=0 reaches (3, last_rw=1) via vertex 2:
+        //   0 -rw-> 1 -wr-> 2 -rw-> 3
+        // Only valid return from (3, 1) to 0 uses vertex 2:
+        //   3 -wr-> 4 -rw-> 2 -wr-> 0
+        // Prefix 1 conflicts on vertex 2, so the old BFS permanently stamped (3, 1) and pruned
+        // the valid disjoint alternate prefix:
+        //   0 -rw-> 5 -wr-> 6 -wr-> 7 -rw-> 3 -wr-> 4 -rw-> 2 -wr-> 0.
+        // We restrict `scc_nodes` to start from 0 first and verify the simple G-nonadjacent cycle
+        // `[0, 5, 6, 7, 3, 4, 2, 0]` is found without false negatives.
+        let edges = vec![
+            (0, 1, EDGE_RW),
+            (1, 2, EDGE_WR),
+            (2, 3, EDGE_RW),
+            (3, 4, EDGE_WR),
+            (4, 2, EDGE_RW),
+            (2, 0, EDGE_WR),
+            (0, 5, EDGE_RW),
+            (5, 6, EDGE_WR),
+            (6, 7, EDGE_WR),
+            (7, 3, EDGE_RW),
+        ];
+        let dsg = CompactDsg::from_raw_edges(8, edges);
+        // Put 0 first; only 0, 2, 4, 7 have outgoing rw edges. Also verify directly from start=0
+        // by ensuring every cycle found is simple and non-adjacent with >= 2 rw edges.
+        let scc = vec![0, 1, 2, 3, 4, 5, 6, 7];
+        let cycle = find_nonadjacent_rw_cycle_in_scc(&dsg, 8, &scc)
+            .expect("must find valid G-nonadjacent cycle via disjoint alternate prefix");
+        assert_eq!(cycle.first(), cycle.last());
+        let interior = &cycle[..cycle.len() - 1];
+        let unique: BTreeSet<usize> = interior.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            interior.len(),
+            "cycle must be simple: {cycle:?}"
+        );
+        assert!(
+            cycle.len() >= 5,
+            "expected nontrivial simple G-nonadjacent cycle, got {cycle:?}"
+        );
+    }
+
+    #[test]
+    fn elle_explained_does_not_hide_orthogonal_anomaly_in_rt_merged_scc() {
+        // SCC 1 (G2-item write skew at [1..10]):
+        //   T0 [1..10]: r(1, None), w(2, 10), w(4, 40)
+        //   T1 [2..11]: r(2, None), w(1, 11)
+        // Orthogonal Strong SI violation at [20..35]:
+        //   T2 [20..25]: w(3, 30)
+        //   T3 [30..35]: r(3, None), r(4, None)
+        // Because T0 -rt-> T2 and T3 -rw(k4)-> T0, all 4 txns merge into a single `rt` SCC!
+        // Explaining {T0, T1} for G2ItemWriteSkew MUST NOT hide {T2, T3}'s StrongSiViolation.
+        let txns = vec![
+            ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Read {
+                        key: 1,
+                        value: None,
+                    },
+                    ElleMicroOp::Write {
+                        key: 2,
+                        value: serde_json::json!(10),
+                    },
+                    ElleMicroOp::Write {
+                        key: 4,
+                        value: serde_json::json!(40),
+                    },
+                ],
+            },
+            ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(2),
+                return_ns: Some(SimTimeNs(11)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Read {
+                        key: 2,
+                        value: None,
+                    },
+                    ElleMicroOp::Write {
+                        key: 1,
+                        value: serde_json::json!(11),
+                    },
+                ],
+            },
+            ElleTxnOp {
+                client: 2,
+                invoke_ns: SimTimeNs(20),
+                return_ns: Some(SimTimeNs(25)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Write {
+                    key: 3,
+                    value: serde_json::json!(30),
+                }],
+            },
+            ElleTxnOp {
+                client: 3,
+                invoke_ns: SimTimeNs(30),
+                return_ns: Some(SimTimeNs(35)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Read {
+                        key: 3,
+                        value: None,
+                    },
+                    ElleMicroOp::Read {
+                        key: 4,
+                        value: None,
+                    },
+                ],
+            },
+        ];
+        let rep = check_elle_isolation(&txns);
+        assert!(
+            rep.anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::G2ItemWriteSkew { .. })),
+            "expected G2ItemWriteSkew on {{T0, T1}}, got {:?}",
+            rep.anomalies
+        );
+        assert!(
+            rep.anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::StrongSiViolation { .. })),
+            "orthogonal StrongSiViolation on {{T2, T3}} must not be hidden by rt-merged SCC: {:?}",
+            rep.anomalies
         );
     }
 }

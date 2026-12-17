@@ -82,20 +82,20 @@ where
     // at `offset` lowers this bound via `fetch_min`, guaranteeing all offsets `< earliest` finish
     // so the lowest failing seed is ALWAYS returned regardless of OS thread scheduling.
     let earliest_fail_offset = AtomicU64::new(u64::MAX);
-    let executed = AtomicU64::new(0);
-    let failures: Mutex<Vec<SwarmFailure>> = Mutex::new(Vec::new());
-    let merged_sometimes: Mutex<SometimesSummary> = Mutex::new(SometimesSummary::default());
-    let merged_hb_novelty: Mutex<BTreeSet<(u16, u16, u16, u16)>> = Mutex::new(BTreeSet::new());
-    let global_cov: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+    struct OffsetOutcome {
+        offset: u64,
+        sometimes: SometimesSummary,
+        hb_novelty: BTreeSet<(u16, u16, u16, u16)>,
+        cov_edges: BTreeSet<u32>,
+        failure: Option<SwarmFailure>,
+    }
+    let outcomes: Mutex<Vec<OffsetOutcome>> = Mutex::new(Vec::new());
     let first_err: Mutex<Option<DetError>> = Mutex::new(None);
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
-                let mut local_sometimes = SometimesSummary::default();
-                let mut local_hb: BTreeSet<(u16, u16, u16, u16)> = BTreeSet::new();
-                let mut local_cov: BTreeSet<u32> = BTreeSet::new();
-                let mut local_failures = Vec::new();
+                let mut local_outcomes: Vec<OffsetOutcome> = Vec::new();
                 loop {
                     if fatal_err_flag.load(Ordering::Acquire) {
                         break;
@@ -130,12 +130,11 @@ where
                             break;
                         }
                     };
-                    executed.fetch_add(1, Ordering::Relaxed);
-                    local_sometimes.merge(&report.sometimes);
-                    local_hb.extend(report.hb_novelty.iter().copied());
-                    local_cov.extend(report.cov_edges.iter().copied());
-                    if let Some(v) = report.violations.into_iter().next() {
-                        local_failures.push(SwarmFailure {
+                    let failure = report.violations.into_iter().next().map(|v| {
+                        if cfg.stop_on_first {
+                            earliest_fail_offset.fetch_min(offset, Ordering::AcqRel);
+                        }
+                        SwarmFailure {
                             seed,
                             steps: report.steps,
                             violation: v,
@@ -143,18 +142,19 @@ where
                             merkle_root: report.cluster_merkle_root,
                             chaos_used: None,
                             branch_chain: Vec::new(),
-                        });
-                        if cfg.stop_on_first {
-                            earliest_fail_offset.fetch_min(offset, Ordering::AcqRel);
                         }
-                    }
+                    });
+                    local_outcomes.push(OffsetOutcome {
+                        offset,
+                        sometimes: report.sometimes,
+                        hb_novelty: report.hb_novelty,
+                        cov_edges: report.cov_edges,
+                        failure,
+                    });
                 }
-                if !local_failures.is_empty() {
-                    failures.lock().unwrap().extend(local_failures);
+                if !local_outcomes.is_empty() {
+                    outcomes.lock().unwrap().extend(local_outcomes);
                 }
-                merged_sometimes.lock().unwrap().merge(&local_sometimes);
-                merged_hb_novelty.lock().unwrap().extend(local_hb);
-                global_cov.lock().unwrap().extend(local_cov);
             });
         }
     });
@@ -163,23 +163,45 @@ where
         return Err(e);
     }
 
-    let mut all_failures = failures.into_inner().unwrap();
-    // Sort deterministically by seed; under `stop_on_first`, keep strictly the lowest failing seed.
-    all_failures.sort_by_key(|f| f.seed);
+    let mut all_outcomes = outcomes.into_inner().unwrap();
+    all_outcomes.sort_by_key(|o| o.offset);
+    let cutoff = if cfg.stop_on_first {
+        earliest_fail_offset.load(Ordering::Acquire)
+    } else {
+        u64::MAX
+    };
+
+    let mut seeds_executed = 0u64;
+    let mut all_failures: Vec<SwarmFailure> = Vec::new();
+    let mut sometimes = SometimesSummary::default();
+    let mut merged_hb_novelty: BTreeSet<(u16, u16, u16, u16)> = BTreeSet::new();
+    let mut global_cov: BTreeSet<u32> = BTreeSet::new();
+
+    for o in all_outcomes {
+        if o.offset > cutoff {
+            break;
+        }
+        seeds_executed += 1;
+        sometimes.merge(&o.sometimes);
+        merged_hb_novelty.extend(o.hb_novelty);
+        global_cov.extend(o.cov_edges);
+        if let Some(f) = o.failure {
+            all_failures.push(f);
+        }
+    }
     if cfg.stop_on_first && all_failures.len() > 1 {
         all_failures.truncate(1);
     }
-    let sometimes = merged_sometimes.into_inner().unwrap();
     let req_refs: Vec<&str> = cfg.required_sometimes.iter().map(String::as_str).collect();
     let missing_sometimes = sometimes.missing(&req_refs);
 
     Ok(SwarmReport {
-        seeds_executed: executed.load(Ordering::Acquire),
+        seeds_executed,
         failures: all_failures,
         sometimes,
         missing_sometimes,
-        hb_novelty_edges: merged_hb_novelty.into_inner().unwrap().len(),
-        total_cov_edges: global_cov.into_inner().unwrap().len(),
+        hb_novelty_edges: merged_hb_novelty.len(),
+        total_cov_edges: global_cov.len(),
     })
 }
 
@@ -378,6 +400,62 @@ pub struct GuidedSwarmReport {
     pub champions: Vec<ChampionRecipe>,
 }
 
+type RecipeKey = (u64, u64, Vec<(u64, u64)>);
+
+fn champion_recipe_key(r: &ChampionRecipe) -> RecipeKey {
+    (
+        r.base_seed.0,
+        r.prefix_step,
+        r.branch_chain
+            .iter()
+            .map(|b| (b.at_step, b.branch_seed.0))
+            .collect(),
+    )
+}
+
+/// Inserts or merges `candidate` into `pool` without resetting `times_fuzzed` on duplicates,
+/// preserving Entropic decay while keeping deterministic ordering and `k_cap`.
+fn upsert_champion(
+    pool: &mut Vec<ChampionRecipe>,
+    candidate: ChampionRecipe,
+    entropic: &EntropicCorpus,
+    k_cap: usize,
+    energy_first: bool,
+) {
+    let cand_key = champion_recipe_key(&candidate);
+    if let Some(existing) = pool.iter_mut().find(|r| champion_recipe_key(r) == cand_key) {
+        existing.times_fuzzed = existing.times_fuzzed.max(candidate.times_fuzzed);
+        if candidate.score > existing.score {
+            existing.score = candidate.score;
+        }
+        if !candidate.features.is_empty() {
+            existing.features.extend_from_slice(&candidate.features);
+            existing.features.sort_unstable();
+            existing.features.dedup();
+        }
+        existing.entropic_energy_milli =
+            entropic.energy_millibits(&existing.features, existing.times_fuzzed);
+    } else {
+        pool.push(candidate);
+    }
+    pool.sort_by(|a, b| {
+        let primary = if energy_first {
+            b.entropic_energy_milli
+                .cmp(&a.entropic_energy_milli)
+                .then_with(|| b.score.cmp(&a.score))
+        } else {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| b.entropic_energy_milli.cmp(&a.entropic_energy_milli))
+        };
+        primary
+            .then_with(|| a.base_seed.0.cmp(&b.base_seed.0))
+            .then_with(|| a.prefix_step.cmp(&b.prefix_step))
+            .then_with(|| a.branch_chain.len().cmp(&b.branch_chain.len()))
+    });
+    pool.truncate(k_cap);
+}
+
 /// Runs VOPR-style Swarm Testing fused with Antithesis-grade Numeric/Boolean Guidance
 /// and a Bounded Per-Assertion Champion Pool (`K` champions per assertion).
 pub fn run_guided_swarm<N, F>(
@@ -441,6 +519,10 @@ where
             for (slot_idx, champ) in pool.iter_mut().enumerate() {
                 champ.entropic_energy_milli =
                     entropic.energy_millibits(&champ.features, champ.times_fuzzed);
+                // Do not schedule branch runs with zero remaining suffix budget (`rem == 0`).
+                if champ.prefix_step >= cfg.max_steps_per_run {
+                    continue;
+                }
                 let item = (aid.clone(), slot_idx, champ.clone());
                 if aid.starts_with("wasm_cmp_") || aid.starts_with("__cmplog") {
                     cmplog_champs.push(item);
@@ -594,36 +676,35 @@ where
                                         .collect();
                                     let rem =
                                         cfg.max_steps_per_run.saturating_sub(c.steps_executed);
-                                    if c.violations.is_empty() && rem > 0 {
-                                        let suffix_chaos = suffix_profile.apply(base_chaos);
-                                        next_chain.push(BranchStep {
-                                            at_step: c.steps_executed,
-                                            branch_seed: *branch_seed,
-                                            chaos: suffix_chaos.clone(),
-                                        });
-                                        c.fork_branch(*branch_seed, suffix_chaos);
-                                        let rep = c.run(rem, true)?;
-                                        Ok(BatchOutcome {
-                                            run_idx: *run_idx,
-                                            root_seed: champion.base_seed,
-                                            root_profile: champion.prefix_profile.clone(),
-                                            branch_chain: next_chain,
-                                            was_branch: true,
-                                            total_steps: c.steps_executed,
-                                            report: rep,
-                                        })
-                                    } else {
+                                    if !c.violations.is_empty() || rem == 0 {
                                         let rep = c.run(0, true)?;
-                                        Ok(BatchOutcome {
+                                        return Ok(BatchOutcome {
                                             run_idx: *run_idx,
                                             root_seed: champion.base_seed,
                                             root_profile: champion.prefix_profile.clone(),
                                             branch_chain: next_chain,
-                                            was_branch: true,
+                                            was_branch: false,
                                             total_steps: c.steps_executed,
                                             report: rep,
-                                        })
+                                        });
                                     }
+                                    let suffix_chaos = suffix_profile.apply(base_chaos);
+                                    next_chain.push(BranchStep {
+                                        at_step: c.steps_executed,
+                                        branch_seed: *branch_seed,
+                                        chaos: suffix_chaos.clone(),
+                                    });
+                                    c.fork_branch(*branch_seed, suffix_chaos);
+                                    let rep = c.run(rem, true)?;
+                                    Ok(BatchOutcome {
+                                        run_idx: *run_idx,
+                                        root_seed: champion.base_seed,
+                                        root_profile: champion.prefix_profile.clone(),
+                                        branch_chain: next_chain,
+                                        was_branch: true,
+                                        total_steps: c.steps_executed,
+                                        report: rep,
+                                    })
                                 })
                             }
                         };
@@ -709,38 +790,23 @@ where
                 let pool = champions_by_id
                     .entry("__wasm_cov_novelty".to_string())
                     .or_default();
-                pool.push(ChampionRecipe {
-                    assertion_id: "__wasm_cov_novelty".to_string(),
-                    score: (merged_cov.len() as i128).saturating_add(novel_features as i128),
-                    base_seed: o.root_seed,
-                    prefix_profile: o.root_profile.clone(),
-                    prefix_step: (o.total_steps / 2).max(1),
-                    branch_chain: o.branch_chain.clone(),
-                    features: run_features.clone(),
-                    times_fuzzed: 0,
-                    entropic_energy_milli: run_energy,
-                });
-                pool.sort_by(|a, b| {
-                    b.entropic_energy_milli
-                        .cmp(&a.entropic_energy_milli)
-                        .then_with(|| b.score.cmp(&a.score))
-                        .then_with(|| a.base_seed.0.cmp(&b.base_seed.0))
-                        .then_with(|| a.prefix_step.cmp(&b.prefix_step))
-                        .then_with(|| a.branch_chain.len().cmp(&b.branch_chain.len()))
-                });
-                let mut seen_recipes = std::collections::BTreeSet::new();
-                pool.retain(|r| {
-                    let key = (
-                        r.base_seed.0,
-                        r.prefix_step,
-                        r.branch_chain
-                            .iter()
-                            .map(|b| (b.at_step, b.branch_seed.0))
-                            .collect::<Vec<_>>(),
-                    );
-                    seen_recipes.insert(key)
-                });
-                pool.truncate(k_cap);
+                upsert_champion(
+                    pool,
+                    ChampionRecipe {
+                        assertion_id: "__wasm_cov_novelty".to_string(),
+                        score: (merged_cov.len() as i128).saturating_add(novel_features as i128),
+                        base_seed: o.root_seed,
+                        prefix_profile: o.root_profile.clone(),
+                        prefix_step: (o.total_steps / 2).max(1),
+                        branch_chain: o.branch_chain.clone(),
+                        features: run_features.clone(),
+                        times_fuzzed: 0,
+                        entropic_energy_milli: run_energy,
+                    },
+                    &entropic,
+                    k_cap,
+                    true,
+                );
             }
 
             for (aid, best) in &o.report.guidance.best_by_id {
@@ -748,38 +814,23 @@ where
                     continue;
                 }
                 let pool = champions_by_id.entry(aid.clone()).or_default();
-                pool.push(ChampionRecipe {
-                    assertion_id: aid.clone(),
-                    score: best.score,
-                    base_seed: o.root_seed,
-                    prefix_profile: o.root_profile.clone(),
-                    prefix_step: best.step,
-                    branch_chain: o.branch_chain.clone(),
-                    features: run_features.clone(),
-                    times_fuzzed: 0,
-                    entropic_energy_milli: run_energy,
-                });
-                pool.sort_by(|a, b| {
-                    b.score
-                        .cmp(&a.score)
-                        .then_with(|| b.entropic_energy_milli.cmp(&a.entropic_energy_milli))
-                        .then_with(|| a.base_seed.0.cmp(&b.base_seed.0))
-                        .then_with(|| a.prefix_step.cmp(&b.prefix_step))
-                        .then_with(|| a.branch_chain.len().cmp(&b.branch_chain.len()))
-                });
-                let mut seen_recipes = std::collections::BTreeSet::new();
-                pool.retain(|r| {
-                    let key = (
-                        r.base_seed.0,
-                        r.prefix_step,
-                        r.branch_chain
-                            .iter()
-                            .map(|b| (b.at_step, b.branch_seed.0))
-                            .collect::<Vec<_>>(),
-                    );
-                    seen_recipes.insert(key)
-                });
-                pool.truncate(k_cap);
+                upsert_champion(
+                    pool,
+                    ChampionRecipe {
+                        assertion_id: aid.clone(),
+                        score: best.score,
+                        base_seed: o.root_seed,
+                        prefix_profile: o.root_profile.clone(),
+                        prefix_step: best.step,
+                        branch_chain: o.branch_chain.clone(),
+                        features: run_features.clone(),
+                        times_fuzzed: 0,
+                        entropic_energy_milli: run_energy,
+                    },
+                    &entropic,
+                    k_cap,
+                    false,
+                );
             }
 
             if let Some(v) = o.report.violations.first() {
@@ -869,6 +920,264 @@ mod tests {
         assert!(
             l3.abs_diff(expected_l3) <= 2,
             "l3={l3:#x}, expected={expected_l3:#x}"
+        );
+    }
+
+    struct SwarmTestNode {
+        id: detwasm_types::NodeId,
+        inc: detwasm_types::IncarnationId,
+        rng: detwasm_types::DetRng,
+        seed_offset: u64,
+        fail_on_offset: Option<u64>,
+        guidance_at_step: Option<u64>,
+        ticks: u64,
+    }
+
+    impl SimNode for SwarmTestNode {
+        fn node_id(&self) -> detwasm_types::NodeId {
+            self.id
+        }
+        fn incarnation(&self) -> detwasm_types::IncarnationId {
+            self.inc
+        }
+        fn is_quiescent(&self) -> bool {
+            true
+        }
+        fn call_init(
+            &mut self,
+            _num_nodes: u32,
+            _bug_mode: i32,
+        ) -> Result<detwasm_types::StepOutcome, DetError> {
+            Ok(detwasm_types::StepOutcome::Completed { consumed_fuel: 1 })
+        }
+        fn call_tick(
+            &mut self,
+            _now: detwasm_types::SimTimeNs,
+            _fuel: u64,
+        ) -> Result<(detwasm_types::StepOutcome, detwasm_sim::HostOutbox), DetError> {
+            self.ticks += 1;
+            let mut out = detwasm_sim::HostOutbox::default();
+            if self.seed_offset == 0 {
+                out.sometimes_hits.push("early_prop".to_string());
+            } else if self.seed_offset >= 2 {
+                out.sometimes_hits.push("late_prop".to_string());
+            }
+            if self.fail_on_offset == Some(self.seed_offset) && self.ticks == 1 {
+                out.commits.push((20, 1, 1));
+                out.commits.push((10, 1, 2));
+            }
+            if self.guidance_at_step == Some(self.ticks) {
+                out.guidance_hits.push(detwasm_sim::GuidanceHit::Numeric {
+                    id: "target_guard".to_string(),
+                    maximize: true,
+                    left: 100,
+                    right: 0,
+                });
+            }
+            Ok((
+                detwasm_types::StepOutcome::Completed { consumed_fuel: 1 },
+                out,
+            ))
+        }
+        fn call_msg(
+            &mut self,
+            _now: detwasm_types::SimTimeNs,
+            _msg: &detwasm_sim::NetMessage,
+            _fuel: u64,
+        ) -> Result<(detwasm_types::StepOutcome, detwasm_sim::HostOutbox), DetError> {
+            Ok((
+                detwasm_types::StepOutcome::Completed { consumed_fuel: 1 },
+                detwasm_sim::HostOutbox::default(),
+            ))
+        }
+        fn call_client_write(
+            &mut self,
+            _now: detwasm_types::SimTimeNs,
+            _key: i32,
+            _val: i32,
+            _fuel: u64,
+        ) -> Result<(detwasm_types::StepOutcome, detwasm_sim::HostOutbox), DetError> {
+            Ok((
+                detwasm_types::StepOutcome::Completed { consumed_fuel: 1 },
+                detwasm_sim::HostOutbox::default(),
+            ))
+        }
+        fn simulate_crash_and_restart(
+            &mut self,
+            next_inc: detwasm_types::IncarnationId,
+            new_rng: detwasm_types::DetRng,
+        ) -> Result<(), DetError> {
+            self.inc = next_inc;
+            self.rng = new_rng;
+            Ok(())
+        }
+        fn capture_snapshot(&mut self) -> Result<(detwasm_snap::NodeSnapshot, usize), DetError> {
+            let tree = detwasm_snap::PageTree::empty(4096);
+            let globals = BTreeMap::new();
+            let tables = BTreeMap::new();
+            let rng = self.rng.snapshot();
+            let state_hash = detwasm_snap::NodeSnapshot::compute_hash(
+                self.id, self.inc, &tree, &globals, &tables, &rng,
+            );
+            Ok((
+                detwasm_snap::NodeSnapshot {
+                    node_id: self.id,
+                    incarnation: self.inc,
+                    rng,
+                    memory: tree,
+                    globals: std::sync::Arc::new(globals),
+                    tables: std::sync::Arc::new(tables),
+                    fault_rng: None,
+                    state_hash,
+                },
+                0,
+            ))
+        }
+        fn restore_snapshot(
+            &mut self,
+            snap: &detwasm_snap::NodeSnapshot,
+        ) -> Result<usize, DetError> {
+            self.inc = snap.incarnation;
+            self.rng = detwasm_types::DetRng::restore(&snap.rng);
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn run_swarm_stop_on_first_merges_only_up_to_earliest_fail_offset() {
+        let base = 1000u64;
+        let run_with_workers = |workers: usize| {
+            let cfg = SwarmConfig {
+                base_seed: base,
+                total_seeds: 8,
+                max_steps_per_seed: 3,
+                workers,
+                stop_on_first: true,
+                required_sometimes: vec!["early_prop".to_string(), "late_prop".to_string()],
+            };
+            run_swarm(&cfg, |seed| {
+                let offset = seed.0 - base;
+                // Delay offsets 0 and 1 so offsets 2..8 finish BEFORE offset 1 fails.
+                if offset <= 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                let node = SwarmTestNode {
+                    id: detwasm_types::NodeId(0),
+                    inc: detwasm_types::IncarnationId(0),
+                    rng: seed
+                        .derive_node_rng(detwasm_types::NodeId(0), detwasm_types::IncarnationId(0)),
+                    seed_offset: offset,
+                    fail_on_offset: Some(1),
+                    guidance_at_step: None,
+                    ticks: 0,
+                };
+                SimCluster::new(
+                    seed,
+                    vec![node],
+                    ChaosConfig {
+                        drop_prob_ppm: 0,
+                        partition_prob_ppm: 0,
+                        crash_prob_ppm: 0,
+                        ..ChaosConfig::default()
+                    },
+                    0,
+                )
+            })
+            .unwrap()
+        };
+
+        let rep1 = run_with_workers(1);
+        let rep4 = run_with_workers(4);
+        assert_eq!(rep1.seeds_executed, 2);
+        assert_eq!(rep4.seeds_executed, 2);
+        assert_eq!(rep1.missing_sometimes, vec!["late_prop".to_string()]);
+        assert_eq!(
+            rep4.missing_sometimes, rep1.missing_sometimes,
+            "workers > 1 must not merge sometimes from offsets > earliest_fail_offset"
+        );
+        assert_eq!(rep4.failures.len(), 1);
+        assert_eq!(rep4.failures[0].seed, Seed64(base + 1));
+    }
+
+    #[test]
+    fn upsert_champion_preserves_times_fuzzed_and_guided_swarm_skips_zero_rem() {
+        let mut entropic = EntropicCorpus::default();
+        let f1 = EntropicCorpus::tag_feature(EntropicCorpus::TAG_COV_EDGE, 42);
+        entropic.observe_features(&[f1]);
+
+        let base_profile = SwarmProfile::sample(Seed64(1), &ChaosConfig::default());
+        let mut pool = vec![ChampionRecipe {
+            assertion_id: "g".to_string(),
+            score: 10,
+            base_seed: Seed64(1),
+            prefix_profile: base_profile.clone(),
+            prefix_step: 2,
+            branch_chain: Vec::new(),
+            features: vec![f1],
+            times_fuzzed: 5,
+            entropic_energy_milli: entropic.energy_millibits(&[f1], 5),
+        }];
+        let decayed_energy = pool[0].entropic_energy_milli;
+
+        // Re-inserting duplicate with times_fuzzed == 0 must preserve times_fuzzed == 5!
+        upsert_champion(
+            &mut pool,
+            ChampionRecipe {
+                assertion_id: "g".to_string(),
+                score: 10,
+                base_seed: Seed64(1),
+                prefix_profile: base_profile,
+                prefix_step: 2,
+                branch_chain: Vec::new(),
+                features: vec![f1],
+                times_fuzzed: 0,
+                entropic_energy_milli: entropic.energy_millibits(&[f1], 0),
+            },
+            &entropic,
+            4,
+            true,
+        );
+        assert_eq!(pool.len(), 1);
+        assert_eq!(
+            pool[0].times_fuzzed, 5,
+            "duplicate insert must not reset times_fuzzed to 0"
+        );
+        assert_eq!(pool[0].entropic_energy_milli, decayed_energy);
+
+        // Verify run_guided_swarm skips branching when all champions have prefix_step >= max_steps_per_run (rem == 0).
+        let cfg = GuidedSwarmConfig {
+            base_seed: 500,
+            total_runs: 6,
+            max_steps_per_run: 1,
+            workers: 2,
+            stop_on_first: false,
+            required_sometimes: Vec::new(),
+            champions_per_assertion: 4,
+            batch_size: 2,
+        };
+        let chaos = ChaosConfig {
+            drop_prob_ppm: 0,
+            partition_prob_ppm: 0,
+            crash_prob_ppm: 0,
+            ..ChaosConfig::default()
+        };
+        let rep = run_guided_swarm(&cfg, &chaos, |seed, ch| {
+            let node = SwarmTestNode {
+                id: detwasm_types::NodeId(0),
+                inc: detwasm_types::IncarnationId(0),
+                rng: seed
+                    .derive_node_rng(detwasm_types::NodeId(0), detwasm_types::IncarnationId(0)),
+                seed_offset: 0,
+                fail_on_offset: None,
+                guidance_at_step: Some(1),
+                ticks: 0,
+            };
+            SimCluster::new(seed, vec![node], ch, 0)
+        })
+        .unwrap();
+        assert_eq!(
+            rep.prefix_branches_executed, 0,
+            "must not waste branch runs when champion prefix_step >= max_steps_per_run (rem == 0)"
         );
     }
 }

@@ -416,11 +416,12 @@ where
         cluster.enable_trace_recording(false);
     }
 
-    let mut best_violation = baseline_violation.ok_or_else(|| {
+    let saved_baseline_violation = baseline_violation.ok_or_else(|| {
         DetError::Simulation(format!(
             "baseline fault tape did not reproduce violation `{target_kind}`"
         ))
     })?;
+    let mut best_violation = saved_baseline_violation.clone();
 
     let target_sig = FailureSignature::from_violation(&best_violation);
 
@@ -566,16 +567,16 @@ where
                     &mut state,
                 )? {
                     let mut next_probs = Vec::with_capacity(cand.len());
-                    let mut next_ess = Vec::with_capacity(cand.len());
                     for (idx, p) in probs.iter().enumerate() {
                         if !drop_set.contains(&idx) {
                             next_probs.push(*p);
-                            next_ess.push(proven_essential[idx]);
                         }
                     }
                     current = cand;
                     probs = next_probs;
-                    proven_essential = next_ess;
+                    // Clear `proven_essential` whenever `current` shrinks so non-monotone tapes
+                    // re-check earlier elements in the final 1-minimal sweep.
+                    proven_essential = vec![false; current.len()];
                     best_violation = v;
                 } else if best_k == 1 {
                     probs[order[0]] = 1.0;
@@ -626,6 +627,10 @@ where
                         best_violation = v;
                         reduced_subset = true;
                         break;
+                    } else if cand.len() + 1 == current.len() {
+                        // A subset missing exactly 1 element is a singleton complement.
+                        let omitted = if start == 0 { end } else { 0 };
+                        proven_essential[omitted] = true;
                     }
                 }
                 if reduced_subset {
@@ -633,33 +638,41 @@ where
                     continue;
                 }
                 // Zeller ddmin Phase 2: test complements `current[..start] ++ current[end..]`.
-                for i in 0..n {
-                    if state.evals >= cfg.max_evals {
-                        break;
-                    }
-                    let start = i * chunk_size;
-                    if start >= current.len() {
-                        break;
-                    }
-                    let end = (start + chunk_size).min(current.len());
-                    let mut cand = Vec::with_capacity(current.len() - (end - start));
-                    cand.extend_from_slice(&current[..start]);
-                    cand.extend_from_slice(&current[end..]);
+                // When `n == 2`, the complement of chunk 0 IS chunk 1 (already tested in Phase 1).
+                if n > 2 {
+                    for i in 0..n {
+                        if state.evals >= cfg.max_evals {
+                            break;
+                        }
+                        let start = i * chunk_size;
+                        if start >= current.len() {
+                            break;
+                        }
+                        let end = (start + chunk_size).min(current.len());
+                        if end - start == 1 && proven_essential[start] {
+                            continue;
+                        }
+                        let mut cand = Vec::with_capacity(current.len() - (end - start));
+                        cand.extend_from_slice(&current[..start]);
+                        cand.extend_from_slice(&current[end..]);
 
-                    if let Some(v) = eval_candidate(
-                        &cand,
-                        full_tape,
-                        branch_chain,
-                        &target_sig,
-                        &mut cluster,
-                        &checkpoints,
-                        &mut state,
-                    )? {
-                        current = cand;
-                        proven_essential = vec![false; current.len()];
-                        best_violation = v;
-                        reduced_complement = true;
-                        break;
+                        if let Some(v) = eval_candidate(
+                            &cand,
+                            full_tape,
+                            branch_chain,
+                            &target_sig,
+                            &mut cluster,
+                            &checkpoints,
+                            &mut state,
+                        )? {
+                            current = cand;
+                            proven_essential = vec![false; current.len()];
+                            best_violation = v;
+                            reduced_complement = true;
+                            break;
+                        } else if end - start == 1 {
+                            proven_essential[start] = true;
+                        }
                     }
                 }
                 if reduced_complement {
@@ -802,6 +815,7 @@ where
             .filter(|f| f.trigger_step <= fail_step)
             .cloned()
             .collect();
+        best_violation = saved_baseline_violation;
     }
 
     Ok(ShrinkResult {
@@ -1209,5 +1223,432 @@ mod tests {
         let res = shrink_fault_tape(factory, &tape, "STALE_LEADER_SPLIT_BRAIN", 100, &cfg).unwrap();
         assert_eq!(res.minimal_faults.len(), 1);
         assert_eq!(res.minimal_faults[0].target, NodeId(0));
+    }
+
+    /// Non-monotone single-node test actor for Defect 5:
+    /// Tracks which of 3 timed crashes (`f0` at step<=2, `f1` at step<=5, `f2` at step>5) fired.
+    /// Triggers `monotonic_commit` at tick 10 iff `(f0 && f2) || (f1 && !f2)`.
+    struct NonMonotoneCrashNode {
+        id: NodeId,
+        inc: IncarnationId,
+        rng: DetRng,
+        ticks: u64,
+        flags: u8,
+    }
+
+    impl SimNode for NonMonotoneCrashNode {
+        fn node_id(&self) -> NodeId {
+            self.id
+        }
+        fn incarnation(&self) -> IncarnationId {
+            self.inc
+        }
+        fn is_quiescent(&self) -> bool {
+            true
+        }
+        fn call_init(&mut self, _num_nodes: u32, _bug_mode: i32) -> Result<StepOutcome, DetError> {
+            Ok(StepOutcome::Completed { consumed_fuel: 1 })
+        }
+        fn call_tick(
+            &mut self,
+            now: SimTimeNs,
+            _fuel: u64,
+        ) -> Result<(StepOutcome, HostOutbox), DetError> {
+            self.ticks = now.0;
+            let mut out = HostOutbox::default();
+            if now.0 >= 500_000_000 {
+                let f0 = (self.flags & 1) != 0;
+                let f1 = (self.flags & 2) != 0;
+                let f2 = (self.flags & 4) != 0;
+                if (f0 && f2) || (f1 && !f2) {
+                    out.commits.push((20, 7, 1));
+                    out.commits.push((10, 7, 2));
+                }
+            }
+            Ok((StepOutcome::Completed { consumed_fuel: 1 }, out))
+        }
+        fn call_msg(
+            &mut self,
+            _now: SimTimeNs,
+            _msg: &NetMessage,
+            _fuel: u64,
+        ) -> Result<(StepOutcome, HostOutbox), DetError> {
+            Ok((
+                StepOutcome::Completed { consumed_fuel: 1 },
+                HostOutbox::default(),
+            ))
+        }
+        fn call_client_write(
+            &mut self,
+            _now: SimTimeNs,
+            _key: i32,
+            _val: i32,
+            _fuel: u64,
+        ) -> Result<(StepOutcome, HostOutbox), DetError> {
+            Ok((
+                StepOutcome::Completed { consumed_fuel: 1 },
+                HostOutbox::default(),
+            ))
+        }
+        fn simulate_crash_and_restart(
+            &mut self,
+            next_inc: IncarnationId,
+            new_rng: DetRng,
+        ) -> Result<(), DetError> {
+            self.inc = next_inc;
+            self.rng = new_rng;
+            if self.ticks < 150_000_000 {
+                self.flags |= 1;
+            } else if self.ticks < 300_000_000 {
+                self.flags |= 2;
+            } else {
+                self.flags |= 4;
+            }
+            Ok(())
+        }
+        fn capture_snapshot(&mut self) -> Result<(NodeSnapshot, usize), DetError> {
+            let tree = PageTree::empty(4096);
+            let mut globals = BTreeMap::new();
+            globals.insert("ticks".into(), DetVal::I64(self.ticks as i64));
+            globals.insert("flags".into(), DetVal::I64(i64::from(self.flags)));
+            let tables = BTreeMap::new();
+            let rng = self.rng.snapshot();
+            let state_hash =
+                NodeSnapshot::compute_hash(self.id, self.inc, &tree, &globals, &tables, &rng);
+            Ok((
+                NodeSnapshot {
+                    node_id: self.id,
+                    incarnation: self.inc,
+                    rng,
+                    memory: tree,
+                    globals: Arc::new(globals),
+                    tables: Arc::new(tables),
+                    fault_rng: None,
+                    state_hash,
+                },
+                0,
+            ))
+        }
+        fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError> {
+            self.inc = snap.incarnation;
+            self.rng = DetRng::restore(&snap.rng);
+            if let Some(DetVal::I64(t)) = snap.globals.get("ticks") {
+                self.ticks = *t as u64;
+            }
+            if let Some(DetVal::I64(f)) = snap.globals.get("flags") {
+                self.flags = *f as u8;
+            }
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn probdd_clears_proven_essential_after_drop_for_non_monotone_1_minimality() {
+        let tape = vec![
+            ScheduledFault {
+                trigger_step: 1,
+                deliver_at: SimTimeNs::from_ms(10),
+                target: NodeId(0),
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 0,
+                },
+            },
+            ScheduledFault {
+                trigger_step: 2,
+                deliver_at: SimTimeNs::from_ms(200),
+                target: NodeId(0),
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 0,
+                },
+            },
+            ScheduledFault {
+                trigger_step: 3,
+                deliver_at: SimTimeNs::from_ms(350),
+                target: NodeId(0),
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 0,
+                },
+            },
+        ];
+        // Put F1 and F2 in causal cone so ProbDD tests dropping F0 first (fails while F2 is
+        // present -> sets proven_essential[0] = true), then drops F2 (succeeds via F1 && !F2).
+        // Clearing proven_essential on drop allows the 1-minimal sweep to drop F0 -> [F1].
+        let cone: BTreeSet<usize> = [1, 2].into_iter().collect();
+        let cfg = ShrinkConfig {
+            max_evals: 64,
+            snap_interval: 100,
+            step_slack: 20,
+        };
+        let res = shrink_fault_tape_with_causal_cone(
+            |mode| {
+                let node = NonMonotoneCrashNode {
+                    id: NodeId(0),
+                    inc: IncarnationId(0),
+                    rng: Seed64(7).derive_node_rng(NodeId(0), IncarnationId(0)),
+                    ticks: 0,
+                    flags: 0,
+                };
+                SimCluster::with_fault_mode(
+                    Seed64(7),
+                    vec![node],
+                    ChaosConfig {
+                        drop_prob_ppm: 0,
+                        partition_prob_ppm: 0,
+                        crash_prob_ppm: 0,
+                        ..ChaosConfig::default()
+                    },
+                    0,
+                    mode,
+                )
+            },
+            &tape,
+            &[],
+            Some(&cone),
+            "STALE_LEADER_SPLIT_BRAIN",
+            80,
+            &cfg,
+            ShrinkAlgorithm::ProbDd,
+        )
+        .unwrap();
+        assert_eq!(
+            res.minimal_faults.len(),
+            1,
+            "ProbDD must achieve 1-minimality on non-monotone tape (only F1 needed), got {:?}",
+            res.minimal_faults
+        );
+        assert_eq!(res.minimal_faults[0].deliver_at, SimTimeNs::from_ms(200));
+    }
+
+    #[test]
+    fn cold_replay_failure_restores_baseline_violation_alongside_current() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ColdRevertNode {
+            id: NodeId,
+            inc: IncarnationId,
+            rng: DetRng,
+        }
+        impl SimNode for ColdRevertNode {
+            fn node_id(&self) -> NodeId {
+                self.id
+            }
+            fn incarnation(&self) -> IncarnationId {
+                self.inc
+            }
+            fn is_quiescent(&self) -> bool {
+                true
+            }
+            fn call_init(
+                &mut self,
+                _num_nodes: u32,
+                _bug_mode: i32,
+            ) -> Result<StepOutcome, DetError> {
+                Ok(StepOutcome::Completed { consumed_fuel: 1 })
+            }
+            fn call_tick(
+                &mut self,
+                now: SimTimeNs,
+                _fuel: u64,
+            ) -> Result<(StepOutcome, HostOutbox), DetError> {
+                let mut out = HostOutbox::default();
+                if now.0 >= 300_000_000 {
+                    if self.inc.0 >= 2 {
+                        out.commits.push((20, 7, 1));
+                        out.commits.push((10, 7, 2));
+                    } else if self.inc.0 == 1 {
+                        out.commits.push((30, 7, 1));
+                        out.commits.push((15, 7, 2));
+                    }
+                }
+                Ok((StepOutcome::Completed { consumed_fuel: 1 }, out))
+            }
+            fn call_msg(
+                &mut self,
+                _now: SimTimeNs,
+                _msg: &NetMessage,
+                _fuel: u64,
+            ) -> Result<(StepOutcome, HostOutbox), DetError> {
+                Ok((
+                    StepOutcome::Completed { consumed_fuel: 1 },
+                    HostOutbox::default(),
+                ))
+            }
+            fn call_client_write(
+                &mut self,
+                _now: SimTimeNs,
+                _key: i32,
+                _val: i32,
+                _fuel: u64,
+            ) -> Result<(StepOutcome, HostOutbox), DetError> {
+                Ok((
+                    StepOutcome::Completed { consumed_fuel: 1 },
+                    HostOutbox::default(),
+                ))
+            }
+            fn simulate_crash_and_restart(
+                &mut self,
+                next_inc: IncarnationId,
+                new_rng: DetRng,
+            ) -> Result<(), DetError> {
+                self.inc = next_inc;
+                self.rng = new_rng;
+                Ok(())
+            }
+            fn capture_snapshot(&mut self) -> Result<(NodeSnapshot, usize), DetError> {
+                let tree = PageTree::empty(4096);
+                let mut globals = BTreeMap::new();
+                globals.insert("inc".into(), DetVal::I64(self.inc.0 as i64));
+                let tables = BTreeMap::new();
+                let rng = self.rng.snapshot();
+                let state_hash =
+                    NodeSnapshot::compute_hash(self.id, self.inc, &tree, &globals, &tables, &rng);
+                Ok((
+                    NodeSnapshot {
+                        node_id: self.id,
+                        incarnation: self.inc,
+                        rng,
+                        memory: tree,
+                        globals: Arc::new(globals),
+                        tables: Arc::new(tables),
+                        fault_rng: None,
+                        state_hash,
+                    },
+                    0,
+                ))
+            }
+            fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError> {
+                self.inc = snap.incarnation;
+                self.rng = DetRng::restore(&snap.rng);
+                Ok(0)
+            }
+        }
+
+        let tape = vec![
+            ScheduledFault {
+                trigger_step: 1,
+                deliver_at: SimTimeNs::from_ms(1),
+                target: NodeId(0),
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 0,
+                },
+            },
+            ScheduledFault {
+                trigger_step: 5,
+                deliver_at: SimTimeNs::from_ms(5),
+                target: NodeId(0),
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 0,
+                },
+            },
+        ];
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let res = shrink_fault_tape_with_causal_cone(
+            move |mode| {
+                // First call creates baseline cluster; subsequent cold-replay calls fail -> !cold_ok.
+                if calls_ref.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Err(DetError::Simulation("forced cold replay failure".into()));
+                }
+                let node = ColdRevertNode {
+                    id: NodeId(0),
+                    inc: IncarnationId(0),
+                    rng: Seed64(11).derive_node_rng(NodeId(0), IncarnationId(0)),
+                };
+                SimCluster::with_fault_mode(
+                    Seed64(11),
+                    vec![node],
+                    ChaosConfig {
+                        drop_prob_ppm: 0,
+                        partition_prob_ppm: 0,
+                        crash_prob_ppm: 0,
+                        ..ChaosConfig::default()
+                    },
+                    0,
+                    mode,
+                )
+            },
+            &tape,
+            &[],
+            None,
+            "STALE_LEADER_SPLIT_BRAIN",
+            80,
+            &ShrinkConfig::default(),
+            ShrinkAlgorithm::ProbDd,
+        )
+        .unwrap();
+        assert_eq!(
+            res.minimal_faults.len(),
+            2,
+            "must revert current to baseline tape"
+        );
+        assert!(
+            res.reproduced_violation.message.contains("10")
+                && res.reproduced_violation.message.contains("20"),
+            "must revert best_violation alongside current when !cold_ok, got {:?}",
+            res.reproduced_violation.message
+        );
+    }
+
+    #[test]
+    fn ddmin_skips_n2_complement_duplicates_and_marks_singleton_essentials() {
+        // DualTriggerNode requires 2 crashes on Node(0) (inc >= 2).
+        // With 2 essential faults, ddmin must run:
+        //   1 eval (empty tape) + 2 evals (n=2 Phase 1 subsets, which are singleton complements
+        //   marking both proven_essential) + 0 evals (Phase 2 skipped at n==2)
+        //   + 0 evals (final 1-minimal sweep skips both proven_essential elements) = 3 evals!
+        let tape = vec![
+            ScheduledFault {
+                trigger_step: 1,
+                deliver_at: SimTimeNs::from_ms(1),
+                target: NodeId(0),
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 0,
+                },
+            },
+            ScheduledFault {
+                trigger_step: 5,
+                deliver_at: SimTimeNs::from_ms(5),
+                target: NodeId(0),
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 0,
+                },
+            },
+        ];
+        let res = shrink_fault_tape_with_causal_cone(
+            |mode| {
+                let node = DualTriggerNode {
+                    id: NodeId(0),
+                    inc: IncarnationId(0),
+                    rng: Seed64(13).derive_node_rng(NodeId(0), IncarnationId(0)),
+                };
+                SimCluster::with_fault_mode(
+                    Seed64(13),
+                    vec![node],
+                    ChaosConfig {
+                        drop_prob_ppm: 0,
+                        partition_prob_ppm: 0,
+                        crash_prob_ppm: 0,
+                        ..ChaosConfig::default()
+                    },
+                    0,
+                    mode,
+                )
+            },
+            &tape,
+            &[],
+            None,
+            "STALE_LEADER_SPLIT_BRAIN",
+            80,
+            &ShrinkConfig::default(),
+            ShrinkAlgorithm::Ddmin,
+        )
+        .unwrap();
+        assert_eq!(res.minimal_faults.len(), 2);
+        assert_eq!(
+            res.evals, 3,
+            "ddmin on 2 essential faults must perform exactly 3 evals (no n==2 complement or sweep duplicates), got {}",
+            res.evals
+        );
     }
 }

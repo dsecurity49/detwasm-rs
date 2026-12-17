@@ -790,19 +790,57 @@ where
     N: SimNode,
     F: Fn(Seed64, u32) -> Result<Vec<N>, DetError>,
 {
+    run_snapshot_tree_explorer_inner(cfg, make_nodes, SpinBitstate::new(128 * 1024))
+        .map(|(rep, _)| rep)
+}
+
+fn run_snapshot_tree_explorer_inner<N, F>(
+    cfg: &ExploreConfig,
+    make_nodes: F,
+    mut bitstate: SpinBitstate,
+) -> Result<(ExploreReport, usize), DetError>
+where
+    N: SimNode,
+    F: Fn(Seed64, u32) -> Result<Vec<N>, DetError>,
+{
     let nodes = make_nodes(cfg.base_seed, cfg.num_nodes)?;
     let mut cluster = SimCluster::new(cfg.base_seed, nodes, cfg.chaos.clone(), cfg.bug_mode)?;
 
-    let (root_id, _) = cluster.snapshot(None)?;
+    let mut live_snapshots = 0usize;
+    let mut peak_live_snapshots = 0usize;
+    let take_snap = |cluster: &mut SimCluster<N>,
+                     parent: Option<SnapshotId>,
+                     live: &mut usize,
+                     peak: &mut usize|
+     -> Result<SnapshotId, DetError> {
+        let (id, _) = cluster.snapshot(parent)?;
+        *live += 1;
+        if *live > *peak {
+            *peak = *live;
+        }
+        Ok(id)
+    };
+    let release_snap = |cluster: &mut SimCluster<N>, id: SnapshotId, live: &mut usize| {
+        if cluster.release_snapshot(id) {
+            *live = live.saturating_sub(1);
+        }
+    };
+
+    let root_id = take_snap(
+        &mut cluster,
+        None,
+        &mut live_snapshots,
+        &mut peak_live_snapshots,
+    )?;
     let root_hash = cluster
         .protocol_state_hash(root_id)
         .unwrap_or(PageHash([0u8; 32]));
 
     let mut visited: BTreeSet<PageHash> = BTreeSet::new();
     visited.insert(root_hash);
-    let mut bitstate = SpinBitstate::new(128 * 1024);
+
     let root_128 = u128::from_le_bytes(root_hash.0[0..16].try_into().unwrap());
-    bitstate.insert_and_check(root_128);
+    let _ = bitstate.insert_and_check(root_128);
 
     // Frontier entries: (snapshot_id, depth, branch_seed_path, action_labels)
     let mut frontier: VecDeque<(SnapshotId, usize, Vec<u64>, Vec<String>)> = VecDeque::new();
@@ -832,7 +870,7 @@ where
         // while expanding each parent, `candidate_cap = max_live_snaps - (active_parents + 1)`
         // grows as parents are released so live snapshots (`active_parents + next_candidates + 1`)
         // never exceed `max_live_snaps` while still supporting up to `max_live_snaps - 2` beam width.
-        let beam_width = width.max(1).min(max_live_snaps.saturating_sub(2).max(1));
+        let beam_width = width.max(1).min(max_live_snaps.saturating_sub(2));
         let mut current_level: VecDeque<(SnapshotId, usize, Vec<u64>, Vec<String>)> = frontier;
         let mut seen_cov_edges: BTreeSet<u32> = BTreeSet::new();
 
@@ -841,7 +879,7 @@ where
 
             while let Some((snap_id, depth, path, action_path)) = current_level.pop_front() {
                 if depth >= cfg.max_depth || states_explored >= max_states {
-                    cluster.release_snapshot(snap_id);
+                    release_snap(&mut cluster, snap_id, &mut live_snapshots);
                     continue;
                 }
                 let node_actions =
@@ -915,35 +953,49 @@ where
 
                     if let Some(msg) = violated {
                         for cand in next_candidates {
-                            cluster.release_snapshot(cand.snap_id);
+                            release_snap(&mut cluster, cand.snap_id, &mut live_snapshots);
                         }
                         for (rem_sid, _, _, _) in current_level {
-                            cluster.release_snapshot(rem_sid);
+                            release_snap(&mut cluster, rem_sid, &mut live_snapshots);
                         }
-                        cluster.release_snapshot(snap_id);
-                        return Ok(ExploreReport {
-                            strategy: cfg.strategy,
-                            states_explored,
-                            unique_states: visited.len(),
-                            states_pruned,
-                            max_depth_reached,
-                            total_cow_restores,
-                            counterexample_found: true,
-                            counterexample_depth: Some(next_depth),
-                            counterexample_branch_seeds: next_path,
-                            counterexample_actions: next_actions,
-                            violation_message: Some(msg),
-                        });
+                        release_snap(&mut cluster, snap_id, &mut live_snapshots);
+                        return Ok((
+                            ExploreReport {
+                                strategy: cfg.strategy,
+                                states_explored,
+                                unique_states: visited.len(),
+                                states_pruned,
+                                max_depth_reached,
+                                total_cow_restores,
+                                counterexample_found: true,
+                                counterexample_depth: Some(next_depth),
+                                counterexample_branch_seeds: next_path,
+                                counterexample_actions: next_actions,
+                                violation_message: Some(msg),
+                            },
+                            peak_live_snapshots,
+                        ));
                     }
 
-                    // Ensure room for the transient child snapshot without exceeding `max_live_snaps`.
+                    // Reserve 1 slot for the transient `child_id` snapshot so live snapshots
+                    // (`active_parents + next_candidates.len() + 1`) NEVER exceed `max_live_snaps`.
                     let active_parents = current_level.len() + 1;
                     let candidate_cap = max_live_snaps
-                        .saturating_sub(active_parents)
-                        .max(usize::from(beam_width > 0))
+                        .saturating_sub(active_parents + 1)
                         .min(beam_width);
+                    if active_parents + next_candidates.len() + 1 > max_live_snaps {
+                        if next_depth < cfg.max_depth {
+                            states_pruned += 1;
+                        }
+                        continue;
+                    }
 
-                    let (child_id, _) = cluster.snapshot(Some(snap_id))?;
+                    let child_id = take_snap(
+                        &mut cluster,
+                        Some(snap_id),
+                        &mut live_snapshots,
+                        &mut peak_live_snapshots,
+                    )?;
                     let child_hash = cluster
                         .protocol_state_hash(child_id)
                         .unwrap_or(PageHash([0u8; 32]));
@@ -990,14 +1042,22 @@ where
                                     if is_better {
                                         let evicted =
                                             std::mem::replace(&mut next_candidates[widx], cand);
-                                        cluster.release_snapshot(evicted.snap_id);
+                                        release_snap(
+                                            &mut cluster,
+                                            evicted.snap_id,
+                                            &mut live_snapshots,
+                                        );
                                         states_pruned += 1;
                                     } else {
-                                        cluster.release_snapshot(cand.snap_id);
+                                        release_snap(
+                                            &mut cluster,
+                                            cand.snap_id,
+                                            &mut live_snapshots,
+                                        );
                                         states_pruned += 1;
                                     }
                                 } else {
-                                    cluster.release_snapshot(cand.snap_id);
+                                    release_snap(&mut cluster, cand.snap_id, &mut live_snapshots);
                                     states_pruned += 1;
                                 }
                             }
@@ -1005,14 +1065,14 @@ where
                             if next_depth < cfg.max_depth {
                                 states_pruned += 1;
                             }
-                            cluster.release_snapshot(child_id);
+                            release_snap(&mut cluster, child_id, &mut live_snapshots);
                         }
                     } else {
                         states_pruned += 1;
-                        cluster.release_snapshot(child_id);
+                        release_snap(&mut cluster, child_id, &mut live_snapshots);
                     }
                 }
-                cluster.release_snapshot(snap_id);
+                release_snap(&mut cluster, snap_id, &mut live_snapshots);
             }
 
             // Order surviving beam candidates deterministically for the next level.
@@ -1023,22 +1083,25 @@ where
             }
         }
         for (sid, _, _, _) in current_level {
-            cluster.release_snapshot(sid);
+            release_snap(&mut cluster, sid, &mut live_snapshots);
         }
 
-        return Ok(ExploreReport {
-            strategy: cfg.strategy,
-            states_explored,
-            unique_states: visited.len(),
-            states_pruned,
-            max_depth_reached,
-            total_cow_restores,
-            counterexample_found: false,
-            counterexample_depth: None,
-            counterexample_branch_seeds: Vec::new(),
-            counterexample_actions: Vec::new(),
-            violation_message: None,
-        });
+        return Ok((
+            ExploreReport {
+                strategy: cfg.strategy,
+                states_explored,
+                unique_states: visited.len(),
+                states_pruned,
+                max_depth_reached,
+                total_cow_restores,
+                counterexample_found: false,
+                counterexample_depth: None,
+                counterexample_branch_seeds: Vec::new(),
+                counterexample_actions: Vec::new(),
+                violation_message: None,
+            },
+            peak_live_snapshots,
+        ));
     }
 
     while states_explored < max_states {
@@ -1051,7 +1114,7 @@ where
             break;
         };
         if depth >= cfg.max_depth {
-            cluster.release_snapshot(snap_id);
+            release_snap(&mut cluster, snap_id, &mut live_snapshots);
             continue;
         }
 
@@ -1124,31 +1187,45 @@ where
 
             if let Some(msg) = violated {
                 for (fid, _, _, _) in frontier {
-                    cluster.release_snapshot(fid);
+                    release_snap(&mut cluster, fid, &mut live_snapshots);
                 }
-                cluster.release_snapshot(snap_id);
-                return Ok(ExploreReport {
-                    strategy: cfg.strategy,
-                    states_explored,
-                    unique_states: visited.len(),
-                    states_pruned,
-                    max_depth_reached,
-                    total_cow_restores,
-                    counterexample_found: true,
-                    counterexample_depth: Some(next_depth),
-                    counterexample_branch_seeds: next_path,
-                    counterexample_actions: next_actions,
-                    violation_message: Some(msg),
-                });
+                release_snap(&mut cluster, snap_id, &mut live_snapshots);
+                return Ok((
+                    ExploreReport {
+                        strategy: cfg.strategy,
+                        states_explored,
+                        unique_states: visited.len(),
+                        states_pruned,
+                        max_depth_reached,
+                        total_cow_restores,
+                        counterexample_found: true,
+                        counterexample_depth: Some(next_depth),
+                        counterexample_branch_seeds: next_path,
+                        counterexample_actions: next_actions,
+                        violation_message: Some(msg),
+                    },
+                    peak_live_snapshots,
+                ));
             }
 
-            let (child_id, _) = cluster.snapshot(Some(snap_id))?;
+            if frontier.len() + 2 > max_live_snaps {
+                if next_depth < cfg.max_depth {
+                    states_pruned += 1;
+                }
+                continue;
+            }
+            let child_id = take_snap(
+                &mut cluster,
+                Some(snap_id),
+                &mut live_snapshots,
+                &mut peak_live_snapshots,
+            )?;
             let child_hash = cluster
                 .protocol_state_hash(child_id)
                 .unwrap_or(PageHash([0u8; 32]));
             let child_128 = u128::from_le_bytes(child_hash.0[0..16].try_into().unwrap());
-            bitstate.insert_and_check(child_128);
-            if visited.insert(child_hash) {
+            let novel_bitstate = bitstate.insert_and_check(child_128);
+            if novel_bitstate && visited.insert(child_hash) {
                 // Account for `snap_id` + `child_id` currently held alongside `frontier`.
                 let max_frontier_len = max_live_snaps.saturating_sub(2);
                 if next_depth < cfg.max_depth && frontier.len() < max_frontier_len {
@@ -1157,33 +1234,36 @@ where
                     if next_depth < cfg.max_depth {
                         states_pruned += 1;
                     }
-                    cluster.release_snapshot(child_id);
+                    release_snap(&mut cluster, child_id, &mut live_snapshots);
                 }
             } else {
                 states_pruned += 1;
-                cluster.release_snapshot(child_id);
+                release_snap(&mut cluster, child_id, &mut live_snapshots);
             }
         }
-        cluster.release_snapshot(snap_id);
+        release_snap(&mut cluster, snap_id, &mut live_snapshots);
     }
 
     for (fid, _, _, _) in frontier {
-        cluster.release_snapshot(fid);
+        release_snap(&mut cluster, fid, &mut live_snapshots);
     }
 
-    Ok(ExploreReport {
-        strategy: cfg.strategy,
-        states_explored,
-        unique_states: visited.len(),
-        states_pruned,
-        max_depth_reached,
-        total_cow_restores,
-        counterexample_found: false,
-        counterexample_depth: None,
-        counterexample_branch_seeds: Vec::new(),
-        counterexample_actions: Vec::new(),
-        violation_message: None,
-    })
+    Ok((
+        ExploreReport {
+            strategy: cfg.strategy,
+            states_explored,
+            unique_states: visited.len(),
+            states_pruned,
+            max_depth_reached,
+            total_cow_restores,
+            counterexample_found: false,
+            counterexample_depth: None,
+            counterexample_branch_seeds: Vec::new(),
+            counterexample_actions: Vec::new(),
+            violation_message: None,
+        },
+        peak_live_snapshots,
+    ))
 }
 
 #[cfg(test)]
@@ -1576,5 +1656,124 @@ mod tests {
         assert!(!report.counterexample_found);
         assert!(report.states_explored > 0);
         assert!(report.states_pruned > 0);
+    }
+
+    #[test]
+    fn explore_beam_never_exceeds_max_live_snapshots_including_transient_child() {
+        let chaos = ChaosConfig {
+            drop_prob_ppm: 0,
+            partition_prob_ppm: 0,
+            crash_prob_ppm: 0,
+            ..ChaosConfig::default()
+        };
+        for max_live in [1usize, 2, 3, 4, 5] {
+            let cfg = ExploreConfig {
+                base_seed: Seed64(31),
+                num_nodes: 3,
+                bug_mode: 0,
+                strategy: ExploreStrategy::Beam { width: 8 },
+                max_depth: 4,
+                branch_factor: 6,
+                stride_steps: 2,
+                max_states: 64,
+                max_live_snapshots: max_live,
+                chaos: chaos.clone(),
+            };
+            let (_rep, peak_live) = run_snapshot_tree_explorer_inner(
+                &cfg,
+                |s, n| {
+                    Ok((0..n)
+                        .map(|i| {
+                            MockProtocolNode::new(
+                                NodeId(i),
+                                s.derive_node_rng(NodeId(i), IncarnationId(0)),
+                                None,
+                                None,
+                            )
+                        })
+                        .collect())
+                },
+                SpinBitstate::new(128 * 1024),
+            )
+            .unwrap();
+            assert!(
+                peak_live <= max_live,
+                "Beam mode breached max_live_snapshots={max_live} with peak_live={peak_live}"
+            );
+        }
+    }
+
+    #[test]
+    fn explore_bfs_and_dfs_honor_spin_bitstate_insert_and_check_return_value() {
+        let chaos = ChaosConfig {
+            drop_prob_ppm: 0,
+            partition_prob_ppm: 0,
+            crash_prob_ppm: 0,
+            ..ChaosConfig::default()
+        };
+        for strategy in [ExploreStrategy::Bfs, ExploreStrategy::Dfs] {
+            let cfg = ExploreConfig {
+                base_seed: Seed64(41),
+                num_nodes: 2,
+                bug_mode: 0,
+                strategy,
+                max_depth: 4,
+                branch_factor: 4,
+                stride_steps: 2,
+                max_states: 40,
+                max_live_snapshots: 32,
+                chaos: chaos.clone(),
+            };
+            let (full_rep, _) = run_snapshot_tree_explorer_inner(
+                &cfg,
+                |s, n| {
+                    Ok((0..n)
+                        .map(|i| {
+                            MockProtocolNode::new(
+                                NodeId(i),
+                                s.derive_node_rng(NodeId(i), IncarnationId(0)),
+                                None,
+                                None,
+                            )
+                        })
+                        .collect())
+                },
+                SpinBitstate::new(128 * 1024),
+            )
+            .unwrap();
+            // Pre-saturate a 1 KiB SpinBitstate so `insert_and_check` returns `false` on child
+            // states. If BFS/DFS honors the return value, it must prune them instead of enqueuing.
+            let mut saturated = SpinBitstate::new(1024);
+            for k in 0u128..20_000 {
+                let _ = saturated.insert_and_check(k.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            }
+            let (tiny_rep, _) = run_snapshot_tree_explorer_inner(
+                &cfg,
+                |s, n| {
+                    Ok((0..n)
+                        .map(|i| {
+                            MockProtocolNode::new(
+                                NodeId(i),
+                                s.derive_node_rng(NodeId(i), IncarnationId(0)),
+                                None,
+                                None,
+                            )
+                        })
+                        .collect())
+                },
+                saturated,
+            )
+            .unwrap();
+            assert!(
+                tiny_rep.unique_states < full_rep.unique_states,
+                "{strategy:?}: tiny SpinBitstate must prune states via insert_and_check return value (tiny={}, full={})",
+                tiny_rep.unique_states,
+                full_rep.unique_states
+            );
+            assert!(
+                tiny_rep.states_pruned > 0,
+                "{strategy:?}: expected pruned states from SpinBitstate"
+            );
+        }
     }
 }
