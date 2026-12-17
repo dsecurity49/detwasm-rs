@@ -8,7 +8,7 @@ What `detwasm-rs` `0.4.0` supports across platforms, WASI versions, and CLI tool
 | :--- | :--- | :--- |
 | **Repeatability** | Verified | The same seed, `.wasm` binary, workload, and fault config always produce identical memory, disk, socket, and trace hashes. |
 | **Portable Replay** | Verified | Schema v2 `.detrepro` files (backward-compatible with v1) verify the exact BLAKE3 hash of the guest `.wasm` file before replaying; shrunk cluster manifests resolve paths from any working directory. |
-| **Cross-Platform Parity** | Verified in CI | Linux (`x86_64`, `aarch64`), macOS (Apple Silicon in CI; Intel supported), and Windows (`x86_64`) produce matching canonical 4 KiB page-tree and state hashes. |
+| **Cross-Platform Parity** | Verified in CI | Linux (`x86_64` in CI; `aarch64` supported), macOS (Apple Silicon in CI; Intel supported), and Windows (`x86_64` in CI) produce matching canonical 4 KiB page-tree and state hashes. |
 
 ## Platform Snapshot Backends
 
@@ -28,7 +28,7 @@ What `detwasm-rs` `0.4.0` supports across platforms, WASI versions, and CLI tool
 | **Clocks** (monotonic, wall, timezone) | Supported | Supported | Exact virtual clocks with configurable UTC epoch, per-node offset, and linear drift. |
 | **Random** | Supported | Supported | Per-node seeded `ChaCha8` streams with domain separation. |
 | **CLI & Stdio** (args, env, exit, stdio) | Supported | Supported | Captured in-memory stdio, `/` working directory, non-TTY terminal stubs. |
-| **Filesystem** (files, dirs, stat, timestamps) | Supported | Supported | `strict`, `ext4`, and `xfs` crash profiles, lying `fsync`, torn 512B writes, quotas (`ENOSPC`), `EIO`, bitrot, misdirected writes, slow spikes, and double-crash `pathfinder`. |
+| **Filesystem** (files, dirs, stat, timestamps) | Supported | Supported | `strict`, `ext4`, `ext4-writeback`, and `xfs` crash profiles, lying `fsync`, torn 512B writes, quotas (`ENOSPC`), `EIO`, bitrot, misdirected writes, slow spikes, and double-crash `pathfinder`. |
 | **Symlinks & Hard Links** | Supported | Supported | Symlink loop detection (`ELOOP`), shared inodes (`nlink`), and parent-directory `fsync` crash rules (hard links also work on WASI 0.1). |
 | **Networking** (IPv4/IPv6 TCP, UDP, DNS, HTTP/1.1) | Supported | Supported | Optional per-node loopback isolation, rolling link clogs, asymmetric drops, heavy-tail Pareto latency, bandwidth limits, and slow-loris reads. |
 | **Cluster Faults** | Supported | Supported | Node/link partitions, link clogs, power-loss crashes, disk quotas, next-sync `EIO`, and sector corruption. |

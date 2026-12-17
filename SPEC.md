@@ -15,17 +15,16 @@ detwasm-sansio (#![no_std] zero-dependency guest SDK + WIT contract)
 
 detwasm-types
       │
-      ├──▶ detwasm-snap (4 KiB page tree, dirty tracking, XOR deltas, store)
-      ├──▶ detwasm-sim  (single-threaded event loop, clocks, schedulers, fault tape)
-      │         │
-      ├─────────┴──▶ detwasm-runtime (Wasmtime + VFS + sockets + WASI 0.1/0.2/0.3)
-      │                   │
-      └───────────────────┴──▶ detwasm-verify (swarm, explore, shrink, oracles, reports)
-                                    │
-                                    └──▶ detwasm-cli (CLI subcommands, triage, SARIF, studio)
+      └──▶ detwasm-snap (4 KiB page tree, dirty tracking, XOR deltas, store)
+                 │
+                 └──▶ detwasm-sim (single-threaded event loop, clocks, schedulers, fault tape)
+                            │
+                            ├──▶ detwasm-runtime (Wasmtime + VFS + sockets + WASI 0.1/0.2/0.3) ──┐
+                            │                                                                    ├──▶ detwasm-cli (CLI, triage, SARIF, studio)
+                            └──▶ detwasm-verify  (swarm, explore, shrink, oracles, reports) ─────┘
 ```
 
-- `detwasm-types`, `detwasm-snap`, `detwasm-sim`, and `detwasm-sansio` stay decoupled from `wasmtime` and host async runtimes; `detwasm-runtime` owns Wasmtime execution, and `detwasm-verify` / `detwasm-cli` build higher-level verification and CLI workflows on top.
+- `detwasm-types`, `detwasm-snap`, `detwasm-sim`, `detwasm-verify`, and `detwasm-sansio` stay decoupled from `wasmtime` and host async runtimes; `detwasm-runtime` owns Wasmtime execution, and `detwasm-cli` combines `detwasm-runtime` and `detwasm-verify` for CLI workflows.
 - `detwasm-sansio` has zero dependencies and shares the ABI/WIT contract (`wit/detwasm-sim.wit`) with the host actor harness.
 
 ---

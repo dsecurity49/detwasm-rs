@@ -13,7 +13,7 @@ use detwasm_verify::multiverse::{
     BlameConfig, ExploreConfig, ExploreStrategy, export_blame_html_report,
     run_counterfactual_blame, run_snapshot_tree_explorer,
 };
-use detwasm_verify::perfetto::export_perfetto_pftrace;
+use detwasm_verify::perfetto::{export_perfetto_pftrace, export_perfetto_pftrace_v2};
 use detwasm_verify::report::{HtmlReportInput, ReportStatus, export_html_report};
 use detwasm_verify::trace::{export_trace_v2_json, write_dettrace_v2};
 use detwasm_verify::{
@@ -565,11 +565,16 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 export_trace_v2_json(jp, &rep.trace_entries_v2)?;
             }
             if let Some(ref pf) = perfetto {
-                let (raw_b, zst_b) = export_perfetto_pftrace(pf, &rep.trace_entries)?;
+                let (entry_count, raw_b, zst_b) = if !rep.trace_entries_v2.is_empty() {
+                    let (r, z) = export_perfetto_pftrace_v2(pf, &rep.trace_entries_v2)?;
+                    (rep.trace_entries_v2.len(), r, z)
+                } else {
+                    let (r, z) = export_perfetto_pftrace(pf, &rep.trace_entries)?;
+                    (rep.trace_entries.len(), r, z)
+                };
                 println!(
-                    "  perfetto exported={} ({} entries, {}B proto -> {}B zstd)",
+                    "  perfetto exported={} ({entry_count} entries, {}B proto -> {}B zstd)",
                     pf.display(),
-                    rep.trace_entries.len(),
                     raw_b,
                     zst_b
                 );

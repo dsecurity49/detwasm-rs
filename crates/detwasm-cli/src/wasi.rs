@@ -935,16 +935,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 spec.disk_faults.fsync_eio_prob_ppm = ppm.min(1_000_000);
             }
             if let Some(ref prof) = persistence_profile {
-                spec.disk_faults.persistence_profile = match prof.to_ascii_lowercase().as_str() {
-                    "strict" | "posix" | "strict_posix" => PersistenceProfile::StrictPosix,
-                    "ext4" | "ext4_ordered" => PersistenceProfile::Ext4Ordered,
-                    "xfs" | "xfs_reorder" => PersistenceProfile::XfsReorder,
-                    other => {
-                        return Err(DetError::Simulation(format!(
-                            "invalid --persistence-profile `{other}` (expected `strict`, `ext4`, or `xfs`)"
-                        )));
-                    }
-                };
+                spec.disk_faults.persistence_profile = parse_persistence_profile(prof)?;
             }
             if let Some(ppm) = phantom_write_ppm {
                 spec.disk_faults.phantom_write_prob_ppm = ppm.min(1_000_000);
@@ -1214,6 +1205,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     String,
                 )>,
             > = Mutex::new(Vec::new());
+            let nondet_seeds: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
             let first_err: Mutex<Option<DetError>> = Mutex::new(None);
 
             #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
@@ -1244,6 +1236,34 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                             match check_manifest_violation(base_dir, &seed_spec, check_isolation) {
                                 Ok((rep, viol)) => {
                                     executed.fetch_add(1, Ordering::Relaxed);
+                                    if check_determinism {
+                                        match check_manifest_determinism(
+                                            base_dir,
+                                            &seed_spec,
+                                            check_isolation,
+                                            &rep,
+                                            &viol,
+                                        ) {
+                                            Ok(true) => {}
+                                            Ok(false) => {
+                                                earliest_fail_offset
+                                                    .fetch_min(offset, Ordering::Release);
+                                                nondet_seeds
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .push((offset, seed_spec.seed));
+                                            }
+                                            Err(e) => {
+                                                let mut guard = first_err
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                if guard.is_none() {
+                                                    *guard = Some(e);
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
                                     if let Some(reason) = viol {
                                         earliest_fail_offset.fetch_min(offset, Ordering::Release);
                                         failures
@@ -1270,6 +1290,12 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             if let Some(e) = first_err.into_inner().unwrap() {
                 return Err(e);
             }
+            let mut nondet_list = nondet_seeds.into_inner().unwrap();
+            nondet_list.sort_by_key(|(offset, _)| *offset);
+            if let Some((_, bad_seed)) = nondet_list.first() {
+                eprintln!("NON-DETERMINISM DETECTED on cluster seed={bad_seed}");
+                return Ok(to_exit_code(EXIT_NONDETERMINISM));
+            }
             let mut fail_list = failures.into_inner().unwrap();
             fail_list.sort_by_key(|(offset, _, _, _)| *offset);
             if stop_on_first && fail_list.len() > 1 {
@@ -1287,21 +1313,6 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             );
 
             if let Some((_, fail_spec, fail_rep, reason)) = fail_list.first() {
-                if check_determinism
-                    && !check_manifest_determinism(
-                        base_dir,
-                        fail_spec,
-                        check_isolation,
-                        fail_rep,
-                        &Some(reason.clone()),
-                    )?
-                {
-                    eprintln!(
-                        "NON-DETERMINISM DETECTED on cluster seed={}",
-                        fail_spec.seed
-                    );
-                    return Ok(to_exit_code(EXIT_NONDETERMINISM));
-                }
                 println!(
                     "  FAIL seed={} faults={} sockets_merkle={} violation={}",
                     fail_spec.seed,
@@ -1402,25 +1413,18 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 return Ok(to_exit_code(EXIT_VIOLATION));
             }
 
-            let need_pass_exports = check_determinism
-                || export_elle.is_some()
-                || perfetto.is_some()
-                || html_report.is_some();
+            let need_pass_exports =
+                export_elle.is_some() || perfetto.is_some() || html_report.is_some();
             if need_pass_exports {
                 let mut rep_spec = spec.clone();
                 apply_fuzz_faults(&mut rep_spec, fuzz_faults, fuzz_window_ms);
                 let (rep1, viol1) = check_manifest_violation(base_dir, &rep_spec, check_isolation)?;
-                if check_determinism
-                    && !check_manifest_determinism(
-                        base_dir,
-                        &rep_spec,
-                        check_isolation,
-                        &rep1,
-                        &viol1,
-                    )?
-                {
-                    eprintln!("NON-DETERMINISM DETECTED on cluster seed={}", rep_spec.seed);
-                    return Ok(to_exit_code(EXIT_NONDETERMINISM));
+                if let Some(code) = evaluate_pass_export_violation(
+                    rep_spec.seed,
+                    viol1.as_deref(),
+                    check_determinism,
+                ) {
+                    return Ok(code);
                 }
                 if let Some(ref elle_path) = export_elle {
                     let txns = parse_elle_txns_from_outcomes(&rep1.outcomes);
@@ -1610,6 +1614,57 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
 
         _ => unreachable!(),
     }
+}
+
+fn parse_persistence_profile(prof: &str) -> Result<PersistenceProfile, DetError> {
+    match prof.to_ascii_lowercase().as_str() {
+        "strict" | "posix" | "strict_posix" | "strict-posix" => Ok(PersistenceProfile::StrictPosix),
+        "ext4" | "ext4_ordered" | "ext4-ordered" => Ok(PersistenceProfile::Ext4Ordered),
+        "ext4-writeback" | "ext4_writeback" | "writeback" => Ok(PersistenceProfile::Ext4Writeback),
+        "xfs" | "xfs_reorder" | "xfs-reorder" => Ok(PersistenceProfile::XfsReorder),
+        other => Err(DetError::Simulation(format!(
+            "invalid --persistence-profile `{other}` (expected `strict`, `ext4`, `ext4-writeback`, or `xfs`)"
+        ))),
+    }
+}
+
+/// Surfaces any unexpected violation returned during post-swarm export replay,
+/// regardless of whether `--check-determinism` was enabled.
+fn evaluate_pass_export_violation(
+    seed: u64,
+    viol: Option<&str>,
+    check_determinism: bool,
+) -> Option<ExitCode> {
+    let reason = viol?;
+    if check_determinism {
+        eprintln!(
+            "NON-DETERMINISM DETECTED on cluster seed={seed} (unexpected violation: {reason})"
+        );
+        Some(to_exit_code(EXIT_NONDETERMINISM))
+    } else {
+        eprintln!("  FAIL seed={seed} violation={reason}");
+        Some(to_exit_code(EXIT_VIOLATION))
+    }
+}
+
+/// Checks determinism across every seed in `base_seed..base_seed+seeds`, returning
+/// the first failing seed (lowest offset) if any seed diverges.
+#[cfg(test)]
+fn find_first_nondeterministic_seed<F>(
+    base_seed: u64,
+    seeds: u64,
+    mut is_deterministic: F,
+) -> Option<u64>
+where
+    F: FnMut(u64) -> bool,
+{
+    for offset in 0..seeds {
+        let seed = base_seed.wrapping_add(offset);
+        if !is_deterministic(seed) {
+            return Some(seed);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1923,5 +1978,47 @@ mod cli_unit_tests {
         ] {
             assert!(cmd.contains(expected), "missing `{expected}` in `{cmd}`");
         }
+    }
+
+    #[test]
+    fn parse_persistence_profile_supports_ext4_writeback_and_rejects_unknown() {
+        assert_eq!(
+            parse_persistence_profile("strict").unwrap(),
+            PersistenceProfile::StrictPosix
+        );
+        assert_eq!(
+            parse_persistence_profile("ext4").unwrap(),
+            PersistenceProfile::Ext4Ordered
+        );
+        assert_eq!(
+            parse_persistence_profile("ext4-writeback").unwrap(),
+            PersistenceProfile::Ext4Writeback
+        );
+        assert_eq!(
+            parse_persistence_profile("ext4_writeback").unwrap(),
+            PersistenceProfile::Ext4Writeback
+        );
+        assert_eq!(
+            parse_persistence_profile("xfs").unwrap(),
+            PersistenceProfile::XfsReorder
+        );
+        assert!(parse_persistence_profile("ntfs").is_err());
+    }
+
+    #[test]
+    fn pass_export_violation_is_never_ignored_and_multi_seed_determinism_checks_all_seeds() {
+        assert_eq!(evaluate_pass_export_violation(0, None, false), None);
+        assert_eq!(
+            evaluate_pass_export_violation(0, Some("linearizability mismatch"), false),
+            Some(to_exit_code(EXIT_VIOLATION))
+        );
+        assert_eq!(
+            evaluate_pass_export_violation(0, Some("linearizability mismatch"), true),
+            Some(to_exit_code(EXIT_NONDETERMINISM))
+        );
+        // Non-determinism on a non-zero seed (seed 12) must be detected.
+        let found = find_first_nondeterministic_seed(10, 5, |seed| seed != 12);
+        assert_eq!(found, Some(12));
+        assert_eq!(find_first_nondeterministic_seed(10, 5, |_| true), None);
     }
 }

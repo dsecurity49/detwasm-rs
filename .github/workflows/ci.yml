@@ -20,6 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Linux x86_64, macOS Apple Silicon (aarch64), and Windows x86_64.
+        # Linux aarch64 release binaries are built in release.yml via cross-compilation.
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
@@ -44,10 +46,12 @@ jobs:
           cargo check --locked -p detwasm-sansio --target wasm32-unknown-unknown --no-default-features
           cargo check --locked -p detwasm-sansio --all-features
 
-      - name: Check rustdoc (zero warnings)
+      - name: Check rustdoc (zero warnings, including studio feature)
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --locked --workspace --no-deps
+        run: |
+          cargo doc --locked --workspace --no-deps
+          cargo doc --locked -p detwasm-cli --features studio --no-deps
 
       - name: Run full workspace test suite
         run: |

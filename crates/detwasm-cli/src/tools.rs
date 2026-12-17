@@ -10,7 +10,7 @@ use detwasm_runtime::{DetEngineOptions, WasmActorBlueprint};
 use detwasm_sim::{ChaosConfig, FaultTapeMode};
 use detwasm_types::{DetError, PageHash, Seed64, trace_kind};
 use detwasm_verify::ReproArtifact;
-use detwasm_verify::perfetto::export_perfetto_pftrace;
+use detwasm_verify::perfetto::{export_perfetto_pftrace, export_perfetto_pftrace_v2};
 use detwasm_verify::report::{HtmlReportInput, ReportStatus, export_html_report};
 use detwasm_verify::trace::{
     DETTRACE_VERSION_V2, diff_traces, diff_traces_v2, export_trace_json, export_trace_v2_json,
@@ -33,11 +33,18 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
         } => {
             let tf = read_dettrace(&trace)?;
             if let Some(ref pf) = perfetto {
-                let (raw_b, zst_b) = export_perfetto_pftrace(pf, &tf.entries)?;
+                let (entry_count, raw_b, zst_b) =
+                    if tf.header.version == DETTRACE_VERSION_V2 && !tf.entries_v2.is_empty() {
+                        let (r, z) = export_perfetto_pftrace_v2(pf, &tf.entries_v2)?;
+                        (tf.entries_v2.len(), r, z)
+                    } else {
+                        let (r, z) = export_perfetto_pftrace(pf, &tf.entries)?;
+                        (tf.entries.len(), r, z)
+                    };
                 println!(
                     "trace seed={} entries={} perfetto={} ({}B proto -> {}B zstd)",
                     tf.header.seed.0,
-                    tf.entries.len(),
+                    entry_count,
                     pf.display(),
                     raw_b,
                     zst_b
@@ -224,7 +231,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 Seed64(seed),
                 nodes,
                 bug_mode_bad,
-                chaos,
+                chaos.clone(),
                 FaultTapeMode::Record,
                 max_memory_bytes,
             )?;
@@ -282,36 +289,26 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     d.right_seq,
                     d.right_time_ns
                 );
-                let mut cg_exact = build_cluster_from_blueprint(
+                let mut cg_exact = replay_bisect_cluster_to_index(
                     &good_bp,
                     Seed64(seed),
                     nodes,
                     bug_mode_good,
-                    ChaosConfig::default(),
-                    FaultTapeMode::Record,
+                    chaos.clone(),
                     max_memory_bytes,
+                    d.index,
+                    steps,
                 )?;
-                cg_exact.enable_trace_recording(true);
-                for _ in 0..steps {
-                    if cg_exact.trace_entries.len() > d.index || !cg_exact.step_once()? {
-                        break;
-                    }
-                }
-                let mut cb_exact = build_cluster_from_blueprint(
+                let mut cb_exact = replay_bisect_cluster_to_index(
                     &bad_bp,
                     Seed64(seed),
                     nodes,
                     bug_mode_bad,
-                    ChaosConfig::default(),
-                    FaultTapeMode::Record,
+                    chaos.clone(),
                     max_memory_bytes,
+                    d.index,
+                    steps,
                 )?;
-                cb_exact.enable_trace_recording(true);
-                for _ in 0..steps {
-                    if cb_exact.trace_entries.len() > d.index || !cb_exact.step_once()? {
-                        break;
-                    }
-                }
                 if let (Ok((snap_g, _)), Ok((snap_b, _))) =
                     (cg_exact.snapshot(None), cb_exact.snapshot(None))
                     && let (Some(cg), Some(cb)) = (
@@ -757,4 +754,104 @@ compdef _detwasm detwasm"#,
         }
     }
     Ok(to_exit_code(EXIT_PASS))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_bisect_cluster_to_index(
+    bp: &WasmActorBlueprint,
+    seed: Seed64,
+    nodes: u32,
+    bug_mode: i32,
+    chaos: ChaosConfig,
+    max_memory_bytes: usize,
+    target_trace_index: usize,
+    steps: u64,
+) -> Result<detwasm_sim::SimCluster<detwasm_runtime::WasmActorNode>, DetError> {
+    let mut cluster = build_cluster_from_blueprint(
+        bp,
+        seed,
+        nodes,
+        bug_mode,
+        chaos,
+        FaultTapeMode::Record,
+        max_memory_bytes,
+    )?;
+    cluster.enable_trace_recording(true);
+    for _ in 0..steps {
+        if cluster.trace_entries.len() > target_trace_index || !cluster.step_once()? {
+            break;
+        }
+    }
+    Ok(cluster)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use detwasm_sim::SchedulerMode;
+    use detwasm_types::TraceEntryV2;
+    use detwasm_verify::trace::write_dettrace_v2;
+    use std::path::PathBuf;
+
+    fn workspace_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf()
+    }
+
+    #[test]
+    fn bisect_state_diff_replay_propagates_scheduler_and_pctcp_depth() {
+        let wasm_bytes =
+            std::fs::read(workspace_root().join("guests/kv_raft.wasm")).expect("read kv_raft");
+        let bp = WasmActorBlueprint::compile(&wasm_bytes, &DetEngineOptions::default(), false)
+            .expect("compile blueprint");
+        let chaos = ChaosConfig {
+            scheduler: crate::parse_scheduler_mode("pctcp", 4).expect("parse pctcp"),
+            ..ChaosConfig::default()
+        };
+        let cluster =
+            replay_bisect_cluster_to_index(&bp, Seed64(7), 3, 0, chaos, 16 * 1024 * 1024, 5, 20)
+                .expect("replay bisect cluster");
+        assert_eq!(
+            cluster.chaos.scheduler,
+            SchedulerMode::Pctcp {
+                depth: 4,
+                window_ms: 50
+            }
+        );
+    }
+
+    #[test]
+    fn trace_v2_perfetto_export_writes_pftrace() {
+        let dir = std::env::temp_dir().join("detwasm_cli_perfetto_v2_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let trace_path = dir.join("sample_v2.dettrace.zst");
+        let pf_path = dir.join("sample_v2.pftrace");
+        let entries = vec![
+            TraceEntryV2::new(1, 0, 1_000, 0, 0, 100, trace_kind::TICK, 0, 8, [0u8; 16]),
+            TraceEntryV2::new(
+                2,
+                1,
+                2_000,
+                0,
+                1,
+                100,
+                trace_kind::DELIVER_MSG,
+                0,
+                8,
+                [0u8; 16],
+            ),
+        ];
+        write_dettrace_v2(&trace_path, Seed64(42), PageHash::ZERO, &entries)
+            .expect("write v2 trace");
+        let tf = read_dettrace(&trace_path).expect("read v2 trace");
+        assert_eq!(tf.header.version, DETTRACE_VERSION_V2);
+        assert_eq!(tf.entries_v2.len(), 2);
+        let (raw_b, zst_b) =
+            export_perfetto_pftrace_v2(&pf_path, &tf.entries_v2).expect("export v2 pftrace");
+        assert!(raw_b > 0 && zst_b > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

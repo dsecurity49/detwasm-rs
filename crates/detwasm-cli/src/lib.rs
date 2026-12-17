@@ -310,7 +310,7 @@ pub enum Command {
         /// Antithesis Amnesia fsyncgate EIO probability (`0..=1_000_000` ppm).
         #[arg(long)]
         fsync_eio_ppm: Option<u32>,
-        /// OS filesystem persistence profile (`strict`, `ext4`, or `xfs`).
+        /// OS filesystem persistence profile (`strict`, `ext4`, `ext4-writeback`, or `xfs`).
         #[arg(long)]
         persistence_profile: Option<String>,
         /// Phantom/dropped-write probability on durable storage (`0..=1_000_000` ppm).

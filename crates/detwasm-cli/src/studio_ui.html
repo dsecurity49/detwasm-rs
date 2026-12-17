@@ -219,14 +219,50 @@
     }
   }
 
+  let scrubController = null;
+  let scrubSeq = 0;
+  let scrubBusy = false;
+  let queuedSliderStep = null;
+  let sliderRaf = null;
+
   async function scrubTo(step) {
-    const res = await fetch(`/api/scrub?step=${step}&token=${encodeURIComponent(token)}`, {
-      method: "POST",
-    });
-    if (res.ok) renderFrame(await res.json());
+    if (scrubController) scrubController.abort();
+    const controller = new AbortController();
+    scrubController = controller;
+    const mySeq = ++scrubSeq;
+    scrubBusy = true;
+    try {
+      const res = await fetch(`/api/scrub?step=${step}&token=${encodeURIComponent(token)}`, {
+        method: "POST",
+        signal: controller.signal,
+      });
+      if (mySeq === scrubSeq && res.ok) renderFrame(await res.json());
+    } catch (err) {
+      if (err && err.name !== "AbortError") {
+        $("status").textContent = "ERROR";
+        $("status").className = "viol";
+      }
+    } finally {
+      if (mySeq === scrubSeq) {
+        scrubBusy = false;
+        scrubController = null;
+      }
+    }
   }
 
-  $("scrubber").addEventListener("input", (e) => scrubTo(Number(e.target.value)));
+  $("scrubber").addEventListener("input", (e) => {
+    queuedSliderStep = Number(e.target.value);
+    if (sliderRaf === null) {
+      sliderRaf = requestAnimationFrame(() => {
+        sliderRaf = null;
+        if (queuedSliderStep !== null) {
+          const target = queuedSliderStep;
+          queuedSliderStep = null;
+          scrubTo(target);
+        }
+      });
+    }
+  });
   $("prevBtn").addEventListener("click", () => scrubTo(Math.max(0, currentStep - 1)));
   $("nextBtn").addEventListener("click", () => scrubTo(Math.min(maxSteps, currentStep + 1)));
   $("playBtn").addEventListener("click", () => {
@@ -235,7 +271,7 @@
   });
 
   setInterval(() => {
-    if (playing && currentStep < maxSteps) scrubTo(currentStep + 1);
+    if (playing && !scrubBusy && currentStep < maxSteps) scrubTo(currentStep + 1);
   }, 67);
 
   const wsProto = location.protocol === "https:" ? "wss:" : "ws:";

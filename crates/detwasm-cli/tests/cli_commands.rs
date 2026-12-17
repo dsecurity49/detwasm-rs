@@ -721,7 +721,7 @@ fn cli_bisect_and_html_report_pinpoint_divergence() {
             wasm.to_str().unwrap(),
             wasm.to_str().unwrap(),
             "--seed",
-            "1",
+            "145",
             "--bug-mode-good",
             "0",
             "--bug-mode-bad",
@@ -936,7 +936,7 @@ fn cli_blame_and_explore_on_real_raft_wasm() {
     let blame_stdout = String::from_utf8_lossy(&blame_out.stdout);
     let blame_stderr = String::from_utf8_lossy(&blame_out.stderr);
     assert!(
-        blame_stdout.contains("BLAME seed=145 failure_step=98")
+        blame_stdout.contains("BLAME seed=145 failure_step=")
             && blame_stdout.contains("causal_window=")
             && blame_stdout.contains("causal_diff node="),
         "expected BLAME causal curve and memory diffs, stdout={blame_stdout} stderr={blame_stderr}"

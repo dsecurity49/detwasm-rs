@@ -391,9 +391,11 @@ pub fn ws_accept_key(client_key: &str) -> String {
     base64_encode(&sha1_digest(buf.as_bytes()))
 }
 
-fn encode_ws_text_frame(payload: &[u8]) -> Vec<u8> {
+const STUDIO_MAX_WS_CLIENT_PAYLOAD_BYTES: usize = 64 * 1024;
+
+fn encode_ws_frame(first_byte: u8, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(payload.len() + 10);
-    frame.push(0x81); // FIN + text frame
+    frame.push(first_byte);
     if payload.len() <= 125 {
         frame.push(payload.len() as u8);
     } else if payload.len() <= 65_535 {
@@ -405,6 +407,94 @@ fn encode_ws_text_frame(payload: &[u8]) -> Vec<u8> {
     }
     frame.extend_from_slice(payload);
     frame
+}
+
+fn encode_ws_text_frame(payload: &[u8]) -> Vec<u8> {
+    encode_ws_frame(0x81, payload)
+}
+
+enum WsClientFrame {
+    Ping(Vec<u8>),
+    Close(Vec<u8>),
+    Other,
+    Timeout,
+    Closed,
+    ProtocolError,
+}
+
+/// Reads and unmasks a single RFC 6455 client WebSocket frame with bounded payload size.
+fn read_ws_client_frame<R: std::io::Read>(reader: &mut R) -> WsClientFrame {
+    let mut b0 = [0u8; 1];
+    match reader.read(&mut b0) {
+        Ok(0) => return WsClientFrame::Closed,
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            return WsClientFrame::Timeout;
+        }
+        Err(_) => return WsClientFrame::Closed,
+    }
+    let mut b1 = [0u8; 1];
+    if reader.read_exact(&mut b1).is_err() {
+        return WsClientFrame::Closed;
+    }
+    let fin = (b0[0] & 0x80) != 0;
+    let opcode = b0[0] & 0x0F;
+    let masked = (b1[0] & 0x80) != 0;
+    let len7 = (b1[0] & 0x7F) as u64;
+    if !masked {
+        return WsClientFrame::ProtocolError;
+    }
+    let payload_len = match len7 {
+        0..=125 => len7 as usize,
+        126 => {
+            let mut ext = [0u8; 2];
+            if reader.read_exact(&mut ext).is_err() {
+                return WsClientFrame::Closed;
+            }
+            u16::from_be_bytes(ext) as usize
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            if reader.read_exact(&mut ext).is_err() {
+                return WsClientFrame::Closed;
+            }
+            let len64 = u64::from_be_bytes(ext);
+            if len64 > STUDIO_MAX_WS_CLIENT_PAYLOAD_BYTES as u64 {
+                return WsClientFrame::ProtocolError;
+            }
+            len64 as usize
+        }
+        _ => return WsClientFrame::ProtocolError,
+    };
+    let is_control = opcode >= 0x8;
+    if is_control && (!fin || payload_len > 125) {
+        return WsClientFrame::ProtocolError;
+    }
+    if payload_len > STUDIO_MAX_WS_CLIENT_PAYLOAD_BYTES {
+        return WsClientFrame::ProtocolError;
+    }
+    let mut mask = [0u8; 4];
+    if reader.read_exact(&mut mask).is_err() {
+        return WsClientFrame::Closed;
+    }
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 && reader.read_exact(&mut payload).is_err() {
+        return WsClientFrame::Closed;
+    }
+    for (idx, byte) in payload.iter_mut().enumerate() {
+        *byte ^= mask[idx & 3];
+    }
+    match opcode {
+        0x8 => WsClientFrame::Close(payload),
+        0x9 => WsClientFrame::Ping(payload),
+        0x0 | 0x1 | 0x2 | 0xA => WsClientFrame::Other,
+        _ => WsClientFrame::ProtocolError,
+    }
 }
 
 /// CoW checkpoint-accelerated simulation timeline supporting `< 20 ms` scrubbing.
@@ -693,8 +783,30 @@ fn parse_query_param(target: &str, key: &str) -> Option<String> {
 
 fn is_loopback_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
-    let host_only = h.split(':').next().unwrap_or("");
-    matches!(host_only, "127.0.0.1" | "localhost" | "[::1]")
+    if let Some(rest) = h.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        return addr == "::1";
+    }
+    let (host_only, port_opt) = match h.split_once(':') {
+        Some((host_part, port_part)) => (host_part, Some(port_part)),
+        None => (h.as_str(), None),
+    };
+    if let Some(port_str) = port_opt
+        && (port_str.is_empty() || port_str.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    matches!(host_only, "127.0.0.1" | "localhost")
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
@@ -810,12 +922,32 @@ fn try_acquire_client_slot(
     None
 }
 
+const STUDIO_SCRUB_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn handle_client(
+    stream: TcpStream,
+    token: &str,
+    worker_tx: &mpsc::Sender<WorkerCommand>,
+    latest_frame: &Arc<Mutex<StudioFrame>>,
+    shutdown: &Arc<AtomicBool>,
+) {
+    handle_client_with_timeout(
+        stream,
+        token,
+        worker_tx,
+        latest_frame,
+        shutdown,
+        STUDIO_SCRUB_TIMEOUT,
+    );
+}
+
+fn handle_client_with_timeout(
     mut stream: TcpStream,
     token: &str,
     worker_tx: &mpsc::Sender<WorkerCommand>,
     latest_frame: &Arc<Mutex<StudioFrame>>,
     shutdown: &Arc<AtomicBool>,
+    scrub_timeout: Duration,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -850,6 +982,7 @@ fn handle_client(
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     let mut total_header_bytes = 0usize;
     let mut header_count = 0usize;
+    let mut host_count = 0usize;
     loop {
         #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
         let now_inst = Instant::now();
@@ -906,7 +1039,21 @@ fn handle_client(
             drain_unread_nonblocking(&mut stream);
             return;
         };
-        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        let key = k.trim().to_ascii_lowercase();
+        if key == "host" {
+            host_count = host_count.saturating_add(1);
+        }
+        headers.insert(key, v.trim().to_string());
+    }
+    if host_count != 1 {
+        let _ = write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain",
+            b"missing or duplicate Host header",
+        );
+        drain_unread_nonblocking(&mut stream);
+        return;
     }
     if let Some(host) = headers.get("host")
         && !is_loopback_host(host)
@@ -987,7 +1134,7 @@ fn handle_client(
             let mut last_sent_step: Option<u64> = None;
             let mut last_sent_seq_id: Option<u64> = None;
             let mut idle_ticks = 0u32;
-            while !shutdown.load(Ordering::Acquire) {
+            'ws_loop: while !shutdown.load(Ordering::Acquire) {
                 let frame = latest_frame
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1031,7 +1178,48 @@ fn handle_client(
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(STUDIO_FRAME_INTERVAL_MS));
+                // Poll client RFC 6455 frames until the next 15 Hz push tick.
+                #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+                let next_tick = Instant::now() + Duration::from_millis(STUDIO_FRAME_INTERVAL_MS);
+                loop {
+                    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+                    let now_inst = Instant::now();
+                    if now_inst >= next_tick || shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let wait = next_tick
+                        .saturating_duration_since(now_inst)
+                        .max(Duration::from_millis(1));
+                    let _ = reader.get_ref().set_read_timeout(Some(wait));
+                    match read_ws_client_frame(&mut reader) {
+                        WsClientFrame::Ping(payload) => {
+                            let pong = encode_ws_frame(0x8A, &payload);
+                            if stream.write_all(&pong).is_err() || stream.flush().is_err() {
+                                break 'ws_loop;
+                            }
+                        }
+                        WsClientFrame::Close(payload) => {
+                            let code = if payload.len() >= 2 {
+                                &payload[..2]
+                            } else {
+                                &[]
+                            };
+                            let close = encode_ws_frame(0x88, code);
+                            let _ = stream.write_all(&close);
+                            let _ = stream.flush();
+                            break 'ws_loop;
+                        }
+                        WsClientFrame::ProtocolError => {
+                            let close = encode_ws_frame(0x88, &1002u16.to_be_bytes());
+                            let _ = stream.write_all(&close);
+                            let _ = stream.flush();
+                            break 'ws_loop;
+                        }
+                        WsClientFrame::Closed => break 'ws_loop,
+                        WsClientFrame::Timeout => break,
+                        WsClientFrame::Other => {}
+                    }
+                }
             }
         } else {
             let _ = write_http_response(
@@ -1067,17 +1255,20 @@ fn handle_client(
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
             let (reply_tx, reply_rx) = mpsc::channel();
-            if worker_tx
-                .send(WorkerCommand::Scrub {
-                    step,
-                    reply: reply_tx,
-                })
-                .is_ok()
-                && let Ok(res) = reply_rx.recv_timeout(Duration::from_secs(5))
-            {
-                match res {
-                    Ok(frame) => {
-                        *latest_frame.lock().unwrap_or_else(|e| e.into_inner()) = frame.clone();
+            match worker_tx.send(WorkerCommand::Scrub {
+                step,
+                reply: reply_tx,
+            }) {
+                Err(_) => {
+                    let _ = write_http_response(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "application/json",
+                        br#"{"error":"studio worker unavailable"}"#,
+                    );
+                }
+                Ok(()) => match reply_rx.recv_timeout(scrub_timeout) {
+                    Ok(Ok(frame)) => {
                         if let Ok(json) = serde_json::to_vec(&frame) {
                             let _ = write_http_response(
                                 &mut stream,
@@ -1087,15 +1278,32 @@ fn handle_client(
                             );
                         }
                     }
-                    Err(msg) => {
+                    Ok(Err(msg)) => {
+                        let body = serde_json::json!({ "error": msg }).to_string();
                         let _ = write_http_response(
                             &mut stream,
                             "500 Internal Server Error",
-                            "text/plain",
-                            msg.as_bytes(),
+                            "application/json",
+                            body.as_bytes(),
                         );
                     }
-                }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let _ = write_http_response(
+                            &mut stream,
+                            "504 Gateway Timeout",
+                            "application/json",
+                            br#"{"error":"scrub timed out"}"#,
+                        );
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let _ = write_http_response(
+                            &mut stream,
+                            "503 Service Unavailable",
+                            "application/json",
+                            br#"{"error":"studio worker disconnected"}"#,
+                        );
+                    }
+                },
             }
         }
         (_, "/" | "/index.html" | "/api/state" | "/api/scrub") => {
@@ -1108,6 +1316,27 @@ fn handle_client(
         }
         _ => {
             let _ = write_http_response(&mut stream, "404 Not Found", "text/plain", b"not found");
+        }
+    }
+}
+
+/// Serializes scrub execution and `latest_frame` publication on the single worker thread
+/// so concurrent `/api/scrub` handlers can never overwrite newer frames with older ones.
+fn run_studio_worker(
+    mut engine: StudioTimelineEngine,
+    worker_rx: mpsc::Receiver<WorkerCommand>,
+    latest_frame: Arc<Mutex<StudioFrame>>,
+) {
+    while let Ok(cmd) = worker_rx.recv() {
+        match cmd {
+            WorkerCommand::Scrub { step, reply } => {
+                let res = engine.scrub(step).map_err(|e| e.to_string());
+                if let Ok(ref frame) = res {
+                    *latest_frame.lock().unwrap_or_else(|e| e.into_inner()) = frame.clone();
+                }
+                let _ = reply.send(res);
+            }
+            WorkerCommand::Shutdown => break,
         }
     }
 }
@@ -1165,16 +1394,9 @@ pub fn run_studio(cfg: StudioConfig) -> Result<ExitCode, DetError> {
         .map_err(|e| DetError::Simulation(format!("studio local_addr: {e}")))?;
 
     let (worker_tx, worker_rx) = mpsc::channel::<WorkerCommand>();
+    let worker_latest = Arc::clone(&latest_frame);
     let worker_handle = std::thread::spawn(move || {
-        while let Ok(cmd) = worker_rx.recv() {
-            match cmd {
-                WorkerCommand::Scrub { step, reply } => {
-                    let res = engine.scrub(step).map_err(|e| e.to_string());
-                    let _ = reply.send(res);
-                }
-                WorkerCommand::Shutdown => break,
-            }
-        }
+        run_studio_worker(engine, worker_rx, worker_latest);
     });
 
     println!("detwasm studio listening on http://{bound_addr}/?token={token}");
@@ -1498,5 +1720,235 @@ mod tests {
         // Scrubbing back to `stride` touches it as MRU (tail of lru_order).
         let _ = engine.scrub(stride).expect("scrub to first stride ckpt");
         assert_eq!(engine.lru_order.back().copied(), Some(stride));
+    }
+
+    fn build_masked_client_ws_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+        let mut out = vec![0x80 | (opcode & 0x0F), 0x80 | (payload.len() as u8)];
+        out.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            out.push(b ^ mask[i & 3]);
+        }
+        out
+    }
+
+    fn read_server_ws_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).expect("read ws header");
+        let opcode = hdr[0] & 0x0F;
+        let len7 = (hdr[1] & 0x7F) as usize;
+        let len = match len7 {
+            0..=125 => len7,
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).expect("read len16");
+                u16::from_be_bytes(ext) as usize
+            }
+            _ => panic!("unexpected large ws frame in test"),
+        };
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            stream.read_exact(&mut payload).expect("read ws payload");
+        }
+        (opcode, payload)
+    }
+
+    fn dummy_studio_frame() -> StudioFrame {
+        StudioFrame {
+            step: 0,
+            max_steps: 10,
+            num_nodes: 1,
+            sim_time_ns: 0,
+            merkle_root: String::new(),
+            fault_count: 0,
+            violation_count: 0,
+            violation_message: None,
+            checkpoints_cached: 1,
+            scrub_latency_us: 1,
+            recent_events: Vec::new(),
+            memory_diffs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn loopback_host_handles_ipv6_brackets_and_rejects_missing_or_duplicate_host() {
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("localhost:7878"));
+        assert!(is_loopback_host("127.0.0.1:7878"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("[::1]:7878"));
+        assert!(is_loopback_origin("http://[::1]:7878"));
+        assert!(!is_loopback_host("[::1]:99999"));
+        assert!(!is_loopback_host("[::2]:7878"));
+        assert!(!is_loopback_host("evil.example:7878"));
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = generate_session_token();
+        let latest = Arc::new(Mutex::new(dummy_studio_frame()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::channel::<WorkerCommand>();
+
+        let tok_srv = token.clone();
+        let latest_srv = Arc::clone(&latest);
+        let sd_srv = Arc::clone(&shutdown);
+        let tx_srv = tx.clone();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((conn, _)) = listener.accept() {
+                    handle_client(conn, &tok_srv, &tx_srv, &latest_srv, &sd_srv);
+                }
+            }
+        });
+
+        let send_req = |req: String| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(req.as_bytes());
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        };
+
+        // Missing Host -> 400
+        let r_missing = send_req(format!("GET /api/state?token={token} HTTP/1.1\r\n\r\n"));
+        assert!(r_missing.starts_with("HTTP/1.1 400"), "got: {r_missing}");
+
+        // Duplicate Host -> 400
+        let r_dup = send_req(format!(
+            "GET /api/state?token={token} HTTP/1.1\r\nHost: localhost\r\nHost: 127.0.0.1\r\n\r\n"
+        ));
+        assert!(r_dup.starts_with("HTTP/1.1 400"), "got: {r_dup}");
+
+        // Non-loopback Host -> 403
+        let r_evil = send_req(format!(
+            "GET /api/state?token={token} HTTP/1.1\r\nHost: evil.com\r\n\r\n"
+        ));
+        assert!(r_evil.starts_with("HTTP/1.1 403"), "got: {r_evil}");
+
+        // IPv6 loopback Host with port -> 200
+        let r_ipv6 = send_req(format!(
+            "GET /api/state?token={token} HTTP/1.1\r\nHost: [::1]:7878\r\n\r\n"
+        ));
+        assert!(r_ipv6.starts_with("HTTP/1.1 200 OK"), "got: {r_ipv6}");
+
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn websocket_responds_to_ping_and_closes_cleanly_releasing_client_slot() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = generate_session_token();
+        let latest = Arc::new(Mutex::new(dummy_studio_frame()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
+        let (tx, _rx) = mpsc::channel::<WorkerCommand>();
+
+        let tok_srv = token.clone();
+        let latest_srv = Arc::clone(&latest);
+        let sd_srv = Arc::clone(&shutdown);
+        let active_srv = Arc::clone(&active);
+        let tx_srv = tx.clone();
+        let srv = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let _guard = try_acquire_client_slot(&active_srv, 4).expect("slot");
+            handle_client(conn, &tok_srv, &tx_srv, &latest_srv, &sd_srv);
+        });
+
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let upgrade_req = format!(
+            "GET /ws?token={token} HTTP/1.1\r\n             Host: [::1]:7878\r\n             Upgrade: websocket\r\n             Connection: Upgrade\r\n             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        s.write_all(upgrade_req.as_bytes()).unwrap();
+
+        // Read HTTP 101 response header up to \r\n\r\n.
+        let mut resp_hdr = Vec::new();
+        let mut b = [0u8; 1];
+        while !resp_hdr.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut b).unwrap();
+            resp_hdr.push(b[0]);
+        }
+        let hdr_str = String::from_utf8_lossy(&resp_hdr);
+        assert!(hdr_str.starts_with("HTTP/1.1 101 Switching Protocols"));
+
+        // Drain initial full delta text frame.
+        let (op0, _) = read_server_ws_frame(&mut s);
+        assert_eq!(op0, 0x1, "expected initial text frame");
+
+        // Send masked Ping and expect unmasked Pong echoing payload.
+        let ping = build_masked_client_ws_frame(0x9, b"ping-42", [0x12, 0x34, 0x56, 0x78]);
+        s.write_all(&ping).unwrap();
+        let mut got_pong = false;
+        for _ in 0..4 {
+            let (op, payload) = read_server_ws_frame(&mut s);
+            if op == 0xA {
+                assert_eq!(payload, b"ping-42");
+                got_pong = true;
+                break;
+            }
+        }
+        assert!(got_pong, "server must reply to Ping with Pong");
+
+        // Send masked Close(1000) and expect Close reply + slot release.
+        let close =
+            build_masked_client_ws_frame(0x8, &1000u16.to_be_bytes(), [0xAA, 0xBB, 0xCC, 0xDD]);
+        s.write_all(&close).unwrap();
+        let mut got_close = false;
+        for _ in 0..4 {
+            let (op, payload) = read_server_ws_frame(&mut s);
+            if op == 0x8 {
+                assert_eq!(payload, 1000u16.to_be_bytes());
+                got_close = true;
+                break;
+            }
+        }
+        assert!(got_close, "server must reply to Close with Close");
+
+        srv.join().unwrap();
+        assert_eq!(
+            active.load(Ordering::Acquire),
+            0,
+            "client slot must be released"
+        );
+    }
+
+    #[test]
+    fn scrub_endpoint_returns_504_json_on_timeout() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = generate_session_token();
+        let latest = Arc::new(Mutex::new(dummy_studio_frame()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, _rx_stalled) = mpsc::channel::<WorkerCommand>();
+
+        let tok_srv = token.clone();
+        let latest_srv = Arc::clone(&latest);
+        let sd_srv = Arc::clone(&shutdown);
+        let tx_srv = tx.clone();
+        let srv = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            handle_client_with_timeout(
+                conn,
+                &tok_srv,
+                &tx_srv,
+                &latest_srv,
+                &sd_srv,
+                Duration::from_millis(50),
+            );
+        });
+
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req =
+            format!("POST /api/scrub?step=5&token={token} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 504 Gateway Timeout"),
+            "got: {resp}"
+        );
+        assert!(resp.contains("application/json"));
+        assert!(resp.contains("scrub timed out"));
+        srv.join().unwrap();
     }
 }

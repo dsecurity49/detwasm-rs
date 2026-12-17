@@ -46,12 +46,76 @@ impl SymbolLocation {
     }
 }
 
+fn is_dwarf_tombstone(addr: u64) -> bool {
+    addr == 0 || addr == u32::MAX as u64 || addr == u64::MAX
+}
+
+fn is_absolute_source_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with('\\')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'))
+}
+
+fn trim_trailing_seps(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\'])
+}
+
+/// Joins DWARF `comp_dir`, `dir`, and `base` handling both DWARF <=4 (dir_index 0 == comp_dir)
+/// and DWARF 5 (include_directories[0] already contains comp_dir) without duplicating prefixes.
+fn join_dwarf_path(
+    comp_dir: Option<&str>,
+    dir: Option<&str>,
+    base: &str,
+    dwarf_version: u16,
+    dir_index: u64,
+) -> String {
+    if is_absolute_source_path(base) {
+        return base.to_string();
+    }
+    let clean_dir = dir.filter(|d| !d.is_empty());
+    let clean_comp = comp_dir.filter(|cd| !cd.is_empty());
+    let mut full = String::new();
+    match clean_dir {
+        Some(d) if is_absolute_source_path(d) || (dwarf_version >= 5 && dir_index == 0) => {
+            full.push_str(trim_trailing_seps(d));
+            full.push('/');
+        }
+        Some(d) => {
+            if let Some(cd) = clean_comp {
+                full.push_str(trim_trailing_seps(cd));
+                full.push('/');
+            }
+            if d != "." {
+                full.push_str(trim_trailing_seps(d));
+                full.push('/');
+            }
+        }
+        None => {
+            if let Some(cd) = clean_comp {
+                full.push_str(trim_trailing_seps(cd));
+                full.push('/');
+            }
+        }
+    }
+    full.push_str(base);
+    full
+}
+
 #[derive(Debug, Clone, Default)]
 struct ModuleSymInfo {
     debug_sections: BTreeMap<String, Vec<u8>>,
     func_names: BTreeMap<u32, String>,
     code_ranges: Vec<(u64, u64, u32)>,
     imported_func_count: u32,
+    /// File offset of this core module's `\0asm` header (0 for standalone modules, >0 inside components).
+    module_file_base: u64,
+    /// File offset of the code section inside the outer binary (for subtracting from body ranges).
+    code_section_file_base: u64,
+    /// Core-module-relative code section start/end (matches Wasmtime `FrameInfo::module_offset`).
     code_section_base: u64,
     code_section_end: u64,
     defined_idx: u32,
@@ -120,9 +184,22 @@ impl ModuleSymInfo {
             };
             let mut rows = program.rows();
             let mut best_match: Option<(u64, String, Option<u64>, Option<u64>)> = None;
+            let mut in_seq = false;
+            let mut in_tombstone_seq = false;
             while let Ok(Some((line_header, row))) = rows.next_row() {
                 let addr = row.address();
+                if !in_seq {
+                    in_seq = true;
+                    in_tombstone_seq = is_dwarf_tombstone(addr);
+                }
                 if row.end_sequence() {
+                    let was_tombstone = in_tombstone_seq;
+                    in_seq = false;
+                    in_tombstone_seq = false;
+                    if was_tombstone || is_dwarf_tombstone(addr) {
+                        best_match = None;
+                        continue;
+                    }
                     if let Some((best_addr, file, line, col)) = best_match.take()
                         && code_offset >= best_addr
                         && code_offset < addr
@@ -131,7 +208,11 @@ impl ModuleSymInfo {
                     }
                     continue;
                 }
+                if in_tombstone_seq || is_dwarf_tombstone(addr) {
+                    continue;
+                }
                 if addr <= code_offset {
+                    let dwarf_version = line_header.version();
                     let file_name = row
                         .file(line_header)
                         .and_then(|f| {
@@ -150,19 +231,13 @@ impl ModuleSymInfo {
                                 .as_ref()
                                 .and_then(|s| s.to_string().ok())
                                 .map(|s| s.to_string());
-                            let mut full = String::new();
-                            if let Some(d) = dir.filter(|d| !d.is_empty()) {
-                                if !d.starts_with('/')
-                                    && let Some(cd) = comp_dir.filter(|cd| !cd.is_empty())
-                                {
-                                    full.push_str(cd.trim_end_matches('/'));
-                                    full.push('/');
-                                }
-                                full.push_str(d.trim_end_matches('/'));
-                                full.push('/');
-                            }
-                            full.push_str(&base);
-                            Some(full)
+                            Some(join_dwarf_path(
+                                comp_dir.as_deref(),
+                                dir.as_deref(),
+                                &base,
+                                dwarf_version,
+                                f.directory_index(),
+                            ))
                         })
                         .unwrap_or_else(|| "<unknown>".to_string());
                     let line = row.line().map(|n| n.get());
@@ -200,16 +275,28 @@ impl WasmSymbolizer {
     pub fn from_wasm(wasm_bytes: &[u8]) -> Self {
         let mut sym = Self::default();
         let mut scope_stack: Vec<Option<usize>> = Vec::new();
+        let mut pending_module_base: Option<u64> = None;
 
         for payload in Parser::new(0).parse_all(wasm_bytes) {
             let Ok(payload) = payload else {
                 break;
             };
             match payload {
-                Payload::Version { encoding, .. } => {
+                Payload::ModuleSection {
+                    unchecked_range, ..
+                } => {
+                    pending_module_base = Some(unchecked_range.start as u64);
+                }
+                Payload::Version {
+                    encoding, range, ..
+                } => {
                     if encoding == wasmparser::Encoding::Module {
                         let idx = sym.modules.len();
-                        sym.modules.push(ModuleSymInfo::default());
+                        let file_base = pending_module_base.take().unwrap_or(range.start as u64);
+                        sym.modules.push(ModuleSymInfo {
+                            module_file_base: file_base,
+                            ..ModuleSymInfo::default()
+                        });
                         scope_stack.push(Some(idx));
                     } else {
                         scope_stack.push(None);
@@ -231,16 +318,18 @@ impl WasmSymbolizer {
                 Payload::CodeSectionStart { range, .. } => {
                     if let Some(Some(mod_idx)) = scope_stack.last().copied() {
                         let m = &mut sym.modules[mod_idx];
-                        m.code_section_base = range.start as u64;
-                        m.code_section_end = range.end as u64;
+                        m.code_section_file_base = range.start as u64;
+                        m.code_section_base =
+                            (range.start as u64).saturating_sub(m.module_file_base);
+                        m.code_section_end = (range.end as u64).saturating_sub(m.module_file_base);
                     }
                 }
                 Payload::CodeSectionEntry(body) => {
                     if let Some(Some(mod_idx)) = scope_stack.last().copied() {
                         let m = &mut sym.modules[mod_idx];
                         let r = body.range();
-                        let rel_start = (r.start as u64).saturating_sub(m.code_section_base);
-                        let rel_end = (r.end as u64).saturating_sub(m.code_section_base);
+                        let rel_start = (r.start as u64).saturating_sub(m.code_section_file_base);
+                        let rel_end = (r.end as u64).saturating_sub(m.code_section_file_base);
                         let func_idx = m.imported_func_count.saturating_add(m.defined_idx);
                         m.code_ranges.push((rel_start, rel_end, func_idx));
                         m.defined_idx = m.defined_idx.saturating_add(1);
@@ -611,6 +700,44 @@ pub struct SarifFinding {
     pub replay_command: String,
 }
 
+/// Normalizes and RFC 3986 percent-encodes a file path for SARIF `artifactLocation.uri`,
+/// formatting POSIX absolute paths as `file:///...` and Windows drive paths as `file:///C:/...`.
+fn normalize_sarif_artifact_uri(raw: &str) -> String {
+    if raw.starts_with("file://") {
+        return raw.to_string();
+    }
+    let slashed = raw.replace('\\', "/");
+    let bytes = slashed.as_bytes();
+    let is_win_drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'/');
+    let trimmed = if is_win_drive {
+        slashed.as_str()
+    } else {
+        slashed.strip_prefix("./").unwrap_or(&slashed)
+    };
+    let mut encoded = String::with_capacity(trimmed.len() + 8);
+    for (idx, &b) in trimmed.as_bytes().iter().enumerate() {
+        if b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/')
+            || (is_win_drive && idx == 1 && b == b':')
+        {
+            encoded.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(encoded, "%{b:02X}");
+        }
+    }
+    if is_win_drive {
+        format!("file:///{encoded}")
+    } else if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        encoded
+    }
+}
+
 /// Builds a valid SARIF 2.1.0 JSON document (`$schema`, `version: "2.1.0"`, `runs`).
 pub fn build_sarif_2_1_0(findings: &[SarifFinding]) -> serde_json::Value {
     let rules: Vec<serde_json::Value> = SarifRuleId::ALL
@@ -625,19 +752,7 @@ pub fn build_sarif_2_1_0(findings: &[SarifFinding]) -> serde_json::Value {
         })
         .collect();
 
-    let normalize_sarif_uri = |raw: &str| -> String {
-        let slashed = raw.replace('\\', "/");
-        let trimmed = slashed.strip_prefix("./").unwrap_or(&slashed);
-        let encoded = trimmed
-            .replace(' ', "%20")
-            .replace('#', "%23")
-            .replace('?', "%3F");
-        if encoded.starts_with('/') {
-            format!("file://{encoded}")
-        } else {
-            encoded
-        }
-    };
+    let normalize_sarif_uri = normalize_sarif_artifact_uri;
 
     let results: Vec<serde_json::Value> = findings
         .iter()
@@ -1116,5 +1231,159 @@ mod tests {
         assert_eq!(sym.named_function_count(), 2);
         // Each module retains its own isolated func index 0 (not shifted to 1 by the sibling module).
         assert_eq!(sym.symbolize_function(0), "raft_commit_entry");
+    }
+
+    #[test]
+    fn component_code_section_base_is_core_module_relative() {
+        let mod_a = minimal_wasm_with_name_section();
+        let core_sym = WasmSymbolizer::from_wasm(&mod_a);
+        let core_base = core_sym.code_section_base;
+        let first_off = core_sym.first_code_offset().expect("core code offset");
+
+        let mut comp = vec![0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+        for m in [&mod_a, &mod_a] {
+            comp.push(0x01);
+            encode_leb_u32(m.len() as u32, &mut comp);
+            comp.extend_from_slice(m);
+        }
+        let comp_sym = WasmSymbolizer::from_wasm(&comp);
+        assert_eq!(
+            comp_sym.code_section_base, core_base,
+            "component primary code_section_base must be relative to nested core module"
+        );
+        let loc = comp_sym.symbolize_trap_frame(&WasmTrapFrame {
+            func_index: 0,
+            module_offset: Some(core_base + first_off),
+            func_name: None,
+        });
+        assert_eq!(loc.function, "raft_commit_entry");
+        assert_eq!(loc.code_offset, first_off);
+    }
+
+    #[test]
+    fn dwarf_4_and_5_path_join_and_tombstone_filtering_work() {
+        // DWARF 4: dir_index 0 yields dir=None -> must still prepend comp_dir.
+        assert_eq!(
+            join_dwarf_path(Some("/repo"), None, "src/lib.rs", 4, 0),
+            "/repo/src/lib.rs"
+        );
+        // DWARF 4: relative dir -> comp_dir + dir + base.
+        assert_eq!(
+            join_dwarf_path(Some("/repo/"), Some("src/"), "lib.rs", 4, 1),
+            "/repo/src/lib.rs"
+        );
+        // DWARF 5: dir_index 0 already equals comp_dir -> must NOT duplicate comp_dir.
+        assert_eq!(
+            join_dwarf_path(Some("rel_repo"), Some("rel_repo"), "lib.rs", 5, 0),
+            "rel_repo/lib.rs"
+        );
+        // Absolute base path must never be prefixed.
+        assert_eq!(
+            join_dwarf_path(Some("/repo"), Some("src"), "/abs/main.rs", 5, 1),
+            "/abs/main.rs"
+        );
+        assert_eq!(
+            join_dwarf_path(Some("C:\\repo"), Some("src"), "C:\\abs\\main.rs", 4, 1),
+            "C:\\abs\\main.rs"
+        );
+
+        // Synthetic DWARF v4 unit with a tombstone sequence at addr=0 (covering 0..0x20)
+        // followed by a live sequence at addr=0x10..0x20 (file "live.rs", line 77).
+        let debug_abbrev = vec![
+            1,    // abbrev code 1
+            0x11, // DW_TAG_compile_unit
+            0,    // DW_CHILDREN_no
+            0x10, 0x17, // DW_AT_stmt_list, DW_FORM_sec_offset
+            0x1b, 0x08, // DW_AT_comp_dir, DW_FORM_string
+            0, 0, // end attributes
+            0, // end abbrev table
+        ];
+        let mut debug_info_body = Vec::new();
+        debug_info_body.extend_from_slice(&4u16.to_le_bytes()); // DWARF v4
+        debug_info_body.extend_from_slice(&0u32.to_le_bytes()); // abbrev_offset = 0
+        debug_info_body.push(4); // address_size = 4
+        debug_info_body.push(1); // abbrev code 1
+        debug_info_body.extend_from_slice(&0u32.to_le_bytes()); // stmt_list = 0
+        debug_info_body.extend_from_slice(b"/workspace\0"); // comp_dir
+        let mut debug_info = (debug_info_body.len() as u32).to_le_bytes().to_vec();
+        debug_info.extend_from_slice(&debug_info_body);
+
+        let mut line_hdr = vec![
+            1,    // min_inst_len
+            1,    // max_ops_per_inst
+            1,    // default_is_stmt
+            0xfb, // line_base = -5
+            14,   // line_range
+            13,   // opcode_base
+        ];
+        line_hdr.extend_from_slice(&[0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]); // std opcode lengths
+        line_hdr.push(0); // empty include_directories
+        // file 1: dead.rs (dir_index=0)
+        line_hdr.extend_from_slice(b"dead.rs\0");
+        line_hdr.extend_from_slice(&[0, 0, 0]);
+        // file 2: live.rs (dir_index=0)
+        line_hdr.extend_from_slice(b"live.rs\0");
+        line_hdr.extend_from_slice(&[0, 0, 0]);
+        line_hdr.push(0); // end file_names
+
+        let mut line_prog = Vec::new();
+        // Sequence 1 (TOMBSTONE at addr 0): sets file=1 (dead.rs), line=10, advances to 0x10 and 0x20.
+        line_prog.extend_from_slice(&[0, 5, 2, 0, 0, 0, 0]); // DW_LNE_set_address(0)
+        line_prog.extend_from_slice(&[3, 9]); // DW_LNS_advance_line(+9 => line 10)
+        line_prog.push(1); // DW_LNS_copy (addr=0, line=10)
+        line_prog.extend_from_slice(&[2, 0x10]); // DW_LNS_advance_pc(0x10)
+        line_prog.push(1); // DW_LNS_copy (addr=0x10, dead.rs:10)
+        line_prog.extend_from_slice(&[2, 0x10]); // DW_LNS_advance_pc(0x10 => 0x20)
+        line_prog.extend_from_slice(&[0, 1, 1]); // DW_LNE_end_sequence
+        // Sequence 2 (LIVE at addr 0x10..0x20): file=2 (live.rs), line=77.
+        line_prog.extend_from_slice(&[0, 5, 2, 0x10, 0, 0, 0]); // DW_LNE_set_address(0x10)
+        line_prog.extend_from_slice(&[4, 2]); // DW_LNS_set_file(2)
+        line_prog.extend_from_slice(&[3, 0xcc, 0x00]); // DW_LNS_advance_line(+76 => line 77, SLEB128)
+        line_prog.push(1); // DW_LNS_copy (addr=0x10, live.rs:77)
+        line_prog.extend_from_slice(&[2, 0x10]); // DW_LNS_advance_pc(0x10 => 0x20)
+        line_prog.extend_from_slice(&[0, 1, 1]); // DW_LNE_end_sequence
+
+        let mut line_body = Vec::new();
+        line_body.extend_from_slice(&4u16.to_le_bytes()); // DWARF v4
+        line_body.extend_from_slice(&(line_hdr.len() as u32).to_le_bytes());
+        line_body.extend_from_slice(&line_hdr);
+        line_body.extend_from_slice(&line_prog);
+        let mut debug_line = (line_body.len() as u32).to_le_bytes().to_vec();
+        debug_line.extend_from_slice(&line_body);
+
+        let mut m = ModuleSymInfo::default();
+        m.debug_sections
+            .insert(".debug_abbrev".to_string(), debug_abbrev);
+        m.debug_sections
+            .insert(".debug_info".to_string(), debug_info);
+        m.debug_sections
+            .insert(".debug_line".to_string(), debug_line);
+
+        assert_eq!(
+            m.lookup_dwarf_line(0x04),
+            None,
+            "tombstone sequence must be ignored"
+        );
+        let resolved = m
+            .lookup_dwarf_line(0x14)
+            .expect("live sequence must resolve");
+        assert_eq!(resolved.0, "/workspace/live.rs");
+        assert_eq!(resolved.1, Some(77));
+    }
+
+    #[test]
+    fn sarif_uri_normalizes_windows_drives_and_percent_encodes() {
+        assert_eq!(
+            normalize_sarif_artifact_uri("C:\\Users\\Alice Smith\\100%#1\\main.rs"),
+            "file:///C:/Users/Alice%20Smith/100%25%231/main.rs"
+        );
+        assert_eq!(
+            normalize_sarif_artifact_uri("/home/dev/my app [1]?.wasm"),
+            "file:///home/dev/my%20app%20%5B1%5D%3F.wasm"
+        );
+        assert_eq!(
+            normalize_sarif_artifact_uri("./guests/kv_raft.wasm"),
+            "guests/kv_raft.wasm"
+        );
     }
 }
