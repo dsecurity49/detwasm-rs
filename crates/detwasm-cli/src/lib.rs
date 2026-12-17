@@ -51,7 +51,7 @@ pub mod exit_codes {
     about = "Deterministic WebAssembly cluster simulator & CoW time-travel debugger"
 )]
 pub struct Cli {
-    /// Global soft memory ceiling per guest actor / snapshot budget in MiB (default: 16 MiB per actor).
+    /// Global soft memory ceiling per guest actor / snapshot budget in MiB (default: 16 MiB for core actors, 64 MiB for WASI guests).
     #[arg(long, global = true, value_name = "MIB")]
     pub mem_limit_mib: Option<u64>,
 
@@ -731,9 +731,7 @@ pub fn exit_code_for_error(err: &DetError) -> u8 {
                 || m.starts_with("invalid len in --")
                 || m.starts_with("unsupported shell ")
                 || m.starts_with("--seeds must be")
-                || m.starts_with("--probe-mem")
-                || m.starts_with("invalid cluster manifest:")
-                || m.starts_with("parse cluster manifest:");
+                || m.starts_with("--probe-mem");
             if is_usage {
                 exit_codes::EXIT_USAGE
             } else {
@@ -867,6 +865,18 @@ mod tests {
         assert_eq!(
             exit_code_for_error(&DetError::Simulation("--seeds must be >= 1".to_string())),
             exit_codes::EXIT_USAGE
+        );
+        assert_eq!(
+            exit_code_for_error(&DetError::Simulation(
+                "invalid cluster manifest: bad field".to_string()
+            )),
+            exit_codes::EXIT_ERROR
+        );
+        assert_eq!(
+            exit_code_for_error(&DetError::Simulation(
+                "parse cluster manifest: unexpected EOF".to_string()
+            )),
+            exit_codes::EXIT_ERROR
         );
         assert_eq!(
             exit_code_for_error(&DetError::Runtime("wasm trap".to_string())),

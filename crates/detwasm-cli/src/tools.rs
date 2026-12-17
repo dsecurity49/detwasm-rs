@@ -68,11 +68,14 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     .entries
                     .iter()
                     .any(|e| e.event_kind == trace_kind::VIOLATION);
-                let merkle = tf
-                    .entries
-                    .last()
-                    .map(|e| PageHash(e.state_merkle_root).to_hex())
-                    .unwrap_or_else(|| PageHash::ZERO.to_hex());
+                let merkle = if tf.header.version == DETTRACE_VERSION_V2 {
+                    "n/a (v2)".to_string()
+                } else {
+                    tf.entries
+                        .last()
+                        .map(|e| PageHash(e.state_merkle_root).to_hex())
+                        .unwrap_or_else(|| PageHash::ZERO.to_hex())
+                };
                 let bytes = export_html_report(
                     hp,
                     &HtmlReportInput {
@@ -252,11 +255,14 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                         status,
                         merkle_root: rep_bad.cluster_merkle_root.to_hex(),
                         replay_cmd: Some(format!(
-                            "detwasm run {} --seed {} --bug-mode {} --steps {}",
+                            "detwasm run {} --seed {} --nodes {} --bug-mode {} --steps {} --scheduler {} --pctcp-depth {}",
                             bad_wasm.display(),
                             seed,
+                            nodes,
                             bug_mode_bad,
-                            steps
+                            steps,
+                            scheduler,
+                            pctcp_depth
                         )),
                         entries: rep_bad.trace_entries.clone(),
                         sometimes_counts: rep_bad.sometimes.counts.clone(),
@@ -662,6 +668,18 @@ fn run_validate(manifest: &Path) -> Result<ExitCode, DetError> {
                     disk_cfg.fsync_eio_prob_ppm,
                 )?;
                 check_ppm(
+                    "fault.disk_cfg.read_bitrot_prob_ppm",
+                    disk_cfg.read_bitrot_prob_ppm,
+                )?;
+                check_ppm(
+                    "fault.disk_cfg.write_misdirect_prob_ppm",
+                    disk_cfg.write_misdirect_prob_ppm,
+                )?;
+                check_ppm(
+                    "fault.disk_cfg.phantom_write_prob_ppm",
+                    disk_cfg.phantom_write_prob_ppm,
+                )?;
+                check_ppm(
                     "fault.disk_cfg.crash_corrupt_prob_ppm",
                     disk_cfg.crash_corrupt_prob_ppm,
                 )?;
@@ -852,6 +870,116 @@ mod tests {
         let (raw_b, zst_b) =
             export_perfetto_pftrace_v2(&pf_path, &tf.entries_v2).expect("export v2 pftrace");
         assert!(raw_b > 0 && zst_b > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trace_v2_html_report_avoids_fake_zero_merkle_root() {
+        let dir = std::env::temp_dir().join("detwasm_cli_trace_v2_html_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let trace_path = dir.join("sample_v2.dettrace.zst");
+        let html_path = dir.join("sample_v2.html");
+        let entries = vec![TraceEntryV2::new(
+            1,
+            0,
+            1_000,
+            0,
+            0,
+            100,
+            trace_kind::TICK,
+            0,
+            8,
+            [0u8; 16],
+        )];
+        write_dettrace_v2(&trace_path, Seed64(7), PageHash::ZERO, &entries)
+            .expect("write v2 trace");
+        let _ = dispatch(
+            Command::Trace {
+                trace: trace_path,
+                perfetto: None,
+                export_json: None,
+                html_report: Some(html_path.clone()),
+            },
+            None,
+        )
+        .expect("trace --html-report");
+        let html = std::fs::read_to_string(&html_path).expect("read html");
+        assert!(html.contains("n/a (v2)"), "expected n/a (v2) in html");
+        assert!(!html.contains(">0000000000000000</div>"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bisect_html_report_replay_cmd_includes_nodes_scheduler_and_pctcp_depth() {
+        let dir = std::env::temp_dir().join("detwasm_cli_bisect_html_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let html_path = dir.join("bisect.html");
+        let wasm = workspace_root().join("guests/kv_raft.wasm");
+        let _ = dispatch(
+            Command::Bisect {
+                good_wasm: wasm.clone(),
+                bad_wasm: wasm,
+                seed: 9,
+                nodes: 5,
+                bug_mode_good: 0,
+                bug_mode_bad: 1,
+                steps: 25,
+                scheduler: "pctcp".to_string(),
+                pctcp_depth: 4,
+                html_report: Some(html_path.clone()),
+            },
+            None,
+        )
+        .expect("bisect --html-report");
+        let html = std::fs::read_to_string(&html_path).expect("read bisect html");
+        assert!(html.contains("--nodes 5"), "missing --nodes in {html}");
+        assert!(
+            html.contains("--scheduler pctcp"),
+            "missing --scheduler in {html}"
+        );
+        assert!(
+            html.contains("--pctcp-depth 4"),
+            "missing --pctcp-depth in {html}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_power_loss_disk_fault_ppms() {
+        let dir = std::env::temp_dir().join("detwasm_cli_validate_ppm_test");
+        let _ = std::fs::create_dir_all(&dir);
+        for field in [
+            "read_bitrot_prob_ppm",
+            "write_misdirect_prob_ppm",
+            "phantom_write_prob_ppm",
+        ] {
+            let mut disk_cfg = detwasm_runtime::vfs::DiskFaultConfig::default();
+            match field {
+                "read_bitrot_prob_ppm" => disk_cfg.read_bitrot_prob_ppm = 1_000_001,
+                "write_misdirect_prob_ppm" => disk_cfg.write_misdirect_prob_ppm = 1_000_001,
+                "phantom_write_prob_ppm" => disk_cfg.phantom_write_prob_ppm = 1_000_001,
+                _ => unreachable!(),
+            }
+            let manifest = dir.join(format!("{field}.json"));
+            let mut spec: WasiClusterManifest = serde_json::from_str(
+                r#"{"seed":1,"wasi_version":"p2","nodes":[{"id":0,"component":"a.wasm","args":[]}],"faults":[]}"#,
+            )
+            .expect("parse base manifest");
+            spec.faults
+                .push(detwasm_runtime::wasi_p2::WasiClusterFault::PowerLossCrash {
+                    at_ms: 10,
+                    node: detwasm_types::NodeId(0),
+                    restart_args: None,
+                    disk_cfg,
+                });
+            let json = serde_json::to_string_pretty(&spec).expect("serialize manifest");
+            std::fs::write(&manifest, json).expect("write manifest");
+            let err = run_validate(&manifest).expect_err("must reject > 1_000_000 ppm");
+            assert!(
+                err.to_string().contains(field),
+                "expected error mentioning {field}, got: {err}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

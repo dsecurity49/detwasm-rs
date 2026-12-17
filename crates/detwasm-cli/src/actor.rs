@@ -190,6 +190,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             sarif,
             triage_bundle,
         } => {
+            let (workers, guided_batch_size) = normalize_swarm_workers(jobs, seeds)?;
             let wasm_bytes = std::fs::read(&wasm)?;
             let wasm_hash = hash_file_bytes(&wasm_bytes);
             let chaos = ChaosConfig {
@@ -204,7 +205,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             let cfg = SwarmConfig {
                 base_seed,
                 total_seeds: seeds,
-                workers: jobs,
+                workers,
                 max_steps_per_seed: steps,
                 stop_on_first,
                 required_sometimes: require_sometimes,
@@ -216,8 +217,8 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 let gcfg = GuidedSwarmConfig {
                     base_seed,
                     total_runs: seeds,
-                    batch_size: (jobs * 4).max(8),
-                    workers: jobs,
+                    batch_size: guided_batch_size,
+                    workers,
                     max_steps_per_run: steps,
                     champions_per_assertion,
                     stop_on_first,
@@ -247,7 +248,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 };
                 println!(
                     "guided_swarm workers={} executed={}/{} branches={} champions={} elapsed={:.1}ms failures={} hb_novelty={}{cov_str} sometimes={:?}",
-                    jobs,
+                    workers,
                     grep.runs_executed,
                     seeds,
                     grep.prefix_branches_executed,
@@ -283,7 +284,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 };
                 println!(
                     "swarm workers={} executed={}/{} elapsed={:.1}ms failures={} hb_novelty={}{cov_str} sometimes={:?}",
-                    jobs,
+                    workers,
                     rep.seeds_executed,
                     seeds,
                     dt,
@@ -1055,5 +1056,33 @@ fn record_step_probes(
             "globals": globals_by_node,
             "memory": mem_dumps,
         }));
+    }
+}
+
+fn normalize_swarm_workers(jobs: usize, seeds: u64) -> Result<(usize, usize), DetError> {
+    if seeds == 0 {
+        return Err(DetError::Simulation("--seeds must be >= 1".to_string()));
+    }
+    let max_workers = usize::try_from(seeds).unwrap_or(usize::MAX).max(1);
+    let workers = jobs.clamp(1, max_workers);
+    let guided_batch_size = jobs.saturating_mul(4).max(8);
+    Ok((workers, guided_batch_size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exit_codes::EXIT_USAGE;
+
+    #[test]
+    fn swarm_workers_rejects_zero_seeds_clamps_and_saturates() {
+        let err = normalize_swarm_workers(4, 0).expect_err("--seeds 0 must fail");
+        assert_eq!(crate::exit_code_for_error(&err), EXIT_USAGE);
+        assert_eq!(normalize_swarm_workers(16, 3).unwrap(), (3, 64));
+        assert_eq!(normalize_swarm_workers(0, 5).unwrap(), (1, 8));
+        assert_eq!(
+            normalize_swarm_workers(usize::MAX, 4).unwrap(),
+            (4, usize::MAX)
+        );
     }
 }

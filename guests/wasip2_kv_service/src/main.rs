@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -7,17 +7,37 @@ use std::time::{Duration, Instant};
 const ADDR: &str = "127.0.0.1:9100";
 const WAL_PATH: &str = "/kv.wal";
 
+fn wal_checksum(k: i32, v: i32) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in k.to_le_bytes().into_iter().chain(v.to_le_bytes()) {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Torn-write-safe WAL recovery: reads raw bytes, validates newline framing, UTF-8,
+/// and per-record FNV-1a checksums so a corrupt/truncated record never discards valid entries.
 fn load_wal() -> BTreeMap<i32, i32> {
     let mut map = BTreeMap::new();
-    let Ok(mut f) = File::open(WAL_PATH) else {
+    let Ok(bytes) = std::fs::read(WAL_PATH) else {
         return map;
     };
-    let mut text = String::new();
-    if f.read_to_string(&mut text).is_ok() {
-        for line in text.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() == 2 {
-                if let (Ok(k), Ok(v)) = (parts[0].parse::<i32>(), parts[1].parse::<i32>()) {
+    for raw_line in bytes.split_inclusive(|&b| b == b'\n') {
+        if !raw_line.ends_with(b"\n") {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            continue;
+        };
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() == 3 {
+            if let (Ok(k), Ok(v), Ok(csum)) = (
+                parts[0].parse::<i32>(),
+                parts[1].parse::<i32>(),
+                u32::from_str_radix(parts[2], 16),
+            ) {
+                if csum == wal_checksum(k, v) {
                     map.insert(k, v);
                 }
             }
@@ -58,14 +78,18 @@ fn run_server(bug_no_fsync: bool) {
             let parts: Vec<&str> = line.split_whitespace().collect();
             match parts.as_slice() {
                 ["PUT", k_s, v_s] => {
-                    let k: i32 = k_s.parse().unwrap();
-                    let v: i32 = v_s.parse().unwrap();
+                    let (Ok(k), Ok(v)) = (k_s.parse::<i32>(), v_s.parse::<i32>()) else {
+                        let _ = writeln!(stream, "ERR");
+                        let _ = stream.flush();
+                        continue;
+                    };
                     let mut f = OpenOptions::new()
                         .create(true)
                         .append(true)
                         .open(WAL_PATH)
                         .expect("open wal");
-                    writeln!(f, "{k} {v}").expect("append wal");
+                    let csum = wal_checksum(k, v);
+                    writeln!(f, "{k} {v} {csum:08x}").expect("append wal");
                     if !bug_no_fsync {
                         f.sync_all().expect("sync_all wal");
                     }
@@ -74,7 +98,11 @@ fn run_server(bug_no_fsync: bool) {
                     stream.flush().expect("flush");
                 }
                 ["GET", k_s] => {
-                    let k: i32 = k_s.parse().unwrap();
+                    let Ok(k) = k_s.parse::<i32>() else {
+                        let _ = writeln!(stream, "ERR");
+                        let _ = stream.flush();
+                        continue;
+                    };
                     match store.get(&k) {
                         Some(v) => writeln!(stream, "VAL {v}").expect("reply VAL"),
                         None => writeln!(stream, "NONE").expect("reply NONE"),

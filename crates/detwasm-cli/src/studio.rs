@@ -21,9 +21,7 @@ use std::time::{Duration, Instant};
 
 use detwasm_runtime::{DetEngineOptions, WasmActorBlueprint, WasmActorNode};
 use detwasm_sim::{ChaosConfig, FaultTapeMode, SimCluster};
-use detwasm_snap::{
-    RevolveAction, braid_recency_keep_steps, diff_node_snapshots, revolve_reverse_schedule,
-};
+use detwasm_snap::{braid_recency_keep_steps, diff_node_snapshots};
 use detwasm_types::{DetError, Seed64, SnapshotId};
 use serde::{Deserialize, Serialize};
 
@@ -552,21 +550,13 @@ impl StudioTimelineEngine {
         )?;
         cluster.enable_trace_recording(true);
         let (snap0, _) = cluster.snapshot(None)?;
+        cluster.snapshots.retain(snap0);
 
         // Bound checkpoint slots within STUDIO_CHECKPOINT_BUDGET_BYTES (512 MiB) assuming
         // worst-case ~256 KiB delta per CoW snapshot (capped at 2048 slots).
         let max_checkpoints = (STUDIO_CHECKPOINT_BUDGET_BYTES / (256 * 1024)).clamp(16, 2048);
-        let schedule = revolve_reverse_schedule(max_steps.max(1) as usize, max_checkpoints.min(32));
-        let checkpoint_stride = schedule
-            .iter()
-            .find_map(|a| match a {
-                RevolveAction::Advance { from_step, to_step } if to_step > from_step => {
-                    Some((to_step - from_step) as u64)
-                }
-                _ => None,
-            })
-            .unwrap_or(16)
-            .clamp(4, 32);
+        let stride_budget = (max_checkpoints.min(32) as u64).max(1);
+        let checkpoint_stride = (max_steps.max(1) / stride_budget).max(1).clamp(4, 32);
 
         let mut checkpoints = BTreeMap::new();
         checkpoints.insert(0, snap0);
@@ -624,11 +614,13 @@ impl StudioTimelineEngine {
                 self.lru_order.remove(pos);
             }
             if let Some(evicted_sid) = self.checkpoints.remove(&victim) {
-                // Reclaim underlying CoW PageTree + CasSlabArena pages immediately.
+                // Release both Studio's retain pin and the creation ref so pages reclaim immediately.
+                self.cluster.snapshots.release(evicted_sid);
                 self.cluster.release_snapshot(evicted_sid);
             }
         }
         let (sid, _) = self.cluster.snapshot(None)?;
+        self.cluster.snapshots.retain(sid);
         self.checkpoints.insert(step, sid);
         self.lru_order.push_back(step);
         Ok(())
@@ -757,6 +749,15 @@ impl StudioTimelineEngine {
             recent_events,
             memory_diffs,
         })
+    }
+}
+
+impl Drop for StudioTimelineEngine {
+    fn drop(&mut self) {
+        for (_, sid) in std::mem::take(&mut self.checkpoints) {
+            self.cluster.snapshots.release(sid);
+            self.cluster.release_snapshot(sid);
+        }
     }
 }
 
@@ -1950,5 +1951,50 @@ mod tests {
         assert!(resp.contains("application/json"));
         assert!(resp.contains("scrub timed out"));
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn studio_cached_checkpoints_survive_store_budget_pressure() {
+        let root = workspace_root();
+        let wasm_bytes = std::fs::read(root.join("guests/kv_raft.wasm")).expect("read kv_raft");
+        let mut engine =
+            StudioTimelineEngine::new(&wasm_bytes, Seed64(5), 3, 0, 100, 16 * 1024 * 1024)
+                .expect("init studio engine");
+        let f0 = engine.scrub(0).expect("scrub 0");
+        assert!(!f0.merkle_root.is_empty());
+
+        // Force aggressive SnapshotStore budget GC; retained Studio checkpoints must survive.
+        engine.cluster.snapshots.set_memory_budget_bytes(Some(1));
+        let _ = engine.scrub(80).expect("scrub 80 under budget pressure");
+        assert!(engine.checkpoints.len() >= 3);
+        for (&step, &sid) in &engine.checkpoints {
+            assert!(
+                engine.cluster.snapshots.get(sid).is_some(),
+                "cached checkpoint at step {step} was evicted behind Studio's back"
+            );
+        }
+        let f0_again = engine.scrub(0).expect("scrub back to 0");
+        assert_eq!(f0_again.merkle_root, f0.merkle_root);
+
+        // Lowering Studio's own LRU cap must release both refs so live snapshots stay bounded.
+        engine.max_checkpoints = 4;
+        let _ = engine.scrub(100).expect("scrub 100 with small cache cap");
+        assert!(engine.live_snapshot_count() <= engine.checkpoints.len());
+    }
+
+    #[test]
+    fn studio_startup_computes_stride_in_o1_for_huge_steps() {
+        let root = workspace_root();
+        let wasm_bytes = std::fs::read(root.join("guests/kv_raft.wasm")).expect("read kv_raft");
+        let engine = StudioTimelineEngine::new(
+            &wasm_bytes,
+            Seed64(1),
+            1,
+            0,
+            10_000_000_000,
+            16 * 1024 * 1024,
+        )
+        .expect("init studio with huge max_steps");
+        assert!((4..=32).contains(&engine.checkpoint_stride));
     }
 }

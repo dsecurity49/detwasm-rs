@@ -143,9 +143,10 @@ impl ModuleSymInfo {
             .unwrap_or_else(|| format!("wasm_pc[0x{code_offset:x}]"));
 
         if let Some((file, line, column)) = self.lookup_dwarf_line(code_offset) {
+            let file = (!file.is_empty() && file != "<unknown>").then_some(file);
             return SymbolLocation {
                 function: fallback_func,
-                file: Some(file),
+                file,
                 line,
                 column,
                 code_offset,
@@ -761,14 +762,14 @@ pub fn build_sarif_2_1_0(findings: &[SarifFinding]) -> serde_json::Value {
                 .iter()
                 .position(|r| *r == f.rule_id)
                 .unwrap_or(0);
-            let has_source = f.location.as_ref().and_then(|l| l.file.as_ref()).is_some();
-            let raw_uri = match &f.location {
-                Some(loc) if loc.file.is_some() => {
-                    loc.file.clone().unwrap_or_else(|| f.artifact_uri.clone())
-                }
-                _ => f.artifact_uri.clone(),
-            };
-            let uri = normalize_sarif_uri(&raw_uri);
+            let source_file = f
+                .location
+                .as_ref()
+                .and_then(|l| l.file.as_deref())
+                .filter(|p| !p.is_empty() && *p != "<unknown>");
+            let has_source = source_file.is_some();
+            let raw_uri = source_file.unwrap_or(&f.artifact_uri);
+            let uri = normalize_sarif_uri(raw_uri);
             let mut phys = serde_json::json!({
                 "artifactLocation": { "uri": uri }
             });
@@ -1385,5 +1386,28 @@ mod tests {
             normalize_sarif_artifact_uri("./guests/kv_raft.wasm"),
             "guests/kv_raft.wasm"
         );
+    }
+
+    #[test]
+    fn sarif_unknown_dwarf_file_falls_back_to_wasm_artifact_uri() {
+        let finding = SarifFinding {
+            rule_id: SarifRuleId::DETWASM001,
+            message: "invariant failed".to_string(),
+            artifact_uri: "./guests/kv_raft.wasm".to_string(),
+            location: Some(SymbolLocation {
+                function: "step".to_string(),
+                file: Some("<unknown>".to_string()),
+                line: Some(12),
+                column: None,
+                code_offset: 0x10,
+            }),
+            seed: 42,
+            merkle_root: "abcd".to_string(),
+            replay_command: "detwasm run guests/kv_raft.wasm --seed 42".to_string(),
+        };
+        let sarif = build_sarif_2_1_0(&[finding]);
+        let phys = &sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
+        assert_eq!(phys["artifactLocation"]["uri"], "guests/kv_raft.wasm");
+        assert!(phys.get("region").is_none());
     }
 }
