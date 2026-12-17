@@ -330,6 +330,25 @@ pub enum PersistenceOp {
         /// Canonical directory path.
         path: String,
     },
+    /// Regular file creation.
+    Create {
+        /// Canonical file path.
+        path: String,
+    },
+    /// Hard-link creation.
+    Link {
+        /// Existing target canonical path.
+        existing: String,
+        /// New link canonical path.
+        new_path: String,
+    },
+    /// Symbolic-link creation.
+    Symlink {
+        /// Raw symlink target.
+        target: String,
+        /// Canonical symlink path.
+        link_path: String,
+    },
 }
 
 /// Single deduplicated post-crash filesystem image produced by [`DetVfs::enumerate_crash_images`].
@@ -1136,9 +1155,13 @@ impl DetVfs {
         path: &str,
         follow_final: bool,
     ) -> Result<String, VfsError> {
+        if path.is_empty() {
+            return Err(VfsError::NotFound);
+        }
         if path.contains('\0') {
             return Err(VfsError::InvalidPath);
         }
+        let has_trailing_slash = path.len() > 1 && path.ends_with('/');
         let mut parts: Vec<String> = Vec::new();
         let mut remaining: VecDeque<String> = path
             .split('/')
@@ -1156,7 +1179,7 @@ impl DetVfs {
             }
             parts.push(seg);
             let cur = format!("/{}", parts.join("/"));
-            let should_follow = !remaining.is_empty() || follow_final;
+            let should_follow = !remaining.is_empty() || follow_final || has_trailing_slash;
             if should_follow && let Some(target) = self.symlink_target(&cur) {
                 hops += 1;
                 if hops > MAX_SYMLINK_HOPS {
@@ -1175,13 +1198,19 @@ impl DetVfs {
                 for s in target_segs.into_iter().rev() {
                     remaining.push_front(s);
                 }
+            } else if !remaining.is_empty() && self.file_exists(&cur) {
+                return Err(VfsError::NotDirectory);
             }
         }
-        if parts.is_empty() {
-            Ok("/".to_string())
+        let resolved = if parts.is_empty() {
+            "/".to_string()
         } else {
-            Ok(format!("/{}", parts.join("/")))
+            format!("/{}", parts.join("/"))
+        };
+        if has_trailing_slash && self.file_exists(&resolved) {
+            return Err(VfsError::NotDirectory);
         }
+        Ok(resolved)
     }
 
     fn parent_dir(path: &str) -> &str {
@@ -1317,6 +1346,10 @@ impl DetVfs {
         self.alloc_ino(&p);
         self.stamp_created(&p);
         self.stamp_modified(&parent);
+        self.record_op(PersistenceOp::Symlink {
+            target: target.to_string(),
+            link_path: p,
+        });
         Ok(())
     }
 
@@ -1383,8 +1416,12 @@ impl DetVfs {
         linked.dir_entry_synced = false;
         linked.unlinked_unfsynced = false;
         linked.replaced_durable = false;
-        self.cache_files.insert(new_p, linked);
+        self.cache_files.insert(new_p.clone(), linked);
         self.stamp_modified(&new_parent);
+        self.record_op(PersistenceOp::Link {
+            existing: old_p,
+            new_path: new_p,
+        });
         Ok(())
     }
 
@@ -1496,6 +1533,7 @@ impl DetVfs {
                 phantom_discarded: false,
             },
         );
+        self.record_op(PersistenceOp::Create { path: p.clone() });
         Ok(p)
     }
 
@@ -2497,17 +2535,31 @@ impl DetVfs {
                         last_new_sec.saturating_sub(first_new_sec) + 1;
                 }
             }
-            if cf.dirty_sectors.is_empty() {
-                continue;
-            }
-            let ino = self.inodes.get(path).copied().unwrap_or(0);
-            let first_for_inode = ino == 0 || inode_counted.insert(ino);
             // XfsReorder aggressively reorders un-fsynced dirty 512 B sectors across writeback even
             // when `torn_write_prob_ppm` is 0 (defaulting to a 50% seed-sampled out-of-order subset).
             let effective_torn_ppm = match cfg.persistence_profile {
                 PersistenceProfile::XfsReorder if cfg.torn_write_prob_ppm == 0 => 500_000,
                 _ => cfg.torn_write_prob_ppm,
             };
+            // Model un-fsynced `size_dirty` metadata updates (truncations or pure zero-extensions):
+            // cleanly rolled back when `effective_torn_ppm == 0`, or torn-persisted probabilistically.
+            if cf.size_dirty
+                && effective_torn_ppm > 0
+                && let Some(durable) = self.durable_files.get_mut(path)
+                && cf.data.len() != durable.len()
+                && disk_rng.chance_ppm(effective_torn_ppm)
+            {
+                if cf.data.len() < durable.len() {
+                    durable.truncate(cf.data.len());
+                } else if cf.dirty_sectors.is_empty() {
+                    durable.resize(cf.data.len(), 0);
+                }
+            }
+            if cf.dirty_sectors.is_empty() {
+                continue;
+            }
+            let ino = self.inodes.get(path).copied().unwrap_or(0);
+            let first_for_inode = ino == 0 || inode_counted.insert(ino);
             if effective_torn_ppm == 0 && cfg.crash_corrupt_prob_ppm == 0 {
                 if first_for_inode {
                     report.dirty_sectors_lost += cf.dirty_sectors.len();
@@ -2850,6 +2902,100 @@ impl DetVfs {
                 v,
                 rep,
             );
+        }
+
+        // 4b. Persistence-log prefix cuts across the latest `fsync` barrier (Pathfinder order-prefix cuts).
+        if !self.persistence_log.is_empty() && out.len() < max_images {
+            let last_barrier = self
+                .persistence_log
+                .iter()
+                .rposition(|op| {
+                    matches!(
+                        op,
+                        PersistenceOp::SyncFile { .. } | PersistenceOp::SyncDir { .. }
+                    )
+                })
+                .map_or(0, |idx| idx + 1);
+            let tail = &self.persistence_log[last_barrier..];
+            for prefix_len in 1..=tail.len() {
+                if out.len() >= max_images {
+                    break;
+                }
+                let mut v = self.clone();
+                let mut rep = CrashDiskReport::default();
+                for op in &tail[..prefix_len] {
+                    match op {
+                        PersistenceOp::Write { path, offset, len } => {
+                            if let Some(cf) = self.cache_files.get(path)
+                                && !cf.unlinked_unfsynced
+                            {
+                                let durable = v.durable_files.entry(path.clone()).or_default();
+                                let start = (*offset as usize).min(cf.data.len());
+                                let end = start.saturating_add(*len).min(cf.data.len());
+                                if end > durable.len() {
+                                    durable.resize(end, 0);
+                                }
+                                if start < end {
+                                    durable[start..end].copy_from_slice(&cf.data[start..end]);
+                                    rep.torn_sectors_persisted +=
+                                        (end - start).div_ceil(SECTOR_SIZE);
+                                }
+                            }
+                        }
+                        PersistenceOp::SetSize { path, new_size } => {
+                            if let Some(durable) = v.durable_files.get_mut(path) {
+                                let target = usize::try_from(*new_size).unwrap_or(durable.len());
+                                durable.resize(target, 0);
+                            }
+                        }
+                        PersistenceOp::Create { path } => {
+                            v.durable_files.entry(path.clone()).or_default();
+                        }
+                        PersistenceOp::Mkdir { path } => {
+                            v.durable_dirs.insert(path.clone());
+                        }
+                        PersistenceOp::Unlink { path } => {
+                            v.durable_files.remove(path);
+                        }
+                        PersistenceOp::Rmdir { path } => {
+                            v.durable_dirs.remove(path);
+                        }
+                        PersistenceOp::Rename { from, to } => {
+                            if let Some(data) = v.durable_files.remove(from) {
+                                v.durable_files.insert(to.clone(), data);
+                            }
+                        }
+                        PersistenceOp::Link { existing, new_path } => {
+                            if let Some(data) = v.durable_files.get(existing).cloned() {
+                                v.durable_files.insert(new_path.clone(), data);
+                            }
+                        }
+                        PersistenceOp::Symlink { target, link_path } => {
+                            v.durable_symlinks.insert(link_path.clone(), target.clone());
+                        }
+                        PersistenceOp::SyncFile { .. } | PersistenceOp::SyncDir { .. } => {}
+                    }
+                }
+                let mut rng = seed.derive_disk_rng(NodeId(100 + prefix_len as u32));
+                let clean_rep = v.crash_power_loss(
+                    &mut rng,
+                    &DiskFaultConfig {
+                        torn_write_prob_ppm: 0,
+                        drop_unfsynced_creates: true,
+                        require_parent_dir_sync: false,
+                        ..Default::default()
+                    },
+                );
+                rep.files_dropped = clean_rep.files_dropped;
+                rep.dirty_sectors_lost = clean_rep.dirty_sectors_lost;
+                push_if_unique(
+                    &mut out,
+                    &mut seen,
+                    format!("persistence_log_prefix_{prefix_len}"),
+                    v,
+                    rep,
+                );
+            }
         }
 
         // 5. Additional deterministic stochastic cuts up to max_images
@@ -3666,6 +3812,64 @@ mod tests {
             vfs.merkle_root(),
             h_pre_prof,
             "persistence_profile must affect merkle_root"
+        );
+    }
+
+    #[test]
+    fn resolve_path_rejects_empty_trailing_slash_and_file_intermediate() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/file.txt", true, false, false).unwrap();
+        assert_eq!(
+            vfs.resolve_path_following("", true),
+            Err(VfsError::NotFound)
+        );
+        assert_eq!(
+            vfs.resolve_path_following("/file.txt/", true),
+            Err(VfsError::NotDirectory)
+        );
+        assert_eq!(
+            vfs.resolve_path_following("/file.txt/sub", true),
+            Err(VfsError::NotDirectory)
+        );
+        assert_eq!(vfs.resolve_path_following("/", true).unwrap(), "/");
+    }
+
+    #[test]
+    fn persistence_log_records_create_link_symlink_and_drives_prefix_crash_images() {
+        let mut vfs = DetVfs::new();
+        vfs.enable_persistence_log(true);
+        vfs.open_file("/a.log", true, false, false).unwrap();
+        vfs.write_at("/a.log", 0, b"first-record").unwrap();
+        vfs.sync_file("/a.log").unwrap();
+        vfs.sync_dir("/").unwrap();
+        vfs.write_at("/a.log", 12, b"-second").unwrap();
+        vfs.write_at("/a.log", 19, b"-third").unwrap();
+        vfs.link_at("/a.log", "/a_hard.log", true).unwrap();
+        vfs.symlink("/a.log", "/a_sym.log").unwrap();
+
+        assert!(
+            vfs.persistence_log()
+                .iter()
+                .any(|op| matches!(op, PersistenceOp::Create { .. }))
+        );
+        assert!(
+            vfs.persistence_log()
+                .iter()
+                .any(|op| matches!(op, PersistenceOp::Link { .. }))
+        );
+        assert!(
+            vfs.persistence_log()
+                .iter()
+                .any(|op| matches!(op, PersistenceOp::Symlink { .. }))
+        );
+
+        let images = vfs.enumerate_crash_images(12, Seed64(7));
+        assert!(
+            images
+                .iter()
+                .any(|img| img.label.starts_with("persistence_log_prefix_")),
+            "expected persistence_log_prefix_* crash image, got {:?}",
+            images.iter().map(|i| &i.label).collect::<Vec<_>>()
         );
     }
 }
