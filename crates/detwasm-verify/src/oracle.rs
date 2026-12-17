@@ -1361,12 +1361,12 @@ pub enum IsolationAnomaly {
         /// Transaction indices forming the witness cycle.
         cycle: Vec<usize>,
     },
-    /// **G-SIa (Interference)**: Snapshot Isolation violation — cycle with 1 `rw` edge and `ww` edges.
+    /// **G-SIa (Interference)**: Start-ordered Snapshot Isolation violation — cycle in SSG (`ww`/`wr`/`rt`) with 0 `rw` edges.
     GSIaInterference {
         /// Transaction indices forming the witness cycle.
         cycle: Vec<usize>,
     },
-    /// **G-SIb (Missed Version)**: Snapshot Isolation violation — cycle with 1 `rw` edge and `wr` edges.
+    /// **G-SIb (Missed Version)**: Start-ordered Snapshot Isolation violation — cycle in SSG (`ww`/`wr`/`rw`/`rt`) with 1 `rw` edge.
     GSIbMissedVersion {
         /// Transaction indices forming the witness cycle.
         cycle: Vec<usize>,
@@ -1411,6 +1411,15 @@ pub enum ElleHistoryWarning {
         key: i64,
         /// Number of writes to `key` within `txn`.
         write_count: usize,
+    },
+    /// Transaction had `return_ns < invoke_ns`; omitted from real-time spine edges.
+    InvertedTimestamp {
+        /// Transaction index with inverted timestamps.
+        txn: usize,
+        /// Recorded invocation timestamp in nanoseconds.
+        invoke_ns: u64,
+        /// Recorded return timestamp in nanoseconds.
+        return_ns: u64,
     },
 }
 
@@ -2161,7 +2170,9 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
     }
 
     let mut raw_edges: Vec<(u32, u32, u8)> = Vec::with_capacity(n.saturating_mul(4));
-    let mut key_append_lists: BTreeMap<i64, Vec<Vec<usize>>> = BTreeMap::new();
+    // Preserve exact element indices (`None` for ambiguous/unknown elements) so prefix checks
+    // never misalign positions across snapshots.
+    let mut key_append_lists: BTreeMap<i64, Vec<Vec<Option<usize>>>> = BTreeMap::new();
     // Per-key proven version-order edges (w1 -> w2 on `key`).
     let mut key_ww: BTreeMap<i64, BTreeMap<usize, Vec<usize>>> = BTreeMap::new();
 
@@ -2176,17 +2187,22 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
             } = op
             {
                 if let Some(arr) = val.as_array() {
-                    let mut writers_seq = Vec::with_capacity(arr.len());
+                    let mut writers_seq: Vec<Option<usize>> = Vec::with_capacity(arr.len());
                     for (idx_in_arr, elem) in arr.iter().enumerate() {
                         let cv = CanonVal::from_json(elem);
                         if ambiguous_vals.contains(&(*key, cv.clone())) {
+                            writers_seq.push(None);
                             continue;
                         }
                         if let Some(entries) = val_writers.get(&(*key, cv)) {
-                            if let Some(&(w_ti, _, is_inter)) =
+                            if let Some(&(w_ti, _, _)) =
                                 entries.iter().find(|&&(w, _, _)| effective_ok[w])
                             {
-                                if is_inter && w_ti != ti {
+                                // A value written twice by the same txn is only intermediate if it
+                                // is never that txn's final write to `key`.
+                                let only_intermediate =
+                                    !entries.iter().any(|&(w, _, inter)| w == w_ti && !inter);
+                                if only_intermediate && w_ti != ti {
                                     let rest_has_same_writer =
                                         arr[idx_in_arr + 1..].iter().any(|e2| {
                                             val_writers
@@ -2208,22 +2224,33 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
                                 if w_ti != ti {
                                     raw_edges.push((w_ti as u32, ti as u32, EDGE_WR));
                                 }
-                                writers_seq.push(w_ti);
-                            } else if let Some(&(w_ti, _, _)) = entries
-                                .iter()
-                                .find(|&&(_, st, _)| st == ElleTxnStatus::Fail)
-                            {
-                                anomalies.push(IsolationAnomaly::G1aAbortedRead {
-                                    aborted_txn: w_ti,
-                                    reader_txn: ti,
-                                    key: *key,
-                                });
+                                writers_seq.push(Some(w_ti));
+                            } else {
+                                if let Some(&(w_ti, _, _)) = entries
+                                    .iter()
+                                    .find(|&&(_, st, _)| st == ElleTxnStatus::Fail)
+                                {
+                                    anomalies.push(IsolationAnomaly::G1aAbortedRead {
+                                        aborted_txn: w_ti,
+                                        reader_txn: ti,
+                                        key: *key,
+                                    });
+                                }
+                                writers_seq.push(None);
                             }
+                        } else {
+                            writers_seq.push(None);
                         }
                     }
-                    for pair in writers_seq.windows(2) {
-                        if pair[0] != pair[1] {
-                            raw_edges.push((pair[0] as u32, pair[1] as u32, EDGE_WW));
+                    let mut prev_known: Option<usize> = None;
+                    for &slot in &writers_seq {
+                        if let Some(w_ti) = slot {
+                            if let Some(prev) = prev_known
+                                && prev != w_ti
+                            {
+                                raw_edges.push((prev as u32, w_ti as u32, EDGE_WW));
+                            }
+                            prev_known = Some(w_ti);
                         }
                     }
                     if !writers_seq.is_empty() {
@@ -2235,10 +2262,12 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
                         continue;
                     }
                     if let Some(entries) = val_writers.get(&(*key, cv)) {
-                        if let Some(&(w_ti, _, is_inter)) =
+                        if let Some(&(w_ti, _, _)) =
                             entries.iter().find(|&&(w, _, _)| effective_ok[w])
                         {
-                            if is_inter && w_ti != ti {
+                            let only_intermediate =
+                                !entries.iter().any(|&(w, _, inter)| w == w_ti && !inter);
+                            if only_intermediate && w_ti != ti {
                                 anomalies.push(IsolationAnomaly::G1bIntermediateRead {
                                     writer_txn: w_ti,
                                     reader_txn: ti,
@@ -2267,16 +2296,21 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
     // Detect fractured / incompatible list-append histories for the same key in O(total_elements)
     // time: every valid snapshot of an append-only list must agree at each prefix index.
     for lists in key_append_lists.values() {
-        let mut expected_at_pos: Vec<usize> = Vec::new();
+        let mut expected_at_pos: Vec<Option<usize>> = Vec::new();
         for seq in lists {
-            for (pos, &w) in seq.iter().enumerate() {
+            for (pos, &slot) in seq.iter().enumerate() {
                 if pos == expected_at_pos.len() {
-                    expected_at_pos.push(w);
-                } else if expected_at_pos[pos] != w {
-                    let other = expected_at_pos[pos];
-                    raw_edges.push((other as u32, w as u32, EDGE_WW));
-                    raw_edges.push((w as u32, other as u32, EDGE_WW));
-                    break;
+                    expected_at_pos.push(slot);
+                } else if let Some(w) = slot {
+                    match expected_at_pos[pos] {
+                        None => expected_at_pos[pos] = Some(w),
+                        Some(other) if other != w => {
+                            raw_edges.push((other as u32, w as u32, EDGE_WW));
+                            raw_edges.push((w as u32, other as u32, EDGE_WW));
+                            break;
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
         }
@@ -2330,9 +2364,13 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
         let map = key_append_next.entry(key).or_default();
         for seq in lists {
             for pair in seq.windows(2) {
-                let entry = map.entry(pair[0]).or_default();
-                if !entry.contains(&pair[1]) {
-                    entry.push(pair[1]);
+                if let (Some(a), Some(b)) = (pair[0], pair[1])
+                    && a != b
+                {
+                    let entry = map.entry(a).or_default();
+                    if !entry.contains(&b) {
+                        entry.push(b);
+                    }
                 }
             }
         }
@@ -2412,11 +2450,25 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
         }
     }
 
-    // O(N log N) Virtual Rt-Spine construction for strict serializability inside CompactDsg.
+    // O(N log N) Virtual Rt-Spine construction for Start-ordered Serialization Graph (SSG) and
+    // strict serializability inside CompactDsg. Skip inverted timestamps (`return_ns < invoke_ns`).
+    let mut valid_rt = vec![true; n];
+    for (i, txn) in txns.iter().enumerate() {
+        if let Some(ret) = txn.return_ns
+            && ret.0 < txn.invoke_ns.0
+        {
+            valid_rt[i] = false;
+            warnings.push(ElleHistoryWarning::InvertedTimestamp {
+                txn: i,
+                invoke_ns: txn.invoke_ns.0,
+                return_ns: ret.0,
+            });
+        }
+    }
     let mut ret_times: Vec<u64> = txns
         .iter()
         .enumerate()
-        .filter(|&(i, _)| effective_ok[i])
+        .filter(|&(i, _)| effective_ok[i] && valid_rt[i])
         .filter_map(|(_, t)| t.return_ns.map(|r| r.0))
         .collect();
     ret_times.sort_unstable();
@@ -2427,7 +2479,7 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
         raw_edges.push(((n + k) as u32, (n + k + 1) as u32, EDGE_RT));
     }
     for (i, txn) in txns.iter().enumerate() {
-        if !effective_ok[i] {
+        if !effective_ok[i] || !valid_rt[i] {
             continue;
         }
         if let Some(ret) = txn.return_ns
@@ -2486,25 +2538,13 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
         if scc.iter().any(|&v| explained[v]) {
             continue;
         }
-        if let Some((cycle, _, union_mask)) =
+        if let Some((cycle, _, _)) =
             find_single_rw_cycle_in_scc(&dsg, n, scc, EDGE_WW | EDGE_WR | EDGE_RW)
         {
             for &v in scc {
                 explained[v] = true;
             }
-            if (union_mask & EDGE_WR) != 0 {
-                anomalies.push(IsolationAnomaly::GSIbMissedVersion {
-                    cycle: cycle.clone(),
-                });
-                anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
-            } else if (union_mask & EDGE_WW) != 0 {
-                anomalies.push(IsolationAnomaly::GSIaInterference {
-                    cycle: cycle.clone(),
-                });
-                anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
-            } else {
-                anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
-            }
+            anomalies.push(IsolationAnomaly::GSingleReadSkew { cycle });
         } else if let Some(cycle) = find_nonadjacent_rw_cycle_in_scc(&dsg, n, scc) {
             for &v in scc {
                 explained[v] = true;
@@ -2520,13 +2560,50 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
         }
     }
 
+    // Start-ordered Serialization Graph (SSG) checks for Adya G-SIa (0 `rw` edges + `rt`) and
+    // G-SIb (exact 1 `rw` edge + `rt`), followed by StrictSerializability (>= 2 `rw` edges + `rt`).
+    let gsia_sccs = find_all_nontrivial_sccs_csr(&dsg, total_nodes, EDGE_WW | EDGE_WR | EDGE_RT);
+    for scc in &gsia_sccs {
+        if scc.iter().any(|&v| v < n && explained[v]) {
+            continue;
+        }
+        if let Some((cycle, _, _)) =
+            find_shortest_cycle_in_scc(&dsg, total_nodes, scc, EDGE_WW | EDGE_WR | EDGE_RT)
+        {
+            let stripped = strip_spine(cycle);
+            if stripped.len() >= 2 {
+                for &v in scc {
+                    if v < n {
+                        explained[v] = true;
+                    }
+                }
+                anomalies.push(IsolationAnomaly::GSIaInterference { cycle: stripped });
+            }
+        }
+    }
+
     let sser_sccs =
         find_all_nontrivial_sccs_csr(&dsg, total_nodes, EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT);
     for scc in &sser_sccs {
         if scc.iter().any(|&v| v < n && explained[v]) {
             continue;
         }
-        if let Some((cycle, _, _)) = find_shortest_cycle_in_scc(
+        if let Some((cycle, _, _)) = find_single_rw_cycle_in_scc(
+            &dsg,
+            total_nodes,
+            scc,
+            EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT,
+        ) {
+            let stripped = strip_spine(cycle);
+            if stripped.len() >= 2 {
+                for &v in scc {
+                    if v < n {
+                        explained[v] = true;
+                    }
+                }
+                anomalies.push(IsolationAnomaly::GSIbMissedVersion { cycle: stripped });
+            }
+        } else if let Some((cycle, _, _)) = find_shortest_cycle_in_scc(
             &dsg,
             total_nodes,
             scc,
@@ -3254,43 +3331,36 @@ mod tests {
         );
         assert!(
             spine_rep.anomalies.iter().any(|a| match a {
-                IsolationAnomaly::StrictSerializability { cycle } => {
+                IsolationAnomaly::GSIbMissedVersion { cycle } => {
                     // Virtual spine nodes (>= txns.len()) must be stripped from reported cycle.
                     !cycle.is_empty() && cycle.iter().all(|&u| u < txns.len())
                 }
                 _ => false,
             }),
-            "expected StrictSerializability cycle with virtual spine nodes stripped, got {:?}",
+            "expected G-SIb missed-version cycle with virtual spine nodes stripped, got {:?}",
             spine_rep.anomalies
         );
     }
 
     #[test]
     fn elle_v2_detects_gsia_gsib_gnonadjacent_and_warnings() {
-        // 1. G-SIa (Interference): 1 rw edge + 1 ww edge, no wr edge.
-        // T0 reads k=1 -> None, writes k=1 -> 10 (wait: T1 writes k=1 -> 20, T2 reads [20, 10] gives T1-ww->T0;
-        // T0 reads k=1 -> None gives T0-rw->T1 -> cycle T0 -rw-> T1 -ww-> T0!).
+        // 1. G-SIa (Start-ordered Interference): 0 rw edges in SSG (T0 -rt-> T1 -ww-> T0).
+        // T0 commits [1..10] appending 10; T1 starts later [20..30] appending 20; T2 reads [20, 10] => T1 -ww-> T0.
         let gsia = vec![
             ElleTxnOp {
                 client: 0,
                 invoke_ns: SimTimeNs(1),
                 return_ns: Some(SimTimeNs(10)),
                 status: ElleTxnStatus::Ok,
-                ops: vec![
-                    ElleMicroOp::Read {
-                        key: 1,
-                        value: None,
-                    },
-                    ElleMicroOp::Append {
-                        key: 1,
-                        value: serde_json::json!(10),
-                    },
-                ],
+                ops: vec![ElleMicroOp::Append {
+                    key: 1,
+                    value: serde_json::json!(10),
+                }],
             },
             ElleTxnOp {
                 client: 1,
-                invoke_ns: SimTimeNs(2),
-                return_ns: Some(SimTimeNs(11)),
+                invoke_ns: SimTimeNs(20),
+                return_ns: Some(SimTimeNs(30)),
                 status: ElleTxnStatus::Ok,
                 ops: vec![ElleMicroOp::Append {
                     key: 1,
@@ -3299,8 +3369,8 @@ mod tests {
             },
             ElleTxnOp {
                 client: 2,
-                invoke_ns: SimTimeNs(20),
-                return_ns: Some(SimTimeNs(25)),
+                invoke_ns: SimTimeNs(40),
+                return_ns: Some(SimTimeNs(45)),
                 status: ElleTxnStatus::Ok,
                 ops: vec![ElleMicroOp::Read {
                     key: 1,
@@ -3317,10 +3387,50 @@ mod tests {
             "expected G-SIa interference, got {:?}",
             rep_a.anomalies
         );
+        assert!(
+            !rep_a
+                .anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::GSingleReadSkew { .. })),
+            "G-SIa must not duplicate GSingleReadSkew: {:?}",
+            rep_a.anomalies
+        );
 
-        // 2. G-SIb (Missed Version / Read Skew): 1 rw edge + 1 wr edge.
-        // T0 writes x=1, y=2; T1 reads x=None (T1 -rw-> T0) and reads y=2 (T0 -wr-> T1)!
+        // 2. G-SIb (Start-ordered Missed Version): 1 rw edge in SSG (T0 -rt-> T1 -rw-> T0).
         let gsib = vec![
+            ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Write {
+                    key: 1,
+                    value: serde_json::json!(1),
+                }],
+            },
+            ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(20),
+                return_ns: Some(SimTimeNs(30)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Read {
+                    key: 1,
+                    value: None,
+                }],
+            },
+        ];
+        let rep_b = check_elle_isolation(&gsib);
+        assert!(
+            rep_b
+                .anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::GSIbMissedVersion { .. })),
+            "expected G-SIb missed version, got {:?}",
+            rep_b.anomalies
+        );
+
+        // 2b. Concurrent Read Skew (G-single in DSG) emits GSingleReadSkew without duplicating G-SIb.
+        let gsingle = vec![
             ElleTxnOp {
                 client: 0,
                 invoke_ns: SimTimeNs(1),
@@ -3354,15 +3464,17 @@ mod tests {
                 ],
             },
         ];
-        let rep_b = check_elle_isolation(&gsib);
-        assert!(
-            rep_b
-                .anomalies
-                .iter()
-                .any(|a| matches!(a, IsolationAnomaly::GSIbMissedVersion { .. })),
-            "expected G-SIb missed version, got {:?}",
-            rep_b.anomalies
+        let rep_single = check_elle_isolation(&gsingle);
+        assert_eq!(
+            rep_single.anomalies.len(),
+            1,
+            "concurrent read skew must emit only GSingleReadSkew: {:?}",
+            rep_single.anomalies
         );
+        assert!(matches!(
+            rep_single.anomalies[0],
+            IsolationAnomaly::GSingleReadSkew { .. }
+        ));
 
         // 3. G-nonadjacent (Long Fork / SI violation with >= 2 non-adjacent rw edges):
         // T0 writes x=1; T1 writes y=2;
@@ -3943,8 +4055,8 @@ mod tests {
         assert!(
             rep.anomalies
                 .iter()
-                .any(|a| matches!(a, IsolationAnomaly::GSIbMissedVersion { .. })),
-            "must ALSO report G-SIb from SCC #2 instead of stopping at first SCC: {:?}",
+                .any(|a| matches!(a, IsolationAnomaly::GSingleReadSkew { .. })),
+            "must ALSO report G-single from SCC #2 instead of stopping at first SCC: {:?}",
             rep.anomalies
         );
     }
@@ -3975,6 +4087,167 @@ mod tests {
             unique.len(),
             interior.len(),
             "cycle must be simple (no repeated vertices), got {cycle:?}"
+        );
+    }
+
+    #[test]
+    fn elle_list_append_preserves_index_alignment_and_g1b_double_write_and_inverted_ts() {
+        // Double-writing the same final value in one txn is NOT a G1b intermediate read.
+        let double_write = vec![
+            ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Write {
+                        key: 1,
+                        value: serde_json::json!(42),
+                    },
+                    ElleMicroOp::Write {
+                        key: 1,
+                        value: serde_json::json!(42),
+                    },
+                ],
+            },
+            ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(11),
+                return_ns: Some(SimTimeNs(20)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Read {
+                    key: 1,
+                    value: Some(serde_json::json!(42)),
+                }],
+            },
+        ];
+        let rep_dw = check_elle_isolation(&double_write);
+        assert!(
+            rep_dw.anomalies.is_empty(),
+            "double-writing identical final value must not emit G1b: {:?}",
+            rep_dw.anomalies
+        );
+
+        // Unknown/external prefix element at index 0 must not shift index 1 left into a false G0 fracture.
+        let aligned_lists = vec![
+            ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(5)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Append {
+                    key: 7,
+                    value: serde_json::json!(100),
+                }],
+            },
+            ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(11),
+                return_ns: Some(SimTimeNs(15)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Append {
+                    key: 7,
+                    value: serde_json::json!(200),
+                }],
+            },
+            ElleTxnOp {
+                client: 2,
+                invoke_ns: SimTimeNs(6),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Read {
+                    key: 7,
+                    value: Some(serde_json::json!([999, 100])),
+                }],
+            },
+            ElleTxnOp {
+                client: 3,
+                invoke_ns: SimTimeNs(16),
+                return_ns: Some(SimTimeNs(20)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Read {
+                    key: 7,
+                    value: Some(serde_json::json!([999, 100, 200])),
+                }],
+            },
+        ];
+        let rep_al = check_elle_isolation(&aligned_lists);
+        assert!(
+            rep_al.anomalies.is_empty(),
+            "unknown prefix element must not cause false G0 fracture: {:?}",
+            rep_al.anomalies
+        );
+
+        // Inverted timestamps (`return_ns < invoke_ns`) emit InvertedTimestamp warning and don't break Rt-Spine.
+        let inv = vec![ElleTxnOp {
+            client: 0,
+            invoke_ns: SimTimeNs(100),
+            return_ns: Some(SimTimeNs(50)),
+            status: ElleTxnStatus::Ok,
+            ops: vec![ElleMicroOp::Write {
+                key: 1,
+                value: serde_json::json!(1),
+            }],
+        }];
+        let rep_inv = check_elle_isolation(&inv);
+        assert!(
+            rep_inv
+                .warnings
+                .iter()
+                .any(|w| matches!(w, ElleHistoryWarning::InvertedTimestamp { txn: 0, .. })),
+            "expected InvertedTimestamp warning: {:?}",
+            rep_inv.warnings
+        );
+
+        // Pure StrictSerializability violation (valid under Strong SI, 2 rw edges + 1 rt edge):
+        // T0 [1..10] writes x=1; T1 [2..15] reads x=None, writes y=1 (T1 -rw-> T0);
+        // T2 [12..20] reads y=None (T2 -rw-> T1) and T0 -rt-> T2!
+        let pure_sser = vec![
+            ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Write {
+                    key: 1,
+                    value: serde_json::json!(1),
+                }],
+            },
+            ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(2),
+                return_ns: Some(SimTimeNs(15)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Read {
+                        key: 1,
+                        value: None,
+                    },
+                    ElleMicroOp::Write {
+                        key: 2,
+                        value: serde_json::json!(2),
+                    },
+                ],
+            },
+            ElleTxnOp {
+                client: 2,
+                invoke_ns: SimTimeNs(12),
+                return_ns: Some(SimTimeNs(20)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Read {
+                    key: 2,
+                    value: None,
+                }],
+            },
+        ];
+        let rep_sser = check_elle_isolation(&pure_sser);
+        assert!(
+            rep_sser
+                .anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::StrictSerializability { .. })),
+            "expected StrictSerializability (2 rw + rt), got {:?}",
+            rep_sser.anomalies
         );
     }
 }

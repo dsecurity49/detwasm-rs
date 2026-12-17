@@ -595,7 +595,44 @@ where
             let mut n = 2usize;
             while current.len() >= 2 && state.evals < cfg.max_evals {
                 let chunk_size = current.len().div_ceil(n);
-                let mut reduced = false;
+                let mut reduced_subset = false;
+                let mut reduced_complement = false;
+                // Zeller ddmin Phase 1: test subsets `current[start..end]` (O(log N) leap when
+                // the failing fault cluster fits inside a single chunk).
+                for i in 0..n {
+                    if state.evals >= cfg.max_evals {
+                        break;
+                    }
+                    let start = i * chunk_size;
+                    if start >= current.len() {
+                        break;
+                    }
+                    let end = (start + chunk_size).min(current.len());
+                    let cand = current[start..end].to_vec();
+                    if cand.len() == current.len() {
+                        continue;
+                    }
+                    if let Some(v) = eval_candidate(
+                        &cand,
+                        full_tape,
+                        branch_chain,
+                        &target_sig,
+                        &mut cluster,
+                        &checkpoints,
+                        &mut state,
+                    )? {
+                        current = cand;
+                        proven_essential = vec![false; current.len()];
+                        best_violation = v;
+                        reduced_subset = true;
+                        break;
+                    }
+                }
+                if reduced_subset {
+                    n = 2;
+                    continue;
+                }
+                // Zeller ddmin Phase 2: test complements `current[..start] ++ current[end..]`.
                 for i in 0..n {
                     if state.evals >= cfg.max_evals {
                         break;
@@ -621,11 +658,11 @@ where
                         current = cand;
                         proven_essential = vec![false; current.len()];
                         best_violation = v;
-                        reduced = true;
+                        reduced_complement = true;
                         break;
                     }
                 }
-                if reduced {
+                if reduced_complement {
                     n = (n - 1).max(2);
                 } else {
                     if n >= current.len() {
@@ -637,7 +674,8 @@ where
         }
     }
 
-    // Final 1-minimal single-element removal pass (skipping elements already proven essential).
+    // Final 1-minimal single-element removal pass: restart from index 0 whenever an element is
+    // removed because removing a later element can make an earlier element newly redundant.
     let mut i = 0;
     while i < current.len() && state.evals < cfg.max_evals {
         if proven_essential[i] {
@@ -657,8 +695,9 @@ where
             &mut state,
         )? {
             current = cand;
-            proven_essential.remove(i);
+            proven_essential = vec![false; current.len()];
             best_violation = v;
+            i = 0;
         } else {
             proven_essential[i] = true;
             i += 1;

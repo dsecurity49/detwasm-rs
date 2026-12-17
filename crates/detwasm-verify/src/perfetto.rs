@@ -13,12 +13,15 @@
 //! - Zstd compression wrapped in `TracePacket.zstd_compressed_packets` (field 133,
 //!   natively decoded by `ui.perfetto.dev` and Perfetto `trace_processor`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
-use detwasm_types::{DetError, TraceEntry, trace_kind};
+use detwasm_types::{DetError, TraceEntry, TraceEntryV2, node_sentinel, trace_kind};
+
+/// Maximum uncompressed protobuf bytes per `zstd_compressed_packets` envelope chunk (2 MiB).
+const ZSTD_PACKET_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
 /// Perfetto `TracePacket` sequence flags bitmask.
 const SEQ_INCREMENTAL_STATE_CLEARED: u32 = 1;
@@ -85,6 +88,11 @@ impl ProtoWriter {
     fn write_uint32(&mut self, field_number: u32, v: u32) {
         self.write_tag(field_number, 0);
         self.write_varint(v as u64);
+    }
+
+    fn write_fixed64(&mut self, field_number: u32, v: u64) {
+        self.write_tag(field_number, 1);
+        self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
     fn write_bytes(&mut self, field_number: u32, bytes: &[u8]) {
@@ -363,7 +371,317 @@ pub fn encode_perfetto_protobuf(entries: &[TraceEntry]) -> Vec<u8> {
     trace.into_bytes()
 }
 
-/// Exports a [`TraceEntry`] slice to a zstd-compressed native Perfetto `.pftrace` file.
+/// Encodes a slice of [`TraceEntryV2`] records into an uncompressed wire-format
+/// `perfetto.protos.Trace` protobuf byte vector, emitting real causal `TrackEvent.flow_ids`
+/// (field 47, `fixed64`) linking each `parent_seq_id -> seq_id` happens-before pair.
+pub fn encode_perfetto_protobuf_v2(entries: &[TraceEntryV2]) -> Vec<u8> {
+    let mut trace = ProtoWriter::default();
+
+    trace.write_message(1, |pkt| {
+        pkt.write_uint32(10, TRUSTED_PACKET_SEQ_ID);
+        pkt.write_uint32(13, SEQ_INCREMENTAL_STATE_CLEARED);
+        pkt.write_message(12, |id| {
+            for (iid, name) in [
+                (CAT_SIM, "sim"),
+                (CAT_NET, "net"),
+                (CAT_FAULT, "fault"),
+                (CAT_ORACLE, "oracle"),
+            ] {
+                write_interned_entry(id, 1, iid, name);
+            }
+            for (iid, name) in [
+                (NAME_TICK, "Tick"),
+                (NAME_DELIVER_MSG, "DeliverMsg"),
+                (NAME_CLIENT_WRITE, "ClientWrite"),
+                (NAME_PARTITION, "Partition"),
+                (NAME_NODE_CRASH, "NodeCrash"),
+                (NAME_NODE_RESTART, "NodeRestart"),
+                (NAME_COMMIT, "Commit"),
+                (NAME_VIOLATION, "Violation"),
+                (NAME_STALE_DROPPED, "StaleDropped"),
+                (NAME_UNKNOWN, "Unknown"),
+            ] {
+                write_interned_entry(id, 2, iid, name);
+            }
+        });
+    });
+
+    // Discover all distinct node IDs and causal parent -> child flow edges.
+    let mut node_ids: BTreeSet<u32> = BTreeSet::new();
+    let mut present_seqs: BTreeSet<u64> = BTreeSet::new();
+    for e in entries {
+        let nid = u32::from_le_bytes(e.node_id_le);
+        if nid != node_sentinel::CLUSTER && nid != u32::from(u16::MAX) {
+            node_ids.insert(nid);
+        }
+        present_seqs.insert(u64::from_le_bytes(e.seq_id_le));
+    }
+    let mut outgoing_flows: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for e in entries {
+        let seq = u64::from_le_bytes(e.seq_id_le);
+        let parent = u64::from_le_bytes(e.parent_seq_id_le);
+        if parent != 0 && parent != seq && present_seqs.contains(&parent) {
+            outgoing_flows.entry(parent).or_default().push(seq);
+        }
+    }
+
+    write_track_descriptor_packet(&mut trace, ROOT_CLUSTER_TRACK_UUID, None, "DetWasm Cluster");
+    write_track_descriptor_packet(
+        &mut trace,
+        FAULT_ORACLE_TRACK_UUID,
+        Some(ROOT_CLUSTER_TRACK_UUID),
+        "Faults & Oracles",
+    );
+    for nid in &node_ids {
+        write_track_descriptor_packet(
+            &mut trace,
+            NODE_TRACK_UUID_BASE + u64::from(*nid),
+            Some(ROOT_CLUSTER_TRACK_UUID),
+            &format!("Node {nid}"),
+        );
+        write_track_descriptor_packet(
+            &mut trace,
+            PARTITION_TRACK_UUID_BASE + u64::from(*nid),
+            Some(FAULT_ORACLE_TRACK_UUID),
+            &format!("Node {nid} Partition"),
+        );
+    }
+
+    let mut active_partitions: BTreeSet<u32> = BTreeSet::new();
+    let mut active_crashes: BTreeSet<u32> = BTreeSet::new();
+    let mut last_ts_ns: u64 = 0;
+
+    for e in entries {
+        let sim_time_ns = u64::from_le_bytes(e.sim_time_ns_le);
+        let seq_id = u64::from_le_bytes(e.seq_id_le);
+        let parent_seq_id = u64::from_le_bytes(e.parent_seq_id_le);
+        let incarnation_id = u64::from_le_bytes(e.incarnation_id_le);
+        let nid = u32::from_le_bytes(e.node_id_le);
+        let fuel_consumed = u32::from_le_bytes(e.fuel_consumed_le);
+        let kind = u16::from_le_bytes(e.kind_le);
+        let flags = u16::from_le_bytes(e.flags_le);
+        let is_cluster = nid == node_sentinel::CLUSTER || nid == u32::from(u16::MAX);
+
+        last_ts_ns = last_ts_ns.max(sim_time_ns);
+        let (cat_iid, name_iid) = event_category_and_name(kind);
+        let node_track = if is_cluster {
+            FAULT_ORACLE_TRACK_UUID
+        } else {
+            NODE_TRACK_UUID_BASE + u64::from(nid)
+        };
+        let partition_track = if is_cluster {
+            FAULT_ORACLE_TRACK_UUID
+        } else {
+            PARTITION_TRACK_UUID_BASE + u64::from(nid)
+        };
+
+        let (track_uuid, event_type, emit_name_and_cat) = match kind {
+            trace_kind::PARTITION_ON => {
+                if active_partitions.insert(nid) {
+                    (partition_track, TRACK_EVENT_TYPE_SLICE_BEGIN, true)
+                } else {
+                    (partition_track, TRACK_EVENT_TYPE_INSTANT, true)
+                }
+            }
+            trace_kind::PARTITION_OFF => {
+                if active_partitions.remove(&nid) {
+                    (partition_track, TRACK_EVENT_TYPE_SLICE_END, false)
+                } else {
+                    (partition_track, TRACK_EVENT_TYPE_INSTANT, true)
+                }
+            }
+            trace_kind::NODE_CRASH => {
+                if active_crashes.insert(nid) {
+                    (node_track, TRACK_EVENT_TYPE_SLICE_BEGIN, true)
+                } else {
+                    (node_track, TRACK_EVENT_TYPE_INSTANT, true)
+                }
+            }
+            trace_kind::NODE_RESTART => {
+                if active_crashes.remove(&nid) {
+                    (node_track, TRACK_EVENT_TYPE_SLICE_END, false)
+                } else {
+                    (node_track, TRACK_EVENT_TYPE_INSTANT, true)
+                }
+            }
+            trace_kind::VIOLATION => (FAULT_ORACLE_TRACK_UUID, TRACK_EVENT_TYPE_INSTANT, true),
+            _ => (node_track, TRACK_EVENT_TYPE_INSTANT, true),
+        };
+
+        trace.write_message(1, |pkt| {
+            pkt.write_uint64(8, sim_time_ns);
+            pkt.write_uint32(10, TRUSTED_PACKET_SEQ_ID);
+            pkt.write_uint32(13, SEQ_NEEDS_INCREMENTAL_STATE);
+            pkt.write_message(11, |te| {
+                if emit_name_and_cat {
+                    te.write_uint64(3, cat_iid);
+                    te.write_uint64(10, name_iid);
+                }
+                te.write_uint64(9, event_type);
+                te.write_uint64(11, track_uuid);
+
+                // Emit paired causal `flow_ids` (TrackEvent field 47, fixed64):
+                // - incoming edge from `parent_seq_id` uses flow_id = `seq_id`
+                // - outgoing edges to each child `child_seq` use flow_id = `child_seq`
+                if parent_seq_id != 0
+                    && parent_seq_id != seq_id
+                    && present_seqs.contains(&parent_seq_id)
+                {
+                    te.write_fixed64(47, seq_id);
+                }
+                if let Some(children) = outgoing_flows.get(&seq_id) {
+                    for &child_seq in children {
+                        te.write_fixed64(47, child_seq);
+                    }
+                }
+
+                if kind == trace_kind::DELIVER_MSG {
+                    write_debug_str(te, "payload_hash", &hex_short(&e.payload_or_hash[..8]));
+                }
+                write_debug_uint(te, "seq_id", seq_id);
+                if parent_seq_id != 0 {
+                    write_debug_uint(te, "parent_seq_id", parent_seq_id);
+                }
+                if !is_cluster {
+                    write_debug_uint(te, "node_id", u64::from(nid));
+                }
+                if incarnation_id != 0 {
+                    write_debug_uint(te, "incarnation_id", incarnation_id);
+                }
+                if fuel_consumed != 0 {
+                    write_debug_uint(te, "fuel_consumed", u64::from(fuel_consumed));
+                }
+                if flags != 0 {
+                    write_debug_uint(te, "flags", u64::from(flags));
+                }
+            });
+        });
+    }
+
+    for nid in active_partitions {
+        let is_cluster = nid == node_sentinel::CLUSTER || nid == u32::from(u16::MAX);
+        let track_uuid = if is_cluster {
+            FAULT_ORACLE_TRACK_UUID
+        } else {
+            PARTITION_TRACK_UUID_BASE + u64::from(nid)
+        };
+        trace.write_message(1, |pkt| {
+            pkt.write_uint64(8, last_ts_ns);
+            pkt.write_uint32(10, TRUSTED_PACKET_SEQ_ID);
+            pkt.write_uint32(13, SEQ_NEEDS_INCREMENTAL_STATE);
+            pkt.write_message(11, |te| {
+                te.write_uint64(9, TRACK_EVENT_TYPE_SLICE_END);
+                te.write_uint64(11, track_uuid);
+            });
+        });
+    }
+    for nid in active_crashes {
+        let is_cluster = nid == node_sentinel::CLUSTER || nid == u32::from(u16::MAX);
+        let track_uuid = if is_cluster {
+            FAULT_ORACLE_TRACK_UUID
+        } else {
+            NODE_TRACK_UUID_BASE + u64::from(nid)
+        };
+        trace.write_message(1, |pkt| {
+            pkt.write_uint64(8, last_ts_ns);
+            pkt.write_uint32(10, TRUSTED_PACKET_SEQ_ID);
+            pkt.write_uint32(13, SEQ_NEEDS_INCREMENTAL_STATE);
+            pkt.write_message(11, |te| {
+                te.write_uint64(9, TRACK_EVENT_TYPE_SLICE_END);
+                te.write_uint64(11, track_uuid);
+            });
+        });
+    }
+
+    trace.into_bytes()
+}
+
+/// Splits a concatenated stream of top-level `Trace.packet` (field 1, wire type 2) protobuf
+/// records into packet-aligned chunks of at most `max_chunk_bytes`, zstd-compresses each chunk,
+/// and wraps each in a `TracePacket.zstd_compressed_packets` (field 133) envelope.
+fn write_chunked_pftrace(
+    path: &Path,
+    raw: &[u8],
+    max_chunk_bytes: usize,
+) -> Result<(usize, usize), DetError> {
+    let mut envelope = ProtoWriter::default();
+    let mut offset = 0usize;
+    let limit = max_chunk_bytes.max(1);
+
+    if raw.is_empty() {
+        let compressed = zstd::stream::encode_all(raw, 3)
+            .map_err(|e| DetError::Simulation(format!("perfetto zstd encode failed: {e}")))?;
+        envelope.write_message(1, |pkt| {
+            pkt.write_bytes(133, &compressed);
+        });
+    } else {
+        while offset < raw.len() {
+            let chunk_start = offset;
+            while offset < raw.len() {
+                let pkt_start = offset;
+                // Advance past one top-level length-delimited `Trace.packet` (tag varint + len varint + payload).
+                let Some(next) = skip_one_length_delimited_packet(raw, pkt_start) else {
+                    offset = raw.len();
+                    break;
+                };
+                if offset > chunk_start && (next - chunk_start) > limit {
+                    break;
+                }
+                offset = next;
+                if (offset - chunk_start) >= limit {
+                    break;
+                }
+            }
+            let compressed = zstd::stream::encode_all(&raw[chunk_start..offset], 3)
+                .map_err(|e| DetError::Simulation(format!("perfetto zstd encode failed: {e}")))?;
+            envelope.write_message(1, |pkt| {
+                pkt.write_bytes(133, &compressed);
+            });
+        }
+    }
+
+    let wrapped = envelope.into_bytes();
+    let mut f = File::create(path)?;
+    f.write_all(&wrapped)?;
+    f.flush()?;
+    Ok((raw.len(), wrapped.len()))
+}
+
+fn skip_one_length_delimited_packet(data: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    // Tag varint
+    let mut shift = 0u32;
+    while pos < data.len() {
+        let b = data[pos];
+        pos += 1;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    // Length varint
+    let mut len = 0u64;
+    shift = 0;
+    loop {
+        let b = *data.get(pos)?;
+        pos += 1;
+        len |= u64::from(b & 0x7f) << shift;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    let end = pos.checked_add(usize::try_from(len).ok()?)?;
+    (end <= data.len()).then_some(end)
+}
+
+/// Exports a [`TraceEntry`] slice to a chunked zstd-compressed native Perfetto `.pftrace` file.
 ///
 /// Returns `(uncompressed_protobuf_bytes, compressed_file_bytes)`.
 pub fn export_perfetto_pftrace(
@@ -371,18 +689,19 @@ pub fn export_perfetto_pftrace(
     entries: &[TraceEntry],
 ) -> Result<(usize, usize), DetError> {
     let raw = encode_perfetto_protobuf(entries);
-    let compressed = zstd::stream::encode_all(raw.as_slice(), 3)
-        .map_err(|e| DetError::Simulation(format!("perfetto zstd encode failed: {e}")))?;
-    // Wrap zstd-compressed Trace payload in TracePacket.zstd_compressed_packets (field 133).
-    let mut envelope = ProtoWriter::default();
-    envelope.write_message(1, |pkt| {
-        pkt.write_bytes(133, &compressed);
-    });
-    let wrapped = envelope.into_bytes();
-    let mut f = File::create(path)?;
-    f.write_all(&wrapped)?;
-    f.flush()?;
-    Ok((raw.len(), wrapped.len()))
+    write_chunked_pftrace(path, &raw, ZSTD_PACKET_CHUNK_BYTES)
+}
+
+/// Exports a [`TraceEntryV2`] slice (with real causal `flow_ids`) to a chunked zstd-compressed
+/// native Perfetto `.pftrace` file.
+///
+/// Returns `(uncompressed_protobuf_bytes, compressed_file_bytes)`.
+pub fn export_perfetto_pftrace_v2(
+    path: &Path,
+    entries: &[TraceEntryV2],
+) -> Result<(usize, usize), DetError> {
+    let raw = encode_perfetto_protobuf_v2(entries);
+    write_chunked_pftrace(path, &raw, ZSTD_PACKET_CHUNK_BYTES)
 }
 
 #[cfg(test)]
@@ -541,5 +860,67 @@ mod tests {
         let packets = decode_wire_fields(&a);
         // 1 intern + 4 tracks (root, faults, node0, node0-part) + 2 events + 2 auto-closed spans = 9.
         assert_eq!(packets.len(), 9);
+    }
+
+    #[test]
+    fn perfetto_v2_emits_paired_causal_flow_ids_and_chunked_zstd_packets() {
+        let entries = vec![
+            TraceEntryV2::new(1, 0, 10_000, 1, 0, 150, trace_kind::TICK, 0, 0, [1; 16]),
+            TraceEntryV2::new(
+                2,
+                1,
+                20_000,
+                1,
+                1,
+                220,
+                trace_kind::DELIVER_MSG,
+                0,
+                0,
+                [2; 16],
+            ),
+            TraceEntryV2::new(3, 2, 30_000, 1, 0, 90, trace_kind::COMMIT, 0, 0, [3; 16]),
+        ];
+        let raw = encode_perfetto_protobuf_v2(&entries);
+        let packets = decode_wire_fields(&raw);
+        let mut flow_ids = Vec::new();
+        for (_, _, pkt_bytes, _) in &packets {
+            for (f, _, child, _) in decode_wire_fields(pkt_bytes) {
+                if f == 11 {
+                    for (tf, twt, _, tv) in decode_wire_fields(&child) {
+                        if tf == 47 {
+                            assert_eq!(twt, 1, "flow_ids must use fixed64 wire type 1");
+                            flow_ids.push(tv);
+                        }
+                    }
+                }
+            }
+        }
+        // seq 1 emits outgoing flow 2; seq 2 emits incoming flow 2 + outgoing flow 3; seq 3 emits incoming flow 3.
+        assert_eq!(flow_ids, vec![2, 2, 3, 3]);
+
+        // Verify chunked zstd envelope produces multiple valid zstd packets under a tight chunk size.
+        let dir = std::env::temp_dir().join("detwasm_perfetto_v2_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pftrace_path = dir.join("chunked.pftrace");
+        let (raw_len, _) = write_chunked_pftrace(&pftrace_path, &raw, 128).unwrap();
+        assert_eq!(raw_len, raw.len());
+        let disk = std::fs::read(&pftrace_path).unwrap();
+        let outer = decode_wire_fields(&disk);
+        assert!(
+            outer.len() > 1,
+            "expected multiple zstd envelope packets, got {}",
+            outer.len()
+        );
+        let mut reassembled = Vec::new();
+        for (f, wt, pkt_bytes, _) in outer {
+            assert_eq!((f, wt), (1, 2));
+            let inner = decode_wire_fields(&pkt_bytes);
+            assert_eq!(inner.len(), 1);
+            assert_eq!((inner[0].0, inner[0].1), (133, 2));
+            reassembled
+                .extend_from_slice(&zstd::stream::decode_all(inner[0].2.as_slice()).unwrap());
+        }
+        assert_eq!(reassembled, raw);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
