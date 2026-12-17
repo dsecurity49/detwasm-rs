@@ -86,6 +86,12 @@ pub fn write_dettrace(
     wasm_blake3: PageHash,
     entries: &[TraceEntry],
 ) -> Result<(), DetError> {
+    if entries.len() > MAX_TRACE_ENTRIES {
+        return Err(DetError::Simulation(format!(
+            ".dettrace entry_count {} exceeds max {MAX_TRACE_ENTRIES}",
+            entries.len()
+        )));
+    }
     let mut w = BufWriter::new(File::create(path)?);
     let mut header = [0u8; DETTRACE_HEADER_LEN];
     header[0..8].copy_from_slice(DETTRACE_MAGIC);
@@ -108,6 +114,12 @@ pub fn write_dettrace_v2(
     wasm_blake3: PageHash,
     entries: &[TraceEntryV2],
 ) -> Result<(), DetError> {
+    if entries.len() > MAX_TRACE_ENTRIES {
+        return Err(DetError::Simulation(format!(
+            ".dettrace entry_count {} exceeds max {MAX_TRACE_ENTRIES}",
+            entries.len()
+        )));
+    }
     let mut w = BufWriter::new(File::create(path)?);
     let mut header = [0u8; DETTRACE_HEADER_LEN];
     header[0..8].copy_from_slice(DETTRACE_MAGIC);
@@ -187,7 +199,7 @@ pub fn read_dettrace(path: &Path) -> Result<DetTraceFile, DetError> {
                     0,
                     e.event_kind,
                     e.flags as u16,
-                    e.payload_ref as u32,
+                    0, // v1 `payload_ref` is a packed sidecar offset, not a byte length
                     e.payload_hash,
                 )
             })
@@ -832,5 +844,68 @@ mod tests {
         assert_eq!(state.version, detwasm_types::RngVersion::V1LegacyModulo);
         let rng = detwasm_types::DetRng::restore(&state);
         assert_eq!(rng.version(), detwasm_types::RngVersion::V1LegacyModulo);
+    }
+
+    #[test]
+    fn v1_to_v2_trace_lift_sets_payload_len_to_zero_instead_of_payload_ref() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("detwasm_v1_lift_{}.dettrace", std::process::id()));
+        let entries = vec![TraceEntry {
+            seq_id: 1,
+            sim_time_ns: 42_000,
+            node_id: 3,
+            event_kind: trace_kind::SYNC_COMMIT,
+            flags: 1,
+            payload_ref: 0x0000_0002_1234_5678,
+            payload_hash: [0xAB; 16],
+            state_merkle_root: [0xCD; 32],
+        }];
+        write_dettrace(&path, Seed64(7), PageHash([0x11; 32]), &entries).unwrap();
+        let loaded = read_dettrace(&path).unwrap();
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].payload_ref, 0x0000_0002_1234_5678);
+        assert_eq!(loaded.entries_v2.len(), 1);
+        assert_eq!(
+            loaded.entries_v2[0].payload_len(),
+            0,
+            "v1->v2 lift must not copy legacy sidecar offset payload_ref into v2 payload_len"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn write_dettrace_and_v2_reject_entries_exceeding_max_trace_entries() {
+        let dir = std::env::temp_dir();
+        let p1 = dir.join(format!("detwasm_over_v1_{}.dettrace", std::process::id()));
+        let p2 = dir.join(format!("detwasm_over_v2_{}.dettrace", std::process::id()));
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+
+        // Allocate zeroed u64 buffers (demand-paged via alloc_zeroed) and cast safely to slices
+        // of length MAX_TRACE_ENTRIES + 1 without touching pages.
+        let v1_words = (MAX_TRACE_ENTRIES + 1) * (std::mem::size_of::<TraceEntry>() / 8);
+        let v1_buf = vec![0u64; v1_words];
+        let v1_slice: &[TraceEntry] = bytemuck::cast_slice(&v1_buf);
+        assert_eq!(v1_slice.len(), MAX_TRACE_ENTRIES + 1);
+        let err1 = write_dettrace(&p1, Seed64(1), PageHash([0u8; 32]), v1_slice)
+            .expect_err("write_dettrace must reject > MAX_TRACE_ENTRIES");
+        assert!(err1.to_string().contains("exceeds max"));
+        assert!(
+            !p1.exists(),
+            "rejected write_dettrace must not create output file"
+        );
+        drop(v1_buf);
+
+        let v2_words = (MAX_TRACE_ENTRIES + 1) * (std::mem::size_of::<TraceEntryV2>() / 8);
+        let v2_buf = vec![0u64; v2_words];
+        let v2_slice: &[TraceEntryV2] = bytemuck::cast_slice(&v2_buf);
+        assert_eq!(v2_slice.len(), MAX_TRACE_ENTRIES + 1);
+        let err2 = write_dettrace_v2(&p2, Seed64(1), PageHash([0u8; 32]), v2_slice)
+            .expect_err("write_dettrace_v2 must reject > MAX_TRACE_ENTRIES");
+        assert!(err2.to_string().contains("exceeds max"));
+        assert!(
+            !p2.exists(),
+            "rejected write_dettrace_v2 must not create output file"
+        );
     }
 }

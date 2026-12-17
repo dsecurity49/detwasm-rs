@@ -53,6 +53,12 @@ pub trait LinearizabilityModel {
     fn key_scope(&self, _input: &Self::Input) -> KeyScope {
         KeyScope::TouchesAllKeys
     }
+
+    /// Estimates dynamic heap bytes owned by `state` (excluding stack `size_of::<Self::State>()`),
+    /// used to enforce [`LinearizabilityConfig::max_memo_bytes`] accurately on heap-backed states.
+    fn state_heap_bytes(&self, _state: &Self::State) -> usize {
+        0
+    }
 }
 
 /// A single client operation interval in a concurrent history.
@@ -288,7 +294,7 @@ impl LinearizabilityOracle {
 
         // Partition operations by key scope via Union-Find.
         let partitions = Self::partition_ops(model, ops);
-        let partitions_checked = partitions.len();
+        let mut partitions_checked = 0usize;
         let mut total_memo_bytes = 0usize;
         // (linearization_point_ns, partition_idx, pos_in_partition, op_id)
         let mut merged_entries: Vec<(u64, usize, usize, usize)> = Vec::with_capacity(ops.len());
@@ -304,6 +310,7 @@ impl LinearizabilityOracle {
             };
             let (res, used_bytes, witness) =
                 Self::check_single_partition(model, &part_ops, part_cfg);
+            partitions_checked += 1;
             total_memo_bytes = total_memo_bytes.saturating_add(used_bytes);
             match res {
                 LinearizabilityResult::Linearizable { order } => {
@@ -400,7 +407,8 @@ impl LinearizabilityOracle {
         let mut best_prefix: Vec<usize> = Vec::new();
         let mut best_linearized = PackedBitMask::new(n);
         let mut budget_exhausted = false;
-        let per_entry_bytes = linearized.byte_len() + std::mem::size_of::<M::State>() + 64;
+        let base_entry_bytes = linearized.byte_len() + std::mem::size_of::<M::State>() + 64;
+        let mut memo_bytes = 0usize;
 
         let init_state = model.init();
         let ok = Self::dfs_iterative(
@@ -415,10 +423,10 @@ impl LinearizabilityOracle {
             &mut best_linearized,
             cfg.max_states,
             cfg.max_memo_bytes,
-            per_entry_bytes,
+            base_entry_bytes,
+            &mut memo_bytes,
             &mut budget_exhausted,
         );
-        let memo_bytes = visited.len().saturating_mul(per_entry_bytes);
         if ok {
             (
                 LinearizabilityResult::Linearizable { order },
@@ -476,7 +484,8 @@ impl LinearizabilityOracle {
         best_linearized: &mut PackedBitMask,
         max_states: usize,
         max_memo_bytes: usize,
-        per_entry_bytes: usize,
+        base_entry_bytes: usize,
+        memo_bytes: &mut usize,
         budget_exhausted: &mut bool,
     ) -> bool {
         if completed_indices.is_empty() {
@@ -541,8 +550,10 @@ impl LinearizabilityOracle {
             (inv_start, ret_start, pending)
         };
 
+        let root_entry_bytes = base_entry_bytes.saturating_add(model.state_heap_bytes(&init_state));
         if visited.len() >= max_states
-            || visited.len().saturating_mul(per_entry_bytes) >= max_memo_bytes
+            || *memo_bytes >= max_memo_bytes
+            || memo_bytes.saturating_add(root_entry_bytes) > max_memo_bytes
         {
             *budget_exhausted = true;
             return false;
@@ -552,7 +563,9 @@ impl LinearizabilityOracle {
             linearized.clone(),
             init_state.clone(),
         );
-        visited.insert(root_key);
+        if visited.insert(root_key) {
+            *memo_bytes = memo_bytes.saturating_add(root_entry_bytes);
+        }
 
         let (root_inv, root_ret, root_pending) = build_pending(&init_state, linearized, 0, 0);
         let mut stack: Vec<DfsFrame<M::State>> = vec![DfsFrame {
@@ -584,8 +597,11 @@ impl LinearizabilityOracle {
                     return true;
                 }
 
+                let entry_bytes =
+                    base_entry_bytes.saturating_add(model.state_heap_bytes(&next_state));
                 if visited.len() >= max_states
-                    || visited.len().saturating_mul(per_entry_bytes) >= max_memo_bytes
+                    || *memo_bytes >= max_memo_bytes
+                    || memo_bytes.saturating_add(entry_bytes) > max_memo_bytes
                 {
                     *budget_exhausted = true;
                     return false;
@@ -604,6 +620,7 @@ impl LinearizabilityOracle {
                     linearized.clear(idx);
                     continue;
                 }
+                *memo_bytes = memo_bytes.saturating_add(entry_bytes);
 
                 let (child_inv, child_ret, child_pending) =
                     build_pending(&next_state, linearized, parent_inv, parent_ret);
@@ -752,6 +769,10 @@ impl LinearizabilityModel for KvRegisterModel {
             KvInput::Get { key } | KvInput::Put { key, .. } | KvInput::Cas { key, .. } => *key,
         };
         KeyScope::Keys(vec![u64::from(k.cast_unsigned())])
+    }
+
+    fn state_heap_bytes(&self, state: &Self::State) -> usize {
+        state.len().saturating_mul(48)
     }
 }
 
@@ -1362,17 +1383,26 @@ pub enum IsolationAnomaly {
         /// Transaction indices forming the witness cycle.
         cycle: Vec<usize>,
     },
-    /// **G-SIa (Interference)**: Adya Snapshot Isolation violation (no `rt` edges) — cycle in data-dependency SSG with 0 `rw` edges.
+    /// **G-SIa (Interference)**: Adya Start-ordered Serialization Graph (SSG) cycle with 0 `rw` edges.
+    ///
+    /// Note: on black-box histories without internal MVCC start-order timestamps, non-`rt` 0-`rw`
+    /// cycles are reported as [`Self::G0DirtyWrite`] / [`Self::G1cCircularInfoFlow`], and `rt`-based
+    /// violations are reported as [`Self::StrongSiViolation`]; this variant is retained for
+    /// schema compatibility and report predicates.
     GSIaInterference {
         /// Transaction indices forming the witness cycle.
         cycle: Vec<usize>,
     },
-    /// **G-SIb (Missed Version)**: Adya Snapshot Isolation violation (no `rt` edges) — cycle in data-dependency SSG with 1 `rw` edge.
+    /// **G-SIb (Missed Version)**: Adya Start-ordered Serialization Graph (SSG) cycle with 1 `rw` edge.
+    ///
+    /// Note: on black-box histories without internal MVCC start-order timestamps, non-`rt` 1-`rw`
+    /// cycles are reported as [`Self::GSingleReadSkew`], and `rt`-based violations are reported as
+    /// [`Self::StrongSiViolation`]; this variant is retained for schema compatibility and report predicates.
     GSIbMissedVersion {
         /// Transaction indices forming the witness cycle.
         cycle: Vec<usize>,
     },
-    /// **Strong Snapshot Isolation Violation**: cycle requiring real-time `rt` edges with 0 or 1 `rw` edge (valid under Adya SI, invalid under Strong SI / Strict Serializability).
+    /// **Strong Snapshot Isolation Violation**: cycle requiring real-time `rt` edges with no two adjacent `rw` edges (0 `rw`, 1 `rw`, or `>= 2` non-adjacent `rw` edges; valid under Adya SI, invalid under Strong SI / Strict Serializability).
     StrongSiViolation {
         /// Transaction indices forming the witness cycle.
         cycle: Vec<usize>,
@@ -1934,13 +1964,21 @@ fn find_nonadjacent_rw_cycle_in_scc(
     node_limit: usize,
     scc_nodes: &[usize],
 ) -> Option<Vec<usize>> {
+    find_nonadjacent_rw_cycle_in_scc_with_mask(dsg, node_limit, scc_nodes, EDGE_WW | EDGE_WR)
+}
+
+fn find_nonadjacent_rw_cycle_in_scc_with_mask(
+    dsg: &CompactDsg,
+    node_limit: usize,
+    scc_nodes: &[usize],
+    non_rw_mask: u8,
+) -> Option<Vec<usize>> {
     let mut in_scc = vec![false; node_limit];
     for &u in scc_nodes {
         if u < node_limit {
             in_scc[u] = true;
         }
     }
-    let non_rw_mask = EDGE_WW | EDGE_WR;
     let mut on_path = vec![false; node_limit];
     let mut dead_stamp = vec![0u32; node_limit * 2];
     let mut stamp = 0u32;
@@ -2117,7 +2155,7 @@ fn find_nonadjacent_rw_cycle_in_scc(
 }
 
 /// Native pure-Rust Elle v2 / Adya / PolySI transactional isolation anomaly checker (`G0`, `G1a`,
-/// `G1b`, `G1c`, `G-SIa`, `G-SIb`, `G-nonadjacent`, `G2-item` Write Skew, and
+/// `G1b`, `G1c`, `G-single`, `G-nonadjacent`, `G2-item` Write Skew, `StrongSiViolation`, and
 /// `StrictSerializability`) backed by a compact 8-byte/edge CSR DSG and `O(N log N)` Virtual Rt-Spine.
 ///
 /// Supports both `list-append` (`ElleMicroOp::Append` + array `Read`) and unique-value
@@ -2718,6 +2756,22 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
             &unexplained,
             EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT,
         ) && (union_mask & EDGE_RT) != 0
+        {
+            let stripped = strip_spine(cycle);
+            if stripped.len() >= 2 {
+                for &v in &stripped {
+                    if v < n {
+                        explained[v] = true;
+                    }
+                }
+                anomalies.push(IsolationAnomaly::StrongSiViolation { cycle: stripped });
+            }
+        } else if let Some(cycle) = find_nonadjacent_rw_cycle_in_scc_with_mask(
+            &dsg,
+            total_nodes,
+            &unexplained,
+            EDGE_WW | EDGE_WR | EDGE_RT,
+        ) && cycle.iter().any(|&v| v >= n)
         {
             let stripped = strip_spine(cycle);
             if stripped.len() >= 2 {
@@ -4624,6 +4678,240 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, IsolationAnomaly::StrongSiViolation { .. })),
             "orthogonal StrongSiViolation on {{T2, T3}} must not be hidden by rt-merged SCC: {:?}",
+            rep.anomalies
+        );
+    }
+
+    #[test]
+    fn porcupine_memo_budget_accounts_for_model_heap_bytes() {
+        // Custom unpartitioned multi-key wrapper around KvRegisterModel so a single partition
+        // grows a BTreeMap<i32, i32> with multiple keys and exercises `state_heap_bytes`.
+        struct UnpartitionedKvModel;
+        impl LinearizabilityModel for UnpartitionedKvModel {
+            type State = BTreeMap<i32, i32>;
+            type Input = KvInput;
+            type Output = KvOutput;
+
+            fn init(&self) -> Self::State {
+                KvRegisterModel.init()
+            }
+
+            fn step(
+                &self,
+                state: &Self::State,
+                input: &KvInput,
+                output: &KvOutput,
+            ) -> Option<Self::State> {
+                KvRegisterModel.step(state, input, output)
+            }
+
+            fn state_heap_bytes(&self, state: &Self::State) -> usize {
+                KvRegisterModel.state_heap_bytes(state)
+            }
+        }
+
+        // 10 concurrent Put operations on 10 distinct keys -> BTreeMap grows to 10 entries
+        // (480 heap bytes per full state), plus stack/overhead.
+        let ops: Vec<HistoryOp<KvInput, KvOutput>> = (0..10)
+            .map(|k| HistoryOp {
+                id: k as usize,
+                client: k as u32,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(100)),
+                input: KvInput::Put { key: k, val: k },
+                output: Some(KvOutput::Ack),
+            })
+            .collect();
+
+        // With generous budget, linearizes and reports heap-inclusive memo_bytes_used.
+        let full = LinearizabilityOracle::check_with_config(
+            &UnpartitionedKvModel,
+            &ops,
+            LinearizabilityConfig {
+                max_states: 100_000,
+                max_memo_bytes: 1024 * 1024,
+            },
+        );
+        assert!(matches!(
+            full.result,
+            LinearizabilityResult::Linearizable { .. }
+        ));
+        // Stack-only estimate for 10 visited states would be 10 * (8 + 24 + 64) = 960 bytes;
+        // heap accounting adds (0 + 1 + ... + 9) * 48 = 2160 bytes (total >= 3000 bytes).
+        assert!(
+            full.memo_bytes_used >= 2_500,
+            "memo_bytes_used must include BTreeMap heap bytes, got {}",
+            full.memo_bytes_used
+        );
+
+        // Tight byte budget (1500 bytes) would have been bypassed by stack-only accounting (960B),
+        // but now triggers Unknown budget exhaustion before exceeding 1500 bytes.
+        let capped = LinearizabilityOracle::check_with_config(
+            &UnpartitionedKvModel,
+            &ops,
+            LinearizabilityConfig {
+                max_states: 100_000,
+                max_memo_bytes: 1_500,
+            },
+        );
+        assert!(
+            matches!(capped.result, LinearizabilityResult::Unknown { .. }),
+            "expected Unknown when heap-inclusive memo budget is exceeded, got {:?}",
+            capped.result
+        );
+        assert!(
+            capped.memo_bytes_used <= 1_500,
+            "memo_bytes_used ({}) must not exceed max_memo_bytes (1500)",
+            capped.memo_bytes_used
+        );
+    }
+
+    #[test]
+    fn porcupine_partitions_checked_stops_counting_on_early_abort() {
+        // 3 disjoint keys: key 1 is linearizable, key 2 is non-linearizable, key 3 is linearizable.
+        // Partitioning orders by earliest op index -> key 1 (checked #1), key 2 (checked #2, fails),
+        // key 3 (never checked). `partitions_checked` must be 2, not 3.
+        let ops = vec![
+            HistoryOp {
+                id: 0,
+                client: 1,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(5)),
+                input: KvInput::Put { key: 1, val: 10 },
+                output: Some(KvOutput::Ack),
+            },
+            HistoryOp {
+                id: 1,
+                client: 1,
+                invoke_ns: SimTimeNs(10),
+                return_ns: Some(SimTimeNs(15)),
+                input: KvInput::Get { key: 1 },
+                output: Some(KvOutput::Value(Some(10))),
+            },
+            HistoryOp {
+                id: 2,
+                client: 2,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(5)),
+                input: KvInput::Put { key: 2, val: 20 },
+                output: Some(KvOutput::Ack),
+            },
+            HistoryOp {
+                id: 3,
+                client: 2,
+                invoke_ns: SimTimeNs(10),
+                return_ns: Some(SimTimeNs(15)),
+                input: KvInput::Get { key: 2 },
+                output: Some(KvOutput::Value(Some(999))),
+            },
+            HistoryOp {
+                id: 4,
+                client: 3,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(5)),
+                input: KvInput::Put { key: 3, val: 30 },
+                output: Some(KvOutput::Ack),
+            },
+        ];
+        let rep = LinearizabilityOracle::check_with_config(
+            &KvRegisterModel,
+            &ops,
+            LinearizabilityConfig::default(),
+        );
+        assert!(matches!(
+            rep.result,
+            LinearizabilityResult::NonLinearizable { .. }
+        ));
+        assert_eq!(
+            rep.partitions_checked, 2,
+            "partitions_checked must reflect only partitions actually checked before abort"
+        );
+    }
+
+    #[test]
+    fn elle_strong_si_catches_nonadjacent_rw_realtime_cycle_while_allowing_adjacent_rw_rt() {
+        // G-nonadjacent-realtime cycle: T0 -rw(x)-> T1 -rt-> T2 -rw(y)-> T3 -wr(z)-> T0.
+        // Acyclic without `rt` (Serializable + Adya SI), has no 0-rw or 1-rw `rt` cycle,
+        // but violates Strong Snapshot Isolation because the two `rw` edges are non-adjacent.
+        let nonadj_rt = vec![
+            ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(25)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Read {
+                        key: 3,
+                        value: Some(serde_json::json!(30)),
+                    },
+                    ElleMicroOp::Read {
+                        key: 1,
+                        value: None,
+                    },
+                ],
+            },
+            ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(2),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Write {
+                    key: 1,
+                    value: serde_json::json!(10),
+                }],
+            },
+            ElleTxnOp {
+                client: 2,
+                invoke_ns: SimTimeNs(15),
+                return_ns: Some(SimTimeNs(30)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Read {
+                    key: 2,
+                    value: None,
+                }],
+            },
+            ElleTxnOp {
+                client: 3,
+                invoke_ns: SimTimeNs(5),
+                return_ns: Some(SimTimeNs(28)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Write {
+                        key: 2,
+                        value: serde_json::json!(20),
+                    },
+                    ElleMicroOp::Write {
+                        key: 3,
+                        value: serde_json::json!(30),
+                    },
+                ],
+            },
+        ];
+        let rep = check_elle_isolation(&nonadj_rt);
+        assert!(
+            rep.is_snapshot_isolated(),
+            "non-adjacent rw+rt cycle is valid Adya SI: {:?}",
+            rep.anomalies
+        );
+        assert!(
+            rep.is_serializable(),
+            "non-adjacent rw+rt cycle is Serializable: {:?}",
+            rep.anomalies
+        );
+        assert!(
+            !rep.is_strong_snapshot_isolated(),
+            "non-adjacent rw+rt cycle MUST violate Strong SI: {:?}",
+            rep.anomalies
+        );
+        assert!(
+            !rep.is_strictly_serializable(),
+            "non-adjacent rw+rt cycle must violate Strict Serializability"
+        );
+        assert!(
+            rep.anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::StrongSiViolation { .. })),
+            "expected StrongSiViolation for G-nonadjacent-realtime, got {:?}",
             rep.anomalies
         );
     }

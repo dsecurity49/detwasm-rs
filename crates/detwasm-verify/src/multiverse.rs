@@ -104,6 +104,24 @@ fn braid_evict_index<T>(
         .or(Some(1))
 }
 
+fn evict_captured_slot<N: SimNode>(
+    captured: &mut Vec<(u64, SnapshotId, PageHash, usize)>,
+    cluster: &mut SimCluster<N>,
+    current_step: u64,
+    initial_stride: u64,
+    num_ckpts: usize,
+) {
+    while captured.len() >= num_ckpts {
+        let evict_pos = braid_evict_index(captured, current_step, initial_stride, num_ckpts)
+            .unwrap_or_else(|| captured.len().saturating_sub(1));
+        if evict_pos == 0 || evict_pos >= captured.len() {
+            break;
+        }
+        let (_, evict_sid, _, _) = captured.remove(evict_pos);
+        cluster.release_snapshot(evict_sid);
+    }
+}
+
 fn eval_checkpoint_prob<N: SimNode>(
     cluster: &mut SimCluster<N>,
     cfg: &BlameConfig,
@@ -182,7 +200,6 @@ where
         .unwrap_or(PageHash([0u8; 32]));
     captured.push((0, root_id, root_hash, cluster.trace_entries.len()));
 
-    let mut parent = Some(root_id);
     let mut failure_step = 0u64;
     let mut failure_message = None;
     let mut baseline_failed = false;
@@ -195,6 +212,9 @@ where
             baseline_failed = true;
             failure_step = step;
             failure_message = Some(cluster.violations()[0].message.clone());
+            // Enforce strict `num_ckpts` RAM slot ceiling BEFORE taking/pushing the failure checkpoint.
+            evict_captured_slot(&mut captured, &mut cluster, step, initial_stride, num_ckpts);
+            let parent = captured.last().map(|c| c.1);
             let (sid, _) = cluster.snapshot(parent)?;
             let h = cluster
                 .snapshots
@@ -205,6 +225,9 @@ where
             break;
         }
         if step % initial_stride == 0 {
+            // Enforce strict `num_ckpts` RAM slot ceiling via stride-aligned Braid exponential recency eviction.
+            evict_captured_slot(&mut captured, &mut cluster, step, initial_stride, num_ckpts);
+            let parent = captured.last().map(|c| c.1);
             let (sid, _) = cluster.snapshot(parent)?;
             let h = cluster
                 .snapshots
@@ -212,15 +235,6 @@ where
                 .map(|s| s.cluster_hash)
                 .unwrap_or(PageHash([0u8; 32]));
             captured.push((step, sid, h, cluster.trace_entries.len()));
-            parent = Some(sid);
-            // Enforce strict `num_ckpts` RAM slot ceiling via stride-aligned Braid exponential recency eviction.
-            if captured.len() > num_ckpts
-                && let Some(evict_pos) =
-                    braid_evict_index(&captured, step, initial_stride, num_ckpts)
-            {
-                let (_, evict_sid, _, _) = captured.remove(evict_pos);
-                cluster.release_snapshot(evict_sid);
-            }
         }
     }
 
@@ -1773,6 +1787,79 @@ mod tests {
             assert!(
                 tiny_rep.states_pruned > 0,
                 "{strategy:?}: expected pruned states from SpinBitstate"
+            );
+        }
+    }
+
+    #[test]
+    fn evict_captured_slot_enforces_num_ckpts_ceiling_before_failure_checkpoint() {
+        let chaos = ChaosConfig {
+            drop_prob_ppm: 0,
+            partition_prob_ppm: 0,
+            crash_prob_ppm: 0,
+            ..ChaosConfig::default()
+        };
+        for num_ckpts in [2usize, 3, 4] {
+            let nodes: Vec<MockProtocolNode> = (0..2)
+                .map(|i| {
+                    MockProtocolNode::new(
+                        NodeId(i),
+                        Seed64(77).derive_node_rng(NodeId(i), IncarnationId(0)),
+                        None,
+                        None,
+                    )
+                })
+                .collect();
+            let mut cluster = SimCluster::new(Seed64(77), nodes, chaos.clone(), 0).unwrap();
+            let mut captured: Vec<(u64, SnapshotId, PageHash, usize)> = Vec::new();
+            let (root_id, _) = cluster.snapshot(None).unwrap();
+            let root_hash = cluster.snapshots.get(root_id).unwrap().cluster_hash;
+            captured.push((0, root_id, root_hash, 0));
+
+            let stride = 2u64;
+            for step in 1..=12u64 {
+                cluster.step_once().unwrap();
+                if step % stride == 0 {
+                    evict_captured_slot(&mut captured, &mut cluster, step, stride, num_ckpts);
+                    let parent = captured.last().map(|c| c.1);
+                    let (sid, _) = cluster.snapshot(parent).unwrap();
+                    let h = cluster.snapshots.get(sid).unwrap().cluster_hash;
+                    captured.push((step, sid, h, 0));
+                    assert!(
+                        captured.len() <= num_ckpts,
+                        "periodic checkpoint exceeded num_ckpts={num_ckpts}: len={}",
+                        captured.len()
+                    );
+                }
+            }
+
+            // Simulate pushing a failure checkpoint when `captured` is already at capacity.
+            assert_eq!(captured.len(), num_ckpts);
+            let fail_step = 13u64;
+            evict_captured_slot(&mut captured, &mut cluster, fail_step, stride, num_ckpts);
+            assert!(captured.len() < num_ckpts);
+            let parent = captured.last().map(|c| c.1);
+            let (fail_sid, _) = cluster.snapshot(parent).unwrap();
+            let fail_h = cluster.snapshots.get(fail_sid).unwrap().cluster_hash;
+            captured.push((fail_step, fail_sid, fail_h, 0));
+            assert_eq!(
+                captured.len(),
+                num_ckpts,
+                "retained checkpoints after failure push must not exceed num_ckpts={num_ckpts}"
+            );
+            assert_eq!(
+                captured[0].0, 0,
+                "root checkpoint at step 0 must be preserved"
+            );
+            assert_eq!(
+                captured.last().unwrap().0,
+                fail_step,
+                "failure checkpoint must be retained"
+            );
+            assert!(
+                cluster.snapshots.len() <= num_ckpts,
+                "live snapshot store count ({}) must not exceed num_ckpts ({num_ckpts})",
+                cluster.snapshots.len()
             );
         }
     }

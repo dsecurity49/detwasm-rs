@@ -85,7 +85,7 @@ impl Default for ShrinkConfig {
 pub struct ShrinkResult {
     /// Length of the original input fault tape.
     pub original_faults: usize,
-    /// 1-minimal fault tape that still reproduces the target failure signature.
+    /// Reduced fault tape that still reproduces the target failure signature (1-minimal when `max_evals` is not exhausted).
     pub minimal_faults: Vec<ScheduledFault>,
     /// Number of candidate replays evaluated.
     pub evals: usize,
@@ -687,7 +687,7 @@ where
         }
     }
 
-    // Final 1-minimal single-element removal pass: restart from index 0 whenever an element is
+    // Single-element 1-minimal removal pass: restart from index 0 whenever an element is
     // removed because removing a later element can make an earlier element newly redundant.
     let mut i = 0;
     while i < current.len() && state.evals < cfg.max_evals {
@@ -718,6 +718,7 @@ where
     }
 
     // Phase 3: Binary-search parameter minimization (shrink CrashNode restart_delay_ms).
+    let mut delay_reduced = false;
     for idx in 0..current.len() {
         if state.evals >= cfg.max_evals {
             break;
@@ -748,8 +749,42 @@ where
                 current = cand;
                 best_violation = v;
                 hi = mid;
+                delay_reduced = true;
             } else {
                 lo = mid + 1;
+            }
+        }
+    }
+
+    // Re-run 1-minimal single-element sweep if Phase 3 reduced any restart_delay_ms, since
+    // shortening a restart delay can render a previously essential fault newly redundant.
+    if delay_reduced {
+        proven_essential = vec![false; current.len()];
+        let mut i = 0;
+        while i < current.len() && state.evals < cfg.max_evals {
+            if proven_essential[i] {
+                i += 1;
+                continue;
+            }
+            let mut cand = Vec::with_capacity(current.len() - 1);
+            cand.extend_from_slice(&current[..i]);
+            cand.extend_from_slice(&current[i + 1..]);
+            if let Some(v) = eval_candidate(
+                &cand,
+                full_tape,
+                branch_chain,
+                &target_sig,
+                &mut cluster,
+                &checkpoints,
+                &mut state,
+            )? {
+                current = cand;
+                proven_essential = vec![false; current.len()];
+                best_violation = v;
+                i = 0;
+            } else {
+                proven_essential[i] = true;
+                i += 1;
             }
         }
     }
@@ -1649,6 +1684,174 @@ mod tests {
             res.evals, 3,
             "ddmin on 2 essential faults must perform exactly 3 evals (no n==2 complement or sweep duplicates), got {}",
             res.evals
+        );
+    }
+
+    #[test]
+    fn phase3_delay_reduction_reruns_1_minimal_sweep_to_drop_newly_redundant_fault() {
+        // Triggers STALE_LEADER_SPLIT_BRAIN iff Node(0) reaches inc >= 2 OR restarts to inc == 1
+        // before t = 50ms. With initial tape [Crash(step=1, delay=100ms), Crash(step=10, delay=0ms)],
+        // both faults are initially essential (delay=100ms restarts after 50ms). Once Phase 3
+        // shrinks the first crash's delay to 0ms, the second crash becomes redundant and MUST be
+        // removed by the post-Phase-3 1-minimal sweep.
+        struct DelayDependentNode {
+            id: NodeId,
+            inc: IncarnationId,
+            rng: DetRng,
+        }
+
+        impl SimNode for DelayDependentNode {
+            fn node_id(&self) -> NodeId {
+                self.id
+            }
+            fn incarnation(&self) -> IncarnationId {
+                self.inc
+            }
+            fn is_quiescent(&self) -> bool {
+                true
+            }
+            fn call_init(
+                &mut self,
+                _num_nodes: u32,
+                _bug_mode: i32,
+            ) -> Result<StepOutcome, DetError> {
+                Ok(StepOutcome::Completed { consumed_fuel: 1 })
+            }
+            fn call_tick(
+                &mut self,
+                now: SimTimeNs,
+                _fuel: u64,
+            ) -> Result<(StepOutcome, HostOutbox), DetError> {
+                let mut out = HostOutbox::default();
+                if self.id == NodeId(0)
+                    && (self.inc.0 >= 2 || (self.inc.0 == 1 && now < SimTimeNs::from_ms(50)))
+                {
+                    out.commits.push((20, 7, 1));
+                    out.commits.push((10, 7, 2));
+                }
+                Ok((StepOutcome::Completed { consumed_fuel: 1 }, out))
+            }
+            fn call_msg(
+                &mut self,
+                _now: SimTimeNs,
+                _msg: &NetMessage,
+                _fuel: u64,
+            ) -> Result<(StepOutcome, HostOutbox), DetError> {
+                Ok((
+                    StepOutcome::Completed { consumed_fuel: 1 },
+                    HostOutbox::default(),
+                ))
+            }
+            fn call_client_write(
+                &mut self,
+                _now: SimTimeNs,
+                _key: i32,
+                _val: i32,
+                _fuel: u64,
+            ) -> Result<(StepOutcome, HostOutbox), DetError> {
+                Ok((
+                    StepOutcome::Completed { consumed_fuel: 1 },
+                    HostOutbox::default(),
+                ))
+            }
+            fn simulate_crash_and_restart(
+                &mut self,
+                next_inc: IncarnationId,
+                new_rng: DetRng,
+            ) -> Result<(), DetError> {
+                self.inc = next_inc;
+                self.rng = new_rng;
+                Ok(())
+            }
+            fn capture_snapshot(&mut self) -> Result<(NodeSnapshot, usize), DetError> {
+                let tree = PageTree::empty(4096);
+                let mut globals = BTreeMap::new();
+                globals.insert("inc".into(), DetVal::I64(self.inc.0 as i64));
+                let tables = BTreeMap::new();
+                let rng = self.rng.snapshot();
+                let state_hash =
+                    NodeSnapshot::compute_hash(self.id, self.inc, &tree, &globals, &tables, &rng);
+                Ok((
+                    NodeSnapshot {
+                        node_id: self.id,
+                        incarnation: self.inc,
+                        rng,
+                        memory: tree,
+                        globals: Arc::new(globals),
+                        tables: Arc::new(tables),
+                        fault_rng: None,
+                        state_hash,
+                    },
+                    0,
+                ))
+            }
+            fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError> {
+                self.inc = snap.incarnation;
+                self.rng = DetRng::restore(&snap.rng);
+                Ok(0)
+            }
+        }
+
+        let tape = vec![
+            ScheduledFault {
+                trigger_step: 1,
+                deliver_at: SimTimeNs::from_ms(1),
+                target: NodeId(0),
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 100,
+                },
+            },
+            ScheduledFault {
+                trigger_step: 10,
+                deliver_at: SimTimeNs::from_ms(150),
+                target: NodeId(0),
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 0,
+                },
+            },
+        ];
+
+        let res = shrink_fault_tape_with_causal_cone(
+            |mode| {
+                let node = DelayDependentNode {
+                    id: NodeId(0),
+                    inc: IncarnationId(0),
+                    rng: Seed64(29).derive_node_rng(NodeId(0), IncarnationId(0)),
+                };
+                SimCluster::with_fault_mode(
+                    Seed64(29),
+                    vec![node],
+                    ChaosConfig {
+                        drop_prob_ppm: 0,
+                        partition_prob_ppm: 0,
+                        crash_prob_ppm: 0,
+                        ..ChaosConfig::default()
+                    },
+                    0,
+                    mode,
+                )
+            },
+            &tape,
+            &[],
+            None,
+            "STALE_LEADER_SPLIT_BRAIN",
+            80,
+            &ShrinkConfig::default(),
+            ShrinkAlgorithm::Ddmin,
+        )
+        .unwrap();
+
+        assert_eq!(
+            res.minimal_faults.len(),
+            1,
+            "second fault became redundant after delay reduction and must be dropped, got {:?}",
+            res.minimal_faults
+        );
+        assert_eq!(
+            res.minimal_faults[0].op,
+            FaultOp::CrashNode {
+                restart_delay_ms: 0
+            }
         );
     }
 }

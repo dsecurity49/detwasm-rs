@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use detwasm_sim::{
     ChaosConfig, GuidanceSummary, InvariantViolation, ScheduledFault, SimCluster, SimNode,
@@ -54,7 +54,11 @@ pub struct SwarmFailure {
 /// Aggregated outcome of [`run_swarm`].
 #[derive(Debug, Clone)]
 pub struct SwarmReport {
-    /// Total seeds executed across all workers.
+    /// Deterministic count of seeds merged into this report.
+    ///
+    /// When `stop_on_first` is enabled, equals `earliest_fail_offset + 1` (seeds up to and
+    /// including the lowest failing offset); speculative seeds run beyond that cutoff on other
+    /// worker threads are discarded so the report is independent of thread scheduling.
     pub seeds_executed: u64,
     /// Failures sorted deterministically by ascending [`Seed64`].
     pub failures: Vec<SwarmFailure>,
@@ -77,7 +81,9 @@ where
 {
     let workers = cfg.workers.max(1);
     let next_offset = AtomicU64::new(0);
-    let fatal_err_flag = AtomicBool::new(false);
+    // Scheduling-deterministic error bound: lowers via `fetch_min` so every offset `< earliest`
+    // finishes and the lowest-offset `DetError` is always returned regardless of thread timing.
+    let earliest_err_offset = AtomicU64::new(u64::MAX);
     // Scheduling-deterministic early-stop bound: when `stop_on_first` is enabled, any failure
     // at `offset` lowers this bound via `fetch_min`, guaranteeing all offsets `< earliest` finish
     // so the lowest failing seed is ALWAYS returned regardless of OS thread scheduling.
@@ -90,18 +96,18 @@ where
         failure: Option<SwarmFailure>,
     }
     let outcomes: Mutex<Vec<OffsetOutcome>> = Mutex::new(Vec::new());
-    let first_err: Mutex<Option<DetError>> = Mutex::new(None);
+    let first_err: Mutex<Option<(u64, DetError)>> = Mutex::new(None);
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
                 let mut local_outcomes: Vec<OffsetOutcome> = Vec::new();
                 loop {
-                    if fatal_err_flag.load(Ordering::Acquire) {
-                        break;
-                    }
                     let offset = next_offset.fetch_add(1, Ordering::Relaxed);
                     if offset >= cfg.total_seeds {
+                        break;
+                    }
+                    if offset >= earliest_err_offset.load(Ordering::Acquire) {
                         break;
                     }
                     if cfg.stop_on_first && offset >= earliest_fail_offset.load(Ordering::Acquire) {
@@ -111,22 +117,22 @@ where
                     let mut cluster = match factory(seed) {
                         Ok(c) => c,
                         Err(e) => {
+                            earliest_err_offset.fetch_min(offset, Ordering::AcqRel);
                             let mut err_slot = first_err.lock().unwrap();
-                            if err_slot.is_none() {
-                                *err_slot = Some(e);
+                            if err_slot.as_ref().is_none_or(|(prev, _)| offset < *prev) {
+                                *err_slot = Some((offset, e));
                             }
-                            fatal_err_flag.store(true, Ordering::Release);
                             break;
                         }
                     };
                     let report = match cluster.run(cfg.max_steps_per_seed, true) {
                         Ok(r) => r,
                         Err(e) => {
+                            earliest_err_offset.fetch_min(offset, Ordering::AcqRel);
                             let mut err_slot = first_err.lock().unwrap();
-                            if err_slot.is_none() {
-                                *err_slot = Some(e);
+                            if err_slot.as_ref().is_none_or(|(prev, _)| offset < *prev) {
+                                *err_slot = Some((offset, e));
                             }
-                            fatal_err_flag.store(true, Ordering::Release);
                             break;
                         }
                     };
@@ -159,7 +165,7 @@ where
         }
     });
 
-    if let Some(e) = first_err.into_inner().unwrap() {
+    if let Some((_, e)) = first_err.into_inner().unwrap() {
         return Err(e);
     }
 
@@ -604,9 +610,9 @@ where
         }
 
         let next_idx = AtomicU64::new(0);
-        let err_stop = AtomicBool::new(false);
+        let earliest_err_pos = AtomicUsize::new(usize::MAX);
         let outcomes: Mutex<Vec<BatchOutcome>> = Mutex::new(Vec::new());
-        let first_err: Mutex<Option<DetError>> = Mutex::new(None);
+        let first_err: Mutex<Option<(usize, DetError)>> = Mutex::new(None);
         let batch_ref = &batch;
         let factory_ref = &cluster_factory;
 
@@ -614,11 +620,11 @@ where
             for _ in 0..workers {
                 s.spawn(|| {
                     loop {
-                        if err_stop.load(Ordering::Acquire) {
-                            break;
-                        }
                         let pos = next_idx.fetch_add(1, Ordering::Relaxed) as usize;
                         if pos >= batch_ref.len() {
+                            break;
+                        }
+                        if pos >= earliest_err_pos.load(Ordering::Acquire) {
                             break;
                         }
                         let res: Result<BatchOutcome, DetError> = match &batch_ref[pos] {
@@ -711,11 +717,11 @@ where
                         match res {
                             Ok(o) => outcomes.lock().unwrap().push(o),
                             Err(e) => {
+                                earliest_err_pos.fetch_min(pos, Ordering::AcqRel);
                                 let mut g = first_err.lock().unwrap();
-                                if g.is_none() {
-                                    *g = Some(e);
+                                if g.as_ref().is_none_or(|(prev, _)| pos < *prev) {
+                                    *g = Some((pos, e));
                                 }
-                                err_stop.store(true, Ordering::Release);
                                 break;
                             }
                         }
@@ -724,7 +730,7 @@ where
             }
         });
 
-        if let Some(err) = first_err.into_inner().unwrap() {
+        if let Some((_, err)) = first_err.into_inner().unwrap() {
             return Err(err);
         }
 
@@ -1178,6 +1184,60 @@ mod tests {
         assert_eq!(
             rep.prefix_branches_executed, 0,
             "must not waste branch runs when champion prefix_step >= max_steps_per_run (rem == 0)"
+        );
+    }
+
+    #[test]
+    fn run_swarm_and_guided_swarm_select_lowest_offset_error_deterministically() {
+        // Offset 0 sleeps briefly before returning error "err-offset-0"; offset 1 returns
+        // "err-offset-1" immediately. Regardless of thread scheduling, lowest offset (0) MUST win.
+        let cfg = SwarmConfig {
+            base_seed: 1000,
+            total_seeds: 4,
+            max_steps_per_seed: 10,
+            workers: 4,
+            stop_on_first: false,
+            required_sometimes: Vec::new(),
+        };
+        let err = run_swarm::<SwarmTestNode, _>(&cfg, |seed| {
+            let offset = seed.0 - cfg.base_seed;
+            if offset == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                Err(DetError::Simulation("err-offset-0".into()))
+            } else {
+                Err(DetError::Simulation(format!("err-offset-{offset}")))
+            }
+        })
+        .expect_err("must return DetError");
+        assert!(
+            err.to_string().contains("err-offset-0"),
+            "run_swarm must deterministically select lowest-offset error, got {err}"
+        );
+
+        let gcfg = GuidedSwarmConfig {
+            base_seed: 2000,
+            total_runs: 4,
+            max_steps_per_run: 10,
+            workers: 4,
+            stop_on_first: false,
+            required_sometimes: Vec::new(),
+            champions_per_assertion: 2,
+            batch_size: 4,
+        };
+        let chaos = ChaosConfig::default();
+        let gerr = run_guided_swarm::<SwarmTestNode, _>(&gcfg, &chaos, |seed, _ch| {
+            let offset = seed.0 - gcfg.base_seed;
+            if offset == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                Err(DetError::Simulation("guided-err-0".into()))
+            } else {
+                Err(DetError::Simulation(format!("guided-err-{offset}")))
+            }
+        })
+        .expect_err("must return DetError");
+        assert!(
+            gerr.to_string().contains("guided-err-0"),
+            "run_guided_swarm must deterministically select lowest-offset error, got {gerr}"
         );
     }
 }
