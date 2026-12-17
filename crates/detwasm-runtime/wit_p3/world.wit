@@ -15,6 +15,8 @@ world detwasm-p3-command {
   import wasi:clocks/types@0.3.0;
   import wasi:clocks/monotonic-clock@0.3.0;
   import wasi:clocks/system-clock@0.3.0;
+  @unstable(feature = clocks-timezone)
+  import wasi:clocks/timezone@0.3.0;
   import wasi:filesystem/types@0.3.0;
   import wasi:filesystem/preopens@0.3.0;
   import wasi:sockets/types@0.3.0;

@@ -99,6 +99,8 @@ pub struct DetWasiP3Host {
     clock_drift_ppm: i32,
     /// Per-node deterministic PRNG stream.
     pub rng: DetRng,
+    /// Separate ChaCha8 PRNG stream for `wasi:random/insecure`.
+    insecure_rng: DetRng,
     /// Guest command-line arguments.
     pub args: Vec<String>,
     /// Guest environment variables.
@@ -134,10 +136,14 @@ pub struct DetWasiP3Host {
 impl DetWasiP3Host {
     /// Constructs a new WASI 0.3.0 host state bound to `vfs` and `shared` cluster resources.
     pub fn new(cfg: DetWasiConfig, vfs: DetVfs, shared: Arc<Mutex<ClusterShared>>) -> Self {
-        let mut rng = cfg
+        let rng = cfg
             .seed
             .derive_node_rng(cfg.node_id, IncarnationId(cfg.incarnation));
-        let insecure_seed = (rng.next_u64(), rng.next_u64());
+        let mut insecure_rng = cfg.seed.derive_node_rng(
+            NodeId(cfg.node_id.0 ^ 0xA5A5_5A5A),
+            IncarnationId(cfg.incarnation),
+        );
+        let insecure_seed = (insecure_rng.next_u64(), insecure_rng.next_u64());
         let limits = StoreLimitsBuilder::new()
             .memory_size(cfg.max_memory_bytes)
             .tables(32)
@@ -148,6 +154,7 @@ impl DetWasiP3Host {
             clock_offset_ns: cfg.clock_offset_ns,
             clock_drift_ppm: cfg.clock_drift_ppm,
             rng,
+            insecure_rng,
             args: cfg.args,
             env: cfg.env,
             stdin: cfg.stdin,
@@ -826,6 +833,23 @@ impl clocks::system_clock::Host for DetWasiP3Host {
 
 const MAX_RANDOM_BYTES: u64 = 1024 * 1024;
 
+impl clocks::timezone::Host for DetWasiP3Host {
+    fn iana_id(&mut self) -> wasmtime::Result<Option<String>> {
+        Ok(Some("UTC".to_string()))
+    }
+
+    fn utc_offset(
+        &mut self,
+        _when: clocks::system_clock::Instant,
+    ) -> wasmtime::Result<Option<i64>> {
+        Ok(Some(0))
+    }
+
+    fn to_debug_string(&mut self) -> wasmtime::Result<String> {
+        Ok("UTC".to_string())
+    }
+}
+
 impl random::random::Host for DetWasiP3Host {
     fn get_random_bytes(&mut self, len: u64) -> wasmtime::Result<Vec<u8>> {
         let n = len.min(MAX_RANDOM_BYTES) as usize;
@@ -843,12 +867,12 @@ impl random::insecure::Host for DetWasiP3Host {
     fn get_insecure_random_bytes(&mut self, len: u64) -> wasmtime::Result<Vec<u8>> {
         let n = len.min(MAX_RANDOM_BYTES) as usize;
         let mut out = vec![0u8; n];
-        self.rng.fill_bytes(&mut out);
+        self.insecure_rng.fill_bytes(&mut out);
         Ok(out)
     }
 
     fn get_insecure_random_u64(&mut self) -> wasmtime::Result<u64> {
-        Ok(self.rng.next_u64())
+        Ok(self.insecure_rng.next_u64())
     }
 }
 
@@ -3187,7 +3211,9 @@ impl DetWasiP3Cluster {
         wait_deadlines: Arc<Mutex<BTreeMap<u64, u64>>>,
     ) -> Result<P3NodeFuture, DetError> {
         let mut linker: Linker<DetWasiP3Host> = Linker::new(&engine);
-        bindings::DetwasmP3Command::add_to_linker::<_, P3HostData>(&mut linker, |s| s)
+        let mut link_opts = bindings::LinkOptions::default();
+        link_opts.clocks_timezone(true);
+        bindings::DetwasmP3Command::add_to_linker::<_, P3HostData>(&mut linker, &link_opts, |s| s)
             .map_err(|e| DetError::Runtime(format!("link wasip3 cluster host: {e}")))?;
 
         let fuel_budget = cfg.fuel_budget;
@@ -3294,6 +3320,12 @@ impl DetWasiP3Cluster {
                 let mut sh = self.shared.lock().unwrap();
                 let now = sh.now;
                 if sh.sockets.deliver_ready(now) {
+                    sh.record_trace(
+                        NodeId(u32::MAX),
+                        detwasm_types::trace_kind::DELIVER_MSG,
+                        0,
+                        [0u8; 32],
+                    );
                     sh.io_progress = true;
                     sh.wake_all_p3();
                 }
@@ -3611,7 +3643,8 @@ pub fn build_wasip3_engine() -> Result<Engine, DetError> {
     build_wasi_component_engine()
 }
 
-/// Run an unmodified `wasm32-wasip3` command component deterministically with zero Tokio.
+/// Run an unmodified `wasm32-wasip3` command component deterministically with zero Tokio
+/// by executing it inside a 1-node [`DetWasiP3Cluster`] (virtual-time scheduled, no clock teleportation).
 pub fn run_wasip3_bytes(
     wasm_bytes: &[u8],
     cfg: DetWasiConfig,
@@ -3620,108 +3653,15 @@ pub fn run_wasip3_bytes(
     let engine = build_wasip3_engine()?;
     let component = Component::new(&engine, wasm_bytes)
         .map_err(|e| DetError::Runtime(format!("compile wasip3 component: {e}")))?;
-
-    let mut linker: Linker<DetWasiP3Host> = Linker::new(&engine);
-    bindings::DetwasmP3Command::add_to_linker::<_, P3HostData>(&mut linker, |s| s)
-        .map_err(|e| DetError::Runtime(format!("link wasip3 host: {e}")))?;
-
-    let shared = Arc::new(Mutex::new(ClusterShared::new(
-        cfg.start_time,
-        DetSocketHub::new(),
-    )));
-    let fuel_budget = cfg.fuel_budget;
-    let host = DetWasiP3Host::new(cfg, vfs.clone(), shared.clone());
-    let mut store = Store::new(&engine, host);
-    store.limiter(|s| &mut s.limits);
-    store
-        .set_fuel(fuel_budget)
-        .map_err(|e| DetError::Runtime(format!("set fuel: {e}")))?;
-
-    let waker = noop_waker();
-    let mut cx = Context::from_waker(&waker);
-
-    let run_fut = async {
-        let instance =
-            bindings::DetwasmP3Command::instantiate_async(&mut store, &component, &linker)
-                .await
-                .map_err(|e| DetError::Runtime(format!("instantiate wasip3: {e}")))?;
-
-        let run_res = store
-            .run_concurrent(async |accessor| instance.wasi_cli_run().call_run(accessor).await)
-            .await;
-
-        let exit_code = match run_res {
-            Ok(Ok(Ok(()))) => store.data().exit_code.unwrap_or(0),
-            Ok(Ok(Err(()))) => store.data().exit_code.unwrap_or(1),
-            Ok(Err(err)) | Err(err) => {
-                if let Some(exit) = err.downcast_ref::<DetWasiExit>() {
-                    exit.0
-                } else {
-                    let _ = store.set_fuel(0);
-                    let se =
-                        String::from_utf8_lossy(&store.data().stderr.lock().unwrap()).to_string();
-                    return Err(DetError::Runtime(format!(
-                        "wasip3 trap: {err} | stderr={se}"
-                    )));
-                }
-            }
-        };
-        Ok(exit_code)
-    };
-
-    let mut pinned = Box::pin(run_fut);
-    let mut rounds = 0usize;
-    let exit_code = loop {
-        match pinned.as_mut().poll(&mut cx) {
-            Poll::Ready(res) => break res?,
-            Poll::Pending => {
-                {
-                    let mut sh = shared.lock().unwrap();
-                    let now = sh.now;
-                    sh.sockets.deliver_ready(now);
-                    if let Some(next_pkt) = sh.sockets.next_delivery_ns()
-                        && next_pkt > sh.now.0
-                    {
-                        let next_now = SimTimeNs(next_pkt);
-                        sh.now = next_now;
-                        sh.sockets.deliver_ready(next_now);
-                    }
-                    sh.wake_all_p3();
-                }
-                rounds += 1;
-                if rounds > 100_000 {
-                    return Err(DetError::Runtime(
-                        "wasip3 component exceeded cooperative poll limit".to_string(),
-                    ));
-                }
-            }
-        }
-    };
-
-    drop(pinned);
-    let remaining_fuel = store.get_fuel().unwrap_or(0);
-    let data = store.data();
-    let final_vfs = data.vfs.lock().unwrap().clone();
-    *vfs = final_vfs;
-    let vfs_merkle_root = vfs.merkle_root();
-    let (final_time, sockets_merkle_root) = {
-        let sh = shared.lock().unwrap();
-        (sh.now, sh.sockets.merkle_root())
-    };
-    let stdout = data.stdout.lock().unwrap().clone();
-    let stderr = data.stderr.lock().unwrap().clone();
-
-    Ok(WasiRunOutcome {
-        node_id: data.node_id,
-        exit_code,
-        final_time,
-        virtual_sleeps: data.virtual_sleeps,
-        fuel_consumed: fuel_budget.saturating_sub(remaining_fuel),
-        stdout,
-        stderr,
-        vfs_merkle_root,
-        sockets_merkle_root,
-    })
+    let mut cluster = DetWasiP3Cluster::new(engine, cfg.start_time, DetSocketHub::new());
+    cluster.add_node(cfg, component, vfs.clone());
+    let (mut outcomes, mut final_vfs, _sockets) = cluster.run(1_000_000)?;
+    if let Some(updated_vfs) = final_vfs.pop() {
+        *vfs = updated_vfs;
+    }
+    outcomes
+        .pop()
+        .ok_or_else(|| DetError::Runtime("1-node wasip3 cluster produced no outcome".to_string()))
 }
 
 /// Execute a declarative multi-node `WasiClusterManifest` on `DetWasiP3Cluster`.
@@ -3888,5 +3828,51 @@ mod tests {
         assert_eq!(chunk_count, 3); // 65536 + 65536 + 18928
         assert_eq!(collected, payload);
         assert!(comp.lock().unwrap().done);
+    }
+
+    #[test]
+    fn p3_tcp_lease_keeps_socket_open_until_last_stream_drops() {
+        let mut hub = DetSocketHub::new();
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr {
+            ip: VirtIp::V4([127, 0, 0, 1]),
+            port: 9123,
+        };
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect(cli, addr).unwrap();
+        hub.finish_connect(cli).unwrap();
+        let accepted = hub.accept(srv).unwrap();
+
+        let shared = Arc::new(Mutex::new(ClusterShared::new(SimTimeNs::ZERO, hub)));
+        let lease_sock = Arc::new(P3TcpLease {
+            shared: shared.clone(),
+            sock_id: cli,
+        });
+        let lease_stream = Arc::clone(&lease_sock);
+        // Dropping the socket handle while a stream still holds a lease must NOT close the socket.
+        drop(lease_sock);
+        assert!(
+            shared
+                .lock()
+                .unwrap()
+                .sockets
+                .send_at(cli, b"hi", SimTimeNs::ZERO)
+                .is_ok()
+        );
+        // Dropping the final stream lease closes the underlying socket and signals EOF to peer.
+        drop(lease_stream);
+        assert_eq!(
+            shared.lock().unwrap().sockets.recv(accepted, 16).unwrap(),
+            b"hi"
+        );
+        assert_eq!(
+            shared.lock().unwrap().sockets.recv(accepted, 16).unwrap(),
+            b""
+        );
     }
 }

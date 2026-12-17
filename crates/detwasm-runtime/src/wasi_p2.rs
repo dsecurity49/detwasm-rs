@@ -91,6 +91,8 @@ pub mod bindings {
             "wasi:io/streams.[method]input-stream.blocking-read": async | trappable,
             "wasi:io/streams.[method]input-stream.blocking-skip": async | trappable,
             "wasi:io/streams.[method]output-stream.blocking-write-and-flush": async | trappable,
+            "wasi:io/streams.[method]output-stream.blocking-write-zeroes-and-flush": async | trappable,
+            "wasi:io/streams.[method]output-stream.blocking-splice": async | trappable,
             "wasi:filesystem/types.[method]descriptor.sync-data": async | trappable,
             "wasi:filesystem/types.[method]descriptor.sync": async | trappable,
             "wasi:filesystem/types.[method]descriptor.read": async | trappable,
@@ -118,9 +120,7 @@ enum PollableBacking {
 
 #[derive(Debug, Clone)]
 enum InputStreamBacking {
-    Stdin {
-        pos: usize,
-    },
+    Stdin,
     File {
         path: String,
         ino: Option<u64>,
@@ -197,8 +197,10 @@ pub struct DetWasiP2Host {
     clock_drift_ppm: i32,
     /// Shared cluster-wide virtual clock and simulated socket hub.
     pub shared: Arc<Mutex<ClusterShared>>,
-    /// Per-node isolated ChaCha8 PRNG stream.
+    /// Per-node isolated ChaCha8 PRNG stream (`wasi:random/random`).
     pub rng: DetRng,
+    /// Separate ChaCha8 PRNG stream for `wasi:random/insecure`.
+    insecure_rng: DetRng,
     /// Per-node deterministic crash-consistent virtual filesystem.
     pub vfs: Arc<Mutex<DetVfs>>,
     /// Guest command-line arguments.
@@ -207,6 +209,8 @@ pub struct DetWasiP2Host {
     pub env: Vec<(String, String)>,
     /// Pre-buffered deterministic stdin bytes.
     pub stdin_buf: Vec<u8>,
+    /// Shared cursor across all `wasi:cli/stdin` input streams.
+    stdin_pos: usize,
     /// Captured guest stdout bytes.
     pub stdout_buf: Vec<u8>,
     /// Captured guest stderr bytes.
@@ -240,10 +244,14 @@ impl DetWasiP2Host {
         shared: Arc<Mutex<ClusterShared>>,
         wait_handle: Arc<NodeWaitHandle>,
     ) -> Self {
-        let mut rng = cfg
+        let rng = cfg
             .seed
             .derive_node_rng(cfg.node_id, IncarnationId(cfg.incarnation));
-        let insecure_seed = (rng.next_u64(), rng.next_u64());
+        let mut insecure_rng = cfg.seed.derive_node_rng(
+            NodeId(cfg.node_id.0 ^ 0xA5A5_5A5A),
+            IncarnationId(cfg.incarnation),
+        );
+        let insecure_seed = (insecure_rng.next_u64(), insecure_rng.next_u64());
         let limits = StoreLimitsBuilder::new()
             .memory_size(cfg.max_memory_bytes)
             .tables(32)
@@ -255,10 +263,12 @@ impl DetWasiP2Host {
             clock_drift_ppm: cfg.clock_drift_ppm,
             shared,
             rng,
+            insecure_rng,
             vfs,
             args: cfg.args,
             env: cfg.env,
             stdin_buf: cfg.stdin,
+            stdin_pos: 0,
             stdout_buf: Vec::new(),
             stderr_buf: Vec::new(),
             exit_code: None,
@@ -608,22 +618,22 @@ impl io::streams::HostInputStream for DetWasiP2Host {
         self_: Resource<ResInputStream>,
         len: u64,
     ) -> wasmtime::Result<Result<Vec<u8>, io::streams::StreamError>> {
+        let Some(backing) = self.in_streams.get(&self_.rep()).cloned() else {
+            return Ok(Err(io::streams::StreamError::Closed));
+        };
         if len == 0 {
             return Ok(Ok(Vec::new()));
         }
         let max_len = usize::try_from(len).unwrap_or(65536).min(1024 * 1024);
-        let Some(backing) = self.in_streams.get(&self_.rep()).cloned() else {
-            return Ok(Err(io::streams::StreamError::Closed));
-        };
         match backing {
-            InputStreamBacking::Stdin { pos } => {
+            InputStreamBacking::Stdin => {
+                let pos = self.stdin_pos;
                 if pos >= self.stdin_buf.len() {
                     return Ok(Err(io::streams::StreamError::Closed));
                 }
                 let end = (pos + max_len).min(self.stdin_buf.len());
                 let out = self.stdin_buf[pos..end].to_vec();
-                self.in_streams
-                    .insert(self_.rep(), InputStreamBacking::Stdin { pos: end });
+                self.stdin_pos = end;
                 Ok(Ok(out))
             }
             InputStreamBacking::File {
@@ -891,6 +901,12 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
                         Ok(Ok(()))
                     }
                     Err(e) => {
+                        if let Some(OutputStreamBacking::File {
+                            ino: Some(inode), ..
+                        }) = self.out_streams.remove(&self_.rep())
+                        {
+                            self.vfs.lock().unwrap().release_open_inode(inode);
+                        }
                         let err = self.push_fs_error(e, format!("vfs write error: {e:?}"));
                         Ok(Err(io::streams::StreamError::LastOperationFailed(err)))
                     }
@@ -922,6 +938,9 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
                         Ok(Err(io::streams::StreamError::Closed))
                     }
                     Err(e) => {
+                        if e != SocketErr::WouldBlock {
+                            self.out_streams.remove(&self_.rep());
+                        }
                         let err = self.push_net_error(
                             e,
                             format!(
@@ -971,12 +990,21 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
                         return Ok(Err(io::streams::StreamError::Closed));
                     }
                     Err(e) => {
+                        self.out_streams.remove(&self_.rep());
                         let err = self.push_net_error(e, format!("socket send error: {e:?}"));
                         return Ok(Err(io::streams::StreamError::LastOperationFailed(err)));
                     }
                 }
             }
             return Ok(Ok(()));
+        }
+        if matches!(backing, OutputStreamBacking::File { .. }) {
+            let lat_ns = self
+                .vfs
+                .lock()
+                .unwrap()
+                .sample_io_latency_ns(crate::vfs::DiskOpKind::Write);
+            self.wait_disk_latency(lat_ns).await;
         }
         self.write(self_, contents)
     }
@@ -1017,12 +1045,13 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
         self.write(self_, vec![0u8; n])
     }
 
-    fn blocking_write_zeroes_and_flush(
+    async fn blocking_write_zeroes_and_flush(
         &mut self,
         self_: Resource<ResOutputStream>,
         len: u64,
     ) -> wasmtime::Result<Result<(), io::streams::StreamError>> {
-        self.write_zeroes(self_, len)
+        let n = usize::try_from(len).unwrap_or(65536).min(1024 * 1024);
+        self.blocking_write_and_flush(self_, vec![0u8; n]).await
     }
 
     fn splice(
@@ -1053,13 +1082,24 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
         }
     }
 
-    fn blocking_splice(
+    async fn blocking_splice(
         &mut self,
         self_: Resource<ResOutputStream>,
         src: Resource<ResInputStream>,
         len: u64,
     ) -> wasmtime::Result<Result<u64, io::streams::StreamError>> {
-        self.splice(self_, src, len)
+        if len == 0 {
+            return Ok(Ok(0));
+        }
+        let chunk = match io::streams::HostInputStream::blocking_read(self, src, len).await? {
+            Ok(bytes) => bytes,
+            Err(e) => return Ok(Err(e)),
+        };
+        let n = chunk.len() as u64;
+        match self.blocking_write_and_flush(self_, chunk).await? {
+            Ok(()) => Ok(Ok(n)),
+            Err(e) => Ok(Err(e)),
+        }
     }
 
     fn drop(&mut self, rep: Resource<ResOutputStream>) -> wasmtime::Result<()> {
@@ -1164,12 +1204,12 @@ impl random::insecure::Host for DetWasiP2Host {
     fn get_insecure_random_bytes(&mut self, len: u64) -> wasmtime::Result<Vec<u8>> {
         let n = usize::try_from(len).unwrap_or(0).min(1024 * 1024);
         let mut buf = vec![0u8; n];
-        self.rng.fill_bytes(&mut buf);
+        self.insecure_rng.fill_bytes(&mut buf);
         Ok(buf)
     }
 
     fn get_insecure_random_u64(&mut self) -> wasmtime::Result<u64> {
-        Ok(self.rng.next_u64())
+        Ok(self.insecure_rng.next_u64())
     }
 }
 
@@ -1213,7 +1253,7 @@ impl cli::exit::Host for DetWasiP2Host {
 
 impl cli::stdin::Host for DetWasiP2Host {
     fn get_stdin(&mut self) -> wasmtime::Result<Resource<ResInputStream>> {
-        Ok(self.push_in_stream(InputStreamBacking::Stdin { pos: 0 }))
+        Ok(self.push_in_stream(InputStreamBacking::Stdin))
     }
 }
 
@@ -1488,6 +1528,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if d.is_dir {
+            return Ok(Err(filesystem::types::ErrorCode::IsDirectory));
+        }
         if !d.writable {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
@@ -1668,6 +1711,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.is_dir {
+            return Ok(Err(filesystem::types::ErrorCode::NotDirectory));
+        }
         if !d.mutate_directory {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
@@ -1724,6 +1770,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.is_dir {
+            return Ok(Err(filesystem::types::ErrorCode::NotDirectory));
+        }
         let full = match DetVfs::resolve_path(&d.path, &path) {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
@@ -1761,6 +1810,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.is_dir {
+            return Ok(Err(filesystem::types::ErrorCode::NotDirectory));
+        }
         if !d.mutate_directory && !d.writable {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
@@ -1829,6 +1881,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.is_dir {
+            return Ok(Err(filesystem::types::ErrorCode::NotDirectory));
+        }
         let full = match DetVfs::resolve_path(&d.path, &path) {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
@@ -1941,6 +1996,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.is_dir {
+            return Ok(Err(filesystem::types::ErrorCode::NotDirectory));
+        }
         let full = match DetVfs::resolve_path(&d.path, &path) {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
@@ -1961,6 +2019,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.is_dir {
+            return Ok(Err(filesystem::types::ErrorCode::NotDirectory));
+        }
         if !d.mutate_directory {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
@@ -1984,6 +2045,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d_new) = self.descriptors.get(&new_descriptor.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d_old.is_dir || !d_new.is_dir {
+            return Ok(Err(filesystem::types::ErrorCode::NotDirectory));
+        }
         if !d_old.mutate_directory || !d_new.mutate_directory {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
@@ -2012,6 +2076,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.is_dir {
+            return Ok(Err(filesystem::types::ErrorCode::NotDirectory));
+        }
         if !d.mutate_directory {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
@@ -2033,6 +2100,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         let Some(d) = self.descriptors.get(&self_.rep()).cloned() else {
             return Ok(Err(filesystem::types::ErrorCode::BadDescriptor));
         };
+        if !d.is_dir {
+            return Ok(Err(filesystem::types::ErrorCode::NotDirectory));
+        }
         if !d.mutate_directory {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
