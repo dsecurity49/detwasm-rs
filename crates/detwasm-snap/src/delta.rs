@@ -319,6 +319,16 @@ pub enum DeltaError {
     },
     /// Unknown or released [`PageId`] inside [`CasSlabArena`].
     UnknownPageId(PageId),
+    /// Backing slab chunk allocation failed (OOM or slot index exhaustion).
+    OutOfMemory {
+        /// Requested chunk size in bytes.
+        requested_bytes: usize,
+    },
+    /// Decoded or in-place reconstructed page failed `page_blake3_128` verification.
+    ChecksumMismatch {
+        /// Page handle whose reconstructed payload did not match its digest.
+        page_id: PageId,
+    },
 }
 
 impl fmt::Display for DeltaError {
@@ -333,6 +343,19 @@ impl fmt::Display for DeltaError {
                 )
             }
             DeltaError::UnknownPageId(id) => write!(f, "unknown PageId({:#x})", id.0),
+            DeltaError::OutOfMemory { requested_bytes } => {
+                write!(
+                    f,
+                    "CasSlabArena allocation failed for {requested_bytes} bytes"
+                )
+            }
+            DeltaError::ChecksumMismatch { page_id } => {
+                write!(
+                    f,
+                    "XorDelta4K checksum mismatch for PageId({:#x})",
+                    page_id.0
+                )
+            }
         }
     }
 }
@@ -475,7 +498,12 @@ struct SlabChunk {
 unsafe impl Send for SlabChunk {}
 
 impl SlabChunk {
-    fn new(len: usize) -> Self {
+    fn new(len: usize) -> Result<Self, DeltaError> {
+        if len == 0 {
+            return Err(DeltaError::OutOfMemory {
+                requested_bytes: len,
+            });
+        }
         #[cfg(unix)]
         {
             // SAFETY: private anonymous read/write mapping of `len` bytes.
@@ -489,25 +517,34 @@ impl SlabChunk {
                     0,
                 )
             };
-            assert!(
-                raw != libc::MAP_FAILED,
-                "CasSlabArena mmap failed for {len} bytes"
-            );
-            let ptr = std::ptr::NonNull::new(raw.cast::<u8>()).expect("mmap returned null");
-            Self {
+            if raw == libc::MAP_FAILED {
+                return Err(DeltaError::OutOfMemory {
+                    requested_bytes: len,
+                });
+            }
+            let ptr = std::ptr::NonNull::new(raw.cast::<u8>()).ok_or(DeltaError::OutOfMemory {
+                requested_bytes: len,
+            })?;
+            Ok(Self {
                 ptr,
                 len,
                 occupied_slots: 0,
                 advised_empty: true,
-            }
+            })
         }
         #[cfg(not(unix))]
         {
-            Self {
-                data: vec![0u8; len].into_boxed_slice(),
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(len)
+                .map_err(|_| DeltaError::OutOfMemory {
+                    requested_bytes: len,
+                })?;
+            buf.resize(len, 0);
+            Ok(Self {
+                data: buf.into_boxed_slice(),
                 occupied_slots: 0,
                 advised_empty: true,
-            }
+            })
         }
     }
 
@@ -591,17 +628,23 @@ impl SlabClassPool {
         }
     }
 
-    fn alloc_slot(&mut self, bytes: &[u8], meta: SlabSlotMeta) -> u32 {
+    fn alloc_slot(&mut self, bytes: &[u8], meta: SlabSlotMeta) -> Result<u32, DeltaError> {
         debug_assert!(bytes.len() <= self.slot_size);
         let slot_idx = if let Some(idx) = self.free_list.pop() {
             self.slots[idx as usize] = meta;
             idx
         } else {
-            let idx = self.slots.len() as u32;
-            let chunk_idx = (idx as usize) / self.slots_per_chunk;
+            let next_len = self.slots.len();
+            if next_len >= (1usize << 28) {
+                return Err(DeltaError::OutOfMemory {
+                    requested_bytes: self.slot_size,
+                });
+            }
+            let idx = next_len as u32;
+            let chunk_idx = next_len / self.slots_per_chunk;
             while self.chunks.len() <= chunk_idx {
-                self.chunks
-                    .push(SlabChunk::new(self.slots_per_chunk * self.slot_size));
+                let chunk = SlabChunk::new(self.slots_per_chunk * self.slot_size)?;
+                self.chunks.push(chunk);
             }
             self.slots.push(meta);
             idx
@@ -613,7 +656,7 @@ impl SlabClassPool {
         chunk.advised_empty = false;
         chunk.as_mut_slice()[offset..offset + bytes.len()].copy_from_slice(bytes);
         self.live_slots += 1;
-        slot_idx
+        Ok(slot_idx)
     }
 
     fn read_slot(&self, slot_idx: usize) -> Option<(&[u8], &SlabSlotMeta)> {
@@ -717,11 +760,16 @@ impl CasSlabArena {
     }
 
     /// Stores a full 4 KiB keyframe, deduplicating via its full 256-bit BLAKE3 hash.
-    pub fn store_keyframe(&mut self, page: &[u8; SNAP_PAGE_SIZE]) -> PageId {
+    ///
+    /// Returns [`DeltaError::OutOfMemory`] if backing slab chunk allocation fails.
+    pub fn try_store_keyframe(
+        &mut self,
+        page: &[u8; SNAP_PAGE_SIZE],
+    ) -> Result<PageId, DeltaError> {
         let hash = Self::hash_page_256(page);
         if let Some(&existing) = self.keyframe_index.get(&hash) {
             self.retain(existing);
-            return existing;
+            return Ok(existing);
         }
         let class = SLAB_CLASS_SIZES.len() - 1; // 4096B
         let slot = self.pools[class].alloc_slot(
@@ -732,10 +780,20 @@ impl CasSlabArena {
                 keyframe_hash: Some(hash),
                 delta_header: None,
             },
-        );
-        let id = PageId::new(false, class, slot).expect("slab slot overflow");
+        )?;
+        let id = PageId::new(false, class, slot).ok_or(DeltaError::OutOfMemory {
+            requested_bytes: SNAP_PAGE_SIZE,
+        })?;
         self.keyframe_index.insert(hash, id);
-        id
+        Ok(id)
+    }
+
+    /// Stores a full 4 KiB keyframe, deduplicating via its full 256-bit BLAKE3 hash.
+    ///
+    /// Panics on backing slab OOM; prefer [`Self::try_store_keyframe`] for fallible callers.
+    pub fn store_keyframe(&mut self, page: &[u8; SNAP_PAGE_SIZE]) -> PageId {
+        self.try_store_keyframe(page)
+            .expect("CasSlabArena keyframe allocation failed")
     }
 
     #[inline]
@@ -788,7 +846,7 @@ impl CasSlabArena {
         let encoded = xor_delta_encode(base_arr, cur, &mut delta_buf);
         if !encoded {
             self.scratch_delta = delta_buf;
-            return Ok(self.store_keyframe(cur));
+            return self.try_store_keyframe(cur);
         }
 
         let cur_hash = Self::hash_page_256(cur);
@@ -804,7 +862,7 @@ impl CasSlabArena {
         let delta_len = delta_buf.len();
         let class = Self::size_class_for(delta_len.max(1));
         self.retain(base_keyframe);
-        let slot = self.pools[class].alloc_slot(
+        let alloc_res = self.pools[class].alloc_slot(
             &delta_buf,
             SlabSlotMeta {
                 refcount: 1,
@@ -818,10 +876,34 @@ impl CasSlabArena {
             },
         );
         self.scratch_delta = delta_buf;
-        Ok(PageId::new(true, class, slot).expect("slab slot overflow"))
+        let slot = match alloc_res {
+            Ok(s) => s,
+            Err(err) => {
+                self.release(base_keyframe);
+                return Err(err);
+            }
+        };
+        PageId::new(true, class, slot).ok_or(DeltaError::OutOfMemory {
+            requested_bytes: SLAB_CLASS_SIZES[class],
+        })
     }
 
-    /// Reconstructs a full 4 KiB page for `id` (either direct keyframe copy or 1-hop XOR delta).
+    #[inline]
+    fn verify_page_blake3_128(
+        page: &[u8; SNAP_PAGE_SIZE],
+        expected: &[u8; 16],
+        page_id: PageId,
+    ) -> Result<(), DeltaError> {
+        let digest = Self::hash_page_256(page);
+        if digest.0[..16] == expected[..] {
+            Ok(())
+        } else {
+            Err(DeltaError::ChecksumMismatch { page_id })
+        }
+    }
+
+    /// Reconstructs a full 4 KiB page for `id` (either direct keyframe copy or 1-hop XOR delta)
+    /// and verifies `DeltaPageHeader::page_blake3_128` on delta decode.
     pub fn resolve_page(
         &self,
         id: PageId,
@@ -840,13 +922,13 @@ impl CasSlabArena {
         let base_arr: &[u8; SNAP_PAGE_SIZE] = base_bytes
             .try_into()
             .map_err(|_| DeltaError::UnknownPageId(hdr.base_keyframe))?;
-        xor_delta_reconstruct(base_arr, bytes, out)
+        xor_delta_reconstruct(base_arr, bytes, out)?;
+        Self::verify_page_blake3_128(out, &hdr.page_blake3_128, id)
     }
 
     /// In-place rewind fast path: if `target` is a `DeltaPage` whose `base_keyframe == resident_id`
-    /// (or vice versa), applies ONLY the changed XOR spans directly to `live_page` without copying
-    /// 4 KiB! Returns `Ok(true)` if the in-place fast path ran, `Ok(false)` if caller should do a
-    /// full `resolve_page`.
+    /// (or vice versa), applies ONLY the changed XOR spans directly to `live_page` and verifies
+    /// the resulting page checksum (undoing the XOR on mismatch so `live_page` is never corrupted).
     pub fn try_apply_inplace_between(
         &self,
         resident_id: PageId,
@@ -863,16 +945,29 @@ impl CasSlabArena {
                 && hdr.base_keyframe == resident_id
             {
                 xor_delta_apply_inplace(live_page, delta_bytes)?;
+                if let Err(err) =
+                    Self::verify_page_blake3_128(live_page, &hdr.page_blake3_128, target_id)
+                {
+                    let _ = xor_delta_apply_inplace(live_page, delta_bytes);
+                    return Err(err);
+                }
                 return Ok(true);
             }
         }
         // Rewind: live holds `Delta(base_keyframe)`, target is `base_keyframe`.
         if resident_id.is_delta() && !target_id.is_delta() {
             let (delta_bytes, meta) = self.read_checked(resident_id)?;
+            let (_, tgt_meta) = self.read_checked(target_id)?;
             if let Some(hdr) = meta.delta_header
                 && hdr.base_keyframe == target_id
             {
                 xor_delta_apply_inplace(live_page, delta_bytes)?;
+                if let Some(expected) = tgt_meta.keyframe_hash
+                    && Self::hash_page_256(live_page) != expected
+                {
+                    let _ = xor_delta_apply_inplace(live_page, delta_bytes);
+                    return Err(DeltaError::ChecksumMismatch { page_id: target_id });
+                }
                 return Ok(true);
             }
         }
@@ -884,7 +979,17 @@ impl CasSlabArena {
                 && h_res.base_keyframe == h_tgt.base_keyframe
             {
                 xor_delta_apply_inplace(live_page, d_res)?;
-                xor_delta_apply_inplace(live_page, d_tgt)?;
+                if let Err(err) = xor_delta_apply_inplace(live_page, d_tgt) {
+                    let _ = xor_delta_apply_inplace(live_page, d_res);
+                    return Err(err);
+                }
+                if let Err(err) =
+                    Self::verify_page_blake3_128(live_page, &h_tgt.page_blake3_128, target_id)
+                {
+                    let _ = xor_delta_apply_inplace(live_page, d_tgt);
+                    let _ = xor_delta_apply_inplace(live_page, d_res);
+                    return Err(err);
+                }
                 return Ok(true);
             }
         }
@@ -1072,18 +1177,25 @@ pub fn revolve_min_sweeps(steps: usize, slots: usize) -> usize {
     if steps <= 1 || slots == 0 {
         return 0;
     }
-    let mut t = 1usize;
-    while revolve_beta(slots, t) < steps {
-        t += 1;
-        if t > 64 {
-            break;
+    if slots == 1 {
+        return steps - 1;
+    }
+    // `revolve_beta(slots, t)` is strictly increasing in `t` and >= `t + 1` for `slots >= 1`.
+    let mut lo = 1usize;
+    let mut hi = steps - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if revolve_beta(slots, mid) >= steps {
+            hi = mid;
+        } else {
+            lo = mid + 1;
         }
     }
-    t
+    lo
 }
 
 /// Computes Griewank's optimal next checkpoint offset `k` inside a sub-interval of length `steps`
-/// with `slots` available checkpoint slots: `k = C(m + t - 2, t - 1)`, clamped to `1..steps`.
+/// with `slots` available checkpoint slots, keeping both sub-intervals within optimal sweep bounds.
 pub fn revolve_binomial_split(steps: usize, slots: usize) -> usize {
     if steps <= 1 {
         return 0;
@@ -1095,8 +1207,15 @@ pub fn revolve_binomial_split(steps: usize, slots: usize) -> usize {
     if t <= 1 {
         return 1;
     }
-    let k = revolve_beta(slots - 1, t - 1);
-    k.clamp(1, steps - 1)
+    // Griewank (2000) Theorem 1 optimal split interval:
+    // B(m, t-2) <= k <= B(m, t-1) and B(m-1, t-1) <= steps - k <= B(m-1, t).
+    let k_lo = revolve_beta(slots, t - 2)
+        .max(steps.saturating_sub(revolve_beta(slots - 1, t)))
+        .max(1);
+    let k_hi = revolve_beta(slots, t - 1)
+        .min(steps.saturating_sub(revolve_beta(slots - 1, t - 1)))
+        .min(steps - 1);
+    k_lo.min(k_hi)
 }
 
 /// Single step in a Griewank `Revolve` reverse-traversal schedule.
@@ -1467,5 +1586,103 @@ mod tests {
         assert!(arena.delta_header(bogus_delta).is_none());
         assert!(!arena.retain(bogus));
         arena.release(bogus); // must be a safe no-op
+    }
+
+    #[test]
+    fn slab_chunk_oom_returns_error_without_panic() {
+        let err = SlabChunk::new(0).err().expect("zero-len chunk must fail");
+        assert!(matches!(
+            err,
+            DeltaError::OutOfMemory { requested_bytes: 0 }
+        ));
+        let huge = usize::MAX / 2;
+        let err_huge = SlabChunk::new(huge)
+            .err()
+            .expect("impossible mmap must fail");
+        assert!(matches!(
+            err_huge,
+            DeltaError::OutOfMemory {
+                requested_bytes
+            } if requested_bytes == huge
+        ));
+    }
+
+    #[test]
+    fn delta_page_blake3_128_verified_on_resolve_and_inplace_apply() {
+        let mut arena = CasSlabArena::new();
+        let p0 = [0x11u8; SNAP_PAGE_SIZE];
+        let mut p1 = p0;
+        p1[128..144].fill(0x99);
+        let k0 = arena.try_store_keyframe(&p0).unwrap();
+        let d1 = arena.store_delta_or_keyframe(k0, &p1).unwrap();
+        assert!(d1.is_delta());
+
+        // Applying d1 onto a corrupted live page must fail checksum verification AND undo the XOR!
+        let mut wrong_live = [0x55u8; SNAP_PAGE_SIZE];
+        let snapshot_before = wrong_live;
+        let err = arena
+            .try_apply_inplace_between(k0, d1, &mut wrong_live)
+            .unwrap_err();
+        assert_eq!(err, DeltaError::ChecksumMismatch { page_id: d1 });
+        assert_eq!(
+            wrong_live, snapshot_before,
+            "failed inplace apply must restore live_page"
+        );
+
+        // Corrupt the stored page_blake3_128 header and verify resolve_page catches it.
+        arena.pools[d1.size_class()].slots[d1.slot_index()]
+            .delta_header
+            .as_mut()
+            .unwrap()
+            .page_blake3_128[0] ^= 0xFF;
+        let mut out = [0u8; SNAP_PAGE_SIZE];
+        assert_eq!(
+            arena.resolve_page(d1, &mut out),
+            Err(DeltaError::ChecksumMismatch { page_id: d1 })
+        );
+    }
+
+    #[test]
+    fn revolve_min_sweeps_uncapped_and_binomial_split_matches_optimal_dp() {
+        // Uncapped t > 64 cases:
+        assert_eq!(revolve_min_sweeps(100, 1), 99);
+        assert_eq!(revolve_min_sweeps(10_000, 2), 140);
+        assert!(revolve_beta(2, 140) >= 10_000);
+        assert!(revolve_beta(2, 139) < 10_000);
+
+        // Exact DP optimum for total forward advance steps over T states and M slots.
+        fn optimal_advances(t: usize, m: usize) -> usize {
+            let mut dp = vec![vec![0usize; m + 1]; t + 1];
+            for n in 2..=t {
+                dp[n][1] = n * (n - 1) / 2;
+                for s in 2..=m {
+                    let mut best = usize::MAX;
+                    for k in 1..n {
+                        let cost = k + dp[n - k][s - 1] + dp[k][s];
+                        best = best.min(cost);
+                    }
+                    dp[n][s] = best;
+                }
+            }
+            dp[t][m]
+        }
+
+        for m in 1..=4 {
+            for t in 1..=20 {
+                let sched = revolve_reverse_schedule(t, m);
+                let advances: usize = sched
+                    .iter()
+                    .map(|a| match *a {
+                        RevolveAction::Advance { from_step, to_step } => to_step - from_step,
+                        _ => 0,
+                    })
+                    .sum();
+                assert_eq!(
+                    advances,
+                    optimal_advances(t, m),
+                    "Revolve schedule suboptimal for T={t}, M={m}"
+                );
+            }
+        }
     }
 }

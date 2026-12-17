@@ -31,7 +31,7 @@ pub use delta::{
 use detwasm_types::{
     DetRngState, DetVal, IncarnationId, NodeId, PageHash, RngVersion, SimTimeNs, SnapshotId,
 };
-pub use page_tree::{PageTree, SNAP_PAGE_SIZE, zobrist_mix128};
+pub use page_tree::{MAX_PAGE_TREE_BYTES, PageTree, SNAP_PAGE_SIZE, zobrist_mix128};
 pub use tracked_region::{
     DirtyBackendTier, SMALL_HEAP_THRESHOLD, TrackedRegion, host_os_page_size,
     probe_dirty_backend_tier, recommended_tier_for_heap, snapshot_backend_name,
@@ -256,7 +256,7 @@ struct SnapshotEntry<S> {
     snapshot: ClusterSnapshot<S>,
     refcount: u32,
     tag: PurgeTag,
-    estimated_bytes: usize,
+    meta_bytes: usize,
     recipe: Option<EliteRecipe>,
     /// Per-node sorted `(page_idx, PageId)` handles owned in [`SnapshotStore::slab`].
     slab_pages: Vec<Vec<(usize, PageId)>>,
@@ -317,20 +317,8 @@ pub fn cgroup_memory_ratio() -> Option<f64> {
     }
 }
 
-fn estimate_snapshot_bytes(nodes: &[NodeSnapshot]) -> usize {
-    // Base metadata overhead + non-zero 4 KiB pages + globals/tables estimate.
-    let mut total = 512usize;
-    for n in nodes {
-        total = total.saturating_add(
-            n.memory
-                .non_zero_page_count()
-                .saturating_mul(SNAP_PAGE_SIZE),
-        );
-        total = total.saturating_add(n.globals.len().saturating_mul(64));
-        total = total.saturating_add(n.tables.len().saturating_mul(128));
-    }
-    total
-}
+/// Default cgroup memory utilization high-water threshold triggering automatic cache shedding.
+pub const DEFAULT_CGROUP_HIGH_WATER_RATIO: f64 = 0.82;
 
 /// Maximum evicted [`EliteRecipe`] entries retained before pruning oldest IDs.
 const MAX_EVICTED_RECIPES: usize = 65_536;
@@ -342,8 +330,14 @@ pub struct SnapshotStore<S> {
     next_id: u64,
     entries: BTreeMap<SnapshotId, SnapshotEntry<S>>,
     evicted_recipes: BTreeMap<SnapshotId, EliteRecipe>,
+    /// Live child counts per snapshot so eviction always prunes DAG leaves before ancestors.
+    child_counts: BTreeMap<SnapshotId, usize>,
+    /// Refcounts of unique non-zero 4 KiB `PageTree` leaf `Arc`s (keyed by pointer address).
+    page_refcounts: BTreeMap<usize, u32>,
+    meta_bytes: usize,
     tracked_bytes: usize,
     memory_budget_bytes: Option<usize>,
+    cgroup_high_water_ratio: Option<f64>,
     slab: CasSlabArena,
     slab_enabled: bool,
     total_delta_pages: usize,
@@ -366,8 +360,12 @@ impl<S> SnapshotStore<S> {
             next_id: 1,
             entries: BTreeMap::new(),
             evicted_recipes: BTreeMap::new(),
+            child_counts: BTreeMap::new(),
+            page_refcounts: BTreeMap::new(),
+            meta_bytes: 0,
             tracked_bytes: 0,
             memory_budget_bytes: None,
+            cgroup_high_water_ratio: Some(DEFAULT_CGROUP_HIGH_WATER_RATIO),
             slab: CasSlabArena::new(),
             slab_enabled: false,
             total_delta_pages: 0,
@@ -375,6 +373,9 @@ impl<S> SnapshotStore<S> {
     }
 
     /// Creates an empty snapshot store with the Depth-1 `XorDelta4K` [`CasSlabArena`] enabled.
+    ///
+    /// Leaf buffers are offloaded into `CasSlabArena` without retaining duplicate 4 KiB
+    /// `PageTree` leaves, falling back to `PageTree` automatically if slab allocation hits OOM.
     pub fn with_slab_arena() -> Self {
         let mut store = Self::new();
         store.slab_enabled = true;
@@ -394,9 +395,82 @@ impl<S> SnapshotStore<S> {
         self.memory_budget_bytes
     }
 
+    /// Configures the cgroup memory utilization high-water threshold (default `0.82`).
+    pub fn set_cgroup_high_water_ratio(&mut self, ratio: Option<f64>) {
+        self.cgroup_high_water_ratio = ratio;
+    }
+
+    /// Returns the configured cgroup memory utilization high-water threshold (if any).
+    pub fn cgroup_high_water_ratio(&self) -> Option<f64> {
+        self.cgroup_high_water_ratio
+    }
+
+    /// Checks [`cgroup_memory_ratio`] against [`Self::cgroup_high_water_ratio`] and sheds
+    /// unretained [`PurgeTag::Cache`] leaves (and trims to half budget if configured) when exceeded.
+    pub fn enforce_memory_pressure(&mut self) -> Vec<SnapshotId> {
+        self.enforce_memory_pressure_with_ratio(cgroup_memory_ratio(), None)
+    }
+
+    fn enforce_memory_pressure_with_ratio(
+        &mut self,
+        ratio: Option<f64>,
+        exclude_id: Option<SnapshotId>,
+    ) -> Vec<SnapshotId> {
+        let (Some(r), Some(limit)) = (ratio, self.cgroup_high_water_ratio) else {
+            return Vec::new();
+        };
+        if r <= limit {
+            return Vec::new();
+        }
+        let mut evicted = self.evict_cache_tier_excluding(exclude_id);
+        if let Some(budget) = self.memory_budget_bytes {
+            let half = budget / 2;
+            if self.tracked_bytes > half {
+                evicted.extend(self.evict_to_budget_excluding(half, exclude_id));
+            }
+        }
+        evicted
+    }
+
     /// Returns total estimated tracked bytes across all currently live snapshots.
     pub fn tracked_bytes(&self) -> usize {
         self.tracked_bytes
+    }
+
+    #[inline]
+    fn recompute_tracked_bytes(&mut self) {
+        self.tracked_bytes = self
+            .meta_bytes
+            .saturating_add(self.slab.live_bytes())
+            .saturating_add(self.page_refcounts.len().saturating_mul(SNAP_PAGE_SIZE));
+    }
+
+    #[inline]
+    fn is_leaf(&self, id: SnapshotId) -> bool {
+        self.child_counts.get(&id).copied().unwrap_or(0) == 0
+    }
+
+    fn retain_page_tree_refs(&mut self, nodes: &[NodeSnapshot]) {
+        for node in nodes {
+            node.memory.for_each_non_zero_page_arc(|_, arc| {
+                let key = Arc::as_ptr(arc) as usize;
+                *self.page_refcounts.entry(key).or_insert(0) += 1;
+            });
+        }
+    }
+
+    fn release_page_tree_refs(&mut self, nodes: &[NodeSnapshot]) {
+        for node in nodes {
+            node.memory.for_each_non_zero_page_arc(|_, arc| {
+                let key = Arc::as_ptr(arc) as usize;
+                if let Some(rc) = self.page_refcounts.get_mut(&key) {
+                    *rc = rc.saturating_sub(1);
+                    if *rc == 0 {
+                        self.page_refcounts.remove(&key);
+                    }
+                }
+            });
+        }
     }
 
     /// Inserts a new cluster snapshot with initial refcount `1` and [`PurgeTag::Frontier`].
@@ -413,12 +487,12 @@ impl<S> SnapshotStore<S> {
     /// Inserts a cluster snapshot with an explicit Doom [`PurgeTag`] and optional [`EliteRecipe`].
     ///
     /// If a memory budget is configured and exceeded, automatically runs `BudgetDAG-GC` to
-    /// evict [`PurgeTag::Cache`] entries first (retaining their compact recipes).
+    /// evict [`PurgeTag::Cache`] leaves first (retaining their compact recipes).
     pub fn insert_with_tag(
         &mut self,
         parent: Option<SnapshotId>,
         now: SimTimeNs,
-        nodes: Vec<NodeSnapshot>,
+        mut nodes: Vec<NodeSnapshot>,
         sim_state: S,
         tag: PurgeTag,
         mut recipe: Option<EliteRecipe>,
@@ -431,128 +505,106 @@ impl<S> SnapshotStore<S> {
                 r.ancestor_id = parent;
             }
         }
-        let mut slab_pages: Vec<Vec<(usize, PageId)>> = Vec::with_capacity(nodes.len());
+        let cluster_hash = ClusterSnapshot::<S>::compute_cluster_hash(now, &nodes);
+        let zobrist_hash = ClusterSnapshot::<S>::compute_cluster_zobrist(now, &nodes);
+
+        let mut slab_pages: Vec<Vec<(usize, PageId)>> = Vec::new();
         let mut delta_page_count = 0usize;
-        let mut incremental_slab_bytes = 0usize;
+        let mut slab_stored = false;
 
         if self.slab_enabled {
+            slab_pages.reserve(nodes.len());
+            let mut oom = false;
             for (node_idx, node) in nodes.iter().enumerate() {
-                let parent_entry = parent.and_then(|pid| self.entries.get(&pid));
-                let parent_node = parent_entry.and_then(|e| e.snapshot.nodes.get(node_idx));
-                let parent_handles = parent_entry.and_then(|e| e.slab_pages.get(node_idx));
+                let parent_info = parent.and_then(|pid| self.entries.get(&pid)).and_then(|e| {
+                    let pnode = e.snapshot.nodes.get(node_idx)?;
+                    let phandles = e.slab_pages.get(node_idx)?;
+                    Some((
+                        pnode.memory.byte_len,
+                        pnode.memory.root_hash,
+                        phandles.clone(),
+                    ))
+                });
 
                 let mut node_handles = Vec::new();
-                if let (Some(pnode), Some(phandles)) = (parent_node, parent_handles) {
-                    // O(D_diff) incremental update: only pages differing between parent and child
-                    // are encoded into CasSlabArena; unchanged parent handles are retained directly
-                    // without walking 0..num_4k or re-counting shared bytes in incremental_slab_bytes.
-                    let mut diff_pages = Vec::new();
-                    pnode.memory.diff_to(&node.memory, &mut diff_pages);
-                    diff_pages.sort_unstable_by_key(|(idx, _)| *idx);
-                    let new_max_pages = node.memory.byte_len.div_ceil(SNAP_PAGE_SIZE);
-
-                    node_handles.reserve(phandles.len().saturating_add(diff_pages.len()));
-                    let mut pi = 0usize;
-                    let mut di = 0usize;
-                    while pi < phandles.len() || di < diff_pages.len() {
-                        let next_p = phandles.get(pi).copied();
-                        let next_d = diff_pages.get(di);
-                        match (next_p, next_d) {
-                            (Some((p_idx, p_pid)), Some((d_idx, d_opt))) if p_idx < *d_idx => {
-                                if p_idx < new_max_pages {
-                                    self.slab.retain(p_pid);
-                                    node_handles.push((p_idx, p_pid));
-                                }
-                                pi += 1;
+                if let Some((p_len, p_hash, phandles)) = parent_info {
+                    if p_len == node.memory.byte_len && p_hash == node.memory.root_hash {
+                        node_handles.reserve(phandles.len());
+                        for &(p_idx, p_pid) in &phandles {
+                            self.slab.retain(p_pid);
+                            if p_pid.is_delta() {
+                                delta_page_count += 1;
                             }
-                            (Some((p_idx, p_pid)), Some((d_idx, d_opt))) if p_idx == *d_idx => {
-                                if p_idx < new_max_pages
-                                    && let Some(page_bytes) = d_opt.as_deref()
-                                {
-                                    let pid = self
-                                        .slab
-                                        .store_delta_or_keyframe(p_pid, page_bytes)
-                                        .unwrap_or_else(|_| self.slab.store_keyframe(page_bytes));
+                            node_handles.push((p_idx, p_pid));
+                        }
+                    } else {
+                        node.memory.for_each_non_zero_page(|page_idx, page_bytes| {
+                            if oom {
+                                return;
+                            }
+                            let res = if let Ok(pos) =
+                                phandles.binary_search_by_key(&page_idx, |(idx, _)| *idx)
+                            {
+                                self.slab
+                                    .store_delta_or_keyframe(phandles[pos].1, page_bytes)
+                                    .or_else(|_| self.slab.try_store_keyframe(page_bytes))
+                            } else {
+                                self.slab.try_store_keyframe(page_bytes)
+                            };
+                            match res {
+                                Ok(pid) => {
                                     if pid.is_delta() {
                                         delta_page_count += 1;
                                     }
-                                    if pid != p_pid {
-                                        incremental_slab_bytes = incremental_slab_bytes
-                                            .saturating_add(SLAB_CLASS_SIZES[pid.size_class()]);
-                                    }
-                                    node_handles.push((p_idx, pid));
+                                    node_handles.push((page_idx, pid));
                                 }
-                                pi += 1;
-                                di += 1;
+                                Err(_) => oom = true,
                             }
-                            (_, Some((d_idx, d_opt))) => {
-                                if *d_idx < new_max_pages
-                                    && let Some(page_bytes) = d_opt.as_deref()
-                                {
-                                    let pid = self.slab.store_keyframe(page_bytes);
-                                    incremental_slab_bytes = incremental_slab_bytes
-                                        .saturating_add(SLAB_CLASS_SIZES[pid.size_class()]);
-                                    node_handles.push((*d_idx, pid));
-                                }
-                                di += 1;
-                            }
-                            (Some((p_idx, p_pid)), None) => {
-                                if p_idx < new_max_pages {
-                                    self.slab.retain(p_pid);
-                                    node_handles.push((p_idx, p_pid));
-                                }
-                                pi += 1;
-                            }
-                            (None, None) => break,
-                        }
+                        });
                     }
                 } else {
-                    // Root snapshot (no live parent): visit ONLY non-zero leaves in O(non-zero pages).
                     node.memory.for_each_non_zero_page(|page_idx, page_bytes| {
-                        let pid = self.slab.store_keyframe(page_bytes);
-                        incremental_slab_bytes = incremental_slab_bytes
-                            .saturating_add(SLAB_CLASS_SIZES[pid.size_class()]);
-                        node_handles.push((page_idx, pid));
+                        if oom {
+                            return;
+                        }
+                        match self.slab.try_store_keyframe(page_bytes) {
+                            Ok(pid) => node_handles.push((page_idx, pid)),
+                            Err(_) => oom = true,
+                        }
                     });
                 }
                 slab_pages.push(node_handles);
-            }
-
-        // Track metadata + globals/tables + newly allocated incremental slab bytes (never double-
-        // counting unchanged pages already retained from the parent snapshot).
-        } else {
-            // Without secondary CasSlabArena duplication, account incremental dirty pages
-            // directly from PageTree diff against the parent snapshot.
-            for (node_idx, node) in nodes.iter().enumerate() {
-                let parent_node = parent
-                    .and_then(|pid| self.entries.get(&pid))
-                    .and_then(|e| e.snapshot.nodes.get(node_idx));
-                if let Some(pnode) = parent_node {
-                    let mut diff_pages = Vec::new();
-                    pnode.memory.diff_to(&node.memory, &mut diff_pages);
-                    let dirty_nonzero = diff_pages.iter().filter(|(_, d)| d.is_some()).count();
-                    incremental_slab_bytes = incremental_slab_bytes
-                        .saturating_add(dirty_nonzero.saturating_mul(SNAP_PAGE_SIZE));
-                } else {
-                    incremental_slab_bytes = incremental_slab_bytes.saturating_add(
-                        node.memory
-                            .non_zero_page_count()
-                            .saturating_mul(SNAP_PAGE_SIZE),
-                    );
+                if oom {
+                    break;
                 }
             }
+            if oom {
+                for node_handles in &slab_pages {
+                    for &(_, pid) in node_handles {
+                        self.slab.release(pid);
+                    }
+                }
+                slab_pages.clear();
+                delta_page_count = 0;
+            } else {
+                // Drop duplicate 4 KiB PageTree leaves now that CasSlabArena owns the payloads.
+                for node in &mut nodes {
+                    node.memory.strip_leaves_preserving_hashes();
+                }
+                slab_stored = true;
+            }
         }
+
+        if !slab_stored {
+            self.retain_page_tree_refs(&nodes);
+        }
+
         let meta_bytes = 512usize.saturating_add(
             nodes
                 .iter()
                 .map(|n| n.globals.len().saturating_mul(64) + n.tables.len().saturating_mul(128))
                 .sum::<usize>(),
         );
-        let estimated_bytes = meta_bytes
-            .saturating_add(incremental_slab_bytes)
-            .min(estimate_snapshot_bytes(&nodes).max(meta_bytes));
-        let cluster_hash = ClusterSnapshot::<S>::compute_cluster_hash(now, &nodes);
-        let zobrist_hash = ClusterSnapshot::<S>::compute_cluster_zobrist(now, &nodes);
         let snap = ClusterSnapshot {
             id,
             parent,
@@ -562,7 +614,12 @@ impl<S> SnapshotStore<S> {
             cluster_hash,
             zobrist_hash,
         };
-        self.tracked_bytes = self.tracked_bytes.saturating_add(estimated_bytes);
+        if let Some(pid) = parent
+            && self.entries.contains_key(&pid)
+        {
+            *self.child_counts.entry(pid).or_insert(0) += 1;
+        }
+        self.meta_bytes = self.meta_bytes.saturating_add(meta_bytes);
         self.total_delta_pages = self.total_delta_pages.saturating_add(delta_page_count);
         self.entries.insert(
             id,
@@ -570,18 +627,47 @@ impl<S> SnapshotStore<S> {
                 snapshot: snap,
                 refcount: 1,
                 tag,
-                estimated_bytes,
+                meta_bytes,
                 recipe,
                 slab_pages,
                 delta_page_count,
             },
         );
+        self.recompute_tracked_bytes();
         if let Some(limit) = self.memory_budget_bytes
             && self.tracked_bytes > limit
         {
             self.evict_to_budget_excluding(limit, Some(id));
         }
+        if id.0.is_multiple_of(256) {
+            self.enforce_memory_pressure_with_ratio(cgroup_memory_ratio(), Some(id));
+        }
         id
+    }
+
+    /// Reconstructs a full [`PageTree`] for `(snap_id, node_idx)` from [`CasSlabArena`]
+    /// when leaf buffers were offloaded to the slab, or clones the retained [`PageTree`].
+    pub fn reconstruct_node_page_tree(
+        &self,
+        snap_id: SnapshotId,
+        node_idx: usize,
+    ) -> Option<PageTree> {
+        let entry = self.entries.get(&snap_id)?;
+        let node = entry.snapshot.nodes.get(node_idx)?;
+        if !node.memory.is_stripped() {
+            return Some(node.memory.clone());
+        }
+        let handles = entry.slab_pages.get(node_idx)?;
+        let mut updates: Vec<(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)> =
+            Vec::with_capacity(handles.len());
+        for &(page_idx, pid) in handles {
+            let mut buf = [0u8; SNAP_PAGE_SIZE];
+            self.slab.resolve_page(pid, &mut buf).ok()?;
+            updates.push((page_idx, Some(Arc::new(buf))));
+        }
+        Some(
+            PageTree::empty(node.memory.byte_len).apply_dirty_batch(node.memory.byte_len, &updates),
+        )
     }
 
     /// Returns total live bytes occupied inside the embedded [`CasSlabArena`].
@@ -663,18 +749,30 @@ impl<S> SnapshotStore<S> {
                     format!("target snapshot {target_snap:?} / node {node_idx} not found"),
                 )
             })?;
-        unsafe {
-            region.restore_in_place_with_delta(
-                current_tree,
-                &target_node.memory,
-                |page_idx, live| {
-                    let Some(res_id) = resident_snap else {
-                        return false;
-                    };
-                    self.try_restore_page_inplace(res_id, target_snap, node_idx, page_idx, live)
-                        .unwrap_or(false)
-                },
+        let reconstructed = if target_node.memory.is_stripped() {
+            Some(
+                self.reconstruct_node_page_tree(target_snap, node_idx)
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "failed to reconstruct slab PageTree for {target_snap:?} / node {node_idx}"
+                            ),
+                        )
+                    })?,
             )
+        } else {
+            None
+        };
+        let target_mem = reconstructed.as_ref().unwrap_or(&target_node.memory);
+        unsafe {
+            region.restore_in_place_with_delta(current_tree, target_mem, |page_idx, live| {
+                let Some(res_id) = resident_snap else {
+                    return false;
+                };
+                self.try_restore_page_inplace(res_id, target_snap, node_idx, page_idx, live)
+                    .unwrap_or(false)
+            })
         }
     }
 
@@ -711,31 +809,44 @@ impl<S> SnapshotStore<S> {
         self.evicted_recipes.len()
     }
 
-    /// Evicts unretained (`refcount <= 1`) [`PurgeTag::Cache`] snapshots (Apollo Tier-1 shed),
-    /// keeping their [`EliteRecipe`]s. Returns the number of evicted snapshots.
+    /// Evicts unretained (`refcount <= 1`) [`PurgeTag::Cache`] leaf snapshots (Apollo Tier-1 shed),
+    /// keeping their [`EliteRecipe`]s and preserving live ancestors. Returns the evicted count.
     pub fn evict_cache_tier(&mut self) -> usize {
         self.evict_cache_tier_with_ids().len()
     }
 
-    /// Evicts unretained [`PurgeTag::Cache`] snapshots and returns the evicted [`SnapshotId`]s.
+    /// Evicts unretained [`PurgeTag::Cache`] leaf snapshots and returns the evicted [`SnapshotId`]s.
     pub fn evict_cache_tier_with_ids(&mut self) -> Vec<SnapshotId> {
-        let victims: Vec<SnapshotId> = self
-            .entries
-            .iter()
-            .filter(|(_, e)| e.tag == PurgeTag::Cache && e.refcount <= 1)
-            .map(|(id, _)| *id)
-            .collect();
-        let mut evicted = Vec::with_capacity(victims.len());
-        for id in victims {
+        self.evict_cache_tier_excluding(None)
+    }
+
+    fn evict_cache_tier_excluding(&mut self, exclude_id: Option<SnapshotId>) -> Vec<SnapshotId> {
+        let mut evicted = Vec::new();
+        loop {
+            let victim = self
+                .entries
+                .iter()
+                .find(|(id, e)| {
+                    e.tag == PurgeTag::Cache
+                        && e.refcount <= 1
+                        && exclude_id != Some(**id)
+                        && self.is_leaf(**id)
+                })
+                .map(|(id, _)| *id);
+            let Some(id) = victim else {
+                break;
+            };
             if self.evict_entry(id) {
                 evicted.push(id);
+            } else {
+                break;
             }
         }
         evicted
     }
 
     /// Runs deterministic `BudgetDAG-GC` until `tracked_bytes <= target_bytes` or only
-    /// [`PurgeTag::Pinned`] or externally retained (`refcount > 1`) entries remain.
+    /// [`PurgeTag::Pinned`], live ancestors, or externally retained (`refcount > 1`) entries remain.
     pub fn evict_to_budget(&mut self, target_bytes: usize) -> usize {
         self.evict_to_budget_with_ids(target_bytes).len()
     }
@@ -752,44 +863,63 @@ impl<S> SnapshotStore<S> {
     ) -> Vec<SnapshotId> {
         let mut evicted = Vec::new();
         for tier in [PurgeTag::Cache, PurgeTag::Frontier] {
-            if self.tracked_bytes <= target_bytes {
-                break;
-            }
-            let candidates: Vec<SnapshotId> = self
-                .entries
-                .iter()
-                .filter(|(id, e)| e.tag == tier && e.refcount <= 1 && exclude_id != Some(**id))
-                .map(|(id, _)| *id)
-                .collect();
-            for id in candidates {
-                if self.tracked_bytes <= target_bytes {
+            while self.tracked_bytes > target_bytes {
+                // Evict DAG leaves first so active ancestors (and EliteRecipe::ancestor_id targets)
+                // are never pruned while descendants still live.
+                let victim = self
+                    .entries
+                    .iter()
+                    .find(|(id, e)| {
+                        e.tag == tier
+                            && e.refcount <= 1
+                            && exclude_id != Some(**id)
+                            && self.is_leaf(**id)
+                    })
+                    .map(|(id, _)| *id);
+                let Some(id) = victim else {
                     break;
-                }
+                };
                 if self.evict_entry(id) {
                     evicted.push(id);
+                } else {
+                    break;
                 }
             }
         }
         evicted
     }
 
-    fn release_entry_slab_pages(&mut self, entry: &SnapshotEntry<S>) {
+    fn release_entry_resources(&mut self, id: SnapshotId, entry: &SnapshotEntry<S>) {
+        self.meta_bytes = self.meta_bytes.saturating_sub(entry.meta_bytes);
         self.total_delta_pages = self
             .total_delta_pages
             .saturating_sub(entry.delta_page_count);
-        for node_handles in &entry.slab_pages {
-            for &(_, pid) in node_handles {
-                self.slab.release(pid);
+        if entry.slab_pages.is_empty() {
+            self.release_page_tree_refs(&entry.snapshot.nodes);
+        } else {
+            for node_handles in &entry.slab_pages {
+                for &(_, pid) in node_handles {
+                    self.slab.release(pid);
+                }
             }
         }
+        if let Some(pid) = entry.snapshot.parent
+            && let Some(cnt) = self.child_counts.get_mut(&pid)
+        {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.child_counts.remove(&pid);
+            }
+        }
+        self.child_counts.remove(&id);
+        self.recompute_tracked_bytes();
     }
 
     fn evict_entry(&mut self, id: SnapshotId) -> bool {
         let Some(entry) = self.entries.remove(&id) else {
             return false;
         };
-        self.tracked_bytes = self.tracked_bytes.saturating_sub(entry.estimated_bytes);
-        self.release_entry_slab_pages(&entry);
+        self.release_entry_resources(id, &entry);
         if let Some(recipe) = entry.recipe {
             if self.evicted_recipes.len() >= MAX_EVICTED_RECIPES
                 && let Some(&oldest) = self.evicted_recipes.keys().next()
@@ -826,8 +956,7 @@ impl<S> SnapshotStore<S> {
         };
         if should_remove {
             if let Some(entry) = self.entries.remove(&id) {
-                self.tracked_bytes = self.tracked_bytes.saturating_sub(entry.estimated_bytes);
-                self.release_entry_slab_pages(&entry);
+                self.release_entry_resources(id, &entry);
             }
             true
         } else {
@@ -947,13 +1076,14 @@ pub fn diff_node_snapshots(
         while i < SNAP_PAGE_SIZE && memory_diffs.len() < max_byte_spans {
             if l_bytes[i] != r_bytes[i] {
                 let start = i;
-                while i < SNAP_PAGE_SIZE && (i - start) < 16 && l_bytes[i] != r_bytes[i] {
+                while i < SNAP_PAGE_SIZE && l_bytes[i] != r_bytes[i] {
                     i += 1;
                 }
+                let preview_end = (start + 16).min(i);
                 memory_diffs.push(MemoryByteDiff {
                     byte_offset: page_idx * SNAP_PAGE_SIZE + start,
-                    left: l_bytes[start..i].to_vec(),
-                    right: r_bytes[start..i].to_vec(),
+                    left: l_bytes[start..preview_end].to_vec(),
+                    right: r_bytes[start..preview_end].to_vec(),
                 });
             } else {
                 i += 1;
@@ -1486,5 +1616,169 @@ mod tests {
         let (t_check, d_check) = unsafe { region.snapshot_into_tree(&t0) }.unwrap();
         assert_eq!(d_check, 0);
         assert_eq!(t_check.root_hash, t0.root_hash);
+    }
+
+    #[test]
+    fn snapshot_store_accounts_shared_arc_pages_accurately_on_parent_release() {
+        let mut store: SnapshotStore<u64> = SnapshotStore::new();
+        let p0 = Arc::new([0x11u8; SNAP_PAGE_SIZE]);
+        let p1 = Arc::new([0x22u8; SNAP_PAGE_SIZE]);
+        let t0 = PageTree::empty(2 * SNAP_PAGE_SIZE).apply_dirty_batch(
+            2 * SNAP_PAGE_SIZE,
+            &[(0, Some(Arc::clone(&p0))), (1, Some(Arc::clone(&p1)))],
+        );
+        let mut n0 = sample_node(0, 0, 1);
+        n0.memory = t0.clone();
+        let s0 = store.insert(None, SimTimeNs(0), vec![n0], 0);
+        assert!(store.tracked_bytes() >= 2 * SNAP_PAGE_SIZE);
+
+        // Child s1 mutates page 0 while sharing page 1's Arc with s0.
+        let p0_child = Arc::new([0x33u8; SNAP_PAGE_SIZE]);
+        let t1 = t0.apply_dirty_batch(2 * SNAP_PAGE_SIZE, &[(0, Some(p0_child))]);
+        let mut n1 = sample_node(0, 0, 2);
+        n1.memory = t1;
+        let s1 = store.insert(Some(s0), SimTimeNs(10), vec![n1], 1);
+        let bytes_both = store.tracked_bytes();
+        // Total unique pages across s0 + s1 is 3 (p0, p1, p0_child), not 4.
+        assert!((3 * SNAP_PAGE_SIZE..4 * SNAP_PAGE_SIZE).contains(&bytes_both));
+
+        // Releasing parent s0 must only free p0 (1 page), NOT shared p1 still held by s1!
+        assert!(store.release(s0));
+        let bytes_only_s1 = store.tracked_bytes();
+        assert!(
+            bytes_only_s1 >= 2 * SNAP_PAGE_SIZE,
+            "shared page p1 must remain accounted while s1 lives (got {bytes_only_s1})"
+        );
+        assert!(store.release(s1));
+        assert_eq!(store.tracked_bytes(), 0);
+    }
+
+    #[test]
+    fn snapshot_store_evicts_leaves_before_ancestors_and_respects_cgroup_pressure() {
+        let mut store: SnapshotStore<u64> = SnapshotStore::new();
+        let s0 = store.insert_with_tag(
+            None,
+            SimTimeNs(0),
+            vec![sample_node(0, 0, 0)],
+            0,
+            PurgeTag::Cache,
+            None,
+        );
+        let s1 = store.insert_with_tag(
+            Some(s0),
+            SimTimeNs(10),
+            vec![sample_node(0, 0, 1)],
+            1,
+            PurgeTag::Cache,
+            Some(EliteRecipe {
+                snapshot_id: SnapshotId(0),
+                ancestor_id: Some(s0),
+                root_seed: 7,
+                target_step: 1,
+                branch_hash: 1,
+            }),
+        );
+        let s2 = store.insert_with_tag(
+            Some(s1),
+            SimTimeNs(20),
+            vec![sample_node(0, 0, 2)],
+            2,
+            PurgeTag::Cache,
+            Some(EliteRecipe {
+                snapshot_id: SnapshotId(0),
+                ancestor_id: Some(s1),
+                root_seed: 7,
+                target_step: 2,
+                branch_hash: 2,
+            }),
+        );
+
+        // Evicting to a budget that fits 2 snapshots must evict leaf s2 first, keeping ancestors s0 and s1!
+        let target = store.tracked_bytes() - 1;
+        let evicted = store.evict_to_budget_with_ids(target);
+        assert_eq!(evicted, vec![s2]);
+        assert!(store.get(s0).is_some());
+        assert!(store.get(s1).is_some());
+        assert!(store.get(s2).is_none());
+
+        // Pin s1's child s3 so s0 and s1 are active ancestors of a Pinned node: pressure must not evict them!
+        let s3 = store.insert_with_tag(
+            Some(s1),
+            SimTimeNs(30),
+            vec![sample_node(0, 0, 3)],
+            3,
+            PurgeTag::Pinned,
+            None,
+        );
+        let s4 = store.insert_with_tag(
+            Some(s1),
+            SimTimeNs(40),
+            vec![sample_node(0, 0, 4)],
+            4,
+            PurgeTag::Cache,
+            None,
+        );
+        let shed = store.enforce_memory_pressure_with_ratio(Some(0.95), None);
+        assert_eq!(
+            shed,
+            vec![s4],
+            "pressure shed must evict Cache leaf s4 only"
+        );
+        assert!(
+            store.get(s0).is_some(),
+            "ancestor s0 of Pinned s3 must survive"
+        );
+        assert!(
+            store.get(s1).is_some(),
+            "ancestor s1 of Pinned s3 must survive"
+        );
+        assert!(store.get(s3).is_some(), "Pinned s3 must survive");
+    }
+
+    #[test]
+    fn slab_enabled_store_does_not_duplicate_page_tree_leaf_arcs() {
+        let mut store: SnapshotStore<u64> = SnapshotStore::with_slab_arena();
+        let leaf = Arc::new([0x77u8; SNAP_PAGE_SIZE]);
+        let tree = PageTree::empty(SNAP_PAGE_SIZE)
+            .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::clone(&leaf)))]);
+        let mut node = sample_node(0, 0, 1);
+        node.memory = tree;
+        let s0 = store.insert(None, SimTimeNs(0), vec![node], 0);
+        // After insert, only our local `leaf` Arc remains (SnapshotStore offloaded it to CasSlabArena).
+        assert_eq!(
+            Arc::strong_count(&leaf),
+            1,
+            "SnapshotStore::with_slab_arena must not retain duplicate PageTree leaf Arcs"
+        );
+        let rebuilt = store.reconstruct_node_page_tree(s0, 0).unwrap();
+        assert_eq!(rebuilt.get_page(0).unwrap(), leaf.as_ref());
+    }
+
+    #[test]
+    fn diff_node_snapshots_does_not_split_large_contiguous_diff_across_spans() {
+        let mut page_l = [0u8; SNAP_PAGE_SIZE];
+        let mut page_r = [0u8; SNAP_PAGE_SIZE];
+        // One 64-byte contiguous diff at [0..64], followed by a second 4-byte diff at [200..204].
+        page_r[0..64].fill(0xAA);
+        page_l[200..204].fill(0x11);
+        page_r[200..204].fill(0x22);
+
+        let mut nl = sample_node(0, 0, 1);
+        nl.memory = PageTree::empty(SNAP_PAGE_SIZE)
+            .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(page_l)))]);
+        let mut nr = sample_node(0, 0, 1);
+        nr.memory = PageTree::empty(SNAP_PAGE_SIZE)
+            .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(page_r)))]);
+
+        let diff = diff_node_snapshots(&nl, &nr, 4);
+        assert_eq!(
+            diff.memory_diffs.len(),
+            2,
+            "64-byte contiguous diff must emit 1 capped span, leaving room for offset 200"
+        );
+        assert_eq!(diff.memory_diffs[0].byte_offset, 0);
+        assert_eq!(diff.memory_diffs[0].right.len(), 16);
+        assert_eq!(diff.memory_diffs[1].byte_offset, 200);
+        assert_eq!(diff.memory_diffs[1].right, vec![0x22; 4]);
     }
 }

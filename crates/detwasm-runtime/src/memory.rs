@@ -106,6 +106,12 @@ unsafe impl LinearMemory for TrackedLinearMemory {
     }
 
     fn grow_to(&mut self, new_size: usize) -> wasmtime::Result<()> {
+        if new_size < self.logical_byte_size {
+            return Err(wasmtime::Error::msg(format!(
+                "detwasm grow_to({new_size}) cannot shrink linear memory below {}",
+                self.logical_byte_size
+            )));
+        }
         let os_page = detwasm_snap::host_os_page_size();
         let aligned = new_size
             .checked_next_multiple_of(os_page)
@@ -221,5 +227,30 @@ mod tests {
         mem.grow_to(2 * ps).expect("grow_to 2*ps");
         assert_eq!(mem.byte_size(), 2 * ps);
         assert!(mem.grow_to(8 * ps).is_err());
+    }
+
+    #[test]
+    fn memory_creator_rejects_grow_to_shrink() {
+        let ps = detwasm_snap::host_os_page_size();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let guard = ps;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let guard = 0;
+        let creator = DetMemoryCreator::new(4 * ps, guard);
+        let mem_ty = MemoryType::new(1, Some(4));
+
+        let mut mem = creator
+            .new_memory(mem_ty, ps, Some(4 * ps), None, 0)
+            .expect("new_memory");
+        let _ = take_last_created_region();
+
+        mem.grow_to(2 * ps).expect("grow_to 2*ps");
+        assert_eq!(mem.byte_size(), 2 * ps);
+        // Shrinking below current logical byte size must be rejected without mutating size.
+        assert!(mem.grow_to(ps).is_err());
+        assert_eq!(mem.byte_size(), 2 * ps);
+        // Same-size grow_to is a valid no-op.
+        mem.grow_to(2 * ps).expect("same-size grow_to");
+        assert_eq!(mem.byte_size(), 2 * ps);
     }
 }

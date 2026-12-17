@@ -6,6 +6,7 @@
 //! subtrees collapse canonically to shared [`crate::page_tree::TrieNode::Zero`] sentinels so identical
 //! memory contents always yield identical BLAKE3 root hashes regardless of write history.
 
+use std::io;
 use std::sync::{Arc, OnceLock};
 
 use detwasm_types::PageHash;
@@ -18,6 +19,8 @@ pub const RADIX_BITS: usize = 6;
 pub const RADIX_FANOUT: usize = 1 << RADIX_BITS; // 64
 /// Fixed depth of the radix tree (`64^4 * 4 KiB = 64 GiB` addressable).
 pub const TREE_DEPTH: usize = 4;
+/// Maximum addressable byte length of a [`PageTree`] (`64^4 * 4 KiB = 64 GiB`).
+pub const MAX_PAGE_TREE_BYTES: usize = (1usize << (TREE_DEPTH * RADIX_BITS)) * SNAP_PAGE_SIZE;
 
 /// Non-zero 4 KiB memory leaf with its precomputed BLAKE3 digest.
 #[derive(Clone)]
@@ -173,6 +176,10 @@ pub struct PageTree {
 impl PageTree {
     /// Creates an all-zero `PageTree` of `byte_len` bytes in O(1) time and memory.
     pub fn empty(byte_len: usize) -> Self {
+        assert!(
+            byte_len <= MAX_PAGE_TREE_BYTES,
+            "PageTree byte_len {byte_len} exceeds MAX_PAGE_TREE_BYTES ({MAX_PAGE_TREE_BYTES})"
+        );
         let root = zero_node(TREE_DEPTH as u8);
         let root_hash = hash_tree_root(byte_len, root.hash());
         let zobrist_hash = zobrist_len_mix128(byte_len);
@@ -234,23 +241,66 @@ impl PageTree {
     /// Visits every non-zero 4 KiB leaf page in ascending `page_idx` order in O(non-zero pages).
     pub fn for_each_non_zero_page(&self, mut f: impl FnMut(usize, &[u8; SNAP_PAGE_SIZE])) {
         let max_pages = self.byte_len.div_ceil(SNAP_PAGE_SIZE);
+        visit_leaves_rec(
+            &self.root,
+            TREE_DEPTH as u8,
+            0,
+            max_pages,
+            &mut |idx, arc| {
+                f(idx, arc.as_ref());
+            },
+        );
+    }
+
+    /// Visits every non-zero 4 KiB leaf `Arc` in ascending `page_idx` order in O(non-zero pages).
+    pub fn for_each_non_zero_page_arc(&self, mut f: impl FnMut(usize, &Arc<[u8; SNAP_PAGE_SIZE]>)) {
+        let max_pages = self.byte_len.div_ceil(SNAP_PAGE_SIZE);
         visit_leaves_rec(&self.root, TREE_DEPTH as u8, 0, max_pages, &mut f);
+    }
+
+    /// Drops retained leaf/branch buffers while keeping hashes and metadata intact
+    /// when page payloads are stored exclusively in [`crate::CasSlabArena`].
+    pub(crate) fn strip_leaves_preserving_hashes(&mut self) {
+        self.root = zero_node(TREE_DEPTH as u8);
+    }
+
+    /// Returns `true` when non-zero leaf buffers have been offloaded to [`crate::CasSlabArena`].
+    #[inline]
+    pub(crate) fn is_stripped(&self) -> bool {
+        self.non_zero_pages > 0 && self.root.is_zero()
     }
 
     /// Batched O(D) bottom-up path-copy update.
     ///
-    /// `updates` MUST be sorted by `page_idx` ascending with unique `page_idx`.
-    /// Each entry is `(page_idx, Some(bytes))` or `(page_idx, None)` for zeroed pages.
+    /// Panics if `new_byte_len > MAX_PAGE_TREE_BYTES`; use [`Self::try_apply_dirty_batch`] for
+    /// fallible validation. `updates` should be sorted by `page_idx` ascending with unique indices.
     pub fn apply_dirty_batch(
         &self,
         new_byte_len: usize,
         updates: &[(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)],
     ) -> Self {
-        if updates.is_empty() && new_byte_len == self.byte_len {
-            return self.clone();
+        self.try_apply_dirty_batch(new_byte_len, updates)
+            .expect("PageTree byte_len exceeds MAX_PAGE_TREE_BYTES (64 GiB)")
+    }
+
+    /// Fallible batched O(D) bottom-up path-copy update rejecting `new_byte_len > MAX_PAGE_TREE_BYTES`.
+    pub fn try_apply_dirty_batch(
+        &self,
+        new_byte_len: usize,
+        updates: &[(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)],
+    ) -> io::Result<Self> {
+        if new_byte_len > MAX_PAGE_TREE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "PageTree byte_len {new_byte_len} exceeds MAX_PAGE_TREE_BYTES ({MAX_PAGE_TREE_BYTES})"
+                ),
+            ));
         }
-        let max_tree_pages = 1usize << (TREE_DEPTH * RADIX_BITS);
-        let new_pages = new_byte_len.div_ceil(SNAP_PAGE_SIZE).min(max_tree_pages);
+        if updates.is_empty() && new_byte_len == self.byte_len {
+            return Ok(self.clone());
+        }
+        let new_pages = new_byte_len.div_ceil(SNAP_PAGE_SIZE);
         let mut zobrist_hash = self.zobrist_hash
             ^ zobrist_len_mix128(self.byte_len)
             ^ zobrist_len_mix128(new_byte_len);
@@ -330,13 +380,13 @@ impl PageTree {
             }
         }
         let root_hash = hash_tree_root(new_byte_len, root.hash());
-        Self {
+        Ok(Self {
             byte_len: new_byte_len,
             root,
             root_hash,
             zobrist_hash,
             non_zero_pages,
-        }
+        })
     }
 
     /// Returns the number of non-zero leaf pages stored in this tree in O(1) time.
@@ -371,14 +421,14 @@ fn visit_leaves_rec(
     level: u8,
     base_page: usize,
     max_pages: usize,
-    f: &mut impl FnMut(usize, &[u8; SNAP_PAGE_SIZE]),
+    f: &mut impl FnMut(usize, &Arc<[u8; SNAP_PAGE_SIZE]>),
 ) {
     if base_page >= max_pages {
         return;
     }
     match node {
         TrieNode::Zero(_) => {}
-        TrieNode::Leaf(leaf) => f(base_page, leaf.data.as_ref()),
+        TrieNode::Leaf(leaf) => f(base_page, &leaf.data),
         TrieNode::Branch(br) => {
             let child_span = 1usize << (((level - 1) as usize) * RADIX_BITS);
             for (slot, child) in br.children.iter().enumerate() {
@@ -497,6 +547,12 @@ fn apply_batch_rec(
     if level == 0 {
         debug_assert_eq!(updates.len(), 1);
         let page_idx = updates[0].0;
+        if let (TrieNode::Leaf(old_leaf), Some(bytes)) = (node.as_ref(), &updates[0].1)
+            && (Arc::ptr_eq(&old_leaf.data, bytes)
+                || crate::delta::simd_pages_equal_4k(old_leaf.data.as_ref(), bytes.as_ref()))
+        {
+            return Arc::clone(node);
+        }
         let was_leaf = matches!(node.as_ref(), TrieNode::Leaf(_));
         if let TrieNode::Leaf(old_leaf) = node.as_ref() {
             *zobrist ^= zobrist_mix128(page_idx, &old_leaf.hash);
@@ -530,13 +586,9 @@ fn apply_batch_rec(
         };
     }
 
-    let mut children: Box<[Arc<TrieNode>; RADIX_FANOUT]> = match node.as_ref() {
-        TrieNode::Zero(_) => Box::new(std::array::from_fn(|_| zero_node(level - 1))),
-        TrieNode::Branch(br) => br.children.clone(),
-        TrieNode::Leaf(_) => unreachable!("leaf at internal level"),
-    };
-
-    // Partition the sorted update slice by radix slot so each dirty child is visited once.
+    // Lazily allocate a new BranchNode only when at least one child Arc actually changes.
+    let zero_child = zero_node(level - 1);
+    let mut owned_children: Option<Box<[Arc<TrieNode>; RADIX_FANOUT]>> = None;
     let shift = ((level - 1) as usize) * RADIX_BITS;
     let mask = RADIX_FANOUT - 1;
     let mut i = 0;
@@ -546,14 +598,34 @@ fn apply_batch_rec(
         while i < updates.len() && ((updates[i].0 >> shift) & mask) == slot {
             i += 1;
         }
-        children[slot] = apply_batch_rec(
-            &children[slot],
+        let old_child: &Arc<TrieNode> = match owned_children.as_ref() {
+            Some(ch) => &ch[slot],
+            None => match node.as_ref() {
+                TrieNode::Zero(_) => &zero_child,
+                TrieNode::Branch(br) => &br.children[slot],
+                TrieNode::Leaf(_) => unreachable!("leaf at internal level"),
+            },
+        };
+        let next_child = apply_batch_rec(
+            old_child,
             level - 1,
             &updates[start..i],
             zobrist,
             non_zero_pages,
         );
+        if !Arc::ptr_eq(&next_child, old_child) {
+            let ch = owned_children.get_or_insert_with(|| match node.as_ref() {
+                TrieNode::Zero(_) => Box::new(std::array::from_fn(|_| zero_node(level - 1))),
+                TrieNode::Branch(br) => br.children.clone(),
+                TrieNode::Leaf(_) => unreachable!("leaf at internal level"),
+            });
+            ch[slot] = next_child;
+        }
     }
+
+    let Some(children) = owned_children else {
+        return Arc::clone(node);
+    };
 
     // Collapse branches whose descendants have all been zeroed back to canonical Zero.
     if children.iter().all(|c| c.is_zero()) {
@@ -729,5 +801,38 @@ mod tests {
         assert_eq!(t1.root_hash, t2.root_hash);
         assert_eq!(t1.zobrist_hash, t2.zobrist_hash);
         assert_eq!(t1.non_zero_page_count(), 1);
+    }
+
+    #[test]
+    fn try_apply_dirty_batch_rejects_above_64gib_without_clamping() {
+        let t0 = PageTree::empty(SNAP_PAGE_SIZE);
+        let err = t0
+            .try_apply_dirty_batch(MAX_PAGE_TREE_BYTES + SNAP_PAGE_SIZE, &[])
+            .err()
+            .expect("must reject byte_len > MAX_PAGE_TREE_BYTES");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn noop_identical_page_and_zero_updates_preserve_root_arc() {
+        let mut p = [0u8; SNAP_PAGE_SIZE];
+        p[17] = 0x5A;
+        let t1 = PageTree::empty(4 * SNAP_PAGE_SIZE)
+            .apply_dirty_batch(4 * SNAP_PAGE_SIZE, &[(1, Some(Arc::new(p)))]);
+        // Re-writing identical bytes to page 1 and None/zeros to already-zero page 2 must be a no-op.
+        let t2 = t1.apply_dirty_batch(
+            4 * SNAP_PAGE_SIZE,
+            &[
+                (1, Some(Arc::new(p))),
+                (2, None),
+                (3, Some(Arc::new([0u8; SNAP_PAGE_SIZE]))),
+            ],
+        );
+        assert!(
+            Arc::ptr_eq(&t1.root, &t2.root),
+            "no-op updates must not allocate redundant BranchNode or PageLeaf"
+        );
+        assert_eq!(t1.root_hash, t2.root_hash);
+        assert_eq!(t1.zobrist_hash, t2.zobrist_hash);
     }
 }
