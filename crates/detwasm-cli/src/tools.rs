@@ -25,12 +25,13 @@ use crate::{Cli, Command, actor_memory_limit_bytes, hash_file_bytes};
 pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitCode, DetError> {
     let max_memory_bytes = actor_memory_limit_bytes(mem_limit_mib);
     match cmd {
-        Command::Trace {
-            trace,
-            perfetto,
-            export_json,
-            html_report,
-        } => {
+        Command::Trace(args) => {
+            let crate::TraceArgs {
+                trace,
+                perfetto,
+                export_json,
+                html_report,
+            } = *args;
             let tf = read_dettrace(&trace)?;
             if let Some(ref pf) = perfetto {
                 let (entry_count, raw_b, zst_b) =
@@ -113,7 +114,8 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             Ok(to_exit_code(EXIT_PASS))
         }
 
-        Command::Diff { left, right } => {
+        Command::Diff(args) => {
+            let crate::DiffArgs { left, right } = *args;
             let a = read_dettrace(&left)?;
             let b = read_dettrace(&right)?;
             let diff = if a.header.version == DETTRACE_VERSION_V2
@@ -193,18 +195,19 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             Ok(to_exit_code(EXIT_PASS))
         }
 
-        Command::Bisect {
-            good_wasm,
-            bad_wasm,
-            seed,
-            nodes,
-            bug_mode_good,
-            bug_mode_bad,
-            steps,
-            scheduler,
-            pctcp_depth,
-            html_report,
-        } => {
+        Command::Bisect(args) => {
+            let crate::BisectArgs {
+                good_wasm,
+                bad_wasm,
+                seed,
+                nodes,
+                bug_mode_good,
+                bug_mode_bad,
+                steps,
+                scheduler,
+                pctcp_depth,
+                html_report,
+            } = *args;
             let good_bytes = std::fs::read(&good_wasm)?;
             let bad_bytes = std::fs::read(&bad_wasm)?;
             let chaos = ChaosConfig {
@@ -358,10 +361,22 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             }
         }
 
-        Command::Init { dir, force } => run_init(&dir, force),
-        Command::Inspect { path, json } => run_inspect(&path, json),
-        Command::Validate { manifest } => run_validate(&manifest),
-        Command::Completions { shell } => run_completions(&shell),
+        Command::Init(args) => {
+            let crate::InitArgs { dir, force } = *args;
+            run_init(&dir, force)
+        }
+        Command::Inspect(args) => {
+            let crate::InspectArgs { path, json } = *args;
+            run_inspect(&path, json)
+        }
+        Command::Validate(args) => {
+            let crate::ValidateArgs { manifest } = *args;
+            run_validate(&manifest)
+        }
+        Command::Completions(args) => {
+            let crate::CompletionsArgs { shell } = *args;
+            run_completions(&shell)
+        }
         _ => unreachable!(),
     }
 }
@@ -894,12 +909,12 @@ mod tests {
         write_dettrace_v2(&trace_path, Seed64(7), PageHash::ZERO, &entries)
             .expect("write v2 trace");
         let _ = dispatch(
-            Command::Trace {
+            Command::Trace(Box::new(crate::TraceArgs {
                 trace: trace_path,
                 perfetto: None,
                 export_json: None,
                 html_report: Some(html_path.clone()),
-            },
+            })),
             None,
         )
         .expect("trace --html-report");
@@ -916,7 +931,7 @@ mod tests {
         let html_path = dir.join("bisect.html");
         let wasm = workspace_root().join("guests/kv_raft.wasm");
         let _ = dispatch(
-            Command::Bisect {
+            Command::Bisect(Box::new(crate::BisectArgs {
                 good_wasm: wasm.clone(),
                 bad_wasm: wasm,
                 seed: 9,
@@ -927,7 +942,7 @@ mod tests {
                 scheduler: "pctcp".to_string(),
                 pctcp_depth: 4,
                 html_report: Some(html_path.clone()),
-            },
+            })),
             None,
         )
         .expect("bisect --html-report");

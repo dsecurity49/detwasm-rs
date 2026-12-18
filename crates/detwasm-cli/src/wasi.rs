@@ -716,14 +716,15 @@ fn format_cluster_replay_cmd(
 pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitCode, DetError> {
     let wasi_max_mem = mem_limit_mib.map(|m| actor_memory_limit_bytes(Some(m)));
     match cmd {
-        Command::Wasip1 {
-            module,
-            seed,
-            fuel,
-            check_determinism,
-            args,
-            env,
-        } => {
+        Command::Wasip1(args) => {
+            let crate::Wasip1Args {
+                module,
+                seed,
+                fuel,
+                check_determinism,
+                args,
+                env,
+            } = *args;
             let wasm_bytes = std::fs::read(&module)?;
             let mut full_args = vec![
                 module
@@ -787,14 +788,15 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 to_exit_code(EXIT_VIOLATION)
             })
         }
-        Command::Wasip2 {
-            component,
-            seed,
-            fuel,
-            check_determinism,
-            args,
-            env,
-        } => {
+        Command::Wasip2(args) => {
+            let crate::Wasip2Args {
+                component,
+                seed,
+                fuel,
+                check_determinism,
+                args,
+                env,
+            } = *args;
             let wasm_bytes = std::fs::read(&component)?;
             let mut full_args = vec![
                 component
@@ -868,42 +870,43 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             }
             Ok(to_exit_code(EXIT_PASS))
         }
-        Command::Cluster {
-            manifest,
-            seed,
-            seeds,
-            jobs,
-            stop_on_first,
-            check_determinism,
-            shrink_out,
-            fuzz_faults,
-            fuzz_window_ms,
-            wasi,
-            export_elle,
-            check_isolation,
-            read_bitrot_ppm,
-            write_misdirect_ppm,
-            crash_corrupt_ppm,
-            fsync_eio_ppm,
-            persistence_profile,
-            phantom_write_ppm,
-            swizzle_clog_ms,
-            grey_pareto_ms,
-            grey_pareto_alpha_x100,
-            grey_pareto_max_ms,
-            grey_bandwidth_bps,
-            grey_burst_bytes,
-            grey_asymmetric_drop,
-            grey_slow_loris,
-            isolate_loopback,
-            check_liveness,
-            pooling_allocator,
-            disk_fail_slow,
-            perfetto,
-            html_report,
-            sarif,
-            triage_bundle,
-        } => {
+        Command::Cluster(args) => {
+            let crate::ClusterArgs {
+                manifest,
+                seed,
+                seeds,
+                jobs,
+                stop_on_first,
+                check_determinism,
+                shrink_out,
+                fuzz_faults,
+                fuzz_window_ms,
+                wasi,
+                export_elle,
+                check_isolation,
+                read_bitrot_ppm,
+                write_misdirect_ppm,
+                crash_corrupt_ppm,
+                fsync_eio_ppm,
+                persistence_profile,
+                phantom_write_ppm,
+                swizzle_clog_ms,
+                grey_pareto_ms,
+                grey_pareto_alpha_x100,
+                grey_pareto_max_ms,
+                grey_bandwidth_bps,
+                grey_burst_bytes,
+                grey_asymmetric_drop,
+                grey_slow_loris,
+                isolate_loopback,
+                check_liveness,
+                pooling_allocator,
+                disk_fail_slow,
+                perfetto,
+                html_report,
+                sarif,
+                triage_bundle,
+            } = *args;
             if seeds == 0 {
                 return Err(DetError::Simulation("--seeds must be >= 1".to_string()));
             }
@@ -1469,14 +1472,15 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             }
             Ok(to_exit_code(EXIT_PASS))
         }
-        Command::Wasip3 {
-            component,
-            seed,
-            fuel,
-            check_determinism,
-            args,
-            env,
-        } => {
+        Command::Wasip3(args) => {
+            let crate::Wasip3Args {
+                component,
+                seed,
+                fuel,
+                check_determinism,
+                args,
+                env,
+            } = *args;
             let wasm_bytes = std::fs::read(&component)?;
             let mut full_args = vec![
                 component
@@ -1548,15 +1552,16 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             Ok(to_exit_code(EXIT_PASS))
         }
 
-        Command::Pathfinder {
-            component,
-            seed,
-            workload_args,
-            recover_args,
-            max_cuts,
-            double_crash,
-            fuel,
-        } => {
+        Command::Pathfinder(args) => {
+            let crate::PathfinderArgs {
+                component,
+                seed,
+                workload_args,
+                recover_args,
+                max_cuts,
+                double_crash,
+                fuel,
+            } = *args;
             let wasm_bytes = std::fs::read(&component)?;
             let prog = component
                 .file_name()

@@ -93,17 +93,18 @@ pub(crate) fn build_cluster_from_blueprint_with_rng_version(
 pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitCode, DetError> {
     let max_memory_bytes = actor_memory_limit_bytes(mem_limit_mib);
     match cmd {
-        Command::Run {
-            wasm,
-            seed,
-            nodes,
-            bug_mode,
-            steps,
-            trace,
-            check_determinism,
-            scheduler,
-            pctcp_depth,
-        } => {
+        Command::Run(args) => {
+            let crate::RunArgs {
+                wasm,
+                seed,
+                nodes,
+                bug_mode,
+                steps,
+                trace,
+                check_determinism,
+                scheduler,
+                pctcp_depth,
+            } = *args;
             let wasm_bytes = std::fs::read(&wasm)?;
             let wasm_hash = hash_file_bytes(&wasm_bytes);
             let chaos = ChaosConfig {
@@ -171,25 +172,26 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             Ok(to_exit_code(EXIT_PASS))
         }
 
-        Command::Swarm {
-            wasm,
-            base_seed,
-            seeds,
-            jobs,
-            nodes,
-            bug_mode,
-            steps,
-            stop_on_first,
-            out,
-            scheduler,
-            pctcp_depth,
-            require_sometimes,
-            guided,
-            champions_per_assertion,
-            coverage,
-            sarif,
-            triage_bundle,
-        } => {
+        Command::Swarm(args) => {
+            let crate::SwarmArgs {
+                wasm,
+                base_seed,
+                seeds,
+                jobs,
+                nodes,
+                bug_mode,
+                steps,
+                stop_on_first,
+                out,
+                scheduler,
+                pctcp_depth,
+                require_sometimes,
+                guided,
+                champions_per_assertion,
+                coverage,
+                sarif,
+                triage_bundle,
+            } = *args;
             let (workers, guided_batch_size) = normalize_swarm_workers(jobs, seeds)?;
             let wasm_bytes = std::fs::read(&wasm)?;
             let wasm_hash = hash_file_bytes(&wasm_bytes);
@@ -446,19 +448,20 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             Ok(to_exit_code(EXIT_PASS))
         }
 
-        Command::Replay {
-            repro,
-            wasm,
-            trace,
-            export_json,
-            perfetto,
-            html_report,
-            sarif,
-            triage_bundle,
-            probes,
-            probe_mem,
-            probe_out,
-        } => {
+        Command::Replay(args) => {
+            let crate::ReplayArgs {
+                repro,
+                wasm,
+                trace,
+                export_json,
+                perfetto,
+                html_report,
+                sarif,
+                triage_bundle,
+                probes,
+                probe_mem,
+                probe_out,
+            } = *args;
             let art = ReproArtifact::load(&repro)?;
             let wasm_path = wasm.unwrap_or_else(|| PathBuf::from(&art.wasm_path));
             let wasm_bytes = std::fs::read(&wasm_path)?;
@@ -708,14 +711,15 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             Ok(to_exit_code(EXIT_PASS))
         }
 
-        Command::Shrink {
-            repro,
-            wasm,
-            out,
-            snap_interval,
-            budget,
-            shrinker,
-        } => {
+        Command::Shrink(args) => {
+            let crate::ShrinkArgs {
+                repro,
+                wasm,
+                out,
+                snap_interval,
+                budget,
+                shrinker,
+            } = *args;
             let algo = match shrinker.to_ascii_lowercase().as_str() {
                 "probdd" => ShrinkAlgorithm::ProbDd,
                 "ddmin" => ShrinkAlgorithm::Ddmin,
@@ -819,18 +823,19 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             Ok(to_exit_code(EXIT_PASS))
         }
 
-        Command::Blame {
-            wasm,
-            seed,
-            nodes,
-            steps,
-            bug_mode,
-            checkpoints,
-            branches,
-            scheduler,
-            pctcp_depth,
-            html_report,
-        } => {
+        Command::Blame(args) => {
+            let crate::BlameArgs {
+                wasm,
+                seed,
+                nodes,
+                steps,
+                bug_mode,
+                checkpoints,
+                branches,
+                scheduler,
+                pctcp_depth,
+                html_report,
+            } = *args;
             let wasm_bytes = std::fs::read(&wasm)?;
             let chaos = ChaosConfig {
                 scheduler: parse_scheduler_mode(&scheduler, pctcp_depth)?,
@@ -917,19 +922,20 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             Ok(to_exit_code(EXIT_VIOLATION))
         }
 
-        Command::Explore {
-            wasm,
-            seed,
-            nodes,
-            bug_mode,
-            strategy,
-            max_depth,
-            branch_factor,
-            stride_steps,
-            max_states,
-            scheduler,
-            pctcp_depth,
-        } => {
+        Command::Explore(args) => {
+            let crate::ExploreArgs {
+                wasm,
+                seed,
+                nodes,
+                bug_mode,
+                strategy,
+                max_depth,
+                branch_factor,
+                stride_steps,
+                max_states,
+                scheduler,
+                pctcp_depth,
+            } = *args;
             let wasm_bytes = std::fs::read(&wasm)?;
             let strat_lower = strategy.to_ascii_lowercase();
             let strat = match strat_lower.as_str() {

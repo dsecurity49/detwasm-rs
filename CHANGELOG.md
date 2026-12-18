@@ -23,6 +23,7 @@ All notable changes to `detwasm-rs` are listed below.
 - Prevented `run_with_probe` Tier-2 survival eviction panics, pruned `trace_hashers` on internal snapshot eviction, kept `NetFrameArena` append-only on restore, restored `MemoryParachute` state, verified `reconstruct_node_page_tree` root hashes, made cgroup eviction opt-in, widened `QlState::action_key` to `u64`, sorted `Replay` tapes, and synced `detwasm-sim.wit`.
 - Accounted for model heap bytes in Porcupine linearizability memo budgets, fixed v1-to-v2 `payload_len` lifting and `MAX_TRACE_ENTRIES` write enforcement, re-ran 1-minimal shrink sweeps after Phase 3 delay minimization, fixed deterministic swarm error selection and `partitions_checked`, enforced `num_ckpts` ceilings, and caught non-adjacent `rw`+`rt` cycles under Strong SI.
 - Pinned Studio checkpoint `SnapshotId`s with `retain`/`release` and O(1) stride calculation, fixed TinyGo and torn-write-safe KV WAL guest fixtures, rejected `swarm --seeds 0`, aligned manifest exit codes and `--mem-limit-mib` help, hid fake v2 zero Merkle roots, added `bisect` flags and `PowerLossCrash` ppm validation, and filtered `<unknown>` DWARF URIs in SARIF.
+- Extracted `detwasm-cli` subcommand variants into boxed `#[derive(clap::Args)]` structs, cutting debug `augment_subcommands` stack usage from 1.26 MiB to 108 KiB and eliminating `STATUS_STACK_OVERFLOW` on Windows's 1 MiB main-thread stack.
 
 ## [0.4.0] - 2026-12-12
 

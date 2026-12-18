@@ -14,7 +14,7 @@ mod wasi;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use detwasm_sim::SchedulerMode;
 use detwasm_types::{DetError, PageHash};
 
@@ -64,509 +64,586 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Command {
     /// Run a single deterministic simulation seed
-    Run {
-        /// Path to the core Wasm actor binary.
-        wasm: PathBuf,
-        /// Root 64-bit deterministic seed.
-        #[arg(long, default_value_t = 1)]
-        seed: u64,
-        /// Number of nodes in the simulated cluster.
-        #[arg(long, default_value_t = 3)]
-        nodes: u32,
-        /// Guest bug-injection mode flag.
-        #[arg(long, default_value_t = 1)]
-        bug_mode: i32,
-        /// Maximum discrete simulation steps.
-        #[arg(long, default_value_t = 1000)]
-        steps: u64,
-        /// Optional path to write a binary `.dettrace` ledger.
-        #[arg(long)]
-        trace: Option<PathBuf>,
-        /// Re-run twice and assert bit-identical Merkle root and trace hash.
-        #[arg(long)]
-        check_determinism: bool,
-        /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
-        #[arg(long, default_value = "fifo")]
-        scheduler: String,
-        /// PCTCP bug depth when `--scheduler pctcp` is enabled.
-        #[arg(long, default_value_t = 3)]
-        pctcp_depth: usize,
-    },
+    Run(Box<RunArgs>),
     /// Run multi-core parallel swarm fuzzing across seeds
-    Swarm {
-        /// Path to the core Wasm actor binary.
-        wasm: PathBuf,
-        /// Starting 64-bit seed.
-        #[arg(long, default_value_t = 1)]
-        base_seed: u64,
-        /// Number of seeds or guided runs to execute.
-        #[arg(long, default_value_t = 100)]
-        seeds: u64,
-        /// Parallel worker thread count.
-        #[arg(short = 'j', long, default_value_t = 4)]
-        jobs: usize,
-        /// Number of nodes in the simulated cluster.
-        #[arg(long, default_value_t = 3)]
-        nodes: u32,
-        /// Guest bug-injection mode flag.
-        #[arg(long, default_value_t = 1)]
-        bug_mode: i32,
-        /// Maximum steps per seed.
-        #[arg(long, default_value_t = 600)]
-        steps: u64,
-        /// Stop deterministically once the lowest failing seed is confirmed.
-        #[arg(long)]
-        stop_on_first: bool,
-        /// Optional path to write a `.detrepro` schema v2 artifact on failure.
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
-        #[arg(long, default_value = "fifo")]
-        scheduler: String,
-        /// PCTCP bug depth when `--scheduler pctcp` is enabled.
-        #[arg(long, default_value_t = 3)]
-        pctcp_depth: usize,
-        /// Additional required `sometimes!` property IDs (repeatable; fails CI with exit 11 if 0 hits).
-        #[arg(long = "require-sometimes")]
-        require_sometimes: Vec<String>,
-        /// Enable Entropic swarm energy, numeric/boolean guidance, and champion prefix branching.
-        #[arg(long)]
-        guided: bool,
-        /// Maximum champion traces retained per guidance assertion when `--guided` is enabled.
-        #[arg(long, default_value_t = 3)]
-        champions_per_assertion: usize,
-        /// Inject load-time Wasm bytecode branch-edge coverage probes (zero source changes).
-        #[arg(long)]
-        coverage: bool,
-        /// Export violations or vacuous properties as a SARIF 2.1.0 JSON report.
-        #[arg(long)]
-        sarif: Option<PathBuf>,
-        /// Export a bounded `<= 32 KiB` schema v2 triage JSON bundle on failure.
-        #[arg(long)]
-        triage_bundle: Option<PathBuf>,
-    },
+    Swarm(Box<SwarmArgs>),
     /// Replay a saved `.detrepro` artifact with optional Perfetto/JSON/SARIF export and host-side probing
-    Replay {
-        /// Path to the `.detrepro` file.
-        repro: PathBuf,
-        /// Optional override path to the guest Wasm binary.
-        #[arg(long)]
-        wasm: Option<PathBuf>,
-        /// Optional path to write a binary `.dettrace` ledger.
-        #[arg(long)]
-        trace: Option<PathBuf>,
-        /// Optional path to export a JSON trace summary.
-        #[arg(long)]
-        export_json: Option<PathBuf>,
-        /// Export a native zstd-compressed Perfetto `.pftrace` timeline.
-        #[arg(long)]
-        perfetto: Option<PathBuf>,
-        /// Export a self-contained interactive HTML/SVG audit report.
-        #[arg(long)]
-        html_report: Option<PathBuf>,
-        /// Export reproduced violations as a SARIF 2.1.0 JSON report.
-        #[arg(long)]
-        sarif: Option<PathBuf>,
-        /// Export a bounded `<= 32 KiB` schema v2 triage JSON bundle on failure.
-        #[arg(long)]
-        triage_bundle: Option<PathBuf>,
-        /// Host-side retroactive probe at seq_id or inclusive range `start..=end` (repeatable, zero fuel/RNG perturbation).
-        #[arg(long = "probe")]
-        probes: Vec<String>,
-        /// Optional linear-memory slice to read during `--probe` as `node:offset:len` (repeatable).
-        #[arg(long = "probe-mem")]
-        probe_mem: Vec<String>,
-        /// Optional path to write captured host-side probe records as JSON.
-        #[arg(long)]
-        probe_out: Option<PathBuf>,
-    },
+    Replay(Box<ReplayArgs>),
     /// Convert a `.dettrace` binary ledger into native Perfetto `.pftrace`, HTML, or JSON
-    Trace {
-        /// Path to the `.dettrace` file.
-        trace: PathBuf,
-        /// Export a native zstd-compressed Perfetto `.pftrace` timeline.
-        #[arg(long)]
-        perfetto: Option<PathBuf>,
-        /// Export a pretty-printed JSON trace summary.
-        #[arg(long)]
-        export_json: Option<PathBuf>,
-        /// Export a self-contained interactive HTML/SVG audit report.
-        #[arg(long)]
-        html_report: Option<PathBuf>,
-    },
+    Trace(Box<TraceArgs>),
     /// Shrink a failing `.detrepro` fault tape using CoW snapshot-accelerated ProbDD or ddmin
-    Shrink {
-        /// Path to the failing `.detrepro` file.
-        repro: PathBuf,
-        /// Optional override path to the guest Wasm binary.
-        #[arg(long)]
-        wasm: Option<PathBuf>,
-        /// Output path for the minimized `.detrepro` artifact.
-        #[arg(short = 'o', long)]
-        out: PathBuf,
-        /// CoW snapshot caching interval in simulation steps.
-        #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u64).range(1..))]
-        snap_interval: u64,
-        /// Maximum candidate evaluations.
-        #[arg(long, default_value_t = 200)]
-        budget: usize,
-        /// Shrinking algorithm (`probdd` or `ddmin`).
-        #[arg(long, default_value = "probdd")]
-        shrinker: String,
-    },
+    Shrink(Box<ShrinkArgs>),
     /// Diff two `.dettrace` files and pinpoint the exact first divergent seq_id
-    Diff {
-        /// Left `.dettrace` path.
-        left: PathBuf,
-        /// Right `.dettrace` path.
-        right: PathBuf,
-    },
+    Diff(Box<DiffArgs>),
     /// Run an unmodified WASI Preview 1 core module (Go/Zig/C/Rust wasip1) deterministically
-    Wasip1 {
-        /// Path to the `wasm32-wasip1` core `.wasm` module.
-        module: PathBuf,
-        /// Root 64-bit deterministic seed.
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        /// Instruction fuel budget.
-        #[arg(long, default_value_t = 500_000_000)]
-        fuel: u64,
-        /// Re-run twice and verify bit-identical stdout, exit code, time, and VFS Merkle root.
-        #[arg(long)]
-        check_determinism: bool,
-        /// Guest CLI arguments (repeatable).
-        #[arg(long = "arg")]
-        args: Vec<String>,
-        /// Guest environment variables as `KEY=VAL` (repeatable).
-        #[arg(long = "env")]
-        env: Vec<String>,
-    },
+    Wasip1(Box<Wasip1Args>),
     /// Run an unmodified `wasm32-wasip2` component under deterministic virtual clocks, RNG, VFS, and sockets
-    Wasip2 {
-        /// Path to the `wasm32-wasip2` component.
-        component: PathBuf,
-        /// Root 64-bit deterministic seed.
-        #[arg(long, default_value_t = 1)]
-        seed: u64,
-        /// Instruction fuel budget.
-        #[arg(long, default_value_t = 50_000_000)]
-        fuel: u64,
-        /// Re-run twice and verify bit-identical outputs and Merkle roots.
-        #[arg(long)]
-        check_determinism: bool,
-        /// Additional guest CLI arguments (repeatable).
-        #[arg(long = "arg")]
-        args: Vec<String>,
-        /// Environment variables in `KEY=VALUE` form (repeatable).
-        #[arg(long = "env")]
-        env: Vec<String>,
-    },
+    Wasip2(Box<Wasip2Args>),
     /// Run a declarative multi-node WASI 0.2/0.3 cluster manifest with faults, linearizability, isolation, and shrinking
-    Cluster {
-        /// Path to the cluster manifest JSON file.
-        manifest: PathBuf,
-        /// Override seed from the manifest.
-        #[arg(long)]
-        seed: Option<u64>,
-        /// Number of sequential seeds to sweep.
-        #[arg(long, default_value_t = 1)]
-        seeds: u64,
-        /// Parallel worker count for multi-seed cluster sweeps.
-        #[arg(short = 'j', long, default_value_t = 1)]
-        jobs: usize,
-        /// Stop deterministically once the lowest failing seed is found.
-        #[arg(long)]
-        stop_on_first: bool,
-        /// Re-run and verify bit-identical outputs and Merkle roots.
-        #[arg(long)]
-        check_determinism: bool,
-        /// Save minimized cluster manifest on failure.
-        #[arg(long)]
-        shrink_out: Option<PathBuf>,
-        /// Deterministically synthesize N random faults per seed from `Seed64::derive_fault_rng`.
-        #[arg(long, default_value_t = 0)]
-        fuzz_faults: usize,
-        /// Virtual time window (ms) over which `--fuzz-faults` are scheduled.
-        #[arg(long, default_value_t = 120)]
-        fuzz_window_ms: u64,
-        /// Override manifest WASI version (`p2` or `p3`).
-        #[arg(long)]
-        wasi: Option<String>,
-        /// Export parsed cluster client history in `elle-cli` / `adya`-compatible JSON format.
-        #[arg(long)]
-        export_elle: Option<PathBuf>,
-        /// Run native pure-Rust Adya/Elle DSG transactional isolation checker (`G0`/`G1a`/`G1b`/`G1c`/`G-single`/`G2-item`/`GSI`).
-        #[arg(long)]
-        check_isolation: bool,
-        /// TigerBeetle persistent sector read-bitrot probability (`0..=1_000_000` ppm).
-        #[arg(long)]
-        read_bitrot_ppm: Option<u32>,
-        /// TigerBeetle misdirected-write probability on multi-sector files (`0..=1_000_000` ppm).
-        #[arg(long)]
-        write_misdirect_ppm: Option<u32>,
-        /// TigerBeetle crash-target sector corruption probability (`0..=1_000_000` ppm).
-        #[arg(long)]
-        crash_corrupt_ppm: Option<u32>,
-        /// Antithesis Amnesia fsyncgate EIO probability (`0..=1_000_000` ppm).
-        #[arg(long)]
-        fsync_eio_ppm: Option<u32>,
-        /// OS filesystem persistence profile (`strict`, `ext4`, `ext4-writeback`, or `xfs`).
-        #[arg(long)]
-        persistence_profile: Option<String>,
-        /// Phantom/dropped-write probability on durable storage (`0..=1_000_000` ppm).
-        #[arg(long)]
-        phantom_write_ppm: Option<u32>,
-        /// Enable FoundationDB-style rolling SwizzleClog link clogs with the given duration in ms.
-        #[arg(long)]
-        swizzle_clog_ms: Option<u64>,
-        /// Enable HotOS '17 Pareto heavy-tail latency with the given scale parameter in ms.
-        #[arg(long)]
-        grey_pareto_ms: Option<u64>,
-        /// HotOS '17 Pareto shape parameter `alpha * 100` (e.g. `150` = 1.5, clamped `>= 105`).
-        #[arg(long)]
-        grey_pareto_alpha_x100: Option<u32>,
-        /// Upper clamp in ms for a single HotOS '17 Pareto heavy-tail latency sample.
-        #[arg(long)]
-        grey_pareto_max_ms: Option<u64>,
-        /// Per-directed-link token-bucket bandwidth limit in bytes/sec (`0` = unlimited).
-        #[arg(long)]
-        grey_bandwidth_bps: Option<u64>,
-        /// Token-bucket burst capacity in bytes (used with `--grey-bandwidth-bps`).
-        #[arg(long)]
-        grey_burst_bytes: Option<usize>,
-        /// Directed link `SRC:DST` experiencing silent one-way drops (repeatable).
-        #[arg(long = "grey-asymmetric-drop", value_name = "SRC:DST")]
-        grey_asymmetric_drop: Vec<String>,
-        /// Directed link `SRC:DST` throttled to slow-loris 1-byte TCP trickle reads (repeatable).
-        #[arg(long = "grey-slow-loris", value_name = "SRC:DST")]
-        grey_slow_loris: Vec<String>,
-        /// Isolate per-node loopback (`NodeNetNs`) and assign `10.0.<hi>.<lo>` cluster IPs.
-        #[arg(long)]
-        isolate_loopback: bool,
-        /// Evaluate fair-recovery temporal liveness (`<>[] P`) across the post-fault healing tail.
-        #[arg(long)]
-        check_liveness: bool,
-        /// Use Wasmtime's pre-allocated pooling allocator for WASI component instantiation.
-        #[arg(long)]
-        pooling_allocator: bool,
-        /// Enable NVMe fail-slow `DiskLatencyModel` preset (5% 40x tail spikes).
-        #[arg(long)]
-        disk_fail_slow: bool,
-        /// Export a native zstd-compressed Perfetto `.pftrace` cluster timeline.
-        #[arg(long)]
-        perfetto: Option<PathBuf>,
-        /// Export a self-contained interactive HTML/SVG audit report.
-        #[arg(long)]
-        html_report: Option<PathBuf>,
-        /// Export violations as a SARIF 2.1.0 JSON report.
-        #[arg(long)]
-        sarif: Option<PathBuf>,
-        /// Export a bounded `<= 32 KiB` schema v2 triage JSON bundle on failure.
-        #[arg(long)]
-        triage_bundle: Option<PathBuf>,
-    },
+    Cluster(Box<ClusterArgs>),
     /// Run an unmodified `wasm32-wasip3` component under deterministic virtual clocks, RNG, and VFS
-    Wasip3 {
-        /// Path to the `wasm32-wasip3` component.
-        component: PathBuf,
-        /// Root 64-bit deterministic seed.
-        #[arg(long, default_value_t = 1)]
-        seed: u64,
-        /// Instruction fuel budget.
-        #[arg(long, default_value_t = 50_000_000)]
-        fuel: u64,
-        /// Re-run twice and verify bit-identical outputs and Merkle roots.
-        #[arg(long)]
-        check_determinism: bool,
-        /// Additional guest CLI arguments (repeatable).
-        #[arg(long = "arg")]
-        args: Vec<String>,
-        /// Environment variables in `KEY=VALUE` form (repeatable).
-        #[arg(long = "env")]
-        env: Vec<String>,
-    },
+    Wasip3(Box<Wasip3Args>),
     /// Antithesis-style counterfactual causality analysis over 4 KiB CoW checkpoints
-    Blame {
-        /// Path to the core Wasm actor binary.
-        #[arg(long)]
-        wasm: PathBuf,
-        /// Failing seed to analyze.
-        #[arg(long)]
-        seed: u64,
-        /// Number of nodes in the cluster.
-        #[arg(long, default_value_t = 3)]
-        nodes: u32,
-        /// Maximum steps to execute.
-        #[arg(long, default_value_t = 400)]
-        steps: u64,
-        /// Guest bug-injection mode flag.
-        #[arg(long, default_value_t = 1)]
-        bug_mode: i32,
-        /// Number of CoW checkpoints sampled along the failing timeline.
-        #[arg(long, default_value_t = 6)]
-        checkpoints: usize,
-        /// Counterfactual branches per checkpoint.
-        #[arg(long, default_value_t = 16)]
-        branches: usize,
-        /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
-        #[arg(long, default_value = "fifo")]
-        scheduler: String,
-        /// PCTCP bug depth when `--scheduler pctcp` is enabled.
-        #[arg(long, default_value_t = 3)]
-        pctcp_depth: usize,
-        /// Optional path to write a self-contained HTML + SVG counterfactual blame report.
-        #[arg(long)]
-        html_report: Option<PathBuf>,
-    },
+    Blame(Box<BlameArgs>),
     /// Stateright-style explicit-state BFS/DFS/Beam model checking over compiled Wasm binaries via 4 KiB CoW Merkle deduplication
-    Explore {
-        /// Path to the core Wasm actor binary.
-        #[arg(long)]
-        wasm: PathBuf,
-        /// Root seed.
-        #[arg(long, default_value_t = 1)]
-        seed: u64,
-        /// Number of nodes in the cluster.
-        #[arg(long, default_value_t = 3)]
-        nodes: u32,
-        /// Guest bug-injection mode flag.
-        #[arg(long, default_value_t = 1)]
-        bug_mode: i32,
-        /// Traversal strategy (`bfs`, `dfs`, `beam`, or `beam:<width>`).
-        #[arg(long, default_value = "bfs")]
-        strategy: String,
-        /// Maximum exploration tree depth.
-        #[arg(long, default_value_t = 4)]
-        max_depth: usize,
-        /// Branching factor per expanded state.
-        #[arg(long, default_value_t = 3)]
-        branch_factor: usize,
-        /// Steps executed per stride.
-        #[arg(long, default_value_t = 60)]
-        stride_steps: u64,
-        /// Maximum total states evaluated.
-        #[arg(long, default_value_t = 64)]
-        max_states: usize,
-        /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
-        #[arg(long, default_value = "fifo")]
-        scheduler: String,
-        /// PCTCP bug depth when `--scheduler pctcp` is enabled.
-        #[arg(long, default_value_t = 3)]
-        pctcp_depth: usize,
-    },
+    Explore(Box<ExploreArgs>),
     /// Inspect local platform snapshot backend, page size, and installed Wasm/WASI targets
     Doctor,
     /// Run offline Pathfinder crash-image enumeration & Double-Crash recovery on a WASI 0.2 component
-    Pathfinder {
-        /// Path to the `wasm32-wasip2` component.
-        component: PathBuf,
-        /// Root 64-bit deterministic seed.
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        /// Guest CLI arguments for the initial workload run (repeatable).
-        #[arg(long = "workload-arg")]
-        workload_args: Vec<String>,
-        /// Guest CLI arguments for the post-crash recovery run (repeatable).
-        #[arg(long = "recover-arg")]
-        recover_args: Vec<String>,
-        /// Maximum unique post-crash filesystem images to enumerate.
-        #[arg(long, default_value_t = 8)]
-        max_cuts: usize,
-        /// Enable second-pass Double-Crash (`crash-during-recovery`) enumeration.
-        #[arg(long)]
-        double_crash: bool,
-        /// Instruction fuel budget.
-        #[arg(long, default_value_t = 50_000_000)]
-        fuel: u64,
-    },
+    Pathfinder(Box<PathfinderArgs>),
     /// Deterministically bisect two core Wasm binaries to pinpoint the exact first divergent seq_id
-    Bisect {
-        /// Reference (passing) core Wasm binary.
-        good_wasm: PathBuf,
-        /// Candidate (regressed) core Wasm binary.
-        bad_wasm: PathBuf,
-        /// Root 64-bit deterministic seed.
-        #[arg(long, default_value_t = 1)]
-        seed: u64,
-        /// Number of cluster nodes.
-        #[arg(long, default_value_t = 3)]
-        nodes: u32,
-        /// Bug mode for the reference binary.
-        #[arg(long, default_value_t = 0)]
-        bug_mode_good: i32,
-        /// Bug mode for the candidate binary.
-        #[arg(long, default_value_t = 1)]
-        bug_mode_bad: i32,
-        /// Maximum steps to execute.
-        #[arg(long, default_value_t = 400)]
-        steps: u64,
-        /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
-        #[arg(long, default_value = "fifo")]
-        scheduler: String,
-        /// PCTCP bug depth when `--scheduler pctcp` is enabled.
-        #[arg(long, default_value_t = 3)]
-        pctcp_depth: usize,
-        /// Export an interactive HTML/SVG audit report for the bad run.
-        #[arg(long)]
-        html_report: Option<PathBuf>,
-    },
+    Bisect(Box<BisectArgs>),
     /// Scaffold a starter deterministic WASI project and cluster manifest in `dir`
-    Init {
-        /// Target directory to scaffold (created if absent).
-        #[arg(default_value = ".")]
-        dir: PathBuf,
-        /// Overwrite existing starter files if present.
-        #[arg(long)]
-        force: bool,
-    },
+    Init(Box<InitArgs>),
     /// Inspect a `.detrepro`, `.dettrace`, or `.wasm` file (DWARF/name symbols, schema, metadata)
-    Inspect {
-        /// Path to a `.detrepro`, `.dettrace`, or `.wasm` artifact.
-        path: PathBuf,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
+    Inspect(Box<InspectArgs>),
     /// Validate a WASI cluster manifest JSON file without executing the cluster
-    Validate {
-        /// Path to the WASI cluster manifest JSON file.
-        manifest: PathBuf,
-    },
+    Validate(Box<ValidateArgs>),
     /// Generate shell tab-completion scripts (`bash`, `zsh`, `fish`, or `powershell`)
-    Completions {
-        /// Target shell (`bash`, `zsh`, `fish`, or `powershell`).
-        shell: String,
-    },
+    Completions(Box<CompletionsArgs>),
     /// Launch the opt-in localhost time-travel Studio UI (requires `--features studio`)
     #[cfg(feature = "studio")]
-    Studio {
-        /// Path to the core Wasm actor binary (must live inside `--workspace-root`).
-        wasm: PathBuf,
-        /// Workspace root confining all served file paths.
-        #[arg(long, default_value = ".")]
-        workspace_root: PathBuf,
-        /// Root 64-bit deterministic seed.
-        #[arg(long, default_value_t = 1)]
-        seed: u64,
-        /// Number of nodes in the cluster.
-        #[arg(long, default_value_t = 3)]
-        nodes: u32,
-        /// Guest bug-injection mode flag.
-        #[arg(long, default_value_t = 1)]
-        bug_mode: i32,
-        /// Maximum timeline steps to explore.
-        #[arg(long, default_value_t = 400)]
-        steps: u64,
-        /// Localhost port to listen on (`0` chooses an ephemeral port).
-        #[arg(long, default_value_t = 7878)]
-        port: u16,
-        /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
-        #[arg(long, default_value = "fifo")]
-        scheduler: String,
-        /// PCTCP bug depth when `--scheduler pctcp` is enabled.
-        #[arg(long, default_value_t = 3)]
-        pctcp_depth: usize,
-    },
+    Studio(Box<StudioArgs>),
+}
+
+/// Arguments for the `run` subcommand.
+#[derive(Args)]
+pub struct RunArgs {
+    /// Path to the core Wasm actor binary.
+    pub wasm: PathBuf,
+    /// Root 64-bit deterministic seed.
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+    /// Number of nodes in the simulated cluster.
+    #[arg(long, default_value_t = 3)]
+    pub nodes: u32,
+    /// Guest bug-injection mode flag.
+    #[arg(long, default_value_t = 1)]
+    pub bug_mode: i32,
+    /// Maximum discrete simulation steps.
+    #[arg(long, default_value_t = 1000)]
+    pub steps: u64,
+    /// Optional path to write a binary `.dettrace` ledger.
+    #[arg(long)]
+    pub trace: Option<PathBuf>,
+    /// Re-run twice and assert bit-identical Merkle root and trace hash.
+    #[arg(long)]
+    pub check_determinism: bool,
+    /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
+    #[arg(long, default_value = "fifo")]
+    pub scheduler: String,
+    /// PCTCP bug depth when `--scheduler pctcp` is enabled.
+    #[arg(long, default_value_t = 3)]
+    pub pctcp_depth: usize,
+}
+
+/// Arguments for the `swarm` subcommand.
+#[derive(Args)]
+pub struct SwarmArgs {
+    /// Path to the core Wasm actor binary.
+    pub wasm: PathBuf,
+    /// Starting 64-bit seed.
+    #[arg(long, default_value_t = 1)]
+    pub base_seed: u64,
+    /// Number of seeds or guided runs to execute.
+    #[arg(long, default_value_t = 100)]
+    pub seeds: u64,
+    /// Parallel worker thread count.
+    #[arg(short = 'j', long, default_value_t = 4)]
+    pub jobs: usize,
+    /// Number of nodes in the simulated cluster.
+    #[arg(long, default_value_t = 3)]
+    pub nodes: u32,
+    /// Guest bug-injection mode flag.
+    #[arg(long, default_value_t = 1)]
+    pub bug_mode: i32,
+    /// Maximum steps per seed.
+    #[arg(long, default_value_t = 600)]
+    pub steps: u64,
+    /// Stop deterministically once the lowest failing seed is confirmed.
+    #[arg(long)]
+    pub stop_on_first: bool,
+    /// Optional path to write a `.detrepro` schema v2 artifact on failure.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
+    #[arg(long, default_value = "fifo")]
+    pub scheduler: String,
+    /// PCTCP bug depth when `--scheduler pctcp` is enabled.
+    #[arg(long, default_value_t = 3)]
+    pub pctcp_depth: usize,
+    /// Additional required `sometimes!` property IDs (repeatable; fails CI with exit 11 if 0 hits).
+    #[arg(long = "require-sometimes")]
+    pub require_sometimes: Vec<String>,
+    /// Enable Entropic swarm energy, numeric/boolean guidance, and champion prefix branching.
+    #[arg(long)]
+    pub guided: bool,
+    /// Maximum champion traces retained per guidance assertion when `--guided` is enabled.
+    #[arg(long, default_value_t = 3)]
+    pub champions_per_assertion: usize,
+    /// Inject load-time Wasm bytecode branch-edge coverage probes (zero source changes).
+    #[arg(long)]
+    pub coverage: bool,
+    /// Export violations or vacuous properties as a SARIF 2.1.0 JSON report.
+    #[arg(long)]
+    pub sarif: Option<PathBuf>,
+    /// Export a bounded `<= 32 KiB` schema v2 triage JSON bundle on failure.
+    #[arg(long)]
+    pub triage_bundle: Option<PathBuf>,
+}
+
+/// Arguments for the `replay` subcommand.
+#[derive(Args)]
+pub struct ReplayArgs {
+    /// Path to the `.detrepro` file.
+    pub repro: PathBuf,
+    /// Optional override path to the guest Wasm binary.
+    #[arg(long)]
+    pub wasm: Option<PathBuf>,
+    /// Optional path to write a binary `.dettrace` ledger.
+    #[arg(long)]
+    pub trace: Option<PathBuf>,
+    /// Optional path to export a JSON trace summary.
+    #[arg(long)]
+    pub export_json: Option<PathBuf>,
+    /// Export a native zstd-compressed Perfetto `.pftrace` timeline.
+    #[arg(long)]
+    pub perfetto: Option<PathBuf>,
+    /// Export a self-contained interactive HTML/SVG audit report.
+    #[arg(long)]
+    pub html_report: Option<PathBuf>,
+    /// Export reproduced violations as a SARIF 2.1.0 JSON report.
+    #[arg(long)]
+    pub sarif: Option<PathBuf>,
+    /// Export a bounded `<= 32 KiB` schema v2 triage JSON bundle on failure.
+    #[arg(long)]
+    pub triage_bundle: Option<PathBuf>,
+    /// Host-side retroactive probe at seq_id or inclusive range `start..=end` (repeatable, zero fuel/RNG perturbation).
+    #[arg(long = "probe")]
+    pub probes: Vec<String>,
+    /// Optional linear-memory slice to read during `--probe` as `node:offset:len` (repeatable).
+    #[arg(long = "probe-mem")]
+    pub probe_mem: Vec<String>,
+    /// Optional path to write captured host-side probe records as JSON.
+    #[arg(long)]
+    pub probe_out: Option<PathBuf>,
+}
+
+/// Arguments for the `trace` subcommand.
+#[derive(Args)]
+pub struct TraceArgs {
+    /// Path to the `.dettrace` file.
+    pub trace: PathBuf,
+    /// Export a native zstd-compressed Perfetto `.pftrace` timeline.
+    #[arg(long)]
+    pub perfetto: Option<PathBuf>,
+    /// Export a pretty-printed JSON trace summary.
+    #[arg(long)]
+    pub export_json: Option<PathBuf>,
+    /// Export a self-contained interactive HTML/SVG audit report.
+    #[arg(long)]
+    pub html_report: Option<PathBuf>,
+}
+
+/// Arguments for the `shrink` subcommand.
+#[derive(Args)]
+pub struct ShrinkArgs {
+    /// Path to the failing `.detrepro` file.
+    pub repro: PathBuf,
+    /// Optional override path to the guest Wasm binary.
+    #[arg(long)]
+    pub wasm: Option<PathBuf>,
+    /// Output path for the minimized `.detrepro` artifact.
+    #[arg(short = 'o', long)]
+    pub out: PathBuf,
+    /// CoW snapshot caching interval in simulation steps.
+    #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u64).range(1..))]
+    pub snap_interval: u64,
+    /// Maximum candidate evaluations.
+    #[arg(long, default_value_t = 200)]
+    pub budget: usize,
+    /// Shrinking algorithm (`probdd` or `ddmin`).
+    #[arg(long, default_value = "probdd")]
+    pub shrinker: String,
+}
+
+/// Arguments for the `diff` subcommand.
+#[derive(Args)]
+pub struct DiffArgs {
+    /// Left `.dettrace` path.
+    pub left: PathBuf,
+    /// Right `.dettrace` path.
+    pub right: PathBuf,
+}
+
+/// Arguments for the `wasip1` subcommand.
+#[derive(Args)]
+pub struct Wasip1Args {
+    /// Path to the `wasm32-wasip1` core `.wasm` module.
+    pub module: PathBuf,
+    /// Root 64-bit deterministic seed.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Instruction fuel budget.
+    #[arg(long, default_value_t = 500_000_000)]
+    pub fuel: u64,
+    /// Re-run twice and verify bit-identical stdout, exit code, time, and VFS Merkle root.
+    #[arg(long)]
+    pub check_determinism: bool,
+    /// Guest CLI arguments (repeatable).
+    #[arg(long = "arg")]
+    pub args: Vec<String>,
+    /// Guest environment variables as `KEY=VAL` (repeatable).
+    #[arg(long = "env")]
+    pub env: Vec<String>,
+}
+
+/// Arguments for the `wasip2` subcommand.
+#[derive(Args)]
+pub struct Wasip2Args {
+    /// Path to the `wasm32-wasip2` component.
+    pub component: PathBuf,
+    /// Root 64-bit deterministic seed.
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+    /// Instruction fuel budget.
+    #[arg(long, default_value_t = 50_000_000)]
+    pub fuel: u64,
+    /// Re-run twice and verify bit-identical outputs and Merkle roots.
+    #[arg(long)]
+    pub check_determinism: bool,
+    /// Additional guest CLI arguments (repeatable).
+    #[arg(long = "arg")]
+    pub args: Vec<String>,
+    /// Environment variables in `KEY=VALUE` form (repeatable).
+    #[arg(long = "env")]
+    pub env: Vec<String>,
+}
+
+/// Arguments for the `cluster` subcommand.
+#[derive(Args)]
+pub struct ClusterArgs {
+    /// Path to the cluster manifest JSON file.
+    pub manifest: PathBuf,
+    /// Override seed from the manifest.
+    #[arg(long)]
+    pub seed: Option<u64>,
+    /// Number of sequential seeds to sweep.
+    #[arg(long, default_value_t = 1)]
+    pub seeds: u64,
+    /// Parallel worker count for multi-seed cluster sweeps.
+    #[arg(short = 'j', long, default_value_t = 1)]
+    pub jobs: usize,
+    /// Stop deterministically once the lowest failing seed is found.
+    #[arg(long)]
+    pub stop_on_first: bool,
+    /// Re-run and verify bit-identical outputs and Merkle roots.
+    #[arg(long)]
+    pub check_determinism: bool,
+    /// Save minimized cluster manifest on failure.
+    #[arg(long)]
+    pub shrink_out: Option<PathBuf>,
+    /// Deterministically synthesize N random faults per seed from `Seed64::derive_fault_rng`.
+    #[arg(long, default_value_t = 0)]
+    pub fuzz_faults: usize,
+    /// Virtual time window (ms) over which `--fuzz-faults` are scheduled.
+    #[arg(long, default_value_t = 120)]
+    pub fuzz_window_ms: u64,
+    /// Override manifest WASI version (`p2` or `p3`).
+    #[arg(long)]
+    pub wasi: Option<String>,
+    /// Export parsed cluster client history in `elle-cli` / `adya`-compatible JSON format.
+    #[arg(long)]
+    pub export_elle: Option<PathBuf>,
+    /// Run native pure-Rust Adya/Elle DSG transactional isolation checker (`G0`/`G1a`/`G1b`/`G1c`/`G-single`/`G2-item`/`GSI`).
+    #[arg(long)]
+    pub check_isolation: bool,
+    /// TigerBeetle persistent sector read-bitrot probability (`0..=1_000_000` ppm).
+    #[arg(long)]
+    pub read_bitrot_ppm: Option<u32>,
+    /// TigerBeetle misdirected-write probability on multi-sector files (`0..=1_000_000` ppm).
+    #[arg(long)]
+    pub write_misdirect_ppm: Option<u32>,
+    /// TigerBeetle crash-target sector corruption probability (`0..=1_000_000` ppm).
+    #[arg(long)]
+    pub crash_corrupt_ppm: Option<u32>,
+    /// Antithesis Amnesia fsyncgate EIO probability (`0..=1_000_000` ppm).
+    #[arg(long)]
+    pub fsync_eio_ppm: Option<u32>,
+    /// OS filesystem persistence profile (`strict`, `ext4`, `ext4-writeback`, or `xfs`).
+    #[arg(long)]
+    pub persistence_profile: Option<String>,
+    /// Phantom/dropped-write probability on durable storage (`0..=1_000_000` ppm).
+    #[arg(long)]
+    pub phantom_write_ppm: Option<u32>,
+    /// Enable FoundationDB-style rolling SwizzleClog link clogs with the given duration in ms.
+    #[arg(long)]
+    pub swizzle_clog_ms: Option<u64>,
+    /// Enable HotOS '17 Pareto heavy-tail latency with the given scale parameter in ms.
+    #[arg(long)]
+    pub grey_pareto_ms: Option<u64>,
+    /// HotOS '17 Pareto shape parameter `alpha * 100` (e.g. `150` = 1.5, clamped `>= 105`).
+    #[arg(long)]
+    pub grey_pareto_alpha_x100: Option<u32>,
+    /// Upper clamp in ms for a single HotOS '17 Pareto heavy-tail latency sample.
+    #[arg(long)]
+    pub grey_pareto_max_ms: Option<u64>,
+    /// Per-directed-link token-bucket bandwidth limit in bytes/sec (`0` = unlimited).
+    #[arg(long)]
+    pub grey_bandwidth_bps: Option<u64>,
+    /// Token-bucket burst capacity in bytes (used with `--grey-bandwidth-bps`).
+    #[arg(long)]
+    pub grey_burst_bytes: Option<usize>,
+    /// Directed link `SRC:DST` experiencing silent one-way drops (repeatable).
+    #[arg(long = "grey-asymmetric-drop", value_name = "SRC:DST")]
+    pub grey_asymmetric_drop: Vec<String>,
+    /// Directed link `SRC:DST` throttled to slow-loris 1-byte TCP trickle reads (repeatable).
+    #[arg(long = "grey-slow-loris", value_name = "SRC:DST")]
+    pub grey_slow_loris: Vec<String>,
+    /// Isolate per-node loopback (`NodeNetNs`) and assign `10.0.<hi>.<lo>` cluster IPs.
+    #[arg(long)]
+    pub isolate_loopback: bool,
+    /// Evaluate fair-recovery temporal liveness (`<>[] P`) across the post-fault healing tail.
+    #[arg(long)]
+    pub check_liveness: bool,
+    /// Use Wasmtime's pre-allocated pooling allocator for WASI component instantiation.
+    #[arg(long)]
+    pub pooling_allocator: bool,
+    /// Enable NVMe fail-slow `DiskLatencyModel` preset (5% 40x tail spikes).
+    #[arg(long)]
+    pub disk_fail_slow: bool,
+    /// Export a native zstd-compressed Perfetto `.pftrace` cluster timeline.
+    #[arg(long)]
+    pub perfetto: Option<PathBuf>,
+    /// Export a self-contained interactive HTML/SVG audit report.
+    #[arg(long)]
+    pub html_report: Option<PathBuf>,
+    /// Export violations as a SARIF 2.1.0 JSON report.
+    #[arg(long)]
+    pub sarif: Option<PathBuf>,
+    /// Export a bounded `<= 32 KiB` schema v2 triage JSON bundle on failure.
+    #[arg(long)]
+    pub triage_bundle: Option<PathBuf>,
+}
+
+/// Arguments for the `wasip3` subcommand.
+#[derive(Args)]
+pub struct Wasip3Args {
+    /// Path to the `wasm32-wasip3` component.
+    pub component: PathBuf,
+    /// Root 64-bit deterministic seed.
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+    /// Instruction fuel budget.
+    #[arg(long, default_value_t = 50_000_000)]
+    pub fuel: u64,
+    /// Re-run twice and verify bit-identical outputs and Merkle roots.
+    #[arg(long)]
+    pub check_determinism: bool,
+    /// Additional guest CLI arguments (repeatable).
+    #[arg(long = "arg")]
+    pub args: Vec<String>,
+    /// Environment variables in `KEY=VALUE` form (repeatable).
+    #[arg(long = "env")]
+    pub env: Vec<String>,
+}
+
+/// Arguments for the `blame` subcommand.
+#[derive(Args)]
+pub struct BlameArgs {
+    /// Path to the core Wasm actor binary.
+    #[arg(long)]
+    pub wasm: PathBuf,
+    /// Failing seed to analyze.
+    #[arg(long)]
+    pub seed: u64,
+    /// Number of nodes in the cluster.
+    #[arg(long, default_value_t = 3)]
+    pub nodes: u32,
+    /// Maximum steps to execute.
+    #[arg(long, default_value_t = 400)]
+    pub steps: u64,
+    /// Guest bug-injection mode flag.
+    #[arg(long, default_value_t = 1)]
+    pub bug_mode: i32,
+    /// Number of CoW checkpoints sampled along the failing timeline.
+    #[arg(long, default_value_t = 6)]
+    pub checkpoints: usize,
+    /// Counterfactual branches per checkpoint.
+    #[arg(long, default_value_t = 16)]
+    pub branches: usize,
+    /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
+    #[arg(long, default_value = "fifo")]
+    pub scheduler: String,
+    /// PCTCP bug depth when `--scheduler pctcp` is enabled.
+    #[arg(long, default_value_t = 3)]
+    pub pctcp_depth: usize,
+    /// Optional path to write a self-contained HTML + SVG counterfactual blame report.
+    #[arg(long)]
+    pub html_report: Option<PathBuf>,
+}
+
+/// Arguments for the `explore` subcommand.
+#[derive(Args)]
+pub struct ExploreArgs {
+    /// Path to the core Wasm actor binary.
+    #[arg(long)]
+    pub wasm: PathBuf,
+    /// Root seed.
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+    /// Number of nodes in the cluster.
+    #[arg(long, default_value_t = 3)]
+    pub nodes: u32,
+    /// Guest bug-injection mode flag.
+    #[arg(long, default_value_t = 1)]
+    pub bug_mode: i32,
+    /// Traversal strategy (`bfs`, `dfs`, `beam`, or `beam:<width>`).
+    #[arg(long, default_value = "bfs")]
+    pub strategy: String,
+    /// Maximum exploration tree depth.
+    #[arg(long, default_value_t = 4)]
+    pub max_depth: usize,
+    /// Branching factor per expanded state.
+    #[arg(long, default_value_t = 3)]
+    pub branch_factor: usize,
+    /// Steps executed per stride.
+    #[arg(long, default_value_t = 60)]
+    pub stride_steps: u64,
+    /// Maximum total states evaluated.
+    #[arg(long, default_value_t = 64)]
+    pub max_states: usize,
+    /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
+    #[arg(long, default_value = "fifo")]
+    pub scheduler: String,
+    /// PCTCP bug depth when `--scheduler pctcp` is enabled.
+    #[arg(long, default_value_t = 3)]
+    pub pctcp_depth: usize,
+}
+
+/// Arguments for the `pathfinder` subcommand.
+#[derive(Args)]
+pub struct PathfinderArgs {
+    /// Path to the `wasm32-wasip2` component.
+    pub component: PathBuf,
+    /// Root 64-bit deterministic seed.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Guest CLI arguments for the initial workload run (repeatable).
+    #[arg(long = "workload-arg")]
+    pub workload_args: Vec<String>,
+    /// Guest CLI arguments for the post-crash recovery run (repeatable).
+    #[arg(long = "recover-arg")]
+    pub recover_args: Vec<String>,
+    /// Maximum unique post-crash filesystem images to enumerate.
+    #[arg(long, default_value_t = 8)]
+    pub max_cuts: usize,
+    /// Enable second-pass Double-Crash (`crash-during-recovery`) enumeration.
+    #[arg(long)]
+    pub double_crash: bool,
+    /// Instruction fuel budget.
+    #[arg(long, default_value_t = 50_000_000)]
+    pub fuel: u64,
+}
+
+/// Arguments for the `bisect` subcommand.
+#[derive(Args)]
+pub struct BisectArgs {
+    /// Reference (passing) core Wasm binary.
+    pub good_wasm: PathBuf,
+    /// Candidate (regressed) core Wasm binary.
+    pub bad_wasm: PathBuf,
+    /// Root 64-bit deterministic seed.
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+    /// Number of cluster nodes.
+    #[arg(long, default_value_t = 3)]
+    pub nodes: u32,
+    /// Bug mode for the reference binary.
+    #[arg(long, default_value_t = 0)]
+    pub bug_mode_good: i32,
+    /// Bug mode for the candidate binary.
+    #[arg(long, default_value_t = 1)]
+    pub bug_mode_bad: i32,
+    /// Maximum steps to execute.
+    #[arg(long, default_value_t = 400)]
+    pub steps: u64,
+    /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
+    #[arg(long, default_value = "fifo")]
+    pub scheduler: String,
+    /// PCTCP bug depth when `--scheduler pctcp` is enabled.
+    #[arg(long, default_value_t = 3)]
+    pub pctcp_depth: usize,
+    /// Export an interactive HTML/SVG audit report for the bad run.
+    #[arg(long)]
+    pub html_report: Option<PathBuf>,
+}
+
+/// Arguments for the `init` subcommand.
+#[derive(Args)]
+pub struct InitArgs {
+    /// Target directory to scaffold (created if absent).
+    #[arg(default_value = ".")]
+    pub dir: PathBuf,
+    /// Overwrite existing starter files if present.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Arguments for the `inspect` subcommand.
+#[derive(Args)]
+pub struct InspectArgs {
+    /// Path to a `.detrepro`, `.dettrace`, or `.wasm` artifact.
+    pub path: PathBuf,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for the `validate` subcommand.
+#[derive(Args)]
+pub struct ValidateArgs {
+    /// Path to the WASI cluster manifest JSON file.
+    pub manifest: PathBuf,
+}
+
+/// Arguments for the `completions` subcommand.
+#[derive(Args)]
+pub struct CompletionsArgs {
+    /// Target shell (`bash`, `zsh`, `fish`, or `powershell`).
+    pub shell: String,
+}
+
+/// Arguments for the `studio` subcommand.
+#[cfg(feature = "studio")]
+#[derive(Args)]
+pub struct StudioArgs {
+    /// Path to the core Wasm actor binary (must live inside `--workspace-root`).
+    pub wasm: PathBuf,
+    /// Workspace root confining all served file paths.
+    #[arg(long, default_value = ".")]
+    pub workspace_root: PathBuf,
+    /// Root 64-bit deterministic seed.
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+    /// Number of nodes in the cluster.
+    #[arg(long, default_value_t = 3)]
+    pub nodes: u32,
+    /// Guest bug-injection mode flag.
+    #[arg(long, default_value_t = 1)]
+    pub bug_mode: i32,
+    /// Maximum timeline steps to explore.
+    #[arg(long, default_value_t = 400)]
+    pub steps: u64,
+    /// Localhost port to listen on (`0` chooses an ephemeral port).
+    #[arg(long, default_value_t = 7878)]
+    pub port: u16,
+    /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
+    #[arg(long, default_value = "fifo")]
+    pub scheduler: String,
+    /// PCTCP bug depth when `--scheduler pctcp` is enabled.
+    #[arg(long, default_value_t = 3)]
+    pub pctcp_depth: usize,
 }
 
 pub(crate) fn hash_file_bytes(bytes: &[u8]) -> PageHash {
@@ -757,49 +834,52 @@ pub fn run_cli() -> ExitCode {
 /// Dispatches a parsed [`Cli`] command and returns its semantic [`ExitCode`].
 pub fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
     let mem_limit_mib = cli.mem_limit_mib;
-    match &cli.cmd {
-        Command::Run { .. }
-        | Command::Swarm { .. }
-        | Command::Replay { .. }
-        | Command::Shrink { .. }
-        | Command::Blame { .. }
-        | Command::Explore { .. } => actor::dispatch(cli.cmd, mem_limit_mib),
-        Command::Wasip1 { .. }
-        | Command::Wasip2 { .. }
-        | Command::Wasip3 { .. }
-        | Command::Cluster { .. }
-        | Command::Pathfinder { .. } => wasi::dispatch(cli.cmd, mem_limit_mib),
-        Command::Diff { .. }
-        | Command::Trace { .. }
-        | Command::Bisect { .. }
+    match cli.cmd {
+        cmd @ (Command::Run(_)
+        | Command::Swarm(_)
+        | Command::Replay(_)
+        | Command::Shrink(_)
+        | Command::Blame(_)
+        | Command::Explore(_)) => actor::dispatch(cmd, mem_limit_mib),
+        cmd @ (Command::Wasip1(_)
+        | Command::Wasip2(_)
+        | Command::Wasip3(_)
+        | Command::Cluster(_)
+        | Command::Pathfinder(_)) => wasi::dispatch(cmd, mem_limit_mib),
+        cmd @ (Command::Diff(_)
+        | Command::Trace(_)
+        | Command::Bisect(_)
         | Command::Doctor
-        | Command::Init { .. }
-        | Command::Inspect { .. }
-        | Command::Validate { .. }
-        | Command::Completions { .. } => tools::dispatch(cli.cmd, mem_limit_mib),
+        | Command::Init(_)
+        | Command::Inspect(_)
+        | Command::Validate(_)
+        | Command::Completions(_)) => tools::dispatch(cmd, mem_limit_mib),
         #[cfg(feature = "studio")]
-        Command::Studio {
-            wasm,
-            workspace_root,
-            seed,
-            nodes,
-            bug_mode,
-            steps,
-            port,
-            scheduler,
-            pctcp_depth,
-        } => studio::run_studio(studio::StudioConfig {
-            wasm: wasm.clone(),
-            workspace_root: workspace_root.clone(),
-            seed: *seed,
-            nodes: *nodes,
-            bug_mode: *bug_mode,
-            steps: *steps,
-            port: *port,
-            max_memory_bytes: actor_memory_limit_bytes(mem_limit_mib),
-            scheduler: scheduler.clone(),
-            pctcp_depth: *pctcp_depth,
-        }),
+        Command::Studio(args) => {
+            let StudioArgs {
+                wasm,
+                workspace_root,
+                seed,
+                nodes,
+                bug_mode,
+                steps,
+                port,
+                scheduler,
+                pctcp_depth,
+            } = *args;
+            studio::run_studio(studio::StudioConfig {
+                wasm,
+                workspace_root,
+                seed,
+                nodes,
+                bug_mode,
+                steps,
+                port,
+                max_memory_bytes: actor_memory_limit_bytes(mem_limit_mib),
+                scheduler,
+                pctcp_depth,
+            })
+        }
     }
 }
 
@@ -882,6 +962,33 @@ mod tests {
             exit_code_for_error(&DetError::Runtime("wasm trap".to_string())),
             exit_codes::EXIT_ERROR
         );
+    }
+
+    #[test]
+    fn cli_command_parses_within_compact_stack_frame_for_windows_1mib_limit() {
+        assert!(
+            std::mem::size_of::<Command>() <= 32,
+            "Command enum should stay boxed and compact (got {} bytes)",
+            std::mem::size_of::<Command>()
+        );
+        // Verify full clap subcommand construction succeeds on a 512 KiB stack
+        // (half of Windows MSVC's default 1 MiB main-thread stack).
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let err = match Cli::try_parse_from(["detwasm", "--version"]) {
+                    Err(e) => e,
+                    Ok(_) => panic!("expected DisplayVersion error"),
+                };
+                assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+                let parsed = match Cli::try_parse_from(["detwasm", "doctor"]) {
+                    Ok(p) => p,
+                    Err(e) => panic!("parse doctor failed: {e}"),
+                };
+                assert!(matches!(parsed.cmd, Command::Doctor));
+            })
+            .expect("spawn 512 KiB stack thread");
+        handle.join().expect("512 KiB stack thread panicked");
     }
 
     #[test]
