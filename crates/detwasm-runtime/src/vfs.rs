@@ -2707,13 +2707,23 @@ impl DetVfs {
             .filter(|d| *d == &dir || Self::parent_dir(d) == dir)
             .cloned()
             .collect();
+        // Phase 1: relocate renamed durable subtrees before inserting newly created directories
+        // so `rename("/a", "/b") + mkdir("/a") + sync_dir("/")` never deletes the newly synced `/a`.
+        let mut renamed_dirs = Vec::new();
+        let mut new_dirs = Vec::new();
         for d in to_add {
+            if self.pending_dir_renames.contains_key(&d) {
+                renamed_dirs.push(d);
+            } else {
+                new_dirs.push(d);
+            }
+        }
+        for d in renamed_dirs {
             self.pending_dirs.remove(&d);
             self.durable_dirs.insert(d.clone());
             if let Some(&ino) = self.inodes.get(&d) {
                 self.durable_path_inodes.insert(d.clone(), ino);
             }
-            // Atomically relocate the entire durable subtree when a renamed directory's parent syncs.
             if let Some(orig_old) = self.pending_dir_renames.remove(&d) {
                 let old_pfx = format!("{orig_old}/");
                 self.pending_rmdirs.remove(&orig_old);
@@ -2734,7 +2744,13 @@ impl DetVfs {
                 let moved_files: Vec<(String, Vec<u8>)> = self
                     .durable_files
                     .iter()
-                    .filter(|(p, _)| p.starts_with(&old_pfx))
+                    .filter(|(p, _)| {
+                        p.starts_with(&old_pfx)
+                            && self
+                                .cache_files
+                                .get(*p)
+                                .is_none_or(|cf| cf.unlinked_unfsynced)
+                    })
                     .map(|(p, b)| (p.clone(), b.clone()))
                     .collect();
                 for (old_sub, bytes) in moved_files {
@@ -2777,6 +2793,14 @@ impl DetVfs {
                     };
                     self.durable_path_inodes.entry(new_sub).or_insert(ino);
                 }
+            }
+        }
+        // Phase 2: commit newly created directories (including any path recreated at `orig_old`).
+        for d in new_dirs {
+            self.pending_dirs.remove(&d);
+            self.durable_dirs.insert(d.clone());
+            if let Some(&ino) = self.inodes.get(&d) {
+                self.durable_path_inodes.insert(d.clone(), ino);
             }
         }
 
@@ -2849,7 +2873,8 @@ impl DetVfs {
                         }
                     })
                 });
-                if let Some(durable_bytes) = inode_durable
+                if !was_fsyncgate_discarded
+                    && let Some(durable_bytes) = inode_durable
                     && (!was_dir_entry_synced || !self.durable_files.contains_key(&p))
                 {
                     // Atomic dentry promotion: overwrite any prior durable payload at `p`
@@ -2995,10 +3020,11 @@ impl DetVfs {
                         other != path
                             && dur_ino == cur_ino
                             && self.durable_files.contains_key(other)
-                            && self
+                            && (self
                                 .cache_files
                                 .get(other)
-                                .is_some_and(|o| o.unlinked_unfsynced)
+                                .is_none_or(|o| o.unlinked_unfsynced)
+                                || self.inodes.get(other) != Some(&cur_ino))
                     })
                 });
             if unsynced_rename_from_durable {
@@ -5002,5 +5028,85 @@ mod tests {
             .stat("/created.txt")
             .expect("sync_dir-persisted file must survive drop_unfsynced_creates");
         assert_eq!(st.size, 0);
+    }
+
+    #[test]
+    fn rename_dir_then_recreate_same_name_and_sync_dir_preserves_both() {
+        let mut vfs = DetVfs::new();
+        vfs.mkdir("/a").unwrap();
+        vfs.sync_dir("/").unwrap();
+        vfs.open_file("/a/keep.txt", true, false, true).unwrap();
+        vfs.write_at("/a/keep.txt", 0, b"durable-child").unwrap();
+        vfs.sync_file("/a/keep.txt").unwrap();
+        vfs.sync_dir("/a").unwrap();
+
+        // Rename durable `/a` -> `/b`, then recreate `/a` before syncing `/`.
+        vfs.rename("/a", "/b").unwrap();
+        vfs.mkdir("/a").unwrap();
+        vfs.sync_dir("/").unwrap();
+
+        // Both `/b` (with its durable child) and the recreated `/a` must survive power loss.
+        let mut rng = Seed64(42).derive_disk_rng(NodeId(0));
+        vfs.crash_power_loss(&mut rng, &DiskFaultConfig::default());
+        assert!(
+            vfs.stat("/a").is_ok(),
+            "recreated /a must survive sync_dir + crash"
+        );
+        assert!(
+            vfs.stat("/b").is_ok(),
+            "renamed /b must survive sync_dir + crash"
+        );
+        assert_eq!(vfs.read_at("/b/keep.txt", 0, 64).unwrap(), b"durable-child");
+    }
+
+    #[test]
+    fn unsynced_rename_then_recreate_source_does_not_duplicate_on_crash() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/f", true, false, true).unwrap();
+        vfs.write_at("/f", 0, b"orig-durable").unwrap();
+        vfs.sync_file("/f").unwrap();
+        vfs.sync_dir("/").unwrap();
+
+        // Rename `/f` -> `/g` without syncing `/`, write to `/g`, and recreate `/f` with a new inode.
+        vfs.rename("/f", "/g").unwrap();
+        vfs.write_at("/g", 0, b"renamed-dirty").unwrap();
+        vfs.open_file("/f", true, false, true).unwrap();
+        vfs.write_at("/f", 0, b"recreated-new").unwrap();
+
+        let mut rng = Seed64(99).derive_disk_rng(NodeId(0));
+        let cfg = DiskFaultConfig {
+            drop_unfsynced_creates: false,
+            require_parent_dir_sync: false,
+            torn_write_prob_ppm: 1_000_000,
+            ..Default::default()
+        };
+        vfs.crash_power_loss(&mut rng, &cfg);
+        assert_eq!(vfs.read_at("/f", 0, 64).unwrap(), b"orig-durable");
+        assert!(
+            vfs.stat("/g").is_err(),
+            "un-synced rename target /g must not materialize alongside durable /f"
+        );
+    }
+
+    #[test]
+    fn sync_dir_does_not_promote_fsyncgate_discarded_file_from_stale_durable_inode() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/a.dat", true, false, true).unwrap();
+        vfs.write_at("/a.dat", 0, b"v1").unwrap();
+        vfs.sync_file("/a.dat").unwrap();
+        vfs.sync_dir("/").unwrap();
+
+        // Hard-link `/a.dat` -> `/b.dat` (shares durable inode) and fail `/b.dat`'s fsync with EIO.
+        vfs.link_at("/a.dat", "/b.dat", false).unwrap();
+        vfs.write_at("/b.dat", 0, b"v2-lost").unwrap();
+        vfs.inject_next_sync_eio();
+        assert!(vfs.sync_file("/b.dat").is_err());
+
+        // `sync_dir("/")` must not promote stale durable inode bytes for fsyncgate-discarded `/b.dat`.
+        vfs.sync_dir("/").unwrap();
+        assert!(
+            !vfs.durable_files.contains_key("/b.dat"),
+            "sync_dir must not promote fsyncgate-discarded path /b.dat"
+        );
     }
 }
