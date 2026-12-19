@@ -233,21 +233,31 @@ fn eval_candidate<N: SimNode>(
     state.evals += 1;
     let diff_step = first_divergence_step(base_tape, cand);
 
-    // Jump to latest CoW checkpoint <= diff_step.
-    let (&snap_step, &snap_id) = checkpoints
-        .range(..=diff_step)
-        .next_back()
-        .expect("step 0 checkpoint always exists");
+    // Under `ReplayAnchored`, faults fire by `deliver_at` virtual time (sorted by `(deliver_at, target)`),
+    // so always restore to the step-0 CoW checkpoint and normalize the tape to avoid cursor/order skew.
+    let (&snap_step, &snap_id) = if state.use_anchored {
+        checkpoints
+            .get_key_value(&0)
+            .expect("step 0 checkpoint always exists")
+    } else {
+        checkpoints
+            .range(..=diff_step)
+            .next_back()
+            .expect("step 0 checkpoint always exists")
+    };
     state.steps_skipped_via_snap += snap_step;
 
     cluster.restore(snap_id)?;
-    let replay_cursor = cand.iter().filter(|f| f.trigger_step < snap_step).count();
-    cluster.fault_mode = if state.use_anchored {
-        FaultTapeMode::ReplayAnchored(cand.to_vec())
+    if state.use_anchored {
+        let mut mode = FaultTapeMode::ReplayAnchored(cand.to_vec());
+        mode.normalize();
+        cluster.fault_mode = mode;
+        cluster.replay_cursor = 0;
     } else {
-        FaultTapeMode::Replay(cand.to_vec())
-    };
-    cluster.replay_cursor = replay_cursor;
+        let replay_cursor = cand.iter().filter(|f| f.trigger_step < snap_step).count();
+        cluster.fault_mode = FaultTapeMode::Replay(cand.to_vec());
+        cluster.replay_cursor = replay_cursor;
+    }
     let mut branch_cursor = branch_chain
         .iter()
         .filter(|st| st.at_step < snap_step)
@@ -389,6 +399,7 @@ where
 
     let mut baseline_violation: Option<InvariantViolation> = None;
     let mut fail_step = max_steps;
+    let mut fail_time = detwasm_types::SimTimeNs::ZERO;
     let mut branch_cursor = 0usize;
     for step in 0..max_steps {
         if cfg.snap_interval > 0 && step > 0 && step % cfg.snap_interval == 0 {
@@ -439,6 +450,7 @@ where
         anchored_ckpts.insert(0, as0);
         let mut anchored_branch_cursor = 0usize;
         let mut anchored_fail_step = max_steps;
+        let mut anchored_fail_time = detwasm_types::SimTimeNs::ZERO;
         let mut anchored_viol: Option<InvariantViolation> = None;
         for step in 0..max_steps {
             if cfg.snap_interval > 0 && step > 0 && step % cfg.snap_interval == 0 {
@@ -466,6 +478,7 @@ where
             {
                 anchored_viol = Some(v.clone());
                 anchored_fail_step = step + 1;
+                anchored_fail_time = anchored_cluster.now;
                 break;
             }
         }
@@ -480,6 +493,7 @@ where
             baseline_trace_v2 = anchored_trace_v2;
             baseline_violation = anchored_viol;
             fail_step = anchored_fail_step;
+            fail_time = anchored_fail_time;
             use_anchored = true;
         }
     }
@@ -497,7 +511,12 @@ where
     let mut kept_orig_indices: Vec<usize> = Vec::new();
     let mut current: Vec<ScheduledFault> = Vec::new();
     for (orig_idx, f) in full_tape.iter().enumerate() {
-        if f.trigger_step <= fail_step {
+        let keep = if use_anchored {
+            f.deliver_at <= fail_time
+        } else {
+            f.trigger_step <= fail_step
+        };
+        if keep {
             kept_orig_indices.push(orig_idx);
             current.push(f.clone());
         }
@@ -916,10 +935,17 @@ where
     if !cold_ok {
         current = full_tape
             .iter()
-            .filter(|f| f.trigger_step <= fail_step)
+            .filter(|f| {
+                if use_anchored {
+                    f.deliver_at <= fail_time
+                } else {
+                    f.trigger_step <= fail_step
+                }
+            })
             .cloned()
             .collect();
         best_violation = saved_baseline_violation;
+        replay_anchored = use_anchored;
     }
 
     Ok(ShrinkResult {
@@ -1921,6 +1947,93 @@ mod tests {
             FaultOp::CrashNode {
                 restart_delay_ms: 0
             }
+        );
+    }
+
+    #[test]
+    fn shrink_falls_back_to_replay_anchored_and_normalizes_candidates() {
+        // All faults carry an unreachable trigger_step so step-based Replay never fires them,
+        // forcing baseline and candidate evaluation onto ReplayAnchored (deliver_at order).
+        // Deliberately place the redundant Node(1) fault with an earlier deliver_at after
+        // the first Node(0) fault to verify per-candidate normalization and step-0 restore.
+        let tape = vec![
+            ScheduledFault {
+                trigger_step: 9999,
+                deliver_at: SimTimeNs::from_ms(10),
+                target: NodeId(0),
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 0,
+                },
+            },
+            ScheduledFault {
+                trigger_step: 9999,
+                deliver_at: SimTimeNs::from_ms(5),
+                target: NodeId(1),
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 0,
+                },
+            },
+            ScheduledFault {
+                trigger_step: 9999,
+                deliver_at: SimTimeNs::from_ms(20),
+                target: NodeId(0),
+                op: FaultOp::CrashNode {
+                    restart_delay_ms: 0,
+                },
+            },
+        ];
+
+        let res = shrink_fault_tape_with_causal_cone(
+            |mode| {
+                let nodes = vec![
+                    DualTriggerNode {
+                        id: NodeId(0),
+                        inc: IncarnationId(0),
+                        rng: Seed64(41).derive_node_rng(NodeId(0), IncarnationId(0)),
+                    },
+                    DualTriggerNode {
+                        id: NodeId(1),
+                        inc: IncarnationId(0),
+                        rng: Seed64(41).derive_node_rng(NodeId(1), IncarnationId(0)),
+                    },
+                ];
+                SimCluster::with_fault_mode(
+                    Seed64(41),
+                    nodes,
+                    ChaosConfig {
+                        drop_prob_ppm: 0,
+                        partition_prob_ppm: 0,
+                        crash_prob_ppm: 0,
+                        ..ChaosConfig::default()
+                    },
+                    0,
+                    mode,
+                )
+            },
+            &tape,
+            &[],
+            None,
+            "STALE_LEADER_SPLIT_BRAIN",
+            80,
+            &ShrinkConfig::default(),
+            ShrinkAlgorithm::Ddmin,
+        )
+        .unwrap();
+
+        assert!(
+            res.replay_anchored,
+            "shrink result must report replay_anchored=true when ReplayAnchored was required"
+        );
+        assert_eq!(
+            res.minimal_faults.len(),
+            2,
+            "redundant Node(1) fault must be dropped under ReplayAnchored, got {:?}",
+            res.minimal_faults
+        );
+        assert!(
+            res.minimal_faults.iter().all(|f| f.target == NodeId(0)),
+            "only Node(0) faults should remain, got {:?}",
+            res.minimal_faults
         );
     }
 }
