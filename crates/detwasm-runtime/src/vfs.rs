@@ -3454,7 +3454,8 @@ impl DetVfs {
                 }
                 // Respect directory-entry durability: do not materialize unsynced creates/renames
                 // directly into durable_files bypassing parent sync_dir.
-                let has_durable_entry = v.durable_files.contains_key(path) || cf.dir_entry_synced;
+                let has_durable_entry = cf.dir_entry_synced
+                    || (v.durable_files.contains_key(path) && !cf.replaced_durable);
                 if !has_durable_entry {
                     continue;
                 }
@@ -3570,6 +3571,10 @@ impl DetVfs {
                                     durable[s..end].copy_from_slice(&cf.data[s..end]);
                                     rep.torn_sectors_persisted += (end - s).div_ceil(SECTOR_SIZE);
                                 }
+                                if let Some(&ino) = self.inodes.get(path) {
+                                    v.durable_inodes.insert(ino, durable.clone());
+                                    v.durable_path_inodes.entry(path.clone()).or_insert(ino);
+                                }
                             }
                         }
                         PersistenceOp::SetSize { path, new_size } => {
@@ -3649,8 +3654,10 @@ impl DetVfs {
                                     }
                                 }
                             } else if let Some(data) = v.durable_files.remove(from) {
+                                v.durable_symlinks.remove(to);
                                 v.durable_files.insert(to.clone(), data);
                             } else if let Some(tgt) = v.durable_symlinks.remove(from) {
+                                v.durable_files.remove(to);
                                 v.durable_symlinks.insert(to.clone(), tgt);
                             }
                             if let Some(ino) = v.durable_path_inodes.remove(from) {
