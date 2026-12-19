@@ -2578,7 +2578,7 @@ impl DetVfs {
                     }
                 }
             }
-            self.record_op(PersistenceOp::SyncFile { path: p });
+            // Phantom sync dropped dirty sectors without persisting them; do NOT record SyncFile barrier.
             return Ok(());
         }
         // Real Linux page-cache semantics: if no sectors or size are marked dirty (including after
@@ -2589,7 +2589,9 @@ impl DetVfs {
                 || f.phantom_discarded
                 || (self.durable_files.contains_key(&p) && !f.created_unfsynced))
         {
-            self.record_op(PersistenceOp::SyncFile { path: p });
+            if !f.fsyncgate_discarded && !f.phantom_discarded {
+                self.record_op(PersistenceOp::SyncFile { path: p });
+            }
             return Ok(());
         }
         let ino_opt = self.inodes.get(&p).copied();
@@ -3450,6 +3452,12 @@ impl DetVfs {
                 if cf.unlinked_unfsynced || cf.dirty_sectors.is_empty() {
                     continue;
                 }
+                // Respect directory-entry durability: do not materialize unsynced creates/renames
+                // directly into durable_files bypassing parent sync_dir.
+                let has_durable_entry = v.durable_files.contains_key(path) || cf.dir_entry_synced;
+                if !has_durable_entry {
+                    continue;
+                }
                 let durable = v.durable_files.entry(path.clone()).or_default();
                 for &sec in &cf.dirty_sectors {
                     if sec % 2 == 1 {
@@ -3465,6 +3473,10 @@ impl DetVfs {
                     } else {
                         rep.dirty_sectors_lost += 1;
                     }
+                }
+                if let Some(&ino) = self.inodes.get(path) {
+                    v.durable_inodes.insert(ino, durable.clone());
+                    v.durable_path_inodes.entry(path.clone()).or_insert(ino);
                 }
             }
             let mut rng = seed.derive_disk_rng(NodeId(3));
@@ -3542,6 +3554,7 @@ impl DetVfs {
                                         payload.len().div_ceil(SECTOR_SIZE);
                                 }
                                 if let Some(&ino) = self.inodes.get(path) {
+                                    v.durable_inodes.insert(ino, durable.clone());
                                     v.durable_path_inodes.entry(path.clone()).or_insert(ino);
                                 }
                             } else if let Some(cf) = self.cache_files.get(path)
@@ -3586,8 +3599,59 @@ impl DetVfs {
                             v.durable_path_inodes.remove(path);
                         }
                         PersistenceOp::Rename { from, to } => {
-                            if let Some(data) = v.durable_files.remove(from) {
+                            if v.durable_dirs.remove(from) {
+                                v.durable_dirs.insert(to.clone());
+                                let prefix = format!("{from}/");
+                                let sub_dirs: Vec<String> = v
+                                    .durable_dirs
+                                    .iter()
+                                    .filter(|p| p.starts_with(&prefix))
+                                    .cloned()
+                                    .collect();
+                                for sd in sub_dirs {
+                                    v.durable_dirs.remove(&sd);
+                                    v.durable_dirs.insert(format!("{to}{}", &sd[from.len()..]));
+                                }
+                                let sub_files: Vec<String> = v
+                                    .durable_files
+                                    .keys()
+                                    .filter(|p| p.starts_with(&prefix))
+                                    .cloned()
+                                    .collect();
+                                for sf in sub_files {
+                                    if let Some(data) = v.durable_files.remove(&sf) {
+                                        v.durable_files
+                                            .insert(format!("{to}{}", &sf[from.len()..]), data);
+                                    }
+                                }
+                                let sub_syms: Vec<String> = v
+                                    .durable_symlinks
+                                    .keys()
+                                    .filter(|p| p.starts_with(&prefix))
+                                    .cloned()
+                                    .collect();
+                                for ss in sub_syms {
+                                    if let Some(tgt) = v.durable_symlinks.remove(&ss) {
+                                        v.durable_symlinks
+                                            .insert(format!("{to}{}", &ss[from.len()..]), tgt);
+                                    }
+                                }
+                                let sub_inos: Vec<String> = v
+                                    .durable_path_inodes
+                                    .keys()
+                                    .filter(|p| p.starts_with(&prefix))
+                                    .cloned()
+                                    .collect();
+                                for si in sub_inos {
+                                    if let Some(ino) = v.durable_path_inodes.remove(&si) {
+                                        v.durable_path_inodes
+                                            .insert(format!("{to}{}", &si[from.len()..]), ino);
+                                    }
+                                }
+                            } else if let Some(data) = v.durable_files.remove(from) {
                                 v.durable_files.insert(to.clone(), data);
+                            } else if let Some(tgt) = v.durable_symlinks.remove(from) {
+                                v.durable_symlinks.insert(to.clone(), tgt);
                             }
                             if let Some(ino) = v.durable_path_inodes.remove(from) {
                                 v.durable_path_inodes.insert(to.clone(), ino);
@@ -5148,6 +5212,25 @@ mod tests {
         assert!(
             !vfs.durable_files.contains_key("/b.dat"),
             "sync_dir must not promote fsyncgate-discarded path /b.dat"
+        );
+    }
+
+    #[test]
+    fn phantom_sync_does_not_emit_syncfile_barrier_in_persistence_log() {
+        let mut vfs = DetVfs::new();
+        vfs.set_disk_faults(DiskFaultConfig {
+            phantom_write_prob_ppm: 1_000_000,
+            ..Default::default()
+        });
+        vfs.open_file("/wal", true, false, false).unwrap();
+        vfs.sync_dir("/").unwrap();
+        vfs.write_at("/wal", 0, b"entry1").unwrap();
+        vfs.sync_file("/wal").unwrap();
+        assert!(
+            !vfs.persistence_log
+                .iter()
+                .any(|op| matches!(op, PersistenceOp::SyncFile { path } if path == "/wal")),
+            "phantom sync must not record a SyncFile durability barrier"
         );
     }
 }

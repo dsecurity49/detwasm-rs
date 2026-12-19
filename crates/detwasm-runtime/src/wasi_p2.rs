@@ -232,6 +232,7 @@ pub struct DetWasiP2Host {
     descriptors: BTreeMap<u32, DescriptorBacking>,
     dir_streams: BTreeMap<u32, DirStreamBacking>,
     tcp_sockets: BTreeMap<u32, SocketId>,
+    tcp_refs: BTreeMap<SocketId, usize>,
     udp_sockets: BTreeMap<u32, SocketId>,
     udp_in_streams: BTreeMap<u32, SocketId>,
     udp_out_streams: BTreeMap<u32, SocketId>,
@@ -285,6 +286,7 @@ impl DetWasiP2Host {
             descriptors: BTreeMap::new(),
             dir_streams: BTreeMap::new(),
             tcp_sockets: BTreeMap::new(),
+            tcp_refs: BTreeMap::new(),
             udp_sockets: BTreeMap::new(),
             udp_in_streams: BTreeMap::new(),
             udp_out_streams: BTreeMap::new(),
@@ -349,6 +351,30 @@ impl DetWasiP2Host {
         let r = self.alloc_rep();
         self.pollables.insert(r, b);
         Resource::new_own(r)
+    }
+
+    fn retain_tcp(&mut self, sock: SocketId) {
+        *self.tcp_refs.entry(sock).or_insert(0) += 1;
+    }
+
+    fn release_tcp(&mut self, sock: SocketId) {
+        let should_close = match self.tcp_refs.get_mut(&sock) {
+            Some(cnt) if *cnt > 1 => {
+                *cnt -= 1;
+                false
+            }
+            Some(_) => {
+                self.tcp_refs.remove(&sock);
+                true
+            }
+            None => true,
+        };
+        if should_close {
+            let mut sh = self.shared.lock().unwrap();
+            sh.sockets.close(sock);
+            sh.sockets.gc_closed_sockets();
+            sh.io_progress = true;
+        }
     }
 
     fn push_in_stream(&mut self, b: InputStreamBacking) -> Resource<ResInputStream> {
@@ -511,6 +537,55 @@ fn is_within_base_dir(base_dir: &str, resolved: &str) -> bool {
 
 /// Resolves guest path `rel` strictly within capability directory `base_dir`.
 /// Rejects leading `/`, `..` escaping above `base_dir`, and symlinks resolving outside `base_dir`.
+/// Hard per-node ceiling on captured WASI stdout/stderr bytes so guest output cannot bypass `StoreLimits`.
+pub(crate) const MAX_CAPTURED_STDIO_BYTES: usize = 16 * 1024 * 1024;
+
+/// Appends `chunk` into a host-captured stdio buffer up to [`MAX_CAPTURED_STDIO_BYTES`].
+pub(crate) fn append_bounded_stdio(buf: &mut Vec<u8>, chunk: &[u8]) {
+    let rem = MAX_CAPTURED_STDIO_BYTES.saturating_sub(buf.len());
+    if rem > 0 {
+        buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+    }
+}
+
+/// Validates that a symlink target returned by `readlink_at` does not escape `base_dir`.
+pub(crate) fn validate_contained_symlink_target(
+    base_dir: &str,
+    link_full_path: &str,
+    target: &str,
+) -> Result<(), VfsError> {
+    if target.starts_with('/') {
+        return Err(VfsError::NotPermitted);
+    }
+    let link_parent = link_full_path
+        .rsplit_once('/')
+        .map_or("/", |(p, _)| if p.is_empty() { "/" } else { p });
+    let base_parts: Vec<&str> = base_dir
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let mut parts: Vec<&str> = link_parent
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.len() <= base_parts.len() {
+                    return Err(VfsError::NotPermitted);
+                }
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.len() < base_parts.len() || parts[..base_parts.len()] != base_parts[..] {
+        return Err(VfsError::NotPermitted);
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_contained_path(
     vfs: &DetVfs,
     base_dir: &str,
@@ -673,6 +748,9 @@ impl io::error::Host for DetWasiP2Host {}
 impl Drop for DetWasiP2Host {
     fn drop(&mut self) {
         if let Ok(mut sh) = self.shared.lock() {
+            for sid in self.tcp_refs.keys() {
+                sh.sockets.close_any(*sid);
+            }
             for sid in self.tcp_sockets.values() {
                 sh.sockets.close_any(*sid);
             }
@@ -994,10 +1072,14 @@ impl io::streams::HostInputStream for DetWasiP2Host {
     }
 
     fn drop(&mut self, rep: Resource<ResInputStream>) -> wasmtime::Result<()> {
-        if let Some(InputStreamBacking::File { ino: Some(ino), .. }) =
-            self.in_streams.remove(&rep.rep())
-        {
-            self.vfs.lock().unwrap().release_open_inode(ino);
+        match self.in_streams.remove(&rep.rep()) {
+            Some(InputStreamBacking::File { ino: Some(ino), .. }) => {
+                self.vfs.lock().unwrap().release_open_inode(ino);
+            }
+            Some(InputStreamBacking::Socket { sock }) => {
+                self.release_tcp(sock);
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1051,11 +1133,11 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
         };
         match backing {
             OutputStreamBacking::Stdout => {
-                self.stdout_buf.extend_from_slice(&contents);
+                append_bounded_stdio(&mut self.stdout_buf, &contents);
                 Ok(Ok(()))
             }
             OutputStreamBacking::Stderr => {
-                self.stderr_buf.extend_from_slice(&contents);
+                append_bounded_stdio(&mut self.stderr_buf, &contents);
                 Ok(Ok(()))
             }
             OutputStreamBacking::File { .. } => {
@@ -1259,10 +1341,14 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
     }
 
     fn drop(&mut self, rep: Resource<ResOutputStream>) -> wasmtime::Result<()> {
-        if let Some(OutputStreamBacking::File { ino: Some(ino), .. }) =
-            self.out_streams.remove(&rep.rep())
-        {
-            self.vfs.lock().unwrap().release_open_inode(ino);
+        match self.out_streams.remove(&rep.rep()) {
+            Some(OutputStreamBacking::File { ino: Some(ino), .. }) => {
+                self.vfs.lock().unwrap().release_open_inode(ino);
+            }
+            Some(OutputStreamBacking::Socket { sock }) => {
+                self.release_tcp(sock);
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -2075,9 +2161,8 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
 
         // Capability attenuation: child descriptor cannot exceed parent directory authority.
         if (req_read && !d.readable)
-            || (req_write && !d.writable)
-            || (req_mutate_dir && !d.mutate_directory)
-            || ((create || truncate) && !d.mutate_directory)
+            || ((req_write || truncate) && !d.writable)
+            || ((req_mutate_dir || create) && !d.mutate_directory)
         {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
@@ -2181,7 +2266,15 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             Ok(p) => p,
             Err(e) => return Ok(Err(map_vfs_err(e))),
         };
-        Ok(vfs.readlink(&full).map_err(map_vfs_err))
+        match vfs.readlink(&full) {
+            Ok(target) => {
+                if let Err(e) = validate_contained_symlink_target(&d.path, &full, &target) {
+                    return Ok(Err(map_vfs_err(e)));
+                }
+                Ok(Ok(target))
+            }
+            Err(e) => Ok(Err(map_vfs_err(e))),
+        }
     }
 
     fn remove_directory_at(
@@ -2413,6 +2506,7 @@ impl sockets::tcp_create_socket::Host for DetWasiP2Host {
             .create_tcp_with_family(self.node_id, is_v6);
         let r = self.alloc_rep();
         self.tcp_sockets.insert(r, sock_id);
+        self.retain_tcp(sock_id);
         Ok(Ok(Resource::new_own(r)))
     }
 }
@@ -2494,6 +2588,8 @@ impl sockets::tcp::HostTcpSocket for DetWasiP2Host {
         };
         match res {
             Ok(_) => {
+                self.retain_tcp(sock_id);
+                self.retain_tcp(sock_id);
                 let rx = self.push_in_stream(InputStreamBacking::Socket { sock: sock_id });
                 let tx = self.push_out_stream(OutputStreamBacking::Socket { sock: sock_id });
                 Ok(Ok((rx, tx)))
@@ -2560,6 +2656,9 @@ impl sockets::tcp::HostTcpSocket for DetWasiP2Host {
             Ok(accepted_id) => {
                 let r = self.alloc_rep();
                 self.tcp_sockets.insert(r, accepted_id);
+                self.retain_tcp(accepted_id);
+                self.retain_tcp(accepted_id);
+                self.retain_tcp(accepted_id);
                 let rx = self.push_in_stream(InputStreamBacking::Socket { sock: accepted_id });
                 let tx = self.push_out_stream(OutputStreamBacking::Socket { sock: accepted_id });
                 Ok(Ok((Resource::new_own(r), rx, tx)))
@@ -2906,10 +3005,7 @@ impl sockets::tcp::HostTcpSocket for DetWasiP2Host {
 
     fn drop(&mut self, rep: Resource<ResTcpSocket>) -> wasmtime::Result<()> {
         if let Some(sock_id) = self.tcp_sockets.remove(&rep.rep()) {
-            let mut sh = self.shared.lock().unwrap();
-            sh.sockets.close(sock_id);
-            sh.sockets.gc_closed_sockets();
-            sh.io_progress = true;
+            self.release_tcp(sock_id);
         }
         Ok(())
     }
@@ -3847,7 +3943,11 @@ impl DetWasiP2Cluster {
                     earliest = earliest.min(net_at);
                 }
             }
-            if earliest != NO_DEADLINE
+            let has_clogs = {
+                let sh = self.shared.lock().unwrap();
+                sh.sockets.has_active_clogs(sh.now)
+            };
+            if (earliest != NO_DEADLINE || has_clogs)
                 && let Some(swizzle_at) = next_swizzle_ns
             {
                 earliest = earliest.min(swizzle_at);
@@ -5300,5 +5400,19 @@ mod tests {
                 .resolve_dns_for_node(NodeId(0), "keep.local")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn readlink_containment_and_bounded_stdio_enforce_limits() {
+        assert!(validate_contained_symlink_target("/app", "/app/sub/link", "../ok.txt").is_ok());
+        assert!(
+            validate_contained_symlink_target("/app", "/app/sub/link", "../../escape").is_err()
+        );
+        assert!(validate_contained_symlink_target("/app", "/app/link", "/etc/passwd").is_err());
+
+        let mut buf = vec![b'x'; MAX_CAPTURED_STDIO_BYTES - 4];
+        append_bounded_stdio(&mut buf, b"abcdefgh");
+        assert_eq!(buf.len(), MAX_CAPTURED_STDIO_BYTES);
+        assert_eq!(&buf[MAX_CAPTURED_STDIO_BYTES - 4..], b"abcd");
     }
 }

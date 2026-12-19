@@ -1638,6 +1638,11 @@ impl DetSocketHub {
         [tcp_min, udp_min, ka_min].into_iter().flatten().min()
     }
 
+    /// Returns `true` if any directed link is currently clogged at virtual time `now`.
+    pub fn has_active_clogs(&self, now: SimTimeNs) -> bool {
+        self.clogged_links.values().any(|&until| now < until)
+    }
+
     /// Unified next virtual wakeup timestamp across packet delivery, FINs, connect handshakes,
     /// keep-alive timeouts, link clog expiries, and bandwidth token-bucket refills.
     pub fn next_wakeup_ns(&self, now: SimTimeNs) -> Option<u64> {
@@ -1684,11 +1689,16 @@ impl DetSocketHub {
     }
 
     fn node_for_cluster_ip(ip: VirtIp) -> Option<NodeId> {
-        if let VirtIp::V4([10, 0, hi, lo]) = ip {
-            let id = ((u32::from(hi) << 8) | u32::from(lo)).checked_sub(1)?;
-            Some(NodeId(id))
-        } else {
-            None
+        match ip {
+            VirtIp::V4([10, 0, hi, lo]) => {
+                let id = ((u32::from(hi) << 8) | u32::from(lo)).checked_sub(1)?;
+                Some(NodeId(id))
+            }
+            VirtIp::V6([0xfd00, 0, 0, 0, 0, 0, 0, host]) => {
+                let id = u32::from(host).checked_sub(1)?;
+                Some(NodeId(id))
+            }
+            _ => None,
         }
     }
 
@@ -1730,11 +1740,22 @@ impl DetSocketHub {
             ip: VirtIp::unspecified(dst.ip.is_v6()),
             port: dst.port,
         };
-        if self.loopback_isolated && dst.ip.is_loopback() {
+        if self.loopback_isolated && (dst.ip.is_loopback() || dst.ip.is_unspecified()) {
             return map
                 .get(&(src_owner, dst))
                 .or_else(|| map.get(&(src_owner, wildcard)))
                 .copied();
+        }
+        if let Some(target_node) = Self::node_for_cluster_ip(dst.ip) {
+            if let Some(&id) = map.get(&(target_node, dst)) {
+                return Some(id);
+            }
+            if let Some(&id) = map.get(&(target_node, wildcard)) {
+                return Some(id);
+            }
+            if self.loopback_isolated {
+                return None;
+            }
         }
         if let Some(&id) = map.get(&(src_owner, dst)) {
             return Some(id);
@@ -1743,22 +1764,13 @@ impl DetSocketHub {
             return Some(id);
         }
         if self.loopback_isolated {
-            if let Some(target_node) = Self::node_for_cluster_ip(dst.ip) {
-                return map.get(&(target_node, wildcard)).copied();
-            }
             return None;
         }
-        map.get(&(src_owner, wildcard))
-            .copied()
-            .or_else(|| {
-                Self::node_for_cluster_ip(dst.ip)
-                    .and_then(|target_node| map.get(&(target_node, wildcard)).copied())
-            })
-            .or_else(|| {
-                map.iter()
-                    .find(|&(&(_, a), _)| a == wildcard)
-                    .map(|(_, &id)| id)
-            })
+        map.get(&(src_owner, wildcard)).copied().or_else(|| {
+            map.iter()
+                .find(|&(&(_, a), _)| a == wildcard)
+                .map(|(_, &id)| id)
+        })
     }
 
     fn alloc_ephemeral_addr(
@@ -1853,7 +1865,15 @@ impl DetSocketHub {
             }
         };
         let resolved = if req_addr.port == 0 {
-            self.alloc_ephemeral_addr(owner, req_addr.ip, false)?
+            match self.alloc_ephemeral_addr(owner, req_addr.ip, false) {
+                Ok(addr) => addr,
+                Err(e) => {
+                    if let Some(st) = self.sockets.get_mut(&id) {
+                        st.phase = TcpPhase::Unbound;
+                    }
+                    return Err(e);
+                }
+            }
         } else {
             if self.addr_conflicts(&self.bound_addrs, owner, req_addr) {
                 if let Some(st) = self.sockets.get_mut(&id) {
@@ -2124,9 +2144,9 @@ impl DetSocketHub {
         Ok(avail)
     }
 
-    /// Enqueues `data` on a connected TCP stream at `t = 0`.
+    /// Enqueues `data` on a connected TCP stream at the hub's current virtual time.
     pub fn send(&mut self, id: SocketId, data: &[u8]) -> Result<usize, SocketErr> {
-        self.send_at(id, data, SimTimeNs::ZERO)
+        self.send_at(id, data, SimTimeNs(self.last_now_ns))
     }
 
     /// Enqueues `data` on a connected TCP stream at virtual time `now`, respecting backpressure.
@@ -2433,7 +2453,11 @@ impl DetSocketHub {
             return;
         };
         let owner = st.owner;
+        let had_unread_data = !st.recv_buf.is_empty();
         st.connect_ready_at = None;
+        st.pending_fin = None;
+        st.recv_buf.clear();
+        st.in_flight.clear();
         let old_phase = std::mem::replace(&mut st.phase, TcpPhase::Closed);
         let orphaned: Vec<SocketId> = st.accept_queue.drain(..).collect();
         match old_phase {
@@ -2453,6 +2477,9 @@ impl DetSocketHub {
                 }
                 for srv_id in orphaned {
                     if let Some(srv) = self.sockets.get_mut(&srv_id) {
+                        srv.recv_buf.clear();
+                        srv.in_flight.clear();
+                        srv.pending_fin = None;
                         let p = std::mem::replace(&mut srv.phase, TcpPhase::Closed);
                         if let TcpPhase::Connected { peer, .. } = p
                             && let Some(cli) = self.sockets.get_mut(&peer)
@@ -2466,7 +2493,16 @@ impl DetSocketHub {
                 if self.bound_addrs.get(&(owner, local)) == Some(&id) {
                     self.bound_addrs.remove(&(owner, local));
                 }
-                self.queue_fin(owner, peer, now);
+                if had_unread_data {
+                    // RFC 1122 §4.2.2.13: closing with unread receive data sends RST rather than FIN.
+                    if let Some(p) = self.sockets.get_mut(&peer) {
+                        p.peer_reset = true;
+                        p.in_flight.clear();
+                        p.pending_fin = None;
+                    }
+                } else {
+                    self.queue_fin(owner, peer, now);
+                }
             }
             TcpPhase::Unbound | TcpPhase::Binding { .. } | TcpPhase::Closed => {}
         }
@@ -2593,7 +2629,15 @@ impl DetSocketHub {
             }
         };
         let resolved = if req_addr.port == 0 {
-            self.alloc_ephemeral_addr(owner, req_addr.ip, true)?
+            match self.alloc_ephemeral_addr(owner, req_addr.ip, true) {
+                Ok(addr) => addr,
+                Err(e) => {
+                    if let Some(st) = self.udp_sockets.get_mut(&id) {
+                        st.phase = UdpPhase::Unbound;
+                    }
+                    return Err(e);
+                }
+            }
         } else {
             if self.addr_conflicts(&self.udp_bound, owner, req_addr) {
                 if let Some(st) = self.udp_sockets.get_mut(&id) {
@@ -4481,5 +4525,55 @@ mod tests {
             DetHttpResponse::try_parse(bad_resp_status),
             Err(SocketErr::InvalidArgument)
         );
+    }
+
+    #[test]
+    fn send_uses_hub_now_and_close_with_unread_data_resets_and_clears_buffers() {
+        let mut hub = DetSocketHub::new();
+        let srv = hub.create_tcp(NodeId(0));
+        hub.start_bind(srv, VirtAddr::v4([10, 0, 0, 1], 9000))
+            .unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect(cli, VirtAddr::v4([10, 0, 0, 1], 9000))
+            .unwrap();
+        hub.finish_connect_at(cli, SimTimeNs::from_ms(10)).unwrap();
+        let acc = hub.accept(srv).unwrap();
+
+        // Advance hub clock to 50ms, then call send() (must stamp at 50ms, not 0).
+        hub.deliver_ready(SimTimeNs::from_ms(50));
+        hub.send(cli, b"unread-payload").unwrap();
+        hub.deliver_ready(SimTimeNs::from_ms(60));
+        // Closing `acc` while `unread-payload` is still in recv_buf must send RST and clear buffers.
+        hub.close_at(acc, SimTimeNs::from_ms(70));
+        assert!(hub.sockets.get(&acc).unwrap().recv_buf.is_empty());
+        assert!(hub.sockets.get(&cli).unwrap().peer_reset);
+    }
+
+    #[test]
+    fn lookup_bound_routes_ipv6_cluster_ip_and_isolates_unspecified_under_loopback_isolation() {
+        let mut hub = DetSocketHub::new();
+        hub.set_loopback_isolated(true);
+        let l1 = hub.create_tcp_with_family(NodeId(1), true);
+        let v6_wild = VirtAddr {
+            ip: VirtIp::unspecified(true),
+            port: 8080,
+        };
+        hub.start_bind(l1, v6_wild).unwrap();
+        hub.finish_bind(l1).unwrap();
+        hub.start_listen(l1, 4).unwrap();
+        hub.finish_listen(l1).unwrap();
+
+        // Node 0 targeting Node 1's IPv6 ULA cluster IP fd00::2:8080 resolves Node 1's wildcard listener.
+        let n1_v6 = VirtAddr {
+            ip: VirtIp::V6([0xfd00, 0, 0, 0, 0, 0, 0, 2]),
+            port: 8080,
+        };
+        assert_eq!(hub.lookup_bound(&hub.listeners, NodeId(0), n1_v6), Some(l1));
+        // Under loopback_isolated, Node 0 targeting unspecified [::]:8080 must NOT cross into Node 1.
+        assert_eq!(hub.lookup_bound(&hub.listeners, NodeId(0), v6_wild), None);
     }
 }

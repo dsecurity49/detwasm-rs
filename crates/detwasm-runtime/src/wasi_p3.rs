@@ -505,7 +505,7 @@ impl<D, E: Send + 'static> StreamConsumer<D> for VecByteConsumer<E> {
         let mut chunk = Vec::with_capacity(cap);
         source.read(&mut store, &mut chunk)?;
         if !chunk.is_empty() {
-            self.target.lock().unwrap().extend_from_slice(&chunk);
+            crate::wasi_p2::append_bounded_stdio(&mut self.target.lock().unwrap(), &chunk);
         }
         Poll::Ready(Ok(StreamResult::Completed))
     }
@@ -1918,7 +1918,10 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             let vfs = host.vfs.lock().unwrap();
             let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &path, false)
                 .map_err(map_vfs_err)?;
-            vfs.readlink(&full).map_err(map_vfs_err)
+            let target = vfs.readlink(&full).map_err(map_vfs_err)?;
+            crate::wasi_p2::validate_contained_symlink_target(&d.path, &full, &target)
+                .map_err(map_vfs_err)?;
+            Ok(target)
         }))
     }
 
@@ -2322,14 +2325,30 @@ impl StreamConsumer<DetWasiP3Host> for TcpSendConsumer {
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
         if self.pending.is_empty() {
-            if finish {
-                let sh = self.shared.lock().unwrap();
+            let avail = {
+                let mut sh = self.shared.lock().unwrap();
                 let now = sh.now;
-                if matches!(sh.sockets.tcp_send_avail_at(self.sock_id, now), Ok(0)) {
-                    return Poll::Ready(Ok(StreamResult::Cancelled));
+                match sh.sockets.tcp_send_avail_at(self.sock_id, now) {
+                    Ok(0) => {
+                        if finish {
+                            return Poll::Ready(Ok(StreamResult::Cancelled));
+                        }
+                        push_p3_waker(&mut sh.p3_wakers, cx.waker());
+                        return Poll::Pending;
+                    }
+                    Ok(a) => a,
+                    Err(e) => {
+                        drop(sh);
+                        CompletionState::finish(&self.completion, Some(map_p3_sock_err(e)));
+                        return Poll::Ready(Ok(StreamResult::Dropped));
+                    }
                 }
+            };
+            let rem = source.remaining(&mut store);
+            if rem == 0 {
+                return Poll::Ready(Ok(StreamResult::Completed));
             }
-            let cap = source.remaining(&mut store).clamp(1, 65536);
+            let cap = rem.min(avail).clamp(1, 65536);
             let mut chunk = Vec::with_capacity(cap);
             source.read(&mut store, &mut chunk)?;
             if chunk.is_empty() {
@@ -2350,7 +2369,7 @@ impl StreamConsumer<DetWasiP3Host> for TcpSendConsumer {
                 } else {
                     self.pending.drain(..n);
                     if finish {
-                        return Poll::Ready(Ok(StreamResult::Completed));
+                        return Poll::Ready(Ok(StreamResult::Cancelled));
                     }
                     push_p3_waker(&mut self.shared.lock().unwrap().p3_wakers, cx.waker());
                     Poll::Pending
@@ -3789,7 +3808,11 @@ impl DetWasiP3Cluster {
             if fault_cursor < self.faults.len() {
                 next_ns = next_ns.min(self.faults[fault_cursor].at_ns());
             }
-            if next_ns != u64::MAX
+            let has_clogs = {
+                let sh = self.shared.lock().unwrap();
+                sh.sockets.has_active_clogs(sh.now)
+            };
+            if (next_ns != u64::MAX || has_clogs)
                 && let Some(swizzle_at) = next_swizzle_ns
             {
                 next_ns = next_ns.min(swizzle_at);
