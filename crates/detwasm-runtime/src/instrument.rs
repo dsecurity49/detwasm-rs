@@ -155,8 +155,8 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
         }
         if has_any_tables
             && let Some(rest) = name.strip_prefix(DETWASM_FUNC_EXPORT_PREFIX)
-            && rest.parse::<u32>().is_ok()
-            && *kind != ExportKind::Func
+            && let Ok(parsed) = rest.parse::<u32>()
+            && (*kind != ExportKind::Func || *idx != parsed)
         {
             return Err(DetError::Instrument(format!(
                 "reserved export name `{name}` collides with {kind:?} index {idx}"
@@ -929,6 +929,19 @@ pub fn instrument_edge_coverage_with_options(
             Payload::ImportSection(reader) => {
                 for imp in reader {
                     let imp = imp.map_err(|e| DetError::Instrument(e.to_string()))?;
+                    if imp.module == "env"
+                        && matches!(
+                            imp.name,
+                            DETWASM_COV_HIT_IMPORT
+                                | DETWASM_CMP_I32_IMPORT
+                                | DETWASM_CMP_I64_IMPORT
+                        )
+                    {
+                        return Err(DetError::Instrument(format!(
+                            "module already imports reserved coverage hook `env::{}`",
+                            imp.name
+                        )));
+                    }
                     if matches!(imp.ty, wasmparser::TypeRef::Func(_)) {
                         orig_imported_funcs += 1;
                     }
@@ -1327,5 +1340,38 @@ mod tests {
             matches!(err_t, DetError::Instrument(ref msg) if msg.contains("__detwasm_t0")),
             "expected Instrument error for __detwasm_t0 collision, got {err_t:?}"
         );
+    }
+
+    #[test]
+    fn reserved_func_export_wrong_index_and_preimported_cov_hooks_are_rejected() {
+        // #9: `__detwasm_f0` pointing at func index 1 must be rejected when module has a table.
+        let wrong_func_wat = r#"
+            (module
+              (table 1 funcref)
+              (func $f0)
+              (func $f1 (export "__detwasm_f0"))
+            )
+        "#;
+        let wrong_func_wasm = wat::parse_str(wrong_func_wat).unwrap();
+        let err = export_mutable_globals(&wrong_func_wasm).unwrap_err();
+        assert!(
+            err.to_string().contains("__detwasm_f0"),
+            "expected reserved __detwasm_f0 collision error, got: {err}"
+        );
+
+        // #10: Pre-imported env::__detwasm_cov_hit / cmp hooks must be rejected by coverage pass.
+        for hook in [
+            r#"(import "env" "__detwasm_cov_hit" (func (param i32)))"#,
+            r#"(import "env" "__detwasm_cmp_i32" (func (param i32 i32 i32)))"#,
+            r#"(import "env" "__detwasm_cmp_i64" (func (param i32 i64 i64)))"#,
+        ] {
+            let wat_src = format!("(module {hook} (func (export \"f\")))");
+            let wasm = wat::parse_str(&wat_src).unwrap();
+            let err = instrument_edge_coverage(&wasm).unwrap_err();
+            assert!(
+                err.to_string().contains("reserved coverage hook"),
+                "expected pre-imported hook rejection for {hook}, got: {err}"
+            );
+        }
     }
 }
