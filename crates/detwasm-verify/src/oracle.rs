@@ -2052,6 +2052,140 @@ const MAX_NONADJACENT_DFS_STEPS: usize = 200_000;
 /// permanently `dead` when their entire subtree fails *without* encountering any `on_path` vertex
 /// conflict, so a failing shorter prefix can never permanently prune a valid disjoint alternate
 /// prefix.
+/// Finds a shortest simple directed cycle in `scc_nodes` using `allowed_mask` that contains
+/// at least one `rw`/`rt_rw` edge AND at least one `rt`/`rt_rw` edge (so neither a shorter
+/// 0-rw `rt` cycle nor a shorter data-only `rw` cycle can mask a `StrictSerializability` cycle).
+fn find_shortest_rw_and_rt_cycle_in_scc(
+    dsg: &CompactDsg,
+    node_limit: usize,
+    scc_nodes: &[usize],
+    allowed_mask: u8,
+) -> Option<Vec<usize>> {
+    let rw_mask = allowed_mask & EDGE_ANY_RW;
+    if rw_mask == 0 || (allowed_mask & (EDGE_RT | EDGE_RT_RW)) == 0 {
+        return None;
+    }
+    let mut in_scc = vec![false; node_limit];
+    for &u in scc_nodes {
+        if u < node_limit {
+            in_scc[u] = true;
+        }
+    }
+    let mut visited_stamp = vec![0u32; node_limit * 2];
+    let mut parent: Vec<(u32, u8)> = vec![(0, 0); node_limit * 2];
+    let mut stamp = 0u32;
+    let mut best: Option<Vec<usize>> = None;
+    let mut queue: std::collections::VecDeque<(usize, u8, usize)> =
+        std::collections::VecDeque::new();
+    let mut starts_checked = 0usize;
+
+    for &start in scc_nodes {
+        let has_out_rw = dsg.neighbors(start).iter().any(|e| {
+            (e.kind_mask & rw_mask) != 0
+                && (e.target as usize) < node_limit
+                && in_scc[e.target as usize]
+        });
+        if !has_out_rw {
+            continue;
+        }
+        if best.is_some() && starts_checked >= MAX_CYCLE_BFS_STARTS {
+            break;
+        }
+        let best_len = best.as_ref().map_or(usize::MAX, Vec::len);
+        if best_len <= 3 {
+            break;
+        }
+        starts_checked += 1;
+
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            visited_stamp.fill(0);
+            stamp = 1;
+        }
+        queue.clear();
+
+        // First hop MUST be `rw` or `rt_rw`, guaranteeing `rw_count >= 1`.
+        for edge in dsg.neighbors(start) {
+            let masked_rw = edge.kind_mask & rw_mask;
+            if masked_rw == 0 {
+                continue;
+            }
+            let next = edge.target as usize;
+            if next >= node_limit || !in_scc[next] {
+                continue;
+            }
+            let first_rt = u8::from((masked_rw & EDGE_RT_RW) != 0);
+            if next == start {
+                if first_rt == 1 {
+                    return Some(vec![start, start]);
+                }
+                continue;
+            }
+            let st_idx = next * 2 + first_rt as usize;
+            if visited_stamp[st_idx] != stamp {
+                visited_stamp[st_idx] = stamp;
+                parent[st_idx] = (start as u32, 0);
+                queue.push_back((next, first_rt, 1));
+            }
+        }
+
+        'bfs: while let Some((u, seen_rt, dist)) = queue.pop_front() {
+            if dist + 2 >= best_len {
+                break 'bfs;
+            }
+            for edge in dsg.neighbors(u) {
+                let masked = edge.kind_mask & allowed_mask;
+                if masked == 0 {
+                    continue;
+                }
+                let v = edge.target as usize;
+                if v >= node_limit || !in_scc[v] {
+                    continue;
+                }
+                let edge_has_rt = u8::from((masked & (EDGE_RT | EDGE_RT_RW)) != 0);
+                let next_rt = seen_rt | edge_has_rt;
+                if v == start {
+                    if next_rt == 0 {
+                        continue;
+                    }
+                    let mut path = vec![start];
+                    let mut rev = Vec::new();
+                    let mut cur = u;
+                    let mut cur_rt = seen_rt;
+                    let mut simple = true;
+                    while cur != start {
+                        if rev.contains(&cur) {
+                            simple = false;
+                            break;
+                        }
+                        rev.push(cur);
+                        let (p, prt) = parent[cur * 2 + cur_rt as usize];
+                        cur = p as usize;
+                        cur_rt = prt;
+                    }
+                    if !simple {
+                        continue;
+                    }
+                    rev.reverse();
+                    path.extend(rev);
+                    path.push(start);
+                    if best.as_ref().is_none_or(|b| path.len() < b.len()) {
+                        best = Some(path);
+                    }
+                    break 'bfs;
+                }
+                let st_idx = v * 2 + next_rt as usize;
+                if dist + 3 < best_len && visited_stamp[st_idx] != stamp {
+                    visited_stamp[st_idx] = stamp;
+                    parent[st_idx] = (u as u32, seen_rt);
+                    queue.push_back((v, next_rt, dist + 1));
+                }
+            }
+        }
+    }
+    best
+}
+
 fn find_nonadjacent_rw_cycle_in_scc(
     dsg: &CompactDsg,
     node_limit: usize,
@@ -2560,18 +2694,13 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
                         && let Some(&(w_ti, _, _)) =
                             entries.iter().find(|&&(w, _, _)| effective_ok[w])
                     {
-                        // Sequential reads of distinct versions within one txn prove `prev_w -ww-> w_ti`.
+                        // Reading two distinct committed versions of the same scalar key within
+                        // one transaction is a non-repeatable read (Adya G-single: `ti -rw-> w_ti -wr-> ti`).
+                        // Emit `EDGE_RW` (never `EDGE_WW`) so lagging-replica reads are never
+                        // misclassified as `G0DirtyWrite` or `G1cCircularInfoFlow`.
                         let prev_list = read_writers_for_key.entry(*key).or_default();
-                        for &prev_w in prev_list.iter() {
-                            if prev_w != w_ti {
-                                raw_edges.push((prev_w as u32, w_ti as u32, EDGE_WW));
-                                key_ww
-                                    .entry(*key)
-                                    .or_default()
-                                    .entry(prev_w)
-                                    .or_default()
-                                    .push(w_ti);
-                            }
+                        if w_ti != ti && prev_list.iter().any(|&prev_w| prev_w != w_ti) {
+                            raw_edges.push((ti as u32, w_ti as u32, EDGE_RW));
                         }
                         if w_ti != ti && !prev_list.contains(&w_ti) {
                             prev_list.push(w_ti);
@@ -2901,13 +3030,8 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
             if stripped.len() >= 2 && reported_strong_si.insert(canonical_vertex_set(&stripped)) {
                 anomalies.push(IsolationAnomaly::StrongSiViolation { cycle: stripped });
             }
-        } else if let Some((cycle, rw_count, _)) = find_shortest_cycle_with_required_edge(
-            &dsg,
-            total_nodes,
-            scc,
-            sser_mask,
-            EDGE_RT | EDGE_RT_RW,
-        ) && rw_count > 0
+        } else if let Some(cycle) =
+            find_shortest_rw_and_rt_cycle_in_scc(&dsg, total_nodes, scc, sser_mask)
         {
             let stripped = strip_spine(cycle);
             if stripped.len() >= 2 {
@@ -5294,5 +5418,103 @@ mod tests {
             "G0DirtyWrite on shared vertex T1 must not mask orthogonal write skew: {:?}",
             rep.anomalies
         );
+    }
+
+    #[test]
+    fn elle_non_repeatable_read_never_fabricates_g0_dirty_write() {
+        // Lagging-replica non-repeatable read: T0 writes k=1, T1 writes k=2,
+        // T2 reads k=2 then k=1, T3 reads k=1 then k=2. Must report G-single (read skew),
+        // NEVER G0DirtyWrite or G1cCircularInfoFlow.
+        let txns = vec![
+            ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(1),
+                return_ns: Some(SimTimeNs(10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Write {
+                    key: 1,
+                    value: serde_json::json!(1),
+                }],
+            },
+            ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(2),
+                return_ns: Some(SimTimeNs(11)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Write {
+                    key: 1,
+                    value: serde_json::json!(2),
+                }],
+            },
+            ElleTxnOp {
+                client: 2,
+                invoke_ns: SimTimeNs(3),
+                return_ns: Some(SimTimeNs(12)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Read {
+                        key: 1,
+                        value: Some(serde_json::json!(2)),
+                    },
+                    ElleMicroOp::Read {
+                        key: 1,
+                        value: Some(serde_json::json!(1)),
+                    },
+                ],
+            },
+            ElleTxnOp {
+                client: 3,
+                invoke_ns: SimTimeNs(4),
+                return_ns: Some(SimTimeNs(13)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![
+                    ElleMicroOp::Read {
+                        key: 1,
+                        value: Some(serde_json::json!(1)),
+                    },
+                    ElleMicroOp::Read {
+                        key: 1,
+                        value: Some(serde_json::json!(2)),
+                    },
+                ],
+            },
+        ];
+        let rep = check_elle_isolation(&txns);
+        assert!(
+            !rep.anomalies.iter().any(|a| matches!(
+                a,
+                IsolationAnomaly::G0DirtyWrite { .. }
+                    | IsolationAnomaly::G1cCircularInfoFlow { .. }
+            )),
+            "non-repeatable read must not fabricate G0/G1c: {:?}",
+            rep.anomalies
+        );
+        assert!(
+            rep.anomalies
+                .iter()
+                .any(|a| matches!(a, IsolationAnomaly::GSingleReadSkew { .. })),
+            "expected GSingleReadSkew for non-repeatable read, got {:?}",
+            rep.anomalies
+        );
+    }
+
+    #[test]
+    fn elle_shorter_0rw_rt_cycle_does_not_hide_strict_serializability_cycle() {
+        // Synthetic DSG SCC containing both a 2-node 0-rw `rt` cycle (0 -wr-> 1 -rt-> 0)
+        // and a 3-node 2-adjacent-rw `rt` cycle (0 -rw-> 2 -rw-> 3 -rt-> 0).
+        let edges = vec![
+            (0, 1, EDGE_WR),
+            (1, 0, EDGE_RT),
+            (0, 2, EDGE_RW),
+            (2, 3, EDGE_RW),
+            (3, 0, EDGE_RT),
+        ];
+        let dsg = CompactDsg::from_raw_edges(4, edges);
+        let scc = vec![0, 1, 2, 3];
+        let sser_mask = EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT | EDGE_RT_RW;
+        let cycle = find_shortest_rw_and_rt_cycle_in_scc(&dsg, 4, &scc, sser_mask)
+            .expect("must find 2-adjacent-rw + rt cycle despite shorter 0-rw rt cycle");
+        assert_eq!(cycle.first(), cycle.last());
+        assert!(cycle.contains(&2) && cycle.contains(&3), "got {cycle:?}");
     }
 }
