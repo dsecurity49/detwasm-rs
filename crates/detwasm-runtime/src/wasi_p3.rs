@@ -583,6 +583,35 @@ impl VfsWriteConsumer {
     }
 }
 
+impl VfsWriteConsumer {
+    fn poll_pending_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        finish: bool,
+    ) -> Option<Poll<wasmtime::Result<StreamResult>>> {
+        let (chunk, deadline_ns) = self.pending_write.take()?;
+        let mut sh = self.shared.lock().unwrap();
+        if sh.now.0 < deadline_ns {
+            if finish {
+                // Explicit cancellation before the simulated disk-latency deadline:
+                // discard `pending_write` so `Drop` never commits a cancelled write.
+                self.wait_deadlines.lock().unwrap().remove(&self.timer_id);
+                return Some(Poll::Ready(Ok(StreamResult::Cancelled)));
+            }
+            self.pending_write = Some((chunk, deadline_ns));
+            self.wait_deadlines
+                .lock()
+                .unwrap()
+                .insert(self.timer_id, deadline_ns);
+            push_p3_waker(&mut sh.p3_wakers, cx.waker());
+            return Some(Poll::Pending);
+        }
+        drop(sh);
+        self.wait_deadlines.lock().unwrap().remove(&self.timer_id);
+        Some(self.commit_chunk(&chunk))
+    }
+}
+
 impl<D> StreamConsumer<D> for VfsWriteConsumer {
     type Item = u8;
 
@@ -594,24 +623,8 @@ impl<D> StreamConsumer<D> for VfsWriteConsumer {
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
         let this = self.get_mut();
-        if let Some((chunk, deadline_ns)) = this.pending_write.take() {
-            let mut sh = this.shared.lock().unwrap();
-            if sh.now.0 < deadline_ns {
-                this.pending_write = Some((chunk, deadline_ns));
-                if finish {
-                    this.wait_deadlines.lock().unwrap().remove(&this.timer_id);
-                    return Poll::Ready(Ok(StreamResult::Cancelled));
-                }
-                this.wait_deadlines
-                    .lock()
-                    .unwrap()
-                    .insert(this.timer_id, deadline_ns);
-                push_p3_waker(&mut sh.p3_wakers, cx.waker());
-                return Poll::Pending;
-            }
-            drop(sh);
-            this.wait_deadlines.lock().unwrap().remove(&this.timer_id);
-            return this.commit_chunk(&chunk);
+        if let Some(res) = this.poll_pending_write(cx, finish) {
+            return res;
         }
         let incoming = source.remaining(&mut store);
         if incoming > 0 {
@@ -771,14 +784,33 @@ impl clocks::monotonic_clock::Host for DetWasiP3Host {
 
 impl Drop for DetWasiP3Host {
     fn drop(&mut self) {
+        // Release TCP sockets through their refcounted `P3TcpLease` when derived streams exist
+        // (dropping leases before locking `self.shared` to avoid lock re-entrancy).
+        let mut unleased_tcp = Vec::new();
+        for (rep, sid) in core::mem::take(&mut self.tcp_sockets) {
+            if let Some(lease) = self.tcp_leases.remove(&rep) {
+                drop(lease);
+            } else {
+                unleased_tcp.push(sid);
+            }
+        }
+        self.tcp_leases.clear();
+
         if let Ok(mut sh) = self.shared.lock() {
-            for sid in self.tcp_sockets.values() {
-                sh.sockets.close_any(*sid);
+            let mut closed_any = false;
+            for sid in unleased_tcp {
+                sh.sockets.close_any(sid);
+                closed_any = true;
             }
             for sid in self.udp_sockets.values() {
                 sh.sockets.close_any(*sid);
+                closed_any = true;
             }
-            sh.sockets.gc_closed_sockets();
+            if closed_any {
+                sh.sockets.gc_closed_sockets();
+                sh.io_progress = true;
+                sh.wake_all_p3();
+            }
         }
         if let Ok(mut vfs) = self.vfs.lock() {
             for d in self.descriptors.values() {
@@ -4086,6 +4118,132 @@ mod tests {
             st_err.err,
             Some(filesystem::types::ErrorCode::InsufficientSpace)
         ));
+    }
+
+    #[test]
+    fn p3_vfs_write_consumer_cancel_before_deadline_does_not_commit_on_drop() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/cancel.dat", true, false, true).unwrap();
+        let vfs_arc = Arc::new(Mutex::new(vfs));
+        let shared = Arc::new(Mutex::new(ClusterShared::new(
+            SimTimeNs(5_000_000),
+            DetSocketHub::new(),
+        )));
+        let deadlines = Arc::new(Mutex::new(BTreeMap::new()));
+        let comp = CompletionState::<filesystem::types::ErrorCode>::new(false);
+        let mut consumer = VfsWriteConsumer {
+            node_id: NodeId(0),
+            clock_offset_ns: 0,
+            clock_drift_ppm: 0,
+            vfs: vfs_arc.clone(),
+            shared,
+            wait_deadlines: deadlines.clone(),
+            timer_id: 77,
+            pending_write: Some((b"must-not-commit".to_vec(), 9_000_000)),
+            path: "/cancel.dat".into(),
+            ino: None,
+            offset: 0,
+            append: false,
+            completion: comp.clone(),
+        };
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Before deadline with finish=false: remains Pending and registers timer deadline.
+        let p = consumer.poll_pending_write(&mut cx, false);
+        assert!(matches!(p, Some(Poll::Pending)));
+        assert_eq!(deadlines.lock().unwrap().get(&77), Some(&9_000_000));
+        assert!(consumer.pending_write.is_some());
+
+        // Before deadline with finish=true: cancels, clears timer & pending_write.
+        let c = consumer.poll_pending_write(&mut cx, true);
+        assert!(matches!(c, Some(Poll::Ready(Ok(StreamResult::Cancelled)))));
+        assert!(!deadlines.lock().unwrap().contains_key(&77));
+        assert!(consumer.pending_write.is_none());
+
+        // Dropping after cancellation must NOT commit the cancelled chunk.
+        drop(consumer);
+        assert!(comp.lock().unwrap().done);
+        assert!(comp.lock().unwrap().err.is_none());
+        let data = vfs_arc
+            .lock()
+            .unwrap()
+            .read_at("/cancel.dat", 0, 64)
+            .unwrap();
+        assert!(
+            data.is_empty(),
+            "cancelled write must never be committed on drop"
+        );
+    }
+
+    #[test]
+    fn p3_host_drop_respects_tcp_lease_while_stream_alive() {
+        let mut hub = DetSocketHub::new();
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr {
+            ip: VirtIp::V4([127, 0, 0, 1]),
+            port: 9124,
+        };
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect(cli, addr).unwrap();
+        hub.finish_connect(cli).unwrap();
+        let accepted = hub.accept(srv).unwrap();
+        let unleased = hub.create_tcp(NodeId(1));
+
+        let shared = Arc::new(Mutex::new(ClusterShared::new(SimTimeNs::ZERO, hub)));
+        let lease_host = Arc::new(P3TcpLease {
+            shared: shared.clone(),
+            sock_id: cli,
+        });
+        let lease_stream = Arc::clone(&lease_host);
+
+        let cfg = DetWasiConfig {
+            node_id: NodeId(1),
+            ..Default::default()
+        };
+        let mut host = DetWasiP3Host::new(cfg, DetVfs::new(), shared.clone());
+        host.tcp_sockets.insert(10, cli);
+        host.tcp_leases.insert(10, lease_host);
+        host.tcp_sockets.insert(11, unleased);
+
+        // Dropping DetWasiP3Host must NOT close `cli` while `lease_stream` is still alive,
+        // but MUST close `unleased`.
+        drop(host);
+        assert!(
+            shared
+                .lock()
+                .unwrap()
+                .sockets
+                .send_at(cli, b"alive", SimTimeNs::ZERO)
+                .is_ok(),
+            "leased TCP socket must remain open after DetWasiP3Host::drop while stream lease lives"
+        );
+        assert!(
+            shared
+                .lock()
+                .unwrap()
+                .sockets
+                .send_at(unleased, b"x", SimTimeNs::ZERO)
+                .is_err(),
+            "unleased TCP socket must be closed on DetWasiP3Host::drop"
+        );
+
+        // Dropping the last stream lease closes `cli` and delivers data + EOF to peer.
+        drop(lease_stream);
+        assert_eq!(
+            shared.lock().unwrap().sockets.recv(accepted, 16).unwrap(),
+            b"alive"
+        );
+        assert_eq!(
+            shared.lock().unwrap().sockets.recv(accepted, 16).unwrap(),
+            b""
+        );
     }
 
     #[test]
