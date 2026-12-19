@@ -959,14 +959,9 @@ impl TrackedRegion {
         let word = os_page >> 6;
         let bit = os_page & 63;
         if let Some(w) = self.dirty_bitmap.get(word) {
-            let prev = w.fetch_and(!(1u64 << bit), Ordering::AcqRel);
-            if (prev & !(1u64 << bit)) == 0 {
-                let l1_word = word >> 6;
-                let l1_bit = word & 63;
-                if let Some(l1) = self.l1_summary.get(l1_word) {
-                    l1.fetch_and(!(1u64 << l1_bit), Ordering::Release);
-                }
-            }
+            // Leave `l1_summary` conservative here so a concurrent `set_dirty_bit` in the same
+            // 64-bit word can never have its summary bit cleared; quiescent rearm resets `l1_summary`.
+            w.fetch_and(!(1u64 << bit), Ordering::Release);
         }
     }
 
@@ -1171,6 +1166,13 @@ impl TrackedRegion {
             i += 1;
         }
         if !self.has_any_dirty_bits() {
+            let active_words = (self.active_len() >> self.os_page_shift)
+                .div_ceil(64)
+                .min(self.dirty_bitmap.len());
+            let active_l1 = active_words.div_ceil(64).min(self.l1_summary.len());
+            for w in &self.l1_summary[..active_l1] {
+                w.store(0, Ordering::Release);
+            }
             let prev = self.dirty_vma_count.swap(0, Ordering::Relaxed);
             saturating_sub_global_vma_splits(prev);
         } else {
