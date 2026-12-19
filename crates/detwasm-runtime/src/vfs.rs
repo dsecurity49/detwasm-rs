@@ -3554,7 +3554,12 @@ impl DetVfs {
                                     rep.torn_sectors_persisted +=
                                         payload.len().div_ceil(SECTOR_SIZE);
                                 }
-                                if let Some(&ino) = self.inodes.get(path) {
+                                if let Some(ino) = v
+                                    .durable_path_inodes
+                                    .get(path)
+                                    .copied()
+                                    .or_else(|| self.inodes.get(path).copied())
+                                {
                                     v.durable_inodes.insert(ino, durable.clone());
                                     v.durable_path_inodes.entry(path.clone()).or_insert(ino);
                                 }
@@ -3571,7 +3576,12 @@ impl DetVfs {
                                     durable[s..end].copy_from_slice(&cf.data[s..end]);
                                     rep.torn_sectors_persisted += (end - s).div_ceil(SECTOR_SIZE);
                                 }
-                                if let Some(&ino) = self.inodes.get(path) {
+                                if let Some(ino) = v
+                                    .durable_path_inodes
+                                    .get(path)
+                                    .copied()
+                                    .or_else(|| self.inodes.get(path).copied())
+                                {
                                     v.durable_inodes.insert(ino, durable.clone());
                                     v.durable_path_inodes.entry(path.clone()).or_insert(ino);
                                 }

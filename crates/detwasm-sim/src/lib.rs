@@ -1756,6 +1756,7 @@ impl<N: SimNode> SimCluster<N> {
                 None,
                 &[],
             );
+            self.ql.clear_last_action();
             self.inject_replay_faults_for_step(current_step)?;
             return Ok(true);
         }
@@ -1763,7 +1764,11 @@ impl<N: SimNode> SimCluster<N> {
         let prev_hb_len = self.hb_novelty.len();
         if self.lifecycle[idx] == NodeLifecycle::Running {
             match self.chaos.scheduler {
-                SchedulerMode::Pctcp { .. } => self.pctcp.on_step(current_step, ev.target),
+                SchedulerMode::Pctcp { .. } => {
+                    if !matches!(ev.kind, EventKind::PartitionNode { .. }) {
+                        self.pctcp.on_step(current_step, ev.target);
+                    }
+                }
                 SchedulerMode::Urw { .. } => self.urw.on_step(ev.target),
                 SchedulerMode::Fifo
                 | SchedulerMode::Pos { .. }
@@ -1786,6 +1791,7 @@ impl<N: SimNode> SimCluster<N> {
                             &[],
                         );
                     }
+                    self.ql.clear_last_action();
                     self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
@@ -1883,6 +1889,7 @@ impl<N: SimNode> SimCluster<N> {
                             &[],
                         );
                     }
+                    self.ql.clear_last_action();
                     self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
@@ -1942,6 +1949,7 @@ impl<N: SimNode> SimCluster<N> {
                             &[],
                         );
                     }
+                    self.ql.clear_last_action();
                     self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
@@ -1996,6 +2004,7 @@ impl<N: SimNode> SimCluster<N> {
                 reason,
             } => {
                 if self.lifecycle[idx] == NodeLifecycle::Crashed {
+                    self.ql.clear_last_action();
                     self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
@@ -2027,6 +2036,7 @@ impl<N: SimNode> SimCluster<N> {
             }
             EventKind::RestartNode => {
                 if self.lifecycle[idx] != NodeLifecycle::Crashed {
+                    self.ql.clear_last_action();
                     self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }

@@ -145,9 +145,13 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             let crate::DiffArgs { left, right } = *args;
             let a = read_dettrace(&left)?;
             let b = read_dettrace(&right)?;
-            let diff = if a.header.version == DETTRACE_VERSION_V2
-                && b.header.version == DETTRACE_VERSION_V2
-            {
+            if a.header.version != b.header.version {
+                return Err(DetError::Simulation(format!(
+                    "cannot diff traces of mismatched format versions: left=v{} vs right=v{}",
+                    a.header.version, b.header.version
+                )));
+            }
+            let diff = if a.header.version == DETTRACE_VERSION_V2 {
                 diff_traces_v2(&a.entries_v2, &b.entries_v2)
             } else {
                 diff_traces(&a.entries, &b.entries)
@@ -299,7 +303,24 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                             scheduler,
                             pctcp_depth
                         )),
-                        entries: rep_bad.trace_entries.clone(),
+                        entries: if !rep_bad.trace_entries.is_empty() {
+                            rep_bad.trace_entries.clone()
+                        } else {
+                            rep_bad
+                                .trace_entries_v2
+                                .iter()
+                                .map(|e| detwasm_types::TraceEntry {
+                                    sim_time_ns: e.sim_time_ns(),
+                                    seq_id: e.seq_id(),
+                                    node_id: u16::try_from(e.node_id()).unwrap_or(u16::MAX),
+                                    event_kind: e.kind(),
+                                    flags: u32::from(e.flags()),
+                                    payload_ref: 0,
+                                    payload_hash: e.payload_or_hash,
+                                    state_merkle_root: [0u8; 32],
+                                })
+                                .collect()
+                        },
                         sometimes_counts: rep_bad.sometimes.counts.clone(),
                         missing_sometimes: Vec::new(),
                         guidance: Some(rep_bad.guidance.clone()),

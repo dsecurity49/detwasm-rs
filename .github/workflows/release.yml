@@ -35,10 +35,21 @@ jobs:
           cargo check --locked -p detwasm-sansio --target wasm32-unknown-unknown --no-default-features
           cargo check --locked -p detwasm-sansio --all-features
 
+      - name: Verify release tag matches workspace Cargo.toml version
+        if: github.event_name == 'push'
+        run: |
+          VERSION=$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)
+          if [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${VERSION}"
+            exit 1
+          fi
+
       - name: Check rustdoc (zero warnings)
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --locked --workspace --no-deps
+        run: |
+          cargo doc --locked --workspace --no-deps
+          cargo doc --locked -p detwasm-cli --features studio --no-deps
 
       - name: Run full workspace test suite
         run: |
@@ -121,7 +132,7 @@ jobs:
           EXT=""
           if [ "${{ runner.os }}" = "Windows" ]; then EXT=".exe"; fi
           for TARGET in ${{ matrix.targets }}; do
-            cargo build --release --locked -p detwasm-cli --target "$TARGET"
+            cargo build --release --locked -p detwasm-cli --features studio --target "$TARGET"
             BIN="target/${TARGET}/release/detwasm${EXT}"
             if [ "$TARGET" = "${{ matrix.native_target }}" ]; then
               "$BIN" --version

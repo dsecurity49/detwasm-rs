@@ -332,11 +332,12 @@ impl PctcpState {
             .unwrap_or(0)
     }
 
-    /// Priority boosted linearly by waiting age so no low-priority chain starves forever.
+    /// Priority boosted by waiting age (bounded to `depth + n` so priorities stay calibrated).
     pub(crate) fn effective_priority(&self, node: NodeId) -> u32 {
         let base = self.priority_of(node);
         let age = self.tick_ages.get(node.0 as usize).copied().unwrap_or(0);
-        base.saturating_add(age / PCTCP_AGING_DIVISOR)
+        let max_boost = (self.depth.saturating_add(self.chain_priorities.len())) as u32;
+        base.saturating_add((age / PCTCP_AGING_DIVISOR).min(max_boost))
     }
 
     /// Increments wait age for every eligible candidate whose node was not chosen, and resets the
@@ -911,12 +912,20 @@ impl QlState {
         self.observe_reward_in_state(reward_milli, next_state);
     }
 
+    /// Clears any pending `(state, action)` pair when a step exits early without executing.
+    pub(crate) fn clear_last_action(&mut self) {
+        self.last_state_action = None;
+    }
+
     pub(crate) fn observe_reward_in_state(&mut self, reward_milli: i64, next_state: u64) {
         let Some(sa) = self.last_state_action.take() else {
             return;
         };
         if self.q_table.len() >= MAX_QL_ENTRIES && !self.q_table.contains_key(&sa) {
-            return;
+            // Evict the lowest-value entry so Q-learning keeps adapting past MAX_QL_ENTRIES.
+            if let Some((&victim, _)) = self.q_table.iter().min_by_key(|&(&k, &v)| (v, k)) {
+                self.q_table.remove(&victim);
+            }
         }
         let max_next_q = self
             .q_table
@@ -1362,5 +1371,29 @@ mod tests {
         assert_ne!(QlState::action_key(&ev_low), QlState::action_key(&ev_high));
         assert_ne!(QlState::action_key(&ev_high), QlState::action_key(&ev_max));
         assert_eq!(QlState::action_key(&ev_high), (1u64 << 29) << 8);
+    }
+
+    #[test]
+    fn pctcp_aging_is_bounded_and_ql_evicts_lowest_entry_at_capacity() {
+        let mut pctcp = PctcpState::new(Seed64(7), 3, 2, 100);
+        pctcp.tick_ages = vec![u32::MAX, 0, 0];
+        let base0 = pctcp.priority_of(NodeId(0));
+        assert_eq!(pctcp.effective_priority(NodeId(0)), base0 + 5);
+
+        let mut ql = QlState::new(Seed64(8));
+        for i in 0..MAX_QL_ENTRIES as u64 {
+            ql.q_table.insert((i, 1), (i as i64) + 10);
+        }
+        ql.last_state_action = Some((999_999, 1));
+        ql.observe_reward_in_state(5_000, 1);
+        assert_eq!(ql.q_table.len(), MAX_QL_ENTRIES);
+        assert!(
+            !ql.q_table.contains_key(&(0, 1)),
+            "lowest-Q entry must be evicted"
+        );
+        assert!(
+            ql.q_table.contains_key(&(999_999, 1)),
+            "new entry must be inserted"
+        );
     }
 }

@@ -380,6 +380,32 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Validates that a client `Sec-WebSocket-Key` is canonical Base64 encoding exactly 16 bytes (RFC 6455 §4.1).
+fn is_valid_ws_client_key(key: &str) -> bool {
+    let bytes = key.trim().as_bytes();
+    if bytes.len() != 24 || bytes[22] != b'=' || bytes[23] != b'=' {
+        return false;
+    }
+    let valid_b64 = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
+    if !bytes[..22].iter().all(|&b| valid_b64(b)) {
+        return false;
+    }
+    // 16 bytes = 128 bits; 22 Base64 chars = 132 bits -> bottom 4 bits of char 21 must be zero.
+    let last_val = match bytes[21] {
+        b'A'..=b'Z' => bytes[21] - b'A',
+        b'a'..=b'z' => bytes[21] - b'a' + 26,
+        b'0'..=b'9' => bytes[21] - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => return false,
+    };
+    (last_val & 0x0F) == 0
+}
+
+fn is_valid_ws_close_code(code: u16) -> bool {
+    matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
+}
+
 /// Computes RFC 6455 `Sec-WebSocket-Accept` for a client `Sec-WebSocket-Key`.
 pub fn ws_accept_key(client_key: &str) -> String {
     const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -441,6 +467,10 @@ fn read_ws_client_frame<R: std::io::Read>(reader: &mut R) -> WsClientFrame {
         return WsClientFrame::Closed;
     }
     let fin = (b0[0] & 0x80) != 0;
+    // RFC 6455 §5.2: RSV1..RSV3 must be 0 when no extensions are negotiated.
+    if (b0[0] & 0x70) != 0 {
+        return WsClientFrame::ProtocolError;
+    }
     let opcode = b0[0] & 0x0F;
     let masked = (b1[0] & 0x80) != 0;
     let len7 = (b1[0] & 0x7F) as u64;
@@ -454,7 +484,11 @@ fn read_ws_client_frame<R: std::io::Read>(reader: &mut R) -> WsClientFrame {
             if reader.read_exact(&mut ext).is_err() {
                 return WsClientFrame::Closed;
             }
-            u16::from_be_bytes(ext) as usize
+            let len16 = u16::from_be_bytes(ext);
+            if len16 < 126 {
+                return WsClientFrame::ProtocolError;
+            }
+            len16 as usize
         }
         127 => {
             let mut ext = [0u8; 8];
@@ -462,7 +496,10 @@ fn read_ws_client_frame<R: std::io::Read>(reader: &mut R) -> WsClientFrame {
                 return WsClientFrame::Closed;
             }
             let len64 = u64::from_be_bytes(ext);
-            if len64 > STUDIO_MAX_WS_CLIENT_PAYLOAD_BYTES as u64 {
+            if (len64 >> 63) != 0
+                || len64 < 65_536
+                || len64 > STUDIO_MAX_WS_CLIENT_PAYLOAD_BYTES as u64
+            {
                 return WsClientFrame::ProtocolError;
             }
             len64 as usize
@@ -488,7 +525,18 @@ fn read_ws_client_frame<R: std::io::Read>(reader: &mut R) -> WsClientFrame {
         *byte ^= mask[idx & 3];
     }
     match opcode {
-        0x8 => WsClientFrame::Close(payload),
+        0x8 => {
+            if payload.len() == 1 {
+                return WsClientFrame::ProtocolError;
+            }
+            if payload.len() >= 2 {
+                let code = u16::from_be_bytes([payload[0], payload[1]]);
+                if !is_valid_ws_close_code(code) || std::str::from_utf8(&payload[2..]).is_err() {
+                    return WsClientFrame::ProtocolError;
+                }
+            }
+            WsClientFrame::Close(payload)
+        }
         0x9 => WsClientFrame::Ping(payload),
         0x0 | 0x1 | 0x2 | 0xA => WsClientFrame::Other,
         _ => WsClientFrame::ProtocolError,
@@ -1122,7 +1170,9 @@ fn handle_client_with_timeout(
             );
             return;
         }
-        if let Some(ws_key) = headers.get("sec-websocket-key") {
+        if let Some(ws_key) = headers.get("sec-websocket-key")
+            && is_valid_ws_client_key(ws_key)
+        {
             let accept = ws_accept_key(ws_key);
             let upgrade = format!(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
@@ -1996,5 +2046,31 @@ mod tests {
         )
         .expect("init studio with huge max_steps");
         assert!((4..=32).contains(&engine.checkpoint_stride));
+    }
+
+    #[test]
+    fn rfc6455_rejects_rsv_bits_non_minimal_lengths_invalid_close_codes_and_bad_keys() {
+        assert!(is_valid_ws_client_key("dGhlIHNhbXBsZSBub25jZQ=="));
+        assert!(!is_valid_ws_client_key("short"));
+        assert!(!is_valid_ws_client_key("dGhlIHNhbXBsZSBub25jZR==")); // non-zero trailing bits
+
+        // RSV1 set -> ProtocolError
+        let rsv = [0xC1u8, 0x80, 0, 0, 0, 0];
+        assert!(matches!(
+            read_ws_client_frame(&mut std::io::Cursor::new(&rsv)),
+            WsClientFrame::ProtocolError
+        ));
+        // Non-minimal 16-bit length (100 < 126) -> ProtocolError
+        let non_min = [0x81u8, 0x80 | 126, 0, 100, 0, 0, 0, 0];
+        assert!(matches!(
+            read_ws_client_frame(&mut std::io::Cursor::new(&non_min)),
+            WsClientFrame::ProtocolError
+        ));
+        // Invalid close code 1006 -> ProtocolError
+        let bad_close = [0x88u8, 0x82, 0, 0, 0, 0, 0x03, 0xEE];
+        assert!(matches!(
+            read_ws_client_frame(&mut std::io::Cursor::new(&bad_close)),
+            WsClientFrame::ProtocolError
+        ));
     }
 }
