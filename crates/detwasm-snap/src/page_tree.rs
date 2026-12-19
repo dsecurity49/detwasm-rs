@@ -222,8 +222,17 @@ impl PageTree {
         Self::get_page_arc_from_root(root, page_idx).map(|arc| arc.as_ref())
     }
 
+    #[inline]
+    fn assert_materialized(&self, op: &str) {
+        assert!(
+            !self.is_stripped(),
+            "cannot {op} on a stripped PageTree; reconstruct via SnapshotStore::reconstruct_node_page_tree first"
+        );
+    }
+
     /// Looks up the 4 KiB slice for `page_idx` (`None` means canonically all-zero or out of bounds).
     pub fn get_page(&self, page_idx: usize) -> Option<&[u8; SNAP_PAGE_SIZE]> {
+        self.assert_materialized("get_page");
         if page_idx >= self.byte_len.div_ceil(SNAP_PAGE_SIZE) {
             return None;
         }
@@ -232,6 +241,7 @@ impl PageTree {
 
     /// Looks up the shared `Arc` for `page_idx` in O(1) without copying 4 KiB.
     pub fn get_page_arc(&self, page_idx: usize) -> Option<Arc<[u8; SNAP_PAGE_SIZE]>> {
+        self.assert_materialized("get_page_arc");
         if page_idx >= self.byte_len.div_ceil(SNAP_PAGE_SIZE) {
             return None;
         }
@@ -240,6 +250,7 @@ impl PageTree {
 
     /// Visits every non-zero 4 KiB leaf page in ascending `page_idx` order in O(non-zero pages).
     pub fn for_each_non_zero_page(&self, mut f: impl FnMut(usize, &[u8; SNAP_PAGE_SIZE])) {
+        self.assert_materialized("for_each_non_zero_page");
         let max_pages = self.byte_len.div_ceil(SNAP_PAGE_SIZE);
         visit_leaves_rec(
             &self.root,
@@ -254,6 +265,7 @@ impl PageTree {
 
     /// Visits every non-zero 4 KiB leaf `Arc` in ascending `page_idx` order in O(non-zero pages).
     pub fn for_each_non_zero_page_arc(&self, mut f: impl FnMut(usize, &Arc<[u8; SNAP_PAGE_SIZE]>)) {
+        self.assert_materialized("for_each_non_zero_page_arc");
         let max_pages = self.byte_len.div_ceil(SNAP_PAGE_SIZE);
         visit_leaves_rec(&self.root, TREE_DEPTH as u8, 0, max_pages, &mut f);
     }
@@ -264,9 +276,8 @@ impl PageTree {
         self.root = zero_node(TREE_DEPTH as u8);
     }
 
-    /// Returns `true` when non-zero leaf buffers have been offloaded to [`crate::CasSlabArena`].
-    #[inline]
     /// Returns `true` if leaf buffers were stripped after offloading to [`crate::CasSlabArena`].
+    #[inline]
     pub fn is_stripped(&self) -> bool {
         self.non_zero_pages > 0 && self.root.is_zero()
     }
@@ -290,6 +301,12 @@ impl PageTree {
         new_byte_len: usize,
         updates: &[(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)],
     ) -> io::Result<Self> {
+        if self.is_stripped() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot apply dirty batch to a stripped PageTree; reconstruct via SnapshotStore::reconstruct_node_page_tree first",
+            ));
+        }
         if new_byte_len > MAX_PAGE_TREE_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -405,6 +422,8 @@ impl PageTree {
         target: &PageTree,
         out: &mut Vec<(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)>,
     ) {
+        self.assert_materialized("diff_to (left)");
+        target.assert_materialized("diff_to (right)");
         let max_pages = self.byte_len.max(target.byte_len).div_ceil(SNAP_PAGE_SIZE);
         diff_rec(
             &self.root,

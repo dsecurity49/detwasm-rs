@@ -437,9 +437,8 @@ fn current_thread_tag() -> u64 {
 ///   releases the cell (zero spurious panics), and panics that unwind through `extern "C-unwind"`
 ///   entrypoints mark the cell `POISONED` until recovered by `init` (`reset_and_with`).
 /// - On `wasm32` (`panic=abort`) or `no_std`, unwinding destructors do not run: a trapped Wasm
-///   call leaves the cell `BORROWED` so accidental non-reset re-entry fails fast instead of reading
-///   half-mutated state, while calling `init` (`reset == true`) clears the stale `BORROWED` state
-///   and reinitializes cleanly so guests under non-crash `TrapPolicy` are never permanently bricked.
+///   call leaves the cell `BORROWED`, and neither normal nor reset access may steal `BORROWED`
+///   because a live re-entrant borrow would alias `&mut T`; trapped instances must be re-instantiated.
 #[doc(hidden)]
 pub struct StateCell<T> {
     #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
@@ -552,8 +551,8 @@ impl<T: Default> StateCell<T> {
         {
             loop {
                 let cur = self.state.load(Ordering::Acquire);
-                if cur == Self::IDLE || (reset && (cur == Self::POISONED || cur == Self::BORROWED))
-                {
+                // Never steal `BORROWED` even on `reset == true`: stealing a live borrow aliases `&mut T`.
+                if cur == Self::IDLE || (reset && cur == Self::POISONED) {
                     if self
                         .state
                         .compare_exchange_weak(

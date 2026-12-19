@@ -497,6 +497,10 @@ impl<S> SnapshotStore<S> {
         tag: PurgeTag,
         mut recipe: Option<EliteRecipe>,
     ) -> SnapshotId {
+        assert!(
+            nodes.iter().all(|n| !n.memory.is_stripped()),
+            "cannot insert stripped PageTree into SnapshotStore; reconstruct leaves first"
+        );
         let id = SnapshotId(self.next_id);
         self.next_id += 1;
         if let Some(r) = recipe.as_mut() {
@@ -671,6 +675,41 @@ impl<S> SnapshotStore<S> {
             return None;
         }
         Some(rebuilt)
+    }
+
+    /// Computes a [`NodeStateDiff`] between two stored snapshots for `node_idx`, automatically
+    /// reconstructing stripped slab-backed [`PageTree`]s before diffing.
+    pub fn diff_node_snapshots_by_id(
+        &self,
+        left_snap: SnapshotId,
+        right_snap: SnapshotId,
+        node_idx: usize,
+        max_byte_spans: usize,
+    ) -> Option<NodeStateDiff> {
+        let left_node = self.entries.get(&left_snap)?.snapshot.nodes.get(node_idx)?;
+        let right_node = self
+            .entries
+            .get(&right_snap)?
+            .snapshot
+            .nodes
+            .get(node_idx)?;
+        let mut left_owned;
+        let left_ref = if left_node.memory.is_stripped() {
+            left_owned = left_node.clone();
+            left_owned.memory = self.reconstruct_node_page_tree(left_snap, node_idx)?;
+            &left_owned
+        } else {
+            left_node
+        };
+        let mut right_owned;
+        let right_ref = if right_node.memory.is_stripped() {
+            right_owned = right_node.clone();
+            right_owned.memory = self.reconstruct_node_page_tree(right_snap, node_idx)?;
+            &right_owned
+        } else {
+            right_node
+        };
+        Some(diff_node_snapshots(left_ref, right_ref, max_byte_spans))
     }
 
     /// Returns total live bytes occupied inside the embedded [`CasSlabArena`].
@@ -1052,6 +1091,10 @@ pub fn diff_node_snapshots(
     right: &NodeSnapshot,
     max_byte_spans: usize,
 ) -> NodeStateDiff {
+    assert!(
+        !left.memory.is_stripped() && !right.memory.is_stripped(),
+        "cannot diff stripped NodeSnapshot(s); use SnapshotStore::diff_node_snapshots_by_id or reconstruct leaves first"
+    );
     let mut global_diffs = Vec::new();
     let mut keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for k in left.globals.keys() {
@@ -1850,5 +1893,91 @@ mod tests {
         let evicted = store.enforce_memory_pressure_with_ratio(Some(0.99), None);
         assert_eq!(evicted, vec![s0]);
         assert!(!store.contains(s0));
+    }
+
+    #[test]
+    fn stripped_page_tree_rejects_silent_zero_reads_diffs_and_mutations() {
+        let mut leaf = [0u8; SNAP_PAGE_SIZE];
+        leaf[42] = 0xAB;
+        let mut tree = PageTree::empty(SNAP_PAGE_SIZE * 2)
+            .apply_dirty_batch(SNAP_PAGE_SIZE * 2, &[(0, Some(Arc::new(leaf)))]);
+        tree.strip_leaves_preserving_hashes();
+        assert!(tree.is_stripped());
+
+        assert!(std::panic::catch_unwind(|| tree.get_page(0)).is_err());
+        assert!(std::panic::catch_unwind(|| tree.get_page_arc(0)).is_err());
+        assert!(std::panic::catch_unwind(|| tree.for_each_non_zero_page(|_, _| {})).is_err());
+        assert!(std::panic::catch_unwind(|| tree.for_each_non_zero_page_arc(|_, _| {})).is_err());
+        let other = PageTree::empty(SNAP_PAGE_SIZE * 2);
+        assert!(
+            std::panic::catch_unwind(|| {
+                let mut out = Vec::new();
+                tree.diff_to(&other, &mut out);
+            })
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(|| {
+                let mut out = Vec::new();
+                other.diff_to(&tree, &mut out);
+            })
+            .is_err()
+        );
+
+        let err = tree
+            .try_apply_dirty_batch(SNAP_PAGE_SIZE * 2, &[])
+            .err()
+            .expect("try_apply_dirty_batch must reject stripped PageTree");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn slab_store_rejects_stripped_reinsert_and_diffs_via_reconstruct() {
+        let mut store: SnapshotStore<u64> = SnapshotStore::with_slab_arena();
+        let mut leaf_a = [0u8; SNAP_PAGE_SIZE];
+        leaf_a[16] = 0x11;
+        let mut leaf_b = leaf_a;
+        leaf_b[16] = 0x22;
+
+        let mut node_a = sample_node(0, 0, 1);
+        node_a.memory = PageTree::empty(SNAP_PAGE_SIZE)
+            .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(leaf_a)))]);
+        let mut node_b = sample_node(0, 0, 1);
+        node_b.memory = PageTree::empty(SNAP_PAGE_SIZE)
+            .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(leaf_b)))]);
+
+        let s0 = store.insert(None, SimTimeNs(0), vec![node_a], 0);
+        let s1 = store.insert(Some(s0), SimTimeNs(10), vec![node_b], 1);
+        assert!(store.get(s0).unwrap().nodes[0].memory.is_stripped());
+        assert!(store.get(s1).unwrap().nodes[0].memory.is_stripped());
+
+        // Direct diff_node_snapshots on stripped snapshots must panic instead of reporting identical.
+        let n0 = store.get(s0).unwrap().nodes[0].clone();
+        let n1 = store.get(s1).unwrap().nodes[0].clone();
+        assert!(std::panic::catch_unwind(|| diff_node_snapshots(&n0, &n1, 4)).is_err());
+
+        // Re-inserting a stripped NodeSnapshot must panic instead of silently storing zero pages.
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store.insert(None, SimTimeNs(20), vec![n0], 2);
+            }))
+            .is_err()
+        );
+
+        // Store-aware diff reconstructs stripped leaves and reports the exact byte change.
+        let diff = store
+            .diff_node_snapshots_by_id(s0, s1, 0, 4)
+            .expect("diff_node_snapshots_by_id should succeed");
+        assert!(!diff.is_identical());
+        assert_eq!(diff.total_differing_pages, 1);
+        assert_eq!(diff.memory_diffs.len(), 1);
+        assert_eq!(diff.memory_diffs[0].byte_offset, 16);
+        assert_eq!(diff.memory_diffs[0].left, vec![0x11]);
+        assert_eq!(diff.memory_diffs[0].right, vec![0x22]);
+
+        let same = store
+            .diff_node_snapshots_by_id(s0, s0, 0, 4)
+            .expect("self-diff should succeed");
+        assert!(same.is_identical());
     }
 }
