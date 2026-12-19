@@ -2741,16 +2741,24 @@ impl DetVfs {
                     self.pending_dirs.remove(&new_sub);
                     self.durable_dirs.insert(new_sub);
                 }
+                // Skip only children that were already recreated AND durably synced under `orig_old`;
+                // unsynced recreations still have old durable bytes/inodes that belong to the moved subtree.
+                let newly_synced_children: BTreeSet<String> = self
+                    .cache_files
+                    .iter()
+                    .filter(|(p, cf)| {
+                        p.starts_with(&old_pfx)
+                            && !cf.unlinked_unfsynced
+                            && !cf.created_unfsynced
+                            && self.durable_path_inodes.contains_key(*p)
+                            && self.durable_path_inodes.get(*p) == self.inodes.get(*p)
+                    })
+                    .map(|(p, _)| p.clone())
+                    .collect();
                 let moved_files: Vec<(String, Vec<u8>)> = self
                     .durable_files
                     .iter()
-                    .filter(|(p, _)| {
-                        p.starts_with(&old_pfx)
-                            && self
-                                .cache_files
-                                .get(*p)
-                                .is_none_or(|cf| cf.unlinked_unfsynced)
-                    })
+                    .filter(|(p, _)| p.starts_with(&old_pfx) && !newly_synced_children.contains(*p))
                     .map(|(p, b)| (p.clone(), b.clone()))
                     .collect();
                 for (old_sub, bytes) in moved_files {
@@ -2781,7 +2789,10 @@ impl DetVfs {
                 let moved_inos: Vec<(String, u64)> = self
                     .durable_path_inodes
                     .iter()
-                    .filter(|(p, _)| *p == &orig_old || p.starts_with(&old_pfx))
+                    .filter(|(p, _)| {
+                        *p == &orig_old
+                            || (p.starts_with(&old_pfx) && !newly_synced_children.contains(*p))
+                    })
                     .map(|(p, &i)| (p.clone(), i))
                     .collect();
                 for (old_sub, ino) in moved_inos {
@@ -2856,7 +2867,7 @@ impl DetVfs {
             })
             .collect();
         for (p, cf) in &mut self.cache_files {
-            if !cf.unlinked_unfsynced && Self::parent_dir(p) == dir {
+            if !cf.unlinked_unfsynced && !cf.fsyncgate_discarded && Self::parent_dir(p) == dir {
                 cf.dir_entry_synced = true;
                 cf.replaced_durable = false;
             }
@@ -5057,6 +5068,36 @@ mod tests {
             "renamed /b must survive sync_dir + crash"
         );
         assert_eq!(vfs.read_at("/b/keep.txt", 0, 64).unwrap(), b"durable-child");
+    }
+
+    #[test]
+    fn rename_dir_then_recreate_unsynced_child_and_sync_dir_preserves_durable_child() {
+        let mut vfs = DetVfs::new();
+        vfs.mkdir("/a").unwrap();
+        vfs.sync_dir("/").unwrap();
+        vfs.open_file("/a/keep.txt", true, false, true).unwrap();
+        vfs.write_at("/a/keep.txt", 0, b"durable-child").unwrap();
+        vfs.sync_file("/a/keep.txt").unwrap();
+        vfs.sync_dir("/a").unwrap();
+
+        // Rename `/a` -> `/b`, recreate `/a`, and create an UNSYNCED `/a/keep.txt` before `sync_dir("/")`.
+        vfs.rename("/a", "/b").unwrap();
+        vfs.mkdir("/a").unwrap();
+        vfs.open_file("/a/keep.txt", true, false, true).unwrap();
+        vfs.write_at("/a/keep.txt", 0, b"new-unsynced").unwrap();
+        vfs.sync_dir("/").unwrap();
+
+        let mut rng = Seed64(77).derive_disk_rng(NodeId(0));
+        vfs.crash_power_loss(&mut rng, &DiskFaultConfig::default());
+        assert_eq!(
+            vfs.read_at("/b/keep.txt", 0, 64).unwrap(),
+            b"durable-child",
+            "renamed /b/keep.txt must retain its durable payload after sync_dir + crash"
+        );
+        assert!(
+            vfs.stat("/a/keep.txt").is_err(),
+            "unsynced recreated /a/keep.txt must not inherit orphaned durable bytes"
+        );
     }
 
     #[test]
