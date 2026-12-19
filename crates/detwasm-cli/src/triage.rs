@@ -430,37 +430,82 @@ impl WasmSymbolizer {
     /// Resolves a real captured [`WasmTrapFrame`] (module PC, function index, or name) into a
     /// symbolized [`SymbolLocation`] via DWARF `.debug_line` and Wasm `name` metadata.
     pub fn symbolize_trap_frame(&self, frame: &WasmTrapFrame) -> SymbolLocation {
+        let apply_frame_name = |mut loc: SymbolLocation| -> SymbolLocation {
+            if let Some(ref name) = frame.func_name
+                && (loc.function.starts_with("wasm_pc[") || loc.function.starts_with("wasm_func["))
+            {
+                loc.function = name.clone();
+            }
+            loc
+        };
         if let Some(mod_off) = frame.module_offset {
-            if let Some(m) = self
+            // Collect all core modules whose code section covers `mod_off`; in multi-module
+            // WASI components, module-relative ranges can overlap so disambiguate via
+            // `func_index` + `func_name` before falling back to an unambiguous single match.
+            let covering: Vec<&ModuleSymInfo> = self
                 .modules
                 .iter()
-                .find(|m| mod_off >= m.code_section_base && mod_off < m.code_section_end)
-            {
+                .filter(|m| mod_off >= m.code_section_base && mod_off < m.code_section_end)
+                .collect();
+            let chosen = covering
+                .iter()
+                .copied()
+                .find(|m| {
+                    let rel_off = mod_off - m.code_section_base;
+                    let idx_ok = m
+                        .code_ranges
+                        .iter()
+                        .any(|&(s, e, idx)| idx == frame.func_index && rel_off >= s && rel_off < e);
+                    let name_ok = frame.func_name.as_deref().is_none_or(|n| {
+                        m.func_names.get(&frame.func_index).map(String::as_str) == Some(n)
+                    });
+                    idx_ok && name_ok
+                })
+                .or_else(|| {
+                    covering.iter().copied().find(|m| {
+                        let rel_off = mod_off - m.code_section_base;
+                        m.code_ranges.iter().any(|&(s, e, idx)| {
+                            idx == frame.func_index && rel_off >= s && rel_off < e
+                        })
+                    })
+                })
+                .or_else(|| {
+                    frame.func_name.as_deref().and_then(|n| {
+                        covering.iter().copied().find(|m| {
+                            m.func_names.get(&frame.func_index).map(String::as_str) == Some(n)
+                        })
+                    })
+                })
+                .or_else(|| (covering.len() == 1).then_some(covering[0]));
+            if let Some(m) = chosen {
                 let rel_off = mod_off - m.code_section_base;
-                let mut loc = m.symbolize_offset(rel_off);
-                if let Some(ref name) = frame.func_name
-                    && (loc.function.starts_with("wasm_pc[")
-                        || loc.function.starts_with("wasm_func["))
-                {
-                    loc.function = name.clone();
-                }
-                return loc;
+                return apply_frame_name(m.symbolize_offset(rel_off));
             }
-            if let Some(m) = self.primary()
+            if self.modules.len() == 1
+                && let Some(m) = self.primary()
                 && mod_off >= m.code_section_base
             {
                 let rel_off = mod_off - m.code_section_base;
-                let mut loc = m.symbolize_offset(rel_off);
-                if let Some(ref name) = frame.func_name
-                    && (loc.function.starts_with("wasm_pc[")
-                        || loc.function.starts_with("wasm_func["))
-                {
-                    loc.function = name.clone();
-                }
-                return loc;
+                return apply_frame_name(m.symbolize_offset(rel_off));
             }
         }
-        if let Some(m) = self.primary()
+        // Fallback by func_name + func_index across modules (or primary when single-module).
+        if let Some(ref fname) = frame.func_name
+            && let Some((m, start)) = self.modules.iter().find_map(|m| {
+                if m.func_names.get(&frame.func_index).map(String::as_str) == Some(fname.as_str()) {
+                    m.code_ranges
+                        .iter()
+                        .find(|(_, _, idx)| *idx == frame.func_index)
+                        .map(|&(s, _, _)| (m, s))
+                } else {
+                    None
+                }
+            })
+        {
+            return apply_frame_name(m.symbolize_offset(start));
+        }
+        if self.modules.len() == 1
+            && let Some(m) = self.primary()
             && let Some(&(start, _, _)) = m
                 .code_ranges
                 .iter()
@@ -1409,5 +1454,49 @@ mod tests {
         let phys = &sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"];
         assert_eq!(phys["artifactLocation"]["uri"], "guests/kv_raft.wasm");
         assert!(phys.get("region").is_none());
+    }
+
+    #[test]
+    fn symbolize_trap_frame_disambiguates_overlapping_multi_module_ranges() {
+        let mut m0_names = BTreeMap::new();
+        m0_names.insert(0u32, "mod0_fn".to_string());
+        let mut m1_names = BTreeMap::new();
+        m1_names.insert(1u32, "mod1_target".to_string());
+        let sym = WasmSymbolizer {
+            modules: vec![
+                ModuleSymInfo {
+                    debug_sections: BTreeMap::new(),
+                    func_names: m0_names,
+                    code_ranges: vec![(0, 0x80, 0)],
+                    imported_func_count: 0,
+                    module_file_base: 0,
+                    code_section_file_base: 0x100,
+                    code_section_base: 0x100,
+                    code_section_end: 0x200,
+                    defined_idx: 1,
+                },
+                ModuleSymInfo {
+                    debug_sections: BTreeMap::new(),
+                    func_names: m1_names,
+                    code_ranges: vec![(0, 0x80, 1)],
+                    imported_func_count: 0,
+                    module_file_base: 0x400,
+                    code_section_file_base: 0x500,
+                    code_section_base: 0x100,
+                    code_section_end: 0x200,
+                    defined_idx: 1,
+                },
+            ],
+            primary_module: 0,
+            code_section_base: 0x100,
+        };
+        let frame = WasmTrapFrame {
+            func_index: 1,
+            module_offset: Some(0x110),
+            func_name: Some("mod1_target".to_string()),
+        };
+        let loc = sym.symbolize_trap_frame(&frame);
+        assert_eq!(loc.function, "mod1_target");
+        assert_eq!(loc.code_offset, 0x10);
     }
 }

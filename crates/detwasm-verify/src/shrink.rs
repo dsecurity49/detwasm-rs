@@ -218,6 +218,7 @@ struct ShrinkEvalState {
     evals: usize,
     steps_skipped_via_snap: u64,
     step_limit: u64,
+    use_anchored: bool,
 }
 
 fn eval_candidate<N: SimNode>(
@@ -241,7 +242,11 @@ fn eval_candidate<N: SimNode>(
 
     cluster.restore(snap_id)?;
     let replay_cursor = cand.iter().filter(|f| f.trigger_step < snap_step).count();
-    cluster.fault_mode = FaultTapeMode::Replay(cand.to_vec());
+    cluster.fault_mode = if state.use_anchored {
+        FaultTapeMode::ReplayAnchored(cand.to_vec())
+    } else {
+        FaultTapeMode::Replay(cand.to_vec())
+    };
     cluster.replay_cursor = replay_cursor;
     let mut branch_cursor = branch_chain
         .iter()
@@ -416,6 +421,69 @@ where
         cluster.enable_trace_recording(false);
     }
 
+    // If plain `Replay` did not reproduce the violation, retry baseline with `ReplayAnchored`
+    // and preserve that mode across every shrink candidate evaluation.
+    let mut use_anchored = false;
+    if baseline_violation.is_none()
+        && let Ok(mut anchored_cluster) =
+            cluster_factory(FaultTapeMode::ReplayAnchored(full_tape.to_vec()))
+    {
+        let mut anchored_trace_v2: Vec<TraceEntryV2> = Vec::new();
+        if auto_extract_cone {
+            anchored_cluster.enable_trace_recording(true);
+            anchored_trace_v2.append(&mut anchored_cluster.trace_entries_v2);
+            anchored_cluster.trace_entries.clear();
+        }
+        let mut anchored_ckpts: BTreeMap<u64, SnapshotId> = BTreeMap::new();
+        let (as0, _) = anchored_cluster.snapshot(None)?;
+        anchored_ckpts.insert(0, as0);
+        let mut anchored_branch_cursor = 0usize;
+        let mut anchored_fail_step = max_steps;
+        let mut anchored_viol: Option<InvariantViolation> = None;
+        for step in 0..max_steps {
+            if cfg.snap_interval > 0 && step > 0 && step % cfg.snap_interval == 0 {
+                if auto_extract_cone {
+                    anchored_trace_v2.append(&mut anchored_cluster.trace_entries_v2);
+                    anchored_cluster.trace_entries.clear();
+                }
+                let (sid, _) = anchored_cluster.snapshot(None)?;
+                anchored_ckpts.insert(step, sid);
+            }
+            while anchored_branch_cursor < branch_chain.len()
+                && branch_chain[anchored_branch_cursor].at_step <= step
+            {
+                let st = &branch_chain[anchored_branch_cursor];
+                anchored_cluster.apply_branch_replay(st.branch_seed, st.chaos.clone());
+                anchored_branch_cursor += 1;
+            }
+            if !anchored_cluster.step_once()? {
+                break;
+            }
+            if let Some(v) = anchored_cluster
+                .violations
+                .iter()
+                .find(|v| v.kind == target_kind)
+            {
+                anchored_viol = Some(v.clone());
+                anchored_fail_step = step + 1;
+                break;
+            }
+        }
+        if auto_extract_cone {
+            anchored_trace_v2.append(&mut anchored_cluster.trace_entries_v2);
+            anchored_cluster.trace_entries.clear();
+            anchored_cluster.enable_trace_recording(false);
+        }
+        if anchored_viol.is_some() {
+            cluster = anchored_cluster;
+            checkpoints = anchored_ckpts;
+            baseline_trace_v2 = anchored_trace_v2;
+            baseline_violation = anchored_viol;
+            fail_step = anchored_fail_step;
+            use_anchored = true;
+        }
+    }
+
     let saved_baseline_violation = baseline_violation.ok_or_else(|| {
         DetError::Simulation(format!(
             "baseline fault tape did not reproduce violation `{target_kind}`"
@@ -490,6 +558,7 @@ where
         evals: 0,
         steps_skipped_via_snap: 0,
         step_limit: fail_step.saturating_add(cfg.step_slack).min(max_steps),
+        use_anchored,
     };
 
     // First test empty tape (0 faults) in case the bug triggers without any injected faults.

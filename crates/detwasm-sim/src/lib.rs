@@ -2563,7 +2563,16 @@ impl<N: SimNode> SimCluster<N> {
         self.cov_edges
             .restore_from_iter(st.cov_edges.iter().copied());
         self.scratch.reset_for_branch();
-        // Keep `net_frames` append-only across branches so frame refs in other live snapshots stay valid.
+        // Reclaim any `net_frames` tail bytes beyond the highest watermark referenced by any
+        // live snapshot (preserving sibling snapshot handles while preventing unbounded arena growth).
+        let max_live_net_bytes = self
+            .snapshots
+            .iter_snapshots()
+            .map(|snap| snap.sim_state.net_frames_len)
+            .max()
+            .unwrap_or(st.net_frames_len)
+            .max(st.net_frames_len);
+        self.net_frames.truncate_bytes(max_live_net_bytes);
         self.parachute_deployed = st.parachute_deployed;
         if let Some(ref mut parachute) = self.memory_parachute {
             if let Some(ref pstate) = st.parachute_state {
@@ -4807,5 +4816,33 @@ mod tests {
         } else {
             panic!("expected Replay mode");
         }
+    }
+
+    #[test]
+    fn restore_reclaims_unreferenced_net_frame_arena_tail_and_clears_survival_pressure() {
+        let seed = Seed64(515);
+        let mut c = SimCluster::new(
+            seed,
+            vec![MockNode::new(NodeId(0), seed, 1)],
+            quiet_chaos(),
+            0,
+        )
+        .unwrap();
+        let (s0, _) = c.snapshot(None).unwrap();
+        c.set_memory_budget_bytes(Some(4096));
+        let payload = vec![0xAAu8; 2048];
+        for _ in 0..4 {
+            assert!(c.net_frames.push(&payload).is_some());
+        }
+        assert!(c.net_frames.len_bytes() > 4096);
+
+        // Restoring to `s0` when no other snapshot references the branch's frames must reclaim them.
+        c.restore(s0).unwrap();
+        assert_eq!(c.net_frames.len_bytes(), 0);
+        assert_eq!(
+            c.evaluate_survival_now(),
+            SurvivalTier::Tier0Green,
+            "reclaiming unreferenced NetFrameArena tail must restore Tier0Green"
+        );
     }
 }

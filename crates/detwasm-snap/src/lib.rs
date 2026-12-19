@@ -1016,6 +1016,11 @@ impl<S> SnapshotStore<S> {
         }
     }
 
+    /// Iterates over all live [`ClusterSnapshot`]s currently retained in the store.
+    pub fn iter_snapshots(&self) -> impl Iterator<Item = &ClusterSnapshot<S>> {
+        self.entries.values().map(|e| &e.snapshot)
+    }
+
     /// Returns the number of live snapshots currently retained in the store.
     pub fn len(&self) -> usize {
         self.entries.len()

@@ -695,6 +695,16 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 println!("  triage_bundle exported={} ({bytes}B)", tb_path.display());
             }
 
+            let actual_merkle = rep.cluster_merkle_root.to_hex();
+            if !art.merkle_root.is_empty()
+                && !art.merkle_root.eq_ignore_ascii_case("n/a")
+                && !art.merkle_root.eq_ignore_ascii_case(&actual_merkle)
+            {
+                return Err(DetError::Simulation(format!(
+                    "replay merkle_root mismatch: artifact={} vs actual={}",
+                    art.merkle_root, actual_merkle
+                )));
+            }
             println!(
                 "replay seed={} faults={} steps={} violations={} elapsed={:.2}ms merkle={}",
                 art.seed.0,
@@ -702,7 +712,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 rep.steps,
                 rep.violations.len(),
                 dt,
-                &rep.cluster_merkle_root.to_hex()[..16]
+                &actual_merkle[..16]
             );
             if let Some(v) = rep.violations.first() {
                 println!("  REPRODUCED [{}]: {}", v.kind, v.message);

@@ -33,6 +33,11 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 html_report,
             } = *args;
             let tf = read_dettrace(&trace)?;
+            let total_entries = if tf.header.version == DETTRACE_VERSION_V2 {
+                tf.entries_v2.len()
+            } else {
+                tf.entries.len()
+            };
             if let Some(ref pf) = perfetto {
                 let (entry_count, raw_b, zst_b) =
                     if tf.header.version == DETTRACE_VERSION_V2 && !tf.entries_v2.is_empty() {
@@ -60,15 +65,20 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 println!(
                     "trace seed={} entries={} json={}",
                     tf.header.seed.0,
-                    tf.entries.len(),
+                    total_entries,
                     jp.display()
                 );
             }
             if let Some(ref hp) = html_report {
-                let has_viol = tf
-                    .entries
-                    .iter()
-                    .any(|e| e.event_kind == trace_kind::VIOLATION);
+                let has_viol = if tf.header.version == DETTRACE_VERSION_V2 {
+                    tf.entries_v2
+                        .iter()
+                        .any(|e| e.kind() == trace_kind::VIOLATION)
+                } else {
+                    tf.entries
+                        .iter()
+                        .any(|e| e.event_kind == trace_kind::VIOLATION)
+                };
                 let merkle = if tf.header.version == DETTRACE_VERSION_V2 {
                     "n/a (v2)".to_string()
                 } else {
@@ -76,6 +86,23 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                         .last()
                         .map(|e| PageHash(e.state_merkle_root).to_hex())
                         .unwrap_or_else(|| PageHash::ZERO.to_hex())
+                };
+                let report_entries = if tf.header.version == DETTRACE_VERSION_V2 {
+                    tf.entries_v2
+                        .iter()
+                        .map(|e| detwasm_types::TraceEntry {
+                            sim_time_ns: e.sim_time_ns(),
+                            seq_id: e.seq_id(),
+                            node_id: u16::try_from(e.node_id()).unwrap_or(u16::MAX),
+                            event_kind: e.kind(),
+                            flags: u32::from(e.flags()),
+                            payload_ref: 0,
+                            payload_hash: e.payload_or_hash,
+                            state_merkle_root: [0u8; 32],
+                        })
+                        .collect()
+                } else {
+                    tf.entries.clone()
                 };
                 let bytes = export_html_report(
                     hp,
@@ -89,7 +116,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                         },
                         merkle_root: merkle,
                         replay_cmd: None,
-                        entries: tf.entries.clone(),
+                        entries: report_entries,
                         sometimes_counts: std::collections::BTreeMap::new(),
                         missing_sometimes: Vec::new(),
                         guidance: None,
@@ -98,7 +125,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 println!(
                     "trace seed={} entries={} html_report={} ({bytes}B)",
                     tf.header.seed.0,
-                    tf.entries.len(),
+                    total_entries,
                     hp.display()
                 );
             }
@@ -107,7 +134,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     "trace seed={} version={} entries={} wasm_blake3={}",
                     tf.header.seed.0,
                     tf.header.version,
-                    tf.entries.len(),
+                    total_entries,
                     &tf.header.wasm_blake3.to_hex()[..16]
                 );
             }
@@ -127,11 +154,16 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             };
             match diff {
                 None => {
+                    let count = if a.header.version == DETTRACE_VERSION_V2
+                        && b.header.version == DETTRACE_VERSION_V2
+                    {
+                        a.entries_v2.len()
+                    } else {
+                        a.entries.len()
+                    };
                     println!(
                         "IDENTICAL: {} entries (left seed={}, right seed={})",
-                        a.entries.len(),
-                        a.header.seed.0,
-                        b.header.seed.0
+                        count, a.header.seed.0, b.header.seed.0
                     );
                     Ok(to_exit_code(EXIT_PASS))
                 }
@@ -351,10 +383,16 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 }
                 Ok(to_exit_code(EXIT_DIVERGENCE))
             } else {
+                let bisect_entries =
+                    if rep_good.trace_entries.is_empty() && !rep_good.trace_entries_v2.is_empty() {
+                        rep_good.trace_entries_v2.len()
+                    } else {
+                        rep_good.trace_entries.len()
+                    };
                 println!(
                     "bisect IDENTICAL seed={} entries={} merkle={}",
                     seed,
-                    rep_good.trace_entries.len(),
+                    bisect_entries,
                     &rep_good.cluster_merkle_root.to_hex()[..16]
                 );
                 Ok(to_exit_code(EXIT_PASS))
