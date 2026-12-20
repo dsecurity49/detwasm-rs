@@ -475,7 +475,7 @@ impl WasmSymbolizer {
                         })
                     })
                 })
-                .or_else(|| (covering.len() == 1).then_some(covering[0]));
+                .or_else(|| (covering.len() == 1).then(|| covering[0]));
             if let Some(m) = chosen {
                 let rel_off = mod_off - m.code_section_base;
                 return apply_frame_name(m.symbolize_offset(rel_off));

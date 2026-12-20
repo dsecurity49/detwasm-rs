@@ -1521,6 +1521,9 @@ const EDGE_RT: u8 = 1 << 3;
 /// Real-time-ordered blind-overwrite anti-dependency (`r(k, v_from_w1)` where `w1 -rt-> w2` on `k`).
 /// Participates only in real-time checks (`StrongSi` / `StrictSerializability`), never non-strict SI/Ser.
 const EDGE_RT_RW: u8 = 1 << 4;
+/// Continuation edge inside virtual `EDGE_RT_RW` writer-suffix chains (`S[k] -> S[k+1]` and `S[k] -> writer`).
+/// Keeps `rw` adjacency semantics intact without materializing quadratic pairwise `ti -> next_w` edges.
+const EDGE_RT_RW_CONT: u8 = 1 << 5;
 const EDGE_ANY_RW: u8 = EDGE_RW | EDGE_RT_RW;
 
 /// Zero-allocation canonical scalar representation for Elle value indexing.
@@ -1873,6 +1876,158 @@ fn find_single_rw_cycle_in_scc(
     allowed_mask: u8,
     require_rt: bool,
 ) -> Option<(Vec<usize>, usize, u8)> {
+    find_single_rw_cycle_in_scc_bounded(
+        dsg,
+        node_limit,
+        node_limit,
+        scc_nodes,
+        allowed_mask,
+        require_rt,
+    )
+}
+
+/// Conflict-aware iterative backtracking fallback for simple cycles starting with `first_mask`
+/// and continuing with `cont_mask` that must traverse at least one edge matching `req_rt_mask`
+/// and contain at least two distinct real vertices (`< real_node_limit`).
+fn find_simple_rt_cycle_dfs_fallback(
+    dsg: &CompactDsg,
+    node_limit: usize,
+    real_node_limit: usize,
+    scc_nodes: &[usize],
+    first_mask: u8,
+    cont_mask: u8,
+    req_rt_mask: u8,
+) -> Option<Vec<usize>> {
+    let mut in_scc = vec![false; node_limit];
+    for &u in scc_nodes {
+        if u < node_limit {
+            in_scc[u] = true;
+        }
+    }
+    let mut on_path = vec![false; node_limit];
+    let mut dead_stamp = vec![0u32; node_limit * 2];
+    let mut stamp = 0u32;
+    let mut total_steps = 0usize;
+
+    struct Frame {
+        u: usize,
+        seen_rt: usize,
+        other_real: bool,
+        edge_idx: usize,
+        hit_conflict: bool,
+    }
+
+    for &start in scc_nodes {
+        if start >= real_node_limit || total_steps >= MAX_NONADJACENT_DFS_STEPS {
+            continue;
+        }
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            dead_stamp.fill(0);
+            stamp = 1;
+        }
+        on_path[start] = true;
+        for edge in dsg.neighbors(start) {
+            if total_steps >= MAX_NONADJACENT_DFS_STEPS {
+                break;
+            }
+            let masked = edge.kind_mask & first_mask;
+            if masked == 0 {
+                continue;
+            }
+            let first = edge.target as usize;
+            if first >= node_limit || !in_scc[first] || first == start {
+                continue;
+            }
+            let first_rt = usize::from((masked & req_rt_mask) != 0);
+            if dead_stamp[first * 2 + first_rt] == stamp {
+                continue;
+            }
+            on_path[first] = true;
+            let mut stack = vec![Frame {
+                u: first,
+                seen_rt: first_rt,
+                other_real: first < real_node_limit,
+                edge_idx: 0,
+                hit_conflict: false,
+            }];
+            while let Some(top) = stack.last_mut() {
+                if total_steps >= MAX_NONADJACENT_DFS_STEPS {
+                    break;
+                }
+                let nbrs = dsg.neighbors(top.u);
+                if top.edge_idx >= nbrs.len() {
+                    let fin = stack.pop().expect("non-empty DFS stack");
+                    on_path[fin.u] = false;
+                    if !fin.hit_conflict {
+                        dead_stamp[fin.u * 2 + fin.seen_rt] = stamp;
+                    } else if let Some(parent) = stack.last_mut() {
+                        parent.hit_conflict = true;
+                    }
+                    continue;
+                }
+                let e = nbrs[top.edge_idx];
+                top.edge_idx += 1;
+                let m = e.kind_mask & cont_mask;
+                if m == 0 {
+                    continue;
+                }
+                let v = e.target as usize;
+                if v >= node_limit || !in_scc[v] {
+                    continue;
+                }
+                let next_rt = top.seen_rt | usize::from((m & req_rt_mask) != 0);
+                if v == start {
+                    if next_rt == 1 && top.other_real {
+                        let mut cycle = Vec::with_capacity(stack.len() + 2);
+                        cycle.push(start);
+                        for f in &stack {
+                            cycle.push(f.u);
+                        }
+                        cycle.push(start);
+                        for f in &stack {
+                            on_path[f.u] = false;
+                        }
+                        on_path[start] = false;
+                        return Some(cycle);
+                    }
+                    continue;
+                }
+                if on_path[v] {
+                    top.hit_conflict = true;
+                    continue;
+                }
+                if dead_stamp[v * 2 + next_rt] == stamp {
+                    continue;
+                }
+                total_steps += 1;
+                let next_other_real = top.other_real || v < real_node_limit;
+                on_path[v] = true;
+                stack.push(Frame {
+                    u: v,
+                    seen_rt: next_rt,
+                    other_real: next_other_real,
+                    edge_idx: 0,
+                    hit_conflict: false,
+                });
+            }
+            for f in &stack {
+                on_path[f.u] = false;
+            }
+        }
+        on_path[start] = false;
+    }
+    None
+}
+
+fn find_single_rw_cycle_in_scc_bounded(
+    dsg: &CompactDsg,
+    node_limit: usize,
+    real_node_limit: usize,
+    scc_nodes: &[usize],
+    allowed_mask: u8,
+    require_rt: bool,
+) -> Option<(Vec<usize>, usize, u8)> {
     let rw_mask = allowed_mask & EDGE_ANY_RW;
     if rw_mask == 0 {
         return None;
@@ -1894,11 +2049,21 @@ fn find_single_rw_cycle_in_scc(
     let mut parent: Vec<(u32, u8, u8)> = vec![(0, 0, 0); state_count];
     let mut stamp = 0u32;
     let mut best: Option<(Vec<usize>, usize, u8)> = None;
+    let mut in_rev_stamp = if require_rt {
+        vec![0u32; node_limit]
+    } else {
+        Vec::new()
+    };
+    let mut rev_stamp = 0u32;
+    let mut saw_non_simple = false;
     let mut queue: std::collections::VecDeque<(usize, u8, usize)> =
         std::collections::VecDeque::new();
     let mut rw_starts_checked = 0usize;
 
     for &start in scc_nodes {
+        if start >= real_node_limit {
+            continue;
+        }
         let has_out_rw = dsg.neighbors(start).iter().any(|e| {
             (e.kind_mask & rw_mask) != 0
                 && (e.target as usize) < node_limit
@@ -1997,10 +2162,24 @@ fn find_single_rw_cycle_in_scc(
                     let mut cur = u;
                     let mut cur_rt = seen_rt;
                     let mut simple = true;
+                    let mut has_other_real = false;
+                    if require_rt {
+                        rev_stamp = rev_stamp.wrapping_add(1);
+                        if rev_stamp == 0 {
+                            in_rev_stamp.fill(0);
+                            rev_stamp = 1;
+                        }
+                    }
                     while cur != start {
-                        if rev.contains(&cur) {
-                            simple = false;
-                            break;
+                        if require_rt {
+                            if in_rev_stamp[cur] == rev_stamp {
+                                simple = false;
+                                break;
+                            }
+                            in_rev_stamp[cur] = rev_stamp;
+                        }
+                        if cur < real_node_limit {
+                            has_other_real = true;
                         }
                         rev.push(cur);
                         let st_idx = if require_rt {
@@ -2014,6 +2193,10 @@ fn find_single_rw_cycle_in_scc(
                         cur_rt = prt;
                     }
                     if !simple {
+                        saw_non_simple = true;
+                        continue;
+                    }
+                    if !has_other_real {
                         continue;
                     }
                     rev.reverse();
@@ -2037,6 +2220,21 @@ fn find_single_rw_cycle_in_scc(
             }
         }
     }
+    if best.is_none()
+        && require_rt
+        && saw_non_simple
+        && let Some(cycle) = find_simple_rt_cycle_dfs_fallback(
+            dsg,
+            node_limit,
+            real_node_limit,
+            scc_nodes,
+            rw_mask,
+            non_rw_mask,
+            EDGE_RT | EDGE_RT_RW | EDGE_RT_RW_CONT,
+        )
+    {
+        return Some((cycle, 1, allowed_mask));
+    }
     best
 }
 
@@ -2055,9 +2253,26 @@ const MAX_NONADJACENT_DFS_STEPS: usize = 200_000;
 /// Finds a shortest simple directed cycle in `scc_nodes` using `allowed_mask` that contains
 /// at least one `rw`/`rt_rw` edge AND at least one `rt`/`rt_rw` edge (so neither a shorter
 /// 0-rw `rt` cycle nor a shorter data-only `rw` cycle can mask a `StrictSerializability` cycle).
+#[cfg(test)]
 fn find_shortest_rw_and_rt_cycle_in_scc(
     dsg: &CompactDsg,
     node_limit: usize,
+    scc_nodes: &[usize],
+    allowed_mask: u8,
+) -> Option<Vec<usize>> {
+    find_shortest_rw_and_rt_cycle_in_scc_bounded(
+        dsg,
+        node_limit,
+        node_limit,
+        scc_nodes,
+        allowed_mask,
+    )
+}
+
+fn find_shortest_rw_and_rt_cycle_in_scc_bounded(
+    dsg: &CompactDsg,
+    node_limit: usize,
+    real_node_limit: usize,
     scc_nodes: &[usize],
     allowed_mask: u8,
 ) -> Option<Vec<usize>> {
@@ -2073,6 +2288,9 @@ fn find_shortest_rw_and_rt_cycle_in_scc(
     }
     let mut visited_stamp = vec![0u32; node_limit * 2];
     let mut parent: Vec<(u32, u8)> = vec![(0, 0); node_limit * 2];
+    let mut in_rev_stamp = vec![0u32; node_limit];
+    let mut rev_stamp = 0u32;
+    let mut saw_non_simple = false;
     let mut stamp = 0u32;
     let mut best: Option<Vec<usize>> = None;
     let mut queue: std::collections::VecDeque<(usize, u8, usize)> =
@@ -2080,6 +2298,9 @@ fn find_shortest_rw_and_rt_cycle_in_scc(
     let mut starts_checked = 0usize;
 
     for &start in scc_nodes {
+        if start >= real_node_limit {
+            continue;
+        }
         let has_out_rw = dsg.neighbors(start).iter().any(|e| {
             (e.kind_mask & rw_mask) != 0
                 && (e.target as usize) < node_limit
@@ -2142,7 +2363,8 @@ fn find_shortest_rw_and_rt_cycle_in_scc(
                 if v >= node_limit || !in_scc[v] {
                     continue;
                 }
-                let edge_has_rt = u8::from((masked & (EDGE_RT | EDGE_RT_RW)) != 0);
+                let edge_has_rt =
+                    u8::from((masked & (EDGE_RT | EDGE_RT_RW | EDGE_RT_RW_CONT)) != 0);
                 let next_rt = seen_rt | edge_has_rt;
                 if v == start {
                     if next_rt == 0 {
@@ -2153,10 +2375,20 @@ fn find_shortest_rw_and_rt_cycle_in_scc(
                     let mut cur = u;
                     let mut cur_rt = seen_rt;
                     let mut simple = true;
+                    let mut has_other_real = false;
+                    rev_stamp = rev_stamp.wrapping_add(1);
+                    if rev_stamp == 0 {
+                        in_rev_stamp.fill(0);
+                        rev_stamp = 1;
+                    }
                     while cur != start {
-                        if rev.contains(&cur) {
+                        if in_rev_stamp[cur] == rev_stamp {
                             simple = false;
                             break;
+                        }
+                        in_rev_stamp[cur] = rev_stamp;
+                        if cur < real_node_limit {
+                            has_other_real = true;
                         }
                         rev.push(cur);
                         let (p, prt) = parent[cur * 2 + cur_rt as usize];
@@ -2164,6 +2396,10 @@ fn find_shortest_rw_and_rt_cycle_in_scc(
                         cur_rt = prt;
                     }
                     if !simple {
+                        saw_non_simple = true;
+                        continue;
+                    }
+                    if !has_other_real {
                         continue;
                     }
                     rev.reverse();
@@ -2182,6 +2418,17 @@ fn find_shortest_rw_and_rt_cycle_in_scc(
                 }
             }
         }
+    }
+    if best.is_none() && saw_non_simple {
+        return find_simple_rt_cycle_dfs_fallback(
+            dsg,
+            node_limit,
+            real_node_limit,
+            scc_nodes,
+            rw_mask,
+            allowed_mask,
+            EDGE_RT | EDGE_RT_RW | EDGE_RT_RW_CONT,
+        );
     }
     best
 }
@@ -2352,8 +2599,11 @@ fn find_nonadjacent_rw_cycle_in_scc_with_mask(
                         hit_conflict: false,
                     });
                 } else {
-                    // Try `rw` edge ONLY when `last_rw == 0` -> lands in `(v, 1)`.
-                    if top.last_rw != 0 || (edge.kind_mask & rw_mask) == 0 || v == start {
+                    // Either start a new `rw` edge when `last_rw == 0`, or continue an in-flight
+                    // virtual `EDGE_RT_RW` suffix chain when `last_rw == 1` (preserving adjacency).
+                    let is_new_rw = top.last_rw == 0 && (edge.kind_mask & rw_mask) != 0;
+                    let is_rt_rw_cont = top.last_rw == 1 && (edge.kind_mask & EDGE_RT_RW_CONT) != 0;
+                    if (!is_new_rw && !is_rt_rw_cont) || v == start {
                         continue;
                     }
                     if on_path[v] {
@@ -2364,7 +2614,7 @@ fn find_nonadjacent_rw_cycle_in_scc_with_mask(
                         continue;
                     }
                     total_steps += 1;
-                    let next_rw_count = top.rw_count + 1;
+                    let next_rw_count = top.rw_count + usize::from(is_new_rw);
                     on_path[v] = true;
                     stack.push(Frame {
                         u: v,
@@ -2779,6 +3029,7 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
     }
 
     // Infer rw anti-dependencies (data-derived `EDGE_RW` + real-time blind-overwrite `EDGE_RT_RW`).
+    let mut pending_rt_rw_suffixes: Vec<(usize, i64, usize)> = Vec::new();
     for (ti, txn) in txns.iter().enumerate() {
         if !effective_ok[ti] {
             continue;
@@ -2847,25 +3098,16 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
                                     }
                                 }
                             }
-                            // Real-time blind overwrite: any committed writer `next_w` on `key`
-                            // invoked strictly after `w_ti` returned must follow `w_ti` in any
-                            // Strong SI / Strict Serializability order, so `ti -rt_rw-> next_w`.
+                            // Record `(ti, key, pos)` for compact O(W+R) virtual suffix-chain
+                            // `EDGE_RT_RW` linking after `ret_times` virtual spine allocation.
                             if let Some(w_ret_ns) = txns[w_ti].return_ns
                                 && w_ret_ns.0 >= txns[w_ti].invoke_ns.0
-                                && let Some((rt_writers, suffix_min)) = key_rt_writers.get(key)
+                                && let Some((rt_writers, _)) = key_rt_writers.get(key)
                             {
                                 let pos =
                                     rt_writers.partition_point(|&(inv, _, _)| inv <= w_ret_ns.0);
                                 if pos < rt_writers.len() {
-                                    let min_w = rt_writers[suffix_min[pos]].2;
-                                    if min_w != ti && min_w != w_ti {
-                                        raw_edges.push((ti as u32, min_w as u32, EDGE_RT_RW));
-                                    }
-                                    for &(_, _, next_w) in &rt_writers[pos..] {
-                                        if next_w != ti && next_w != w_ti && next_w != min_w {
-                                            raw_edges.push((ti as u32, next_w as u32, EDGE_RT_RW));
-                                        }
-                                    }
+                                    pending_rt_rw_suffixes.push((ti, *key, pos));
                                 }
                             }
                         }
@@ -2899,7 +3141,7 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
     ret_times.sort_unstable();
     ret_times.dedup();
 
-    let total_nodes = n + ret_times.len();
+    let mut total_nodes = n + ret_times.len();
     for k in 0..ret_times.len().saturating_sub(1) {
         raw_edges.push(((n + k) as u32, (n + k + 1) as u32, EDGE_RT));
     }
@@ -2915,6 +3157,28 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
         let pos = ret_times.partition_point(|&t| t < txn.invoke_ns.0);
         if pos > 0 {
             raw_edges.push(((n + pos - 1) as u32, i as u32, EDGE_RT));
+        }
+    }
+
+    // Compact O(W + R) virtual suffix chains for `EDGE_RT_RW` blind-overwrite anti-dependencies:
+    // each read emits 1 edge `ti --EDGE_RT_RW--> S[key, pos]`, and `S[key, k]` chains to
+    // `S[key, k+1]` and `rt_writers[k]` via `EDGE_RT_RW_CONT`.
+    if !pending_rt_rw_suffixes.is_empty() {
+        let mut key_suffix_base: BTreeMap<i64, usize> = BTreeMap::new();
+        for &(ti, key, pos) in &pending_rt_rw_suffixes {
+            let base = *key_suffix_base.entry(key).or_insert_with(|| {
+                let b = total_nodes;
+                let (rt_writers, _) = &key_rt_writers[&key];
+                for (k, &(_, _, next_w)) in rt_writers.iter().enumerate() {
+                    raw_edges.push(((b + k) as u32, next_w as u32, EDGE_RT_RW_CONT));
+                    if k + 1 < rt_writers.len() {
+                        raw_edges.push(((b + k) as u32, (b + k + 1) as u32, EDGE_RT_RW_CONT));
+                    }
+                }
+                total_nodes += rt_writers.len();
+                b
+            });
+            raw_edges.push((ti as u32, (base + pos) as u32, EDGE_RT_RW));
         }
     }
 
@@ -3000,14 +3264,14 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
         }
     }
 
-    let sser_mask = EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT | EDGE_RT_RW;
+    let sser_mask = EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT | EDGE_RT_RW | EDGE_RT_RW_CONT;
     let sser_sccs = find_all_nontrivial_sccs_csr(&dsg, total_nodes, sser_mask);
     for scc in &sser_sccs {
         if !scc.iter().any(|&v| v < n) {
             continue;
         }
         if let Some((cycle, _, _)) =
-            find_single_rw_cycle_in_scc(&dsg, total_nodes, scc, sser_mask, true)
+            find_single_rw_cycle_in_scc_bounded(&dsg, total_nodes, n, scc, sser_mask, true)
         {
             let stripped = strip_spine(cycle);
             if stripped.len() >= 2 && reported_strong_si.insert(canonical_vertex_set(&stripped)) {
@@ -3031,7 +3295,7 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
                 anomalies.push(IsolationAnomaly::StrongSiViolation { cycle: stripped });
             }
         } else if let Some(cycle) =
-            find_shortest_rw_and_rt_cycle_in_scc(&dsg, total_nodes, scc, sser_mask)
+            find_shortest_rw_and_rt_cycle_in_scc_bounded(&dsg, total_nodes, n, scc, sser_mask)
         {
             let stripped = strip_spine(cycle);
             if stripped.len() >= 2 {
@@ -5516,5 +5780,63 @@ mod tests {
             .expect("must find 2-adjacent-rw + rt cycle despite shorter 0-rw rt cycle");
         assert_eq!(cycle.first(), cycle.last());
         assert!(cycle.contains(&2) && cycle.contains(&3), "got {cycle:?}");
+    }
+
+    #[test]
+    fn elle_product_state_recovers_shadowed_simple_cycle_and_rt_rw_scales_linearly() {
+        let edges = vec![
+            (0, 1, EDGE_RW),
+            (0, 2, EDGE_RW),
+            (0, 3, EDGE_RT),
+            (1, 0, EDGE_WR),
+            (1, 3, EDGE_WR),
+            (2, 3, EDGE_RT),
+            (3, 1, EDGE_RT),
+        ];
+        let dsg = CompactDsg::from_raw_edges(4, edges);
+        let scc = vec![0, 1, 2, 3];
+        let sser_mask = EDGE_WW | EDGE_WR | EDGE_RW | EDGE_RT | EDGE_RT_RW;
+        let single = find_single_rw_cycle_in_scc(&dsg, 4, &scc, sser_mask, true)
+            .expect("single-rw+rt fallback must recover shadowed simple cycle [0,2,3,1,0]");
+        assert_eq!(single.0, vec![0, 2, 3, 1, 0]);
+        let sser = find_shortest_rw_and_rt_cycle_in_scc(&dsg, 4, &scc, sser_mask)
+            .expect("rw+rt fallback must recover shadowed simple cycle [0,2,3,1,0]");
+        assert_eq!(sser, vec![0, 2, 3, 1, 0]);
+
+        let mut txns = Vec::with_capacity(2_000);
+        for i in 0..1_000u64 {
+            let base = i * 20;
+            txns.push(ElleTxnOp {
+                client: 0,
+                invoke_ns: SimTimeNs(base),
+                return_ns: Some(SimTimeNs(base + 5)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Write {
+                    key: 7,
+                    value: serde_json::json!(i as i64 + 1),
+                }],
+            });
+            txns.push(ElleTxnOp {
+                client: 1,
+                invoke_ns: SimTimeNs(base + 6),
+                return_ns: Some(SimTimeNs(base + 10)),
+                status: ElleTxnStatus::Ok,
+                ops: vec![ElleMicroOp::Read {
+                    key: 7,
+                    value: Some(serde_json::json!(i as i64 + 1)),
+                }],
+            });
+        }
+        let rep = check_elle_isolation(&txns);
+        assert!(
+            rep.is_serializable(),
+            "sequential history must pass: {:?}",
+            rep.anomalies
+        );
+        assert!(
+            rep.dsg_edges < 20_000,
+            "compact suffix chain must avoid quadratic EDGE_RT_RW blowup; got {} edges",
+            rep.dsg_edges
+        );
     }
 }

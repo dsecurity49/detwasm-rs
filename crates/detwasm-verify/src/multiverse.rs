@@ -994,9 +994,10 @@ where
                     // Reserve 1 slot for the transient `child_id` snapshot so live snapshots
                     // (`active_parents + next_candidates.len() + 1`) NEVER exceed `max_live_snaps`.
                     let active_parents = current_level.len() + 1;
-                    let candidate_cap = max_live_snaps
-                        .saturating_sub(active_parents)
-                        .min(beam_width);
+                    let avail = max_live_snaps.saturating_sub(active_parents);
+                    // Reserve 1 transient slot for top-K replacement whenever headroom >= 2;
+                    // when avail == 1 (e.g. max_live_snapshots == 2), allow 1 child to advance.
+                    let candidate_cap = if avail >= 2 { avail - 1 } else { avail }.min(beam_width);
                     if active_parents + next_candidates.len() + 1 > max_live_snaps {
                         if next_depth < cfg.max_depth {
                             states_pruned += 1;

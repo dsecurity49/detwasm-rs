@@ -921,12 +921,6 @@ impl QlState {
         let Some(sa) = self.last_state_action.take() else {
             return;
         };
-        if self.q_table.len() >= MAX_QL_ENTRIES && !self.q_table.contains_key(&sa) {
-            // Evict the lowest-value entry so Q-learning keeps adapting past MAX_QL_ENTRIES.
-            if let Some((&victim, _)) = self.q_table.iter().min_by_key(|&(&k, &v)| (v, k)) {
-                self.q_table.remove(&victim);
-            }
-        }
         let max_next_q = self
             .q_table
             .range((next_state, 0)..=(next_state, u64::MAX))
@@ -935,6 +929,13 @@ impl QlState {
             .unwrap_or(0);
         let discounted_next = (max_next_q.saturating_mul(QL_GAMMA_NUM)) / QL_GAMMA_DEN;
         let target = reward_milli.saturating_add(discounted_next);
+        if self.q_table.len() >= MAX_QL_ENTRIES && !self.q_table.contains_key(&sa) {
+            // Evict the lowest-value entry after computing the Bellman backup so evicting
+            // a `next_state` entry cannot zero `max_next_q` for this transition.
+            if let Some((&victim, _)) = self.q_table.iter().min_by_key(|&(&k, &v)| (v, k)) {
+                self.q_table.remove(&victim);
+            }
+        }
         let entry = self.q_table.entry(sa).or_insert(0);
         // Fixed-point TD update (alpha = 0.25, gamma = 0.9):
         // Q(s, a) <- Q(s, a) + (r + gamma * max_a' Q(s', a') - Q(s, a)) / 4

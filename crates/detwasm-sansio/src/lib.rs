@@ -622,6 +622,38 @@ impl<T: Default> StateCell<T> {
             Err(StateError::Poisoned) => panic!("detwasm StateCell is poisoned"),
         }
     }
+
+    /// Marks a stale `BORROWED` cell as `POISONED` after a Wasm trap unwound the guest stack
+    /// without running `Drop`, allowing a subsequent host-driven `init` to recover safely.
+    ///
+    /// # Safety
+    /// Caller must guarantee no live `&mut T` borrow of this cell exists on any active call stack
+    /// (e.g., invoked directly by the Wasm host after catching a guest trap, never re-entrantly).
+    #[inline]
+    pub unsafe fn recover_after_trap(&self) {
+        use core::sync::atomic::Ordering;
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
+        {
+            let cur = self.state.load(Ordering::Acquire);
+            if cur != Self::IDLE && cur != Self::POISONED {
+                let _ = self.state.compare_exchange(
+                    cur,
+                    Self::POISONED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
+        #[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
+        {
+            let _ = self.state.compare_exchange(
+                Self::BORROWED,
+                Self::POISONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
 }
 
 impl<T: Default> Default for StateCell<T> {
@@ -639,6 +671,15 @@ impl<T: Default> Default for StateCell<T> {
 macro_rules! export_det_state_machine {
     ($ty:ty) => {
         static __DETWASM_STATE: $crate::StateCell<$ty> = $crate::StateCell::new();
+
+        #[unsafe(no_mangle)]
+        pub extern "C-unwind" fn __detwasm_reset_after_trap() {
+            // SAFETY: Only invoked directly by the Wasm host after a completed guest trap
+            // when no guest callback frame remains on the Wasm stack.
+            unsafe {
+                __DETWASM_STATE.recover_after_trap();
+            }
+        }
 
         #[unsafe(no_mangle)]
         pub extern "C-unwind" fn init(node_id: i32, num_nodes: i32, bug_mode: i32) {

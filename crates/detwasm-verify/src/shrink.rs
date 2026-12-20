@@ -399,7 +399,6 @@ where
 
     let mut baseline_violation: Option<InvariantViolation> = None;
     let mut fail_step = max_steps;
-    let mut fail_time = detwasm_types::SimTimeNs::ZERO;
     let mut branch_cursor = 0usize;
     for step in 0..max_steps {
         if cfg.snap_interval > 0 && step > 0 && step % cfg.snap_interval == 0 {
@@ -493,7 +492,7 @@ where
             baseline_trace_v2 = anchored_trace_v2;
             baseline_violation = anchored_viol;
             fail_step = anchored_fail_step;
-            fail_time = anchored_fail_time;
+            let _ = anchored_fail_time;
             use_anchored = true;
         }
     }
@@ -508,11 +507,13 @@ where
     let target_sig = FailureSignature::from_violation(&best_violation);
 
     // Phase 1: Prefix truncation (drop faults scheduled after failure step), preserving original index mapping.
+    // Under anchored replay, virtual time can lag behind an executed fault's `deliver_at`, so keep
+    // the full baseline tape until replay validates any reduction.
     let mut kept_orig_indices: Vec<usize> = Vec::new();
     let mut current: Vec<ScheduledFault> = Vec::new();
     for (orig_idx, f) in full_tape.iter().enumerate() {
         let keep = if use_anchored {
-            f.deliver_at <= fail_time
+            true
         } else {
             f.trigger_step <= fail_step
         };
@@ -933,17 +934,15 @@ where
         }
     }
     if !cold_ok {
-        current = full_tape
-            .iter()
-            .filter(|f| {
-                if use_anchored {
-                    f.deliver_at <= fail_time
-                } else {
-                    f.trigger_step <= fail_step
-                }
-            })
-            .cloned()
-            .collect();
+        current = if use_anchored {
+            full_tape.to_vec()
+        } else {
+            full_tape
+                .iter()
+                .filter(|f| f.trigger_step <= fail_step)
+                .cloned()
+                .collect()
+        };
         best_violation = saved_baseline_violation;
         replay_anchored = use_anchored;
     }

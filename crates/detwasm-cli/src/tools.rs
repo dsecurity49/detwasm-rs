@@ -90,16 +90,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 let report_entries = if tf.header.version == DETTRACE_VERSION_V2 {
                     tf.entries_v2
                         .iter()
-                        .map(|e| detwasm_types::TraceEntry {
-                            sim_time_ns: e.sim_time_ns(),
-                            seq_id: e.seq_id(),
-                            node_id: u16::try_from(e.node_id()).unwrap_or(u16::MAX),
-                            event_kind: e.kind(),
-                            flags: u32::from(e.flags()),
-                            payload_ref: 0,
-                            payload_hash: e.payload_or_hash,
-                            state_merkle_root: [0u8; 32],
-                        })
+                        .map(|e| e.to_legacy_v1([0u8; 32]))
                         .collect()
                 } else {
                     tf.entries.clone()
@@ -309,16 +300,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                             rep_bad
                                 .trace_entries_v2
                                 .iter()
-                                .map(|e| detwasm_types::TraceEntry {
-                                    sim_time_ns: e.sim_time_ns(),
-                                    seq_id: e.seq_id(),
-                                    node_id: u16::try_from(e.node_id()).unwrap_or(u16::MAX),
-                                    event_kind: e.kind(),
-                                    flags: u32::from(e.flags()),
-                                    payload_ref: 0,
-                                    payload_hash: e.payload_or_hash,
-                                    state_merkle_root: [0u8; 32],
-                                })
+                                .map(|e| e.to_legacy_v1([0u8; 32]))
                                 .collect()
                         },
                         sometimes_counts: rep_bad.sometimes.counts.clone(),
