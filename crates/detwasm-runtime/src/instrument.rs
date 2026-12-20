@@ -133,10 +133,7 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
     for (name, kind, idx) in &existing_exports {
         if let Some(rest) = name.strip_prefix(DETWASM_GLOBAL_EXPORT_PREFIX)
             && let Ok(parsed) = rest.parse::<u32>()
-            && (*kind != ExportKind::Global
-                || (*idx != parsed
-                    && mutable_global_indices.contains(&parsed)
-                    && !already_exported_globals.contains(&parsed)))
+            && (*kind != ExportKind::Global || *idx != parsed)
         {
             return Err(DetError::Instrument(format!(
                 "reserved export name `{name}` collides with {kind:?} index {idx}"
@@ -144,10 +141,7 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
         }
         if let Some(rest) = name.strip_prefix(DETWASM_TABLE_EXPORT_PREFIX)
             && let Ok(parsed) = rest.parse::<u32>()
-            && (*kind != ExportKind::Table
-                || (*idx != parsed
-                    && table_indices.contains(&parsed)
-                    && !already_exported_tables.contains(&parsed)))
+            && (*kind != ExportKind::Table || *idx != parsed)
         {
             return Err(DetError::Instrument(format!(
                 "reserved export name `{name}` collides with {kind:?} index {idx}"
@@ -284,6 +278,25 @@ pub struct InstrumentationMap {
 impl InstrumentationMap {
     /// Remaps an instrumented [`detwasm_types::WasmTrapFrame`] back to original uninstrumented coordinates.
     pub fn remap_frame(&self, frame: &mut detwasm_types::WasmTrapFrame) {
+        if self.injected_imports > 0
+            && frame.func_index >= self.orig_imported_funcs
+            && frame.func_index
+                < self
+                    .orig_imported_funcs
+                    .saturating_add(self.injected_imports)
+        {
+            let injected_slot = frame.func_index - self.orig_imported_funcs;
+            frame.func_name = Some(
+                match injected_slot {
+                    0 => DETWASM_COV_HIT_IMPORT,
+                    1 => DETWASM_CMP_I32_IMPORT,
+                    2 => DETWASM_CMP_I64_IMPORT,
+                    _ => DETWASM_COV_HIT_IMPORT,
+                }
+                .to_string(),
+            );
+            return;
+        }
         let orig_func_index = if frame.func_index
             >= self
                 .orig_imported_funcs
@@ -443,7 +456,7 @@ struct CoverageReencoder {
 }
 
 impl wasm_encoder::reencode::Reencode for CoverageReencoder {
-    type Error = std::convert::Infallible;
+    type Error = String;
 
     fn function_index(
         &mut self,
@@ -472,7 +485,8 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
         let mut names = wasm_encoder::NameSection::new();
         for sub in reader {
             let Ok(sub) = sub else {
-                return wasm_encoder::reencode::utils::parse_custom_section(self, module, section);
+                // Drop malformed "name" custom section rather than copying unshifted indices.
+                return Ok(());
             };
             match sub {
                 wasmparser::Name::Module { name, .. } => names.module(name),
@@ -649,16 +663,36 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
         let locals_reader = func.get_locals_reader()?;
         for local in locals_reader {
             let (count, ty) = local?;
-            body_local_count = body_local_count.saturating_add(count);
+            body_local_count = body_local_count.checked_add(count).ok_or_else(|| {
+                wasm_encoder::reencode::Error::UserError(
+                    "function local count overflow during instrumentation".into(),
+                )
+            })?;
             locals.push((count, self.val_type(ty)?));
         }
 
         // Append 4 stack-invariant CmpLog scratch locals: (i32, i32, i64, i64).
-        let base_scratch = num_params.saturating_add(body_local_count);
+        let base_scratch = num_params.checked_add(body_local_count).ok_or_else(|| {
+            wasm_encoder::reencode::Error::UserError(
+                "function param + local count overflow during instrumentation".into(),
+            )
+        })?;
         let tmp_i32_a = base_scratch;
-        let tmp_i32_b = base_scratch + 1;
-        let tmp_i64_a = base_scratch + 2;
-        let tmp_i64_b = base_scratch + 3;
+        let tmp_i32_b = base_scratch.checked_add(1).ok_or_else(|| {
+            wasm_encoder::reencode::Error::UserError(
+                "scratch local index overflow during instrumentation".into(),
+            )
+        })?;
+        let tmp_i64_a = base_scratch.checked_add(2).ok_or_else(|| {
+            wasm_encoder::reencode::Error::UserError(
+                "scratch local index overflow during instrumentation".into(),
+            )
+        })?;
+        let tmp_i64_b = base_scratch.checked_add(3).ok_or_else(|| {
+            wasm_encoder::reencode::Error::UserError(
+                "scratch local index overflow during instrumentation".into(),
+            )
+        })?;
         locals.push((2, wasm_encoder::ValType::I32));
         locals.push((2, wasm_encoder::ValType::I64));
 
@@ -1373,5 +1407,61 @@ mod tests {
                 "expected pre-imported hook rejection for {hook}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn reserved_global_export_wrong_index_rejected_even_when_target_already_exported() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (global (export "real_g0") (mut i32) (i32.const 0))
+                (global (export "__detwasm_g0") (mut i32) (i32.const 1))
+            )"#,
+        )
+        .unwrap();
+        let err = export_mutable_globals(&wasm).unwrap_err();
+        assert!(err.to_string().contains("__detwasm_g0"));
+    }
+
+    #[test]
+    fn remap_frame_identifies_injected_coverage_and_cmplog_imports() {
+        let mut map = InstrumentationMap {
+            orig_imported_funcs: 2,
+            injected_imports: 3,
+            ..Default::default()
+        };
+        map.orig_func_names.insert(2, "guest_fn_0".into());
+
+        let mut f0 = detwasm_types::WasmTrapFrame {
+            func_index: 2,
+            func_name: None,
+            module_offset: None,
+        };
+        map.remap_frame(&mut f0);
+        assert_eq!(f0.func_name.as_deref(), Some(DETWASM_COV_HIT_IMPORT));
+
+        let mut f1 = detwasm_types::WasmTrapFrame {
+            func_index: 3,
+            func_name: None,
+            module_offset: None,
+        };
+        map.remap_frame(&mut f1);
+        assert_eq!(f1.func_name.as_deref(), Some(DETWASM_CMP_I32_IMPORT));
+
+        let mut f2 = detwasm_types::WasmTrapFrame {
+            func_index: 4,
+            func_name: None,
+            module_offset: None,
+        };
+        map.remap_frame(&mut f2);
+        assert_eq!(f2.func_name.as_deref(), Some(DETWASM_CMP_I64_IMPORT));
+
+        let mut fg = detwasm_types::WasmTrapFrame {
+            func_index: 5,
+            func_name: None,
+            module_offset: None,
+        };
+        map.remap_frame(&mut fg);
+        assert_eq!(fg.func_index, 2);
+        assert_eq!(fg.func_name.as_deref(), Some("guest_fn_0"));
     }
 }
