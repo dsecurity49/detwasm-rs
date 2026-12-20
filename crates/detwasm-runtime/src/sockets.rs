@@ -277,6 +277,7 @@ struct TcpSocketState {
     last_activity_ns: u64,
     #[serde(default)]
     pending_fin: Option<(SimTimeNs, NodeId)>,
+    #[serde(default)]
     pending_rst: Option<(SimTimeNs, NodeId)>,
     #[serde(default)]
     connect_ready_at: Option<SimTimeNs>,
@@ -3008,6 +3009,9 @@ impl DetSocketHub {
                         && let Some(client_st) = self.sockets.get_mut(&peer)
                     {
                         client_st.peer_reset = true;
+                        client_st.pending_rst = None;
+                        client_st.pending_fin = None;
+                        client_st.in_flight.clear();
                     }
                 }
                 match st.phase {
@@ -3032,6 +3036,9 @@ impl DetSocketHub {
                         }
                         if let Some(peer_st) = self.sockets.get_mut(&peer) {
                             peer_st.peer_reset = true;
+                            peer_st.pending_rst = None;
+                            peer_st.pending_fin = None;
+                            peer_st.in_flight.clear();
                         }
                     }
                     TcpPhase::Unbound | TcpPhase::Binding { .. } | TcpPhase::Closed => {}
