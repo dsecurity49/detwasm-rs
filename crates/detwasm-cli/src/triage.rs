@@ -921,7 +921,7 @@ pub struct TriageBundle {
     pub schema_version: u32,
     /// `detwasm` CLI version that produced this bundle.
     pub tool_version: String,
-    /// Canonical SARIF rule identifier (`DETWASM001`–`DETWASM007`).
+    /// Canonical SARIF rule identifier (`DETWASM001`–`DETWASM008`).
     pub rule_id: String,
     /// Deterministic simulation seed.
     pub seed: u64,

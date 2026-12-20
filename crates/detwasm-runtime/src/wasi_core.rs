@@ -261,6 +261,18 @@ pub fn build_wasi_component_engine_with_options(
     build_wasi_component_engine_with_pool_config(use_pooling_allocator, WasiPoolConfig::default())
 }
 
+#[inline]
+const fn wasi_component_guard_bytes() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        64 * 1024
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        0
+    }
+}
+
 /// Builds a deterministic Component Model WASI engine with explicit [`WasiPoolConfig`] sizing.
 pub fn build_wasi_component_engine_with_pool_config(
     use_pooling_allocator: bool,
@@ -276,7 +288,9 @@ pub fn build_wasi_component_engine_with_pool_config(
     cfg.consume_fuel(true);
     cfg.epoch_interruption(false);
     cfg.memory_init_cow(false);
-    cfg.memory_guard_size(64 * 1024);
+    cfg.memory_guard_size(wasi_component_guard_bytes());
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    cfg.signals_based_traps(false);
     cfg.max_wasm_stack(1024 * 1024);
     cfg.async_stack_zeroing(true);
     cfg.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
@@ -435,7 +449,7 @@ pub enum WasiVersion {
     /// WASI 0.2.12 (`wasi:cli@0.2.12`).
     #[default]
     P2,
-    /// WASI 0.3.0 (`wasi:cli@0.3.0-rc-*` async streams/futures).
+    /// WASI 0.3.0 (`wasi:cli@0.3.0` async streams/futures).
     P3,
 }
 
@@ -847,6 +861,14 @@ mod tests {
     #[test]
     fn det_wasi_exit_formats_code() {
         assert_eq!(DetWasiExit(42).to_string(), "wasi:cli/exit(42)");
+    }
+
+    #[test]
+    fn wasi_component_guard_bytes_matches_platform_policy() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(wasi_component_guard_bytes(), 64 * 1024);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        assert_eq!(wasi_component_guard_bytes(), 0);
     }
 
     #[test]

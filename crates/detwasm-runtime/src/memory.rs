@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 
 use detwasm_snap::TrackedRegion;
-use wasmtime::{LinearMemory, MemoryCreator, MemoryType};
+use wasmtime::{LinearMemory, MemoryCreator, MemoryKind, MemoryRequest, MemoryType};
 
 /// Maximum number of linear-memory regions tracked concurrently by a single store's
 /// async-signal-safe write-fault handler.
@@ -200,9 +200,8 @@ unsafe impl LinearMemory for TrackedLinearMemory {
     }
 }
 
-// SAFETY: `TrackedLinearMemory` obeys all Wasmtime `MemoryCreator` alignment, guard, and lifetime contracts.
-unsafe impl MemoryCreator for DetMemoryCreator {
-    fn new_memory(
+impl DetMemoryCreator {
+    fn create_tracked_memory(
         &self,
         ty: MemoryType,
         minimum: usize,
@@ -267,6 +266,30 @@ unsafe impl MemoryCreator for DetMemoryCreator {
     }
 }
 
+// SAFETY: `TrackedLinearMemory` obeys all Wasmtime `MemoryCreator` alignment, guard, and lifetime contracts.
+unsafe impl MemoryCreator for DetMemoryCreator {
+    fn new_memory(&self, request: &MemoryRequest<'_>) -> wasmtime::Result<Box<dyn LinearMemory>> {
+        if request.kind() != MemoryKind::LinearMemory {
+            return Err(wasmtime::Error::msg(format!(
+                "DetMemoryCreator only supports linear memory (got {:?})",
+                request.kind()
+            )));
+        }
+        let reserved = match request.reserved_size_in_bytes() {
+            0 => None,
+            n => Some(n),
+        };
+        self.create_tracked_memory(
+            request.ty(),
+            request.minimum(),
+            request.maximum(),
+            reserved,
+            request.guard_size_in_bytes(),
+        )
+        .map_err(wasmtime::Error::msg)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,11 +302,11 @@ mod tests {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let guard = 0;
         let creator = DetMemoryCreator::new(4 * ps, guard);
-        let mem_ty = MemoryType::new(1, Some(4));
+        let mem_ty = MemoryType::new(1, Some(4)).expect("valid memory type");
 
         // Non-aligned minimum (100 bytes) must round up to OS page size.
         let mut mem = creator
-            .new_memory(mem_ty, 100, Some(4 * ps), None, 0)
+            .create_tracked_memory(mem_ty, 100, Some(4 * ps), None, 0)
             .expect("new_memory");
         assert_eq!(mem.byte_size(), 100);
         assert_eq!(mem.byte_capacity(), 4 * ps);
@@ -307,10 +330,10 @@ mod tests {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let guard = 0;
         let creator = DetMemoryCreator::new(4 * ps, guard);
-        let mem_ty = MemoryType::new(1, Some(4));
+        let mem_ty = MemoryType::new(1, Some(4)).expect("valid memory type");
 
         let mut mem = creator
-            .new_memory(mem_ty, ps, Some(4 * ps), None, 0)
+            .create_tracked_memory(mem_ty, ps, Some(4 * ps), None, 0)
             .expect("new_memory");
         let _ = take_last_created_region();
 
@@ -335,10 +358,22 @@ mod tests {
         let slots = Arc::new(SignalRegionSlots::new());
         let scope = CreatedRegionsGuard::enter(Some(Arc::clone(&slots)));
         let m1 = creator
-            .new_memory(MemoryType::new(1, Some(2)), ps, Some(2 * ps), None, guard)
+            .create_tracked_memory(
+                MemoryType::new(1, Some(2)).expect("valid memory type"),
+                ps,
+                Some(2 * ps),
+                None,
+                guard,
+            )
             .unwrap();
         let m2 = creator
-            .new_memory(MemoryType::new(1, Some(2)), ps, Some(2 * ps), None, guard)
+            .create_tracked_memory(
+                MemoryType::new(1, Some(2)).expect("valid memory type"),
+                ps,
+                Some(2 * ps),
+                None,
+                guard,
+            )
             .unwrap();
         let regions = scope.take_regions();
         assert_eq!(regions.len(), 2);

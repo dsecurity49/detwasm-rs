@@ -31,7 +31,7 @@ serde_json = "1.0"
 thiserror = "2.0"
 wasm-encoder = { version = "0.240", features = ["wasmparser"] }
 wasmparser = "0.240"
-wasmtime = { version = "50.0", default-features = false, features = ["async", "component-model", "component-model-async", "cranelift", "pooling-allocator", "runtime", "std"] }
+wasmtime = { version = "51.0.1", default-features = false, features = ["async", "component-model", "component-model-async", "cranelift", "pooling-allocator", "runtime", "std"] }
 wat = "1.240"
 zstd = "0.13"
 

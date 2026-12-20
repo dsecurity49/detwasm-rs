@@ -40,7 +40,7 @@ pub struct ResP3TcpSocket;
 /// Host resource marker for WASI 0.3 `sockets/types.udp-socket`.
 pub struct ResP3UdpSocket;
 
-/// Generated Wasmtime component bindings for WASI 0.3.0-rc-2026-03-15 interfaces.
+/// Generated Wasmtime component bindings for WASI 0.3.0 interfaces.
 #[allow(clippy::disallowed_types, missing_docs)]
 pub mod bindings {
     wasmtime::component::bindgen!({
@@ -334,7 +334,7 @@ impl<D, T: Unpin + Send + Sync + 'static, E: Send + 'static> StreamProducer<D>
             }
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
-        let rem = destination.remaining(store);
+        let rem = destination.remaining(store)?;
         if rem == Some(0) {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
@@ -419,7 +419,7 @@ impl<D> StreamProducer<D> for VfsReadStreamProducer {
         if this.finished {
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
-        let rem = destination.remaining(store);
+        let rem = destination.remaining(store)?;
         if rem == Some(0) {
             return Poll::Ready(Ok(StreamResult::Completed));
         }
@@ -506,7 +506,7 @@ impl<D, E: Send + 'static> StreamConsumer<D> for VecByteConsumer<E> {
         mut source: Source<'_, Self::Item>,
         _finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        let cap = source.remaining(&mut store).clamp(1, 65536);
+        let cap = source.remaining(&mut store)?.clamp(1, 65536);
         let mut chunk = Vec::with_capacity(cap);
         source.read(&mut store, &mut chunk)?;
         if !chunk.is_empty() {
@@ -637,7 +637,7 @@ impl<D> StreamConsumer<D> for VfsWriteConsumer {
         if let Some(res) = this.poll_pending_write(cx, finish) {
             return res;
         }
-        let incoming = source.remaining(&mut store);
+        let incoming = source.remaining(&mut store)?;
         if incoming > 0 {
             let quota_res = {
                 let vfs = this.vfs.lock().unwrap();
@@ -2226,7 +2226,7 @@ impl StreamProducer<DetWasiP3Host> for TcpAcceptProducer {
         mut destination: Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        if destination.remaining(&mut store) == Some(0) {
+        if destination.remaining(&mut store)? == Some(0) {
             let mut sh = self.shared.lock().unwrap();
             if sh.sockets.is_ready(self.listener_id) {
                 return Poll::Ready(Ok(StreamResult::Completed));
@@ -2291,7 +2291,7 @@ impl StreamProducer<DetWasiP3Host> for TcpRecvProducer {
         mut destination: Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        let rem = destination.remaining(store);
+        let rem = destination.remaining(store)?;
         // Component Model 0-length stream reads are readiness probes: wait until data/EOF
         // is available without consuming any bytes from the socket buffer.
         if rem == Some(0) {
@@ -2375,7 +2375,7 @@ impl StreamConsumer<DetWasiP3Host> for TcpSendConsumer {
                     }
                 }
             };
-            let rem = source.remaining(&mut store);
+            let rem = source.remaining(&mut store)?;
             if rem == 0 {
                 return Poll::Ready(Ok(StreamResult::Completed));
             }
