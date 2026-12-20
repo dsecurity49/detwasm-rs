@@ -387,6 +387,32 @@ pub enum WasiClusterFault {
         /// Bitmask XORed into the target byte (e.g. `0xFF`).
         xor_mask: u8,
     },
+    /// Permanently wipes all durable and cached filesystem state on `node` (simulating
+    /// bare-metal disk replacement or total storage loss), drops its live Store and sockets,
+    /// and optionally restarts incarnation + 1 against an empty disk.
+    WipeDisk {
+        /// Virtual timestamp (ms) when the disk wipe occurs.
+        at_ms: u64,
+        /// Target node ID.
+        node: NodeId,
+        /// If `Some(args)`, immediately reboot the node with those arguments on the wiped disk.
+        #[serde(default)]
+        restart_args: Option<Vec<String>>,
+    },
+    /// Performs a rolling binary upgrade on `node`: drops its live Store and sockets, rolls
+    /// `DetVfs` cleanly back to durable storage, compiles `new_wasm`, and restarts
+    /// incarnation + 1 running the replacement WASI component.
+    UpgradeNode {
+        /// Virtual timestamp (ms) when the upgrade occurs.
+        at_ms: u64,
+        /// Target node ID.
+        node: NodeId,
+        /// Path to the replacement `.wasm` component binary.
+        new_wasm: String,
+        /// Optional argv override on restart; `None` preserves the node's existing arguments.
+        #[serde(default)]
+        restart_args: Option<Vec<String>>,
+    },
 }
 
 impl WasiClusterFault {
@@ -399,7 +425,9 @@ impl WasiClusterFault {
             | WasiClusterFault::SetDiskQuota { at_ms, .. }
             | WasiClusterFault::InjectNextSyncEio { at_ms, .. }
             | WasiClusterFault::ClogLink { at_ms, .. }
-            | WasiClusterFault::CorruptDiskSector { at_ms, .. } => *at_ms,
+            | WasiClusterFault::CorruptDiskSector { at_ms, .. }
+            | WasiClusterFault::WipeDisk { at_ms, .. }
+            | WasiClusterFault::UpgradeNode { at_ms, .. } => *at_ms,
         };
         ms.saturating_mul(1_000_000)
     }
@@ -637,6 +665,32 @@ pub fn build_wasi_cluster_trace(
                     s16,
                     trace_kind::PARTITION_OFF,
                     dst.0,
+                    [0u8; 32],
+                ));
+            }
+            WasiClusterFault::WipeDisk {
+                node, restart_args, ..
+            } => {
+                let n16 = detwasm_types::node_sentinel::to_legacy_u16(node.0);
+                raw.push((t, n16, trace_kind::NODE_CRASH, 0xD15C_0000, [0u8; 32]));
+                if restart_args.is_some() {
+                    raw.push((
+                        t.saturating_add(1),
+                        n16,
+                        trace_kind::NODE_RESTART,
+                        0xD15C_0001,
+                        [0u8; 32],
+                    ));
+                }
+            }
+            WasiClusterFault::UpgradeNode { node, .. } => {
+                let n16 = detwasm_types::node_sentinel::to_legacy_u16(node.0);
+                raw.push((t, n16, trace_kind::NODE_CRASH, 0x0B6D_0000, [0u8; 32]));
+                raw.push((
+                    t.saturating_add(1),
+                    n16,
+                    trace_kind::NODE_RESTART,
+                    0x0B6D_0001,
                     [0u8; 32],
                 ));
             }
@@ -1036,5 +1090,46 @@ mod tests {
             }
         }
         assert!(saw_eio && saw_quota && saw_clog);
+    }
+
+    #[test]
+    fn wipe_disk_and_upgrade_node_trace_and_timestamp() {
+        let wipe = WasiClusterFault::WipeDisk {
+            at_ms: 25,
+            node: NodeId(1),
+            restart_args: Some(vec!["guest.wasm".to_string()]),
+        };
+        assert_eq!(wipe.at_ns(), 25_000_000);
+
+        let upgrade = WasiClusterFault::UpgradeNode {
+            at_ms: 50,
+            node: NodeId(2),
+            new_wasm: "v2.wasm".to_string(),
+            restart_args: None,
+        };
+        assert_eq!(upgrade.at_ns(), 50_000_000);
+
+        let trace =
+            build_wasi_cluster_trace(&[wipe, upgrade], &[], detwasm_types::PageHash([0u8; 32]));
+        assert!(
+            trace
+                .iter()
+                .any(|e| e.event_kind == trace_kind::NODE_CRASH && e.flags == 0xD15C_0000)
+        );
+        assert!(
+            trace
+                .iter()
+                .any(|e| e.event_kind == trace_kind::NODE_RESTART && e.flags == 0xD15C_0001)
+        );
+        assert!(
+            trace
+                .iter()
+                .any(|e| e.event_kind == trace_kind::NODE_CRASH && e.flags == 0x0B6D_0000)
+        );
+        assert!(
+            trace
+                .iter()
+                .any(|e| e.event_kind == trace_kind::NODE_RESTART && e.flags == 0x0B6D_0001)
+        );
     }
 }

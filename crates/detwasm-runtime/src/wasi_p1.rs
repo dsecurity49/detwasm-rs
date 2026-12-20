@@ -1439,9 +1439,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
         )
         .map_err(|e| DetError::Simulation(e.to_string()))?;
 
-    for (name, required_right) in [
-        ("fd_sync", RIGHTS_FD_SYNC),
-        ("fd_datasync", RIGHTS_FD_DATASYNC),
+    for (name, required_right, data_only) in [
+        ("fd_sync", RIGHTS_FD_SYNC, false),
+        ("fd_datasync", RIGHTS_FD_DATASYNC, true),
     ] {
         linker
             .func_wrap(
@@ -1454,7 +1454,11 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     if (entry.rights_base & required_right) == 0 {
                         return ERRNO_NOTCAPABLE as u32;
                     }
-                    let r = caller.data_mut().vfs.sync_file(&entry.path);
+                    let r = if data_only {
+                        caller.data_mut().vfs.sync_file_data(&entry.path)
+                    } else {
+                        caller.data_mut().vfs.sync_file(&entry.path)
+                    };
                     caller
                         .data_mut()
                         .charge_disk_latency(crate::vfs::DiskOpKind::Sync);

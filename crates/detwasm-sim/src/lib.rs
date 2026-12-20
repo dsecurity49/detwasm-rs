@@ -3779,6 +3779,7 @@ mod tests {
                 offset_ns: 10_000_000,
                 drift_ppm: 10_000,
                 realtime_jump_ns: 0,
+                realtime_drift_ppm: None,
             },
         );
         let frame_h = cluster

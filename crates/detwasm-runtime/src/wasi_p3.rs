@@ -1144,6 +1144,98 @@ impl filesystem::types::HostDescriptor for DetWasiP3Host {
     }
 }
 
+async fn sync_p3_descriptor(
+    accessor: &Accessor<DetWasiP3Host, P3HostData>,
+    self_: Resource<ResP3Descriptor>,
+    data_only: bool,
+) -> wasmtime::Result<Result<(), filesystem::types::ErrorCode>> {
+    let prep = accessor.with(|mut store| {
+        let host = store.get();
+        let Some(d) = host.descriptors.get(&self_.rep()).cloned() else {
+            return Err(filesystem::types::ErrorCode::BadDescriptor);
+        };
+        let lat_ns = host
+            .vfs
+            .lock()
+            .unwrap()
+            .sample_io_latency_ns(crate::vfs::DiskOpKind::Sync);
+        if lat_ns == 0 {
+            return Ok((d, None));
+        }
+        let deadline_ns = host.now_ns().saturating_add(lat_ns);
+        let tid = host.next_timer_id;
+        host.next_timer_id = host.next_timer_id.wrapping_add(1).max(1);
+        Ok((
+            d,
+            Some((
+                deadline_ns,
+                tid,
+                host.wait_deadlines.clone(),
+                host.shared.clone(),
+            )),
+        ))
+    });
+    let (d, wait_info) = match prep {
+        Ok(v) => v,
+        Err(code) => return Ok(Err(code)),
+    };
+    if let Some((deadline_ns, timer_id, deadlines, shared)) = wait_info {
+        let _guard = TimerDeadlineGuard {
+            deadlines: deadlines.clone(),
+            timer_id,
+        };
+        loop {
+            let done = accessor.with(|mut store| {
+                let host = store.get();
+                if host.now_ns() >= deadline_ns {
+                    host.wait_deadlines.lock().unwrap().remove(&timer_id);
+                    true
+                } else {
+                    host.wait_deadlines
+                        .lock()
+                        .unwrap()
+                        .insert(timer_id, deadline_ns);
+                    false
+                }
+            });
+            if done {
+                break;
+            }
+            YieldToCluster::new(shared.clone()).await;
+        }
+    }
+    // Commit the sync barrier ONLY after waking from the latency wait without a crash.
+    let res = accessor.with(|mut store| {
+        let host = store.get();
+        let r = {
+            let mut vfs = host.vfs.lock().unwrap();
+            if d.is_dir {
+                vfs.sync_dir(&d.path).map_err(map_vfs_err)
+            } else if let Some(ino) = d.ino {
+                if data_only {
+                    vfs.sync_inode_data(ino).map_err(map_vfs_err)
+                } else {
+                    vfs.sync_inode(ino).map_err(map_vfs_err)
+                }
+            } else if data_only {
+                vfs.sync_file_data(&d.path).map_err(map_vfs_err)
+            } else {
+                vfs.sync_file(&d.path).map_err(map_vfs_err)
+            }
+        };
+        if r.is_ok() {
+            host.shared.lock().unwrap().record_trace(
+                host.node_id,
+                detwasm_types::trace_kind::SYNC_COMMIT,
+                u32::from(d.is_dir),
+                [0u8; 32],
+            );
+        }
+        r
+    });
+    Ok(res)
+}
+
 impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
     fn read_via_stream(
         mut store: wasmtime::component::Access<'_, DetWasiP3Host, Self>,
@@ -1425,85 +1517,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
         accessor: &Accessor<DetWasiP3Host, Self>,
         self_: Resource<ResP3Descriptor>,
     ) -> wasmtime::Result<Result<(), filesystem::types::ErrorCode>> {
-        let prep = accessor.with(|mut store| {
-            let host = store.get();
-            let Some(d) = host.descriptors.get(&self_.rep()).cloned() else {
-                return Err(filesystem::types::ErrorCode::BadDescriptor);
-            };
-            let lat_ns = host
-                .vfs
-                .lock()
-                .unwrap()
-                .sample_io_latency_ns(crate::vfs::DiskOpKind::Sync);
-            if lat_ns == 0 {
-                return Ok((d, None));
-            }
-            let deadline_ns = host.now_ns().saturating_add(lat_ns);
-            let tid = host.next_timer_id;
-            host.next_timer_id = host.next_timer_id.wrapping_add(1).max(1);
-            Ok((
-                d,
-                Some((
-                    deadline_ns,
-                    tid,
-                    host.wait_deadlines.clone(),
-                    host.shared.clone(),
-                )),
-            ))
-        });
-        let (d, wait_info) = match prep {
-            Ok(v) => v,
-            Err(code) => return Ok(Err(code)),
-        };
-        if let Some((deadline_ns, timer_id, deadlines, shared)) = wait_info {
-            let _guard = TimerDeadlineGuard {
-                deadlines: deadlines.clone(),
-                timer_id,
-            };
-            loop {
-                let done = accessor.with(|mut store| {
-                    let host = store.get();
-                    if host.now_ns() >= deadline_ns {
-                        host.wait_deadlines.lock().unwrap().remove(&timer_id);
-                        true
-                    } else {
-                        host.wait_deadlines
-                            .lock()
-                            .unwrap()
-                            .insert(timer_id, deadline_ns);
-                        false
-                    }
-                });
-                if done {
-                    break;
-                }
-                YieldToCluster::new(shared.clone()).await;
-            }
-        }
-        // Commit the sync barrier ONLY after waking from the latency wait without a crash.
-        let res = accessor.with(|mut store| {
-            let host = store.get();
-            let r = {
-                let mut vfs = host.vfs.lock().unwrap();
-                if d.is_dir {
-                    vfs.sync_dir(&d.path).map_err(map_vfs_err)
-                } else if let Some(ino) = d.ino {
-                    vfs.sync_inode(ino).map_err(map_vfs_err)
-                } else {
-                    vfs.sync_file(&d.path).map_err(map_vfs_err)
-                }
-            };
-            if r.is_ok() {
-                host.shared.lock().unwrap().record_trace(
-                    host.node_id,
-                    detwasm_types::trace_kind::SYNC_COMMIT,
-                    u32::from(d.is_dir),
-                    [0u8; 32],
-                );
-            }
-            r
-        });
-        Ok(res)
+        sync_p3_descriptor(accessor, self_, true).await
     }
 
     async fn get_flags(
@@ -1687,7 +1701,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
         accessor: &Accessor<DetWasiP3Host, Self>,
         self_: Resource<ResP3Descriptor>,
     ) -> wasmtime::Result<Result<(), filesystem::types::ErrorCode>> {
-        Self::sync_data(accessor, self_).await
+        sync_p3_descriptor(accessor, self_, false).await
     }
 
     async fn create_directory_at(
@@ -3551,6 +3565,19 @@ impl DetWasiP3Cluster {
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         let mut fault_cursor = 0usize;
+        // Pre-read and compile all UpgradeNode binaries before round 0 so execution never
+        // touches the host filesystem mid-simulation and missing binaries fail fast.
+        let mut upgrade_cache: BTreeMap<String, Component> = BTreeMap::new();
+        for f in &self.faults {
+            if let WasiClusterFault::UpgradeNode { new_wasm, .. } = f
+                && !upgrade_cache.contains_key(new_wasm)
+            {
+                let bytes = std::fs::read(new_wasm)?;
+                let c = Component::new(&self.engine, &bytes)
+                    .map_err(|e| DetError::Runtime(format!("compile upgrade {new_wasm}: {e}")))?;
+                upgrade_cache.insert(new_wasm.clone(), c);
+            }
+        }
 
         for _round in 0..max_rounds {
             // Deliver packets due at or before current virtual time before firing faults at `now`.
@@ -3742,6 +3769,7 @@ impl DetWasiP3Cluster {
                                 [0u8; 32],
                             );
                             if let Some(new_args) = restart_args {
+                                outcomes[pos] = None;
                                 node_cfgs[pos].incarnation += 1;
                                 node_cfgs[pos].args = new_args;
                                 let dl = Arc::new(Mutex::new(BTreeMap::new()));
@@ -3777,6 +3805,138 @@ impl DetWasiP3Cluster {
                             } else if let Some(out) = outcomes[pos].as_mut() {
                                 out.vfs_merkle_root = live_vfs[pos].lock().unwrap().merkle_root();
                             }
+                        }
+                    }
+                    WasiClusterFault::WipeDisk {
+                        node, restart_args, ..
+                    } => {
+                        if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
+                            {
+                                let mut sh = self.shared.lock().unwrap();
+                                sh.sockets.crash_node(node);
+                                sh.io_progress = true;
+                                sh.wake_all_p3();
+                            }
+                            crashed_flags[pos].store(true, Ordering::SeqCst);
+                            let was_active = tasks[pos].take().is_some();
+                            deadlines[pos].lock().unwrap().clear();
+                            live_vfs[pos].lock().unwrap().wipe_disk();
+                            self.shared.lock().unwrap().record_trace(
+                                node,
+                                detwasm_types::trace_kind::NODE_CRASH,
+                                0xD15C_0000 | (node_cfgs[pos].incarnation as u32 & 0xFFFF),
+                                [0u8; 32],
+                            );
+                            if let Some(new_args) = restart_args {
+                                outcomes[pos] = None;
+                                node_cfgs[pos].incarnation += 1;
+                                node_cfgs[pos].args = new_args;
+                                let dl = Arc::new(Mutex::new(BTreeMap::new()));
+                                let crashed = Arc::new(AtomicBool::new(false));
+                                let fut = Self::spawn_node_task(
+                                    self.engine.clone(),
+                                    self.shared.clone(),
+                                    node_cfgs[pos].clone(),
+                                    node_comps[pos].clone(),
+                                    live_vfs[pos].clone(),
+                                    dl.clone(),
+                                    crashed.clone(),
+                                )?;
+                                deadlines[pos] = dl;
+                                crashed_flags[pos] = crashed;
+                                tasks[pos] = Some(fut);
+                            } else if was_active {
+                                let (now, sm) = {
+                                    let sh = self.shared.lock().unwrap();
+                                    (sh.now, sh.sockets.merkle_root())
+                                };
+                                outcomes[pos] = Some(WasiRunOutcome {
+                                    node_id: node,
+                                    exit_code: -1,
+                                    final_time: now,
+                                    virtual_sleeps: 0,
+                                    fuel_consumed: 0,
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                    vfs_merkle_root: live_vfs[pos].lock().unwrap().merkle_root(),
+                                    sockets_merkle_root: sm,
+                                });
+                            } else if let Some(out) = outcomes[pos].as_mut() {
+                                out.vfs_merkle_root = live_vfs[pos].lock().unwrap().merkle_root();
+                            }
+                        }
+                    }
+                    WasiClusterFault::UpgradeNode {
+                        node,
+                        new_wasm,
+                        restart_args,
+                        ..
+                    } => {
+                        if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
+                            let new_comp = upgrade_cache
+                                .get(&new_wasm)
+                                .expect("UpgradeNode component precompiled before loop")
+                                .clone();
+                            {
+                                let mut sh = self.shared.lock().unwrap();
+                                sh.sockets.crash_node(node);
+                                sh.io_progress = true;
+                                sh.wake_all_p3();
+                            }
+                            crashed_flags[pos].store(true, Ordering::SeqCst);
+                            let _ = tasks[pos].take();
+                            outcomes[pos] = None;
+                            deadlines[pos].lock().unwrap().clear();
+                            let crash_seed = detwasm_types::Seed64(
+                                node_cfgs[pos].seed.0.wrapping_add(
+                                    node_cfgs[pos]
+                                        .incarnation
+                                        .wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                                ),
+                            );
+                            let mut disk_rng = crash_seed.derive_disk_rng(node);
+                            let rep = live_vfs[pos].lock().unwrap().crash_power_loss(
+                                &mut disk_rng,
+                                &crate::vfs::DiskFaultConfig::default(),
+                            );
+                            self.crash_reports.push((node, rep));
+                            self.shared.lock().unwrap().record_trace(
+                                node,
+                                detwasm_types::trace_kind::NODE_CRASH,
+                                0x0B6D_0000 | (node_cfgs[pos].incarnation as u32 & 0xFFFF),
+                                [0u8; 32],
+                            );
+                            node_comps[pos] = new_comp;
+                            node_cfgs[pos].incarnation += 1;
+                            if let Some(new_args) = restart_args {
+                                node_cfgs[pos].args = new_args;
+                            } else if let Some(fname) = std::path::Path::new(&new_wasm)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                && !node_cfgs[pos].args.is_empty()
+                            {
+                                node_cfgs[pos].args[0] = fname;
+                            }
+                            self.shared.lock().unwrap().record_trace(
+                                node,
+                                detwasm_types::trace_kind::NODE_RESTART,
+                                0x0B6D_0000 | (node_cfgs[pos].incarnation as u32 & 0xFFFF),
+                                [0u8; 32],
+                            );
+                            let dl = Arc::new(Mutex::new(BTreeMap::new()));
+                            let crashed = Arc::new(AtomicBool::new(false));
+                            let fut = Self::spawn_node_task(
+                                self.engine.clone(),
+                                self.shared.clone(),
+                                node_cfgs[pos].clone(),
+                                node_comps[pos].clone(),
+                                live_vfs[pos].clone(),
+                                dl.clone(),
+                                crashed.clone(),
+                            )?;
+                            deadlines[pos] = dl;
+                            crashed_flags[pos] = crashed;
+                            tasks[pos] = Some(fut);
                         }
                     }
                 }
@@ -3988,7 +4148,14 @@ pub fn run_wasip3_manifest(
     }
 
     for f in &manifest.faults {
-        cluster.schedule_fault(f.clone());
+        let mut fault = f.clone();
+        if let WasiClusterFault::UpgradeNode { new_wasm, .. } = &mut fault {
+            let p = std::path::Path::new(new_wasm.as_str());
+            if p.is_relative() {
+                *new_wasm = base_dir.join(p).to_string_lossy().to_string();
+            }
+        }
+        cluster.schedule_fault(fault);
     }
 
     let shared_handle = cluster.shared_handle();

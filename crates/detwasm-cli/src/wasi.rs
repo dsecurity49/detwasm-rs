@@ -569,6 +569,16 @@ fn save_shrunk_manifest(
             node.component = resolved.to_string_lossy().to_string();
         }
     }
+    for fault in &mut portable.faults {
+        if let detwasm_runtime::wasi_p2::WasiClusterFault::UpgradeNode { new_wasm, .. } = fault {
+            let p = std::path::Path::new(new_wasm.as_str());
+            if p.is_relative() {
+                let joined = base_dir.join(p);
+                let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
+                *new_wasm = resolved.to_string_lossy().to_string();
+            }
+        }
+    }
     let f = std::fs::File::create(out_path)?;
     serde_json::to_writer_pretty(f, &portable)
         .map_err(|e| DetError::Simulation(format!("write shrunk manifest: {e}")))

@@ -708,8 +708,28 @@ fn run_validate(manifest: &Path) -> Result<ExitCode, DetError> {
             detwasm_runtime::wasi_p2::WasiClusterFault::PartitionNode { node, .. }
             | detwasm_runtime::wasi_p2::WasiClusterFault::SetDiskQuota { node, .. }
             | detwasm_runtime::wasi_p2::WasiClusterFault::InjectNextSyncEio { node, .. }
-            | detwasm_runtime::wasi_p2::WasiClusterFault::CorruptDiskSector { node, .. } => {
+            | detwasm_runtime::wasi_p2::WasiClusterFault::CorruptDiskSector { node, .. }
+            | detwasm_runtime::wasi_p2::WasiClusterFault::WipeDisk { node, .. } => {
                 check_node("node", *node)?;
+            }
+            detwasm_runtime::wasi_p2::WasiClusterFault::UpgradeNode { node, new_wasm, .. } => {
+                check_node("node", *node)?;
+                if new_wasm.trim().is_empty() {
+                    return Err(DetError::Simulation(format!(
+                        "invalid cluster manifest: fault[{idx}] UpgradeNode has empty new_wasm path"
+                    )));
+                }
+                let wasm_path = if Path::new(new_wasm).is_absolute() {
+                    std::path::PathBuf::from(new_wasm)
+                } else {
+                    base_dir.join(new_wasm)
+                };
+                if !wasm_path.is_file() {
+                    eprintln!(
+                        "warning: fault[{idx}] UpgradeNode new_wasm `{}` does not exist on disk yet",
+                        wasm_path.display()
+                    );
+                }
             }
             detwasm_runtime::wasi_p2::WasiClusterFault::PowerLossCrash {
                 node, disk_cfg, ..
@@ -1036,6 +1056,44 @@ mod tests {
                 "expected error mentioning {field}, got: {err}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_wipe_disk_and_upgrade_node_faults() {
+        let dir = std::env::temp_dir().join("detwasm_cli_validate_step2_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let ok_manifest = dir.join("ok.json");
+        std::fs::write(
+            &ok_manifest,
+            r#"{
+              "seed": 7,
+              "wasi_version": "p2",
+              "nodes": [{"id": 0, "component": "v1.wasm", "args": []}],
+              "faults": [
+                {"WipeDisk": {"at_ms": 10, "node": 0}},
+                {"UpgradeNode": {"at_ms": 20, "node": 0, "new_wasm": "v2.wasm"}}
+              ]
+            }"#,
+        )
+        .unwrap();
+        assert!(run_validate(&ok_manifest).is_ok());
+
+        let bad_manifest = dir.join("bad_upgrade.json");
+        std::fs::write(
+            &bad_manifest,
+            r#"{
+              "seed": 7,
+              "wasi_version": "p2",
+              "nodes": [{"id": 0, "component": "v1.wasm", "args": []}],
+              "faults": [
+                {"UpgradeNode": {"at_ms": 20, "node": 0, "new_wasm": "   "}}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let err = run_validate(&bad_manifest).expect_err("must reject empty new_wasm");
+        assert!(err.to_string().contains("empty new_wasm"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

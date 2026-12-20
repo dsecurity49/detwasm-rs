@@ -1688,9 +1688,9 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
             if d.is_dir {
                 vfs.sync_dir(&d.path).map_err(map_vfs_err)
             } else if let Some(ino) = d.ino {
-                vfs.sync_inode(ino).map_err(map_vfs_err)
+                vfs.sync_inode_data(ino).map_err(map_vfs_err)
             } else {
-                vfs.sync_file(&d.path).map_err(map_vfs_err)
+                vfs.sync_file_data(&d.path).map_err(map_vfs_err)
             }
         };
         if res.is_ok() {
@@ -3615,6 +3615,39 @@ impl DetWasiP2Cluster {
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         let mut remaining = n;
+        // Pre-read and compile all UpgradeNode binaries before round 0 so execution never
+        // touches the host filesystem mid-simulation and missing binaries fail fast.
+        let mut upgrade_cache: BTreeMap<String, Component> = BTreeMap::new();
+        for f in &self.faults {
+            if let WasiClusterFault::UpgradeNode { new_wasm, .. } = f
+                && !upgrade_cache.contains_key(new_wasm)
+            {
+                let compiled = std::fs::read(new_wasm)
+                    .map_err(DetError::from)
+                    .and_then(|bytes| {
+                        Component::new(&self.engine, &bytes).map_err(|e| {
+                            DetError::Runtime(format!("compile upgrade {new_wasm}: {e}"))
+                        })
+                    });
+                match compiled {
+                    Ok(c) => {
+                        upgrade_cache.insert(new_wasm.clone(), c);
+                    }
+                    Err(err) => {
+                        drop(futures);
+                        let vfs_vec = final_vfs
+                            .into_iter()
+                            .zip(node_vfs)
+                            .map(|(f, arc)| {
+                                f.unwrap_or_else(|| std::mem::take(&mut *arc.lock().unwrap()))
+                            })
+                            .collect();
+                        let sockets = std::mem::take(&mut self.shared.lock().unwrap().sockets);
+                        return (Err(err), vfs_vec, sockets);
+                    }
+                }
+            }
+        }
 
         for _round in 0..max_rounds {
             if remaining == 0 {
@@ -3805,6 +3838,8 @@ impl DetWasiP2Cluster {
 
                             // 4. Optional clean process restart (incarnation + 1).
                             if let Some(new_args) = restart_args {
+                                outcomes[pos] = None;
+                                final_vfs[pos] = None;
                                 node_cfgs[pos].incarnation += 1;
                                 node_cfgs[pos].args = new_args;
                                 wait_handles[pos]
@@ -3848,6 +3883,145 @@ impl DetWasiP2Cluster {
                                     out.vfs_merkle_root = vfs_snap.merkle_root();
                                 }
                                 final_vfs[pos] = Some(vfs_snap);
+                            }
+                        }
+                    }
+                    WasiClusterFault::WipeDisk {
+                        node, restart_args, ..
+                    } => {
+                        if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
+                            {
+                                let mut sh = self.shared.lock().unwrap();
+                                sh.sockets.crash_node(node);
+                                sh.io_progress = true;
+                            }
+                            let was_active = futures[pos].take().is_some();
+                            node_vfs[pos].lock().unwrap().wipe_disk();
+                            self.shared.lock().unwrap().record_trace(
+                                node,
+                                detwasm_types::trace_kind::NODE_CRASH,
+                                0xD15C_0000 | (node_cfgs[pos].incarnation as u32 & 0xFFFF),
+                                [0u8; 32],
+                            );
+                            if let Some(new_args) = restart_args {
+                                outcomes[pos] = None;
+                                final_vfs[pos] = None;
+                                node_cfgs[pos].incarnation += 1;
+                                node_cfgs[pos].args = new_args;
+                                wait_handles[pos]
+                                    .deadline_ns
+                                    .store(NO_DEADLINE, Ordering::Release);
+                                wait_handles[pos].waiting_io.store(false, Ordering::Release);
+                                futures[pos] = Some(Self::spawn_node_future(
+                                    self.engine.clone(),
+                                    linker.clone(),
+                                    self.shared.clone(),
+                                    node_cfgs[pos].clone(),
+                                    node_comps[pos].clone(),
+                                    node_vfs[pos].clone(),
+                                    wait_handles[pos].clone(),
+                                ));
+                                if !was_active {
+                                    remaining += 1;
+                                }
+                            } else if was_active {
+                                let (final_time, sockets_merkle_root) = {
+                                    let sh = self.shared.lock().unwrap();
+                                    (sh.now, sh.sockets.merkle_root())
+                                };
+                                let vfs_snap = node_vfs[pos].lock().unwrap().clone();
+                                outcomes[pos] = Some(WasiP2RunOutcome {
+                                    node_id: node,
+                                    exit_code: -1,
+                                    final_time,
+                                    virtual_sleeps: 0,
+                                    fuel_consumed: 0,
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                    vfs_merkle_root: vfs_snap.merkle_root(),
+                                    sockets_merkle_root,
+                                });
+                                final_vfs[pos] = Some(vfs_snap);
+                                remaining -= 1;
+                            } else {
+                                let vfs_snap = node_vfs[pos].lock().unwrap().clone();
+                                if let Some(out) = outcomes[pos].as_mut() {
+                                    out.vfs_merkle_root = vfs_snap.merkle_root();
+                                }
+                                final_vfs[pos] = Some(vfs_snap);
+                            }
+                        }
+                    }
+                    WasiClusterFault::UpgradeNode {
+                        node,
+                        new_wasm,
+                        restart_args,
+                        ..
+                    } => {
+                        if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
+                            let new_comp = upgrade_cache
+                                .get(&new_wasm)
+                                .expect("UpgradeNode component precompiled before loop")
+                                .clone();
+                            {
+                                let mut sh = self.shared.lock().unwrap();
+                                sh.sockets.crash_node(node);
+                                sh.io_progress = true;
+                            }
+                            let was_active = futures[pos].take().is_some();
+                            outcomes[pos] = None;
+                            final_vfs[pos] = None;
+                            let crash_seed = detwasm_types::Seed64(
+                                node_cfgs[pos].seed.0.wrapping_add(
+                                    node_cfgs[pos]
+                                        .incarnation
+                                        .wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                                ),
+                            );
+                            let mut disk_rng = crash_seed.derive_disk_rng(node);
+                            let rep = node_vfs[pos].lock().unwrap().crash_power_loss(
+                                &mut disk_rng,
+                                &crate::vfs::DiskFaultConfig::default(),
+                            );
+                            self.crash_reports.push((node, rep));
+                            self.shared.lock().unwrap().record_trace(
+                                node,
+                                detwasm_types::trace_kind::NODE_CRASH,
+                                0x0B6D_0000 | (node_cfgs[pos].incarnation as u32 & 0xFFFF),
+                                [0u8; 32],
+                            );
+                            node_comps[pos] = new_comp;
+                            node_cfgs[pos].incarnation += 1;
+                            if let Some(new_args) = restart_args {
+                                node_cfgs[pos].args = new_args;
+                            } else if let Some(fname) = std::path::Path::new(&new_wasm)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                && !node_cfgs[pos].args.is_empty()
+                            {
+                                node_cfgs[pos].args[0] = fname;
+                            }
+                            self.shared.lock().unwrap().record_trace(
+                                node,
+                                detwasm_types::trace_kind::NODE_RESTART,
+                                0x0B6D_0000 | (node_cfgs[pos].incarnation as u32 & 0xFFFF),
+                                [0u8; 32],
+                            );
+                            wait_handles[pos]
+                                .deadline_ns
+                                .store(NO_DEADLINE, Ordering::Release);
+                            wait_handles[pos].waiting_io.store(false, Ordering::Release);
+                            futures[pos] = Some(Self::spawn_node_future(
+                                self.engine.clone(),
+                                linker.clone(),
+                                self.shared.clone(),
+                                node_cfgs[pos].clone(),
+                                node_comps[pos].clone(),
+                                node_vfs[pos].clone(),
+                                wait_handles[pos].clone(),
+                            ));
+                            if !was_active {
+                                remaining += 1;
                             }
                         }
                     }
@@ -4095,7 +4269,14 @@ pub fn run_wasip2_manifest(
     }
 
     for f in &manifest.faults {
-        cluster.schedule_fault(f.clone());
+        let mut fault = f.clone();
+        if let WasiClusterFault::UpgradeNode { new_wasm, .. } = &mut fault {
+            let p = std::path::Path::new(new_wasm.as_str());
+            if p.is_relative() {
+                *new_wasm = base_dir.join(p).to_string_lossy().to_string();
+            }
+        }
+        cluster.schedule_fault(fault);
     }
 
     let shared_handle = cluster.shared_handle();

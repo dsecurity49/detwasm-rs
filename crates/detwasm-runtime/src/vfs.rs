@@ -438,6 +438,8 @@ pub struct DetVfsSnapshot {
     persistence_op_inodes: BTreeMap<usize, u64>,
     #[serde(default)]
     persistence_discarded_ops: BTreeSet<usize>,
+    #[serde(default)]
+    durable_times: BTreeMap<String, VfsTimes>,
 }
 
 /// Two-tier crash-consistent virtual filesystem (`durable_disk` + `page_cache`).
@@ -494,6 +496,8 @@ pub struct DetVfs {
     persistence_op_inodes: BTreeMap<usize, u64>,
     /// `persistence_log` indices of writes discarded by phantom sync or fsyncgate EIO.
     persistence_discarded_ops: BTreeSet<usize>,
+    /// Durable file/directory timestamps persisted by `fsync`/`sync_dir` (not `fdatasync`).
+    durable_times: BTreeMap<String, VfsTimes>,
 }
 
 impl Default for DetVfs {
@@ -548,6 +552,7 @@ impl DetVfs {
             persistence_write_bytes: BTreeMap::new(),
             persistence_op_inodes: BTreeMap::new(),
             persistence_discarded_ops: BTreeSet::new(),
+            durable_times: BTreeMap::new(),
         }
     }
 
@@ -842,6 +847,7 @@ impl DetVfs {
             persistence_write_bytes: self.persistence_write_bytes.clone(),
             persistence_op_inodes: self.persistence_op_inodes.clone(),
             persistence_discarded_ops: self.persistence_discarded_ops.clone(),
+            durable_times: self.durable_times.clone(),
         }
     }
 
@@ -893,6 +899,7 @@ impl DetVfs {
         self.persistence_write_bytes = snap.persistence_write_bytes.clone();
         self.persistence_op_inodes = snap.persistence_op_inodes.clone();
         self.persistence_discarded_ops = snap.persistence_discarded_ops.clone();
+        self.durable_times = snap.durable_times.clone();
     }
 
     /// Increments the open descriptor reference count for `ino` so POSIX unlink-while-open
@@ -1107,8 +1114,18 @@ impl DetVfs {
 
     /// Flushes an open file by inode number (no-op for unlinked orphans since no directory entry remains).
     pub fn sync_inode(&mut self, ino: u64) -> Result<(), VfsError> {
+        self.sync_inode_inner(ino, true)
+    }
+
+    /// Flushes dirty data and size for an open file by inode (`fdatasync`), leaving non-essential
+    /// timestamps (`atime`/`mtime`) un-persisted across a power-loss crash.
+    pub fn sync_inode_data(&mut self, ino: u64) -> Result<(), VfsError> {
+        self.sync_inode_inner(ino, false)
+    }
+
+    fn sync_inode_inner(&mut self, ino: u64, sync_metadata: bool) -> Result<(), VfsError> {
         if let Some(live_path) = self.path_for_inode(ino) {
-            return self.sync_file(&live_path);
+            return self.sync_file_inner(&live_path, sync_metadata);
         }
         if let Some(orphan) = self.orphan_inodes.get_mut(&ino) {
             orphan.dirty_sectors.clear();
@@ -1383,6 +1400,14 @@ impl DetVfs {
         h.update(&(self.persistence_discarded_ops.len() as u64).to_le_bytes());
         for &idx in &self.persistence_discarded_ops {
             h.update(&(idx as u64).to_le_bytes());
+        }
+        h.update(&(self.durable_times.len() as u64).to_le_bytes());
+        for (p, t) in &self.durable_times {
+            h.update(&(p.len() as u64).to_le_bytes());
+            h.update(p.as_bytes());
+            h.update(&t.atime_ns.to_le_bytes());
+            h.update(&t.mtime_ns.to_le_bytes());
+            h.update(&t.ctime_ns.to_le_bytes());
         }
         PageHash(*h.finalize().as_bytes())
     }
@@ -2585,8 +2610,18 @@ impl DetVfs {
         Ok(())
     }
 
-    /// Flush file data & metadata from volatile `page_cache` to `durable_disk`.
+    /// Flush file data & metadata from volatile `page_cache` to `durable_disk` (`fsync`).
     pub fn sync_file(&mut self, path: &str) -> Result<(), VfsError> {
+        self.sync_file_inner(path, true)
+    }
+
+    /// Flush dirty 512B sectors and file-size metadata of `path` (`fdatasync`) without persisting
+    /// non-essential timestamps (`atime`/`mtime`) across a power-loss crash.
+    pub fn sync_file_data(&mut self, path: &str) -> Result<(), VfsError> {
+        self.sync_file_inner(path, false)
+    }
+
+    fn sync_file_inner(&mut self, path: &str, sync_metadata: bool) -> Result<(), VfsError> {
         let p = self.resolve_path_following(path, true)?;
         if self.dir_exists(&p) {
             return self.sync_dir(&p);
@@ -2667,14 +2702,19 @@ impl DetVfs {
             return Ok(());
         }
         // Real Linux page-cache semantics: if no sectors or size are marked dirty (including after
-        // an fsyncgate EIO or phantom sync cleared dirty bits!), fsync is a no-op and returns Ok(()).
+        // an fsyncgate EIO or phantom sync cleared dirty bits!), data flush is a no-op; full `fsync`
+        // still persists non-essential timestamps (`durable_times`) when clean.
         if f.dirty_sectors.is_empty()
             && !f.size_dirty
             && (f.fsyncgate_discarded
                 || f.phantom_discarded
                 || (self.durable_files.contains_key(&p) && !f.created_unfsynced))
         {
-            if !f.fsyncgate_discarded && !f.phantom_discarded {
+            let clean = !f.fsyncgate_discarded && !f.phantom_discarded;
+            if clean {
+                if sync_metadata && let Some(&t) = self.times.get(&p) {
+                    self.durable_times.insert(p.clone(), t);
+                }
                 self.record_op(PersistenceOp::SyncFile { path: p });
             }
             return Ok(());
@@ -2736,6 +2776,9 @@ impl DetVfs {
             if let Some(ino) = ino_opt {
                 self.durable_path_inodes.insert(p.clone(), ino);
             }
+            if sync_metadata && let Some(&t) = self.times.get(&p) {
+                self.durable_times.insert(p.clone(), t);
+            }
         }
         if let Some(ino) = ino_opt {
             let peers: Vec<String> = self
@@ -2764,6 +2807,9 @@ impl DetVfs {
                 }
                 if should_persist_peer {
                     self.durable_files.insert(peer.clone(), durable_img.clone());
+                    if sync_metadata && let Some(&t) = self.times.get(&peer) {
+                        self.durable_times.insert(peer.clone(), t);
+                    }
                     self.durable_path_inodes.insert(peer, ino);
                 }
             }
@@ -2891,6 +2937,24 @@ impl DetVfs {
                     };
                     self.durable_path_inodes.entry(new_sub).or_insert(ino);
                 }
+                let moved_times: Vec<(String, VfsTimes)> = self
+                    .durable_times
+                    .iter()
+                    .filter(|(p, _)| {
+                        *p == &orig_old
+                            || (p.starts_with(&old_pfx) && !newly_synced_children.contains(*p))
+                    })
+                    .map(|(p, &t)| (p.clone(), t))
+                    .collect();
+                for (old_sub, t) in moved_times {
+                    self.durable_times.remove(&old_sub);
+                    let new_sub = if old_sub == orig_old {
+                        d.clone()
+                    } else {
+                        format!("{d}/{}", &old_sub[old_pfx.len()..])
+                    };
+                    self.durable_times.entry(new_sub).or_insert(t);
+                }
             }
         }
         // Phase 2: commit newly created directories (including any path recreated at `orig_old`).
@@ -2899,6 +2963,9 @@ impl DetVfs {
             self.durable_dirs.insert(d.clone());
             if let Some(&ino) = self.inodes.get(&d) {
                 self.durable_path_inodes.insert(d.clone(), ino);
+            }
+            if let Some(&t) = self.times.get(&d) {
+                self.durable_times.insert(d.clone(), t);
             }
         }
 
@@ -2912,6 +2979,7 @@ impl DetVfs {
             self.pending_rmdirs.remove(&d);
             self.durable_dirs.remove(&d);
             self.durable_path_inodes.remove(&d);
+            self.durable_times.remove(&d);
         }
 
         let sym_add: Vec<(String, String)> = self
@@ -2924,6 +2992,9 @@ impl DetVfs {
             self.pending_symlinks.remove(&p);
             if let Some(&ino) = self.inodes.get(&p) {
                 self.durable_path_inodes.insert(p.clone(), ino);
+            }
+            if let Some(&ts) = self.times.get(&p) {
+                self.durable_times.insert(p.clone(), ts);
             }
             self.durable_symlinks.insert(p, t);
         }
@@ -2938,6 +3009,7 @@ impl DetVfs {
             self.pending_unlink_symlinks.remove(&p);
             self.durable_symlinks.remove(&p);
             self.durable_path_inodes.remove(&p);
+            self.durable_times.remove(&p);
         }
 
         let live_in_dir: Vec<(String, bool, bool, bool)> = self
@@ -2979,6 +3051,9 @@ impl DetVfs {
                     // with the synced inode's durable bytes (POSIX sync_file + rename + sync_dir).
                     self.durable_files.insert(p.clone(), durable_bytes);
                     self.durable_path_inodes.insert(p.clone(), ino);
+                    if let Some(&t) = self.times.get(&p) {
+                        self.durable_times.insert(p.clone(), t);
+                    }
                     if let Some(cf) = self.cache_files.get_mut(&p) {
                         cf.created_unfsynced = false;
                         cf.replaced_durable = false;
@@ -2992,6 +3067,9 @@ impl DetVfs {
                     self.durable_files.insert(p.clone(), Vec::new());
                     self.durable_path_inodes.insert(p.clone(), ino);
                     self.durable_inodes.entry(ino).or_default();
+                    if let Some(&t) = self.times.get(&p) {
+                        self.durable_times.insert(p.clone(), t);
+                    }
                     if let Some(cf) = self.cache_files.get_mut(&p) {
                         cf.created_unfsynced = false;
                         cf.replaced_durable = false;
@@ -3012,6 +3090,7 @@ impl DetVfs {
             self.cache_files.remove(&p);
             self.durable_files.remove(&p);
             self.durable_path_inodes.remove(&p);
+            self.durable_times.remove(&p);
             if let Some(removed_ino) = self.inodes.remove(&p)
                 && !self.inodes.values().any(|&i| i == removed_ino)
             {
@@ -3398,11 +3477,20 @@ impl DetVfs {
             self.durable_path_inodes.insert(p, ino);
         }
         self.inodes = self.durable_path_inodes.clone();
+        self.durable_times.retain(|p, _| {
+            self.durable_files.contains_key(p)
+                || self.durable_dirs.contains(p)
+                || self.durable_symlinks.contains_key(p)
+        });
         self.times.retain(|p, _| {
             self.durable_files.contains_key(p)
                 || self.durable_dirs.contains(p)
                 || self.durable_symlinks.contains_key(p)
         });
+        // Roll back non-fsynced timestamps (e.g. modified after `fdatasync` without `fsync`).
+        for (p, &dt) in &self.durable_times {
+            self.times.insert(p.clone(), dt);
+        }
         self.durable_inodes.clear();
         for (p, bytes) in &self.durable_files {
             if let Some(&ino) = self.inodes.get(p) {
@@ -3423,6 +3511,44 @@ impl DetVfs {
                 .is_some_and(|&len| sec * SECTOR_SIZE < len)
         });
         report
+    }
+
+    /// Total node-disk wipe (amnesia fault): clears all durable and volatile files, directories,
+    /// symlinks, inodes, and persistence logs while preserving disk fault/latency/quota configuration
+    /// and deterministic PRNG streams.
+    pub fn wipe_disk(&mut self) {
+        self.durable_files.clear();
+        self.durable_dirs.clear();
+        self.durable_dirs.insert("/".to_string());
+        self.cache_files.clear();
+        self.pending_dirs.clear();
+        self.pending_rmdirs.clear();
+        self.durable_symlinks.clear();
+        self.pending_symlinks.clear();
+        self.pending_unlink_symlinks.clear();
+        self.times.clear();
+        self.times
+            .insert("/".to_string(), VfsTimes::at(DET_VFS_EPOCH_NS));
+        self.durable_times.clear();
+        self.durable_times
+            .insert("/".to_string(), VfsTimes::at(DET_VFS_EPOCH_NS));
+        self.fail_next_sync_eio = false;
+        self.inodes.clear();
+        self.inodes.insert("/".to_string(), 1);
+        self.durable_path_inodes.clear();
+        self.durable_path_inodes.insert("/".to_string(), 1);
+        self.durable_inodes.clear();
+        self.next_ino = 2;
+        self.orphan_inodes.clear();
+        self.orphan_times.clear();
+        self.open_inode_refs.clear();
+        self.corrupted_sectors.clear();
+        self.volatile_healed_sectors.clear();
+        self.pending_dir_renames.clear();
+        self.persistence_log.clear();
+        self.persistence_write_bytes.clear();
+        self.persistence_op_inodes.clear();
+        self.persistence_discarded_ops.clear();
     }
 
     /// Offline Pathfinder crash-image enumerator.
@@ -5502,6 +5628,104 @@ mod tests {
             a.merkle_root(),
             b.merkle_root(),
             "merkle_root must commit to persistence_write_bytes"
+        );
+    }
+
+    #[test]
+    fn sync_file_data_vs_sync_file_metadata_durability_on_crash() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/wal.log", true, false, true).unwrap();
+        vfs.write_at("/wal.log", 0, b"v1").unwrap();
+        vfs.set_times("/wal.log", Some(1_000), Some(1_000), true)
+            .unwrap();
+        vfs.sync_file("/wal.log").unwrap();
+        vfs.sync_dir("/").unwrap();
+        assert_eq!(vfs.stat("/wal.log").unwrap().mtime_ns, 1_000);
+
+        // Update payload and mtime, then flush with fdatasync (`sync_file_data`).
+        vfs.write_at("/wal.log", 0, b"v2-data").unwrap();
+        vfs.set_times("/wal.log", Some(5_000), Some(5_000), true)
+            .unwrap();
+        vfs.sync_file_data("/wal.log").unwrap();
+        assert_eq!(vfs.stat("/wal.log").unwrap().mtime_ns, 5_000);
+
+        let mut rng = detwasm_types::Seed64(42).derive_disk_rng(detwasm_types::NodeId(0));
+        vfs.crash_power_loss(&mut rng, &DiskFaultConfig::default());
+        assert_eq!(vfs.read_at("/wal.log", 0, 64).unwrap(), b"v2-data");
+        assert_eq!(
+            vfs.stat("/wal.log").unwrap().mtime_ns,
+            1_000,
+            "fdatasync must persist bytes without persisting non-size metadata timestamps"
+        );
+
+        // Full fsync (`sync_file`) must persist both bytes and updated mtime.
+        vfs.write_at("/wal.log", 0, b"v3-full").unwrap();
+        vfs.set_times("/wal.log", Some(9_000), Some(9_000), true)
+            .unwrap();
+        vfs.sync_file("/wal.log").unwrap();
+        vfs.crash_power_loss(&mut rng, &DiskFaultConfig::default());
+        assert_eq!(vfs.read_at("/wal.log", 0, 64).unwrap(), b"v3-full");
+        assert_eq!(vfs.stat("/wal.log").unwrap().mtime_ns, 9_000);
+    }
+
+    #[test]
+    fn wipe_disk_clears_durable_and_cached_state() {
+        let mut vfs = DetVfs::new();
+        vfs.mkdir("/data").unwrap();
+        vfs.open_file("/data/state.bin", true, false, true).unwrap();
+        vfs.write_at("/data/state.bin", 0, b"durable-state")
+            .unwrap();
+        vfs.sync_file("/data/state.bin").unwrap();
+        vfs.sync_dir("/data").unwrap();
+        vfs.sync_dir("/").unwrap();
+
+        vfs.wipe_disk();
+        assert!(
+            vfs.stat("/").is_ok(),
+            "root directory must remain after wipe"
+        );
+        assert!(vfs.stat("/data/state.bin").is_err());
+        assert!(vfs.stat("/data").is_err());
+        let root_stat = vfs.stat("/").unwrap();
+        assert_eq!(root_stat.mtime_ns, DET_VFS_EPOCH_NS);
+        let snap = vfs.snapshot();
+        vfs.open_file("/after.txt", true, false, true).unwrap();
+        vfs.restore(&snap);
+        assert!(vfs.stat("/after.txt").is_err());
+        assert_eq!(vfs.stat("/").unwrap().mtime_ns, DET_VFS_EPOCH_NS);
+
+        let mut rng = detwasm_types::Seed64(7).derive_disk_rng(detwasm_types::NodeId(0));
+        vfs.crash_power_loss(&mut rng, &DiskFaultConfig::default());
+        assert!(vfs.stat("/data/state.bin").is_err());
+    }
+
+    #[test]
+    fn durable_times_migrated_across_dir_rename_for_fdatasync_rollback() {
+        let mut vfs = DetVfs::new();
+        vfs.mkdir("/a").unwrap();
+        vfs.open_file("/a/wal.log", true, false, true).unwrap();
+        vfs.write_at("/a/wal.log", 0, b"v1").unwrap();
+        vfs.set_times("/a/wal.log", Some(2_000), Some(2_000), true)
+            .unwrap();
+        vfs.sync_file("/a/wal.log").unwrap();
+        vfs.sync_dir("/a").unwrap();
+        vfs.sync_dir("/").unwrap();
+
+        vfs.rename("/a", "/b").unwrap();
+        vfs.sync_dir("/").unwrap();
+
+        vfs.write_at("/b/wal.log", 0, b"v2").unwrap();
+        vfs.set_times("/b/wal.log", Some(8_000), Some(8_000), true)
+            .unwrap();
+        vfs.sync_file_data("/b/wal.log").unwrap();
+
+        let mut rng = detwasm_types::Seed64(9).derive_disk_rng(detwasm_types::NodeId(0));
+        vfs.crash_power_loss(&mut rng, &DiskFaultConfig::default());
+        assert_eq!(vfs.read_at("/b/wal.log", 0, 16).unwrap(), b"v2");
+        assert_eq!(
+            vfs.stat("/b/wal.log").unwrap().mtime_ns,
+            2_000,
+            "durable_times must migrate across directory rename so fdatasync rolls back mtime"
         );
     }
 }
