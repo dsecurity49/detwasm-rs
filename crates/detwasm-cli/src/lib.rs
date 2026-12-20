@@ -230,6 +230,9 @@ pub struct ReplayArgs {
     /// Retroactively capture full per-step verbose NDJSON trace to PATH while verifying strict `trace_hash` equality.
     #[arg(long)]
     pub verbose_sink: Option<PathBuf>,
+    /// Export a Wasmtime `RRConfig::Recording` verified trace bundle (`detwasm-rr-v1` JSON) to PATH.
+    #[arg(long)]
+    pub export_rr: Option<PathBuf>,
 }
 
 /// Arguments for the `trace` subcommand.
@@ -626,9 +629,9 @@ pub struct StudioArgs {
     /// Workspace root confining all served file paths.
     #[arg(long, default_value = ".")]
     pub workspace_root: PathBuf,
-    /// Root 64-bit deterministic seed.
-    #[arg(long, default_value_t = 1)]
-    pub seed: u64,
+    /// Optional 64-bit deterministic seed override (defaults to 1 for actor/WASI P1; preserves manifest seed when omitted).
+    #[arg(long)]
+    pub seed: Option<u64>,
     /// Number of nodes in the cluster.
     #[arg(long, default_value_t = 3)]
     pub nodes: u32,
@@ -647,6 +650,12 @@ pub struct StudioArgs {
     /// PCTCP bug depth when `--scheduler pctcp` is enabled.
     #[arg(long, default_value_t = 3)]
     pub pctcp_depth: usize,
+    /// Studio target mode: `auto` (default), `actor`, `wasip1`, or `wasi-manifest`.
+    #[arg(long, default_value = "auto")]
+    pub mode: String,
+    /// Optional WASI version override (`p2` or `p3`) when scrubbing a WASI cluster manifest.
+    #[arg(long)]
+    pub wasi_version: Option<String>,
 }
 
 pub(crate) fn hash_file_bytes(bytes: &[u8]) -> PageHash {
@@ -869,6 +878,8 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 port,
                 scheduler,
                 pctcp_depth,
+                mode,
+                wasi_version,
             } = *args;
             studio::run_studio(studio::StudioConfig {
                 wasm,
@@ -881,6 +892,8 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 max_memory_bytes: actor_memory_limit_bytes(mem_limit_mib),
                 scheduler,
                 pctcp_depth,
+                mode,
+                wasi_version,
             })
         }
     }
@@ -999,5 +1012,64 @@ mod tests {
         assert_eq!(actor_memory_limit_bytes(None), 16 * 1024 * 1024);
         assert_eq!(actor_memory_limit_bytes(Some(0)), 1024 * 1024);
         assert_eq!(actor_memory_limit_bytes(Some(64)), 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn replay_export_rr_writes_verified_wasmtime_rr_bundle() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let wasm_path = root.join("guests/kv_raft.wasm");
+        let dir = std::env::temp_dir().join(format!("detwasm_rr_cli_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let repro_path = dir.join("case.detrepro");
+        let rr_path = dir.join("trace.rr.json");
+
+        let run_cli = Cli::try_parse_from([
+            "detwasm",
+            "swarm",
+            wasm_path.to_str().unwrap(),
+            "--base-seed",
+            "1",
+            "--seeds",
+            "40",
+            "--jobs",
+            "2",
+            "--nodes",
+            "3",
+            "--bug-mode",
+            "1",
+            "--steps",
+            "600",
+            "--stop-on-first",
+            "--out",
+            repro_path.to_str().unwrap(),
+        ])
+        .expect("parse swarm");
+        let _ = dispatch(run_cli).expect("dispatch swarm");
+        assert!(repro_path.exists(), "swarm should write .detrepro");
+
+        let replay_cli = Cli::try_parse_from([
+            "detwasm",
+            "replay",
+            repro_path.to_str().unwrap(),
+            "--wasm",
+            wasm_path.to_str().unwrap(),
+            "--export-rr",
+            rr_path.to_str().unwrap(),
+        ])
+        .expect("parse replay --export-rr");
+        let _ = dispatch(replay_cli).expect("dispatch replay --export-rr");
+
+        let raw = std::fs::read_to_string(&rr_path).expect("read rr bundle");
+        let json: serde_json::Value = serde_json::from_str(&raw).expect("parse rr json");
+        assert_eq!(json["schema_version"], "detwasm-rr-v1");
+        assert_eq!(json["wasmtime_rr_recording"], true);
+        assert!(json["seed"].as_u64().is_some_and(|v| (1..=40).contains(&v)));
+        assert!(json["events"].as_array().is_some_and(|a| !a.is_empty()));
+        assert!(json["trace_hash"].as_str().is_some_and(|h| h.len() == 64));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

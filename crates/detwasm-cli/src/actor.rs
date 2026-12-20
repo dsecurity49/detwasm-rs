@@ -467,6 +467,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 probe_mem,
                 probe_out,
                 verbose_sink,
+                export_rr,
             } = *args;
             let art = ReproArtifact::load(&repro)?;
             let wasm_path = wasm.unwrap_or_else(|| PathBuf::from(&art.wasm_path));
@@ -658,6 +659,104 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     sink_path.display(),
                     rep.trace_entries.len(),
                     &actual_trace_hash[..16]
+                );
+            }
+            if let Some(ref rr_path) = export_rr {
+                let rr_opts = DetEngineOptions {
+                    rr_mode: detwasm_runtime::RrEngineMode::Recording,
+                    ..DetEngineOptions::default()
+                };
+                let rr_blueprint = WasmActorBlueprint::compile(&wasm_bytes, &rr_opts, false)?;
+                if !detwasm_runtime::engine_is_rr_recording(rr_blueprint.engine()) {
+                    return Err(DetError::Runtime(
+                        "wasmtime RR recording mode was not active on compiled engine".to_string(),
+                    ));
+                }
+                let mut rr_cluster = build_cluster_from_blueprint_with_rng_version(
+                    &rr_blueprint,
+                    art.seed,
+                    art.num_nodes,
+                    art.bug_mode,
+                    art.chaos.clone(),
+                    art.fault_tape_mode(),
+                    max_memory_bytes,
+                    art.rng_version(),
+                )?;
+                rr_cluster.enable_trace_recording(true);
+                let rr_rep = if art.branch_chain.is_empty() {
+                    rr_cluster.run(art.max_steps, true)?
+                } else {
+                    let mut chain_cursor = 0usize;
+                    while rr_cluster.steps_executed < art.max_steps {
+                        while chain_cursor < art.branch_chain.len()
+                            && art.branch_chain[chain_cursor].at_step <= rr_cluster.steps_executed
+                        {
+                            let st = &art.branch_chain[chain_cursor];
+                            rr_cluster.apply_branch_replay(st.branch_seed, st.chaos.clone());
+                            chain_cursor += 1;
+                        }
+                        if !rr_cluster.step_once()? || !rr_cluster.violations.is_empty() {
+                            break;
+                        }
+                    }
+                    let executed_steps = rr_cluster.steps_executed;
+                    let mut out = rr_cluster.run(0, true)?;
+                    out.steps = executed_steps;
+                    out
+                };
+                let rr_merkle = rr_rep.cluster_merkle_root.to_hex();
+                let rr_trace_hash = rr_rep.trace_hash.to_hex();
+                if rr_merkle != actual_merkle || rr_trace_hash != actual_trace_hash {
+                    return Err(DetError::Simulation(format!(
+                        "wasmtime RR recording perturbed replay: merkle {} vs {}, trace_hash {} vs {}",
+                        actual_merkle, rr_merkle, actual_trace_hash, rr_trace_hash
+                    )));
+                }
+                let rr_events: Vec<serde_json::Value> = rr_rep
+                    .trace_entries
+                    .iter()
+                    .map(|entry| {
+                        let mut merkle_hex = String::with_capacity(64);
+                        for b in &entry.state_merkle_root {
+                            use std::fmt::Write as _;
+                            let _ = write!(merkle_hex, "{b:02x}");
+                        }
+                        serde_json::json!({
+                            "seq_id": entry.seq_id,
+                            "sim_time_ns": entry.sim_time_ns,
+                            "node_id": entry.node_id,
+                            "event_kind": entry.event_kind,
+                            "event_name": detwasm_types::trace_kind::name(entry.event_kind),
+                            "flags": entry.flags,
+                            "state_merkle_root": merkle_hex,
+                        })
+                    })
+                    .collect();
+                let rr_bundle = serde_json::json!({
+                    "schema_version": "detwasm-rr-v1",
+                    "wasmtime_rr_recording": true,
+                    "wasm_blake3": wasm_hash.to_hex(),
+                    "seed": art.seed.0,
+                    "num_nodes": art.num_nodes,
+                    "bug_mode": art.bug_mode,
+                    "max_steps": art.max_steps,
+                    "rng_version": art.rng_version(),
+                    "chaos": art.chaos,
+                    "steps": rr_rep.steps,
+                    "cluster_merkle_root": rr_merkle,
+                    "trace_hash": rr_trace_hash,
+                    "recorded_faults": rr_rep.recorded_faults,
+                    "violations": rr_rep.violations,
+                    "events": rr_events,
+                });
+                let rr_bytes = serde_json::to_vec_pretty(&rr_bundle)
+                    .map_err(|e| DetError::Simulation(format!("serialize rr bundle: {e}")))?;
+                std::fs::write(rr_path, rr_bytes)?;
+                println!(
+                    "  rr_trace exported={} (wasmtime_rr=recording, events={}, trace_hash={} verified)",
+                    rr_path.display(),
+                    rr_rep.trace_entries.len(),
+                    &rr_trace_hash[..16]
                 );
             }
 

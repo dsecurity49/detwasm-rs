@@ -45,7 +45,10 @@ pub use actor::{
     ActorHostState, CMPLOG_PER_PC_CAP, CMPLOG_RING_CAPACITY, CmpLogEntry, CmpLogRing,
     WasmActorBlueprint, WasmActorNode,
 };
-pub use engine::{DetEngineOptions, build_deterministic_engine};
+pub use engine::{
+    DetEngineOptions, RrEngineMode, build_deterministic_engine, engine_is_rr_recording,
+    engine_is_rr_replaying,
+};
 pub use instrument::{
     COV_BR_TABLE_FLAG, CoverageInstrumentOptions, InstrumentationMap, MAX_CMPLOG_SITES,
     export_mutable_globals_with_map, instrument_edge_coverage_with_options,

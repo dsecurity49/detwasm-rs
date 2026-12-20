@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use detwasm_types::{DetError, DetRng, PageHash, SimTimeNs};
+use detwasm_types::{DetError, DetRng, PageHash, SimTimeNs, TraceEntry, trace_kind};
 use wasmtime::{
     AsContext, AsContextMut, Caller, Engine, Linker, Memory, Module, OptLevel, Store, StoreLimits,
     StoreLimitsBuilder,
@@ -19,7 +19,7 @@ use wasmtime::{
 use crate::vfs::{DetVfs, VfsError, VfsFileType};
 use crate::wasi_core::{
     DET_WALL_EPOCH_SECS, DetWasiConfig, WasiRunOutcome, apply_monotonic_drift,
-    apply_wall_clock_skew, local_monotonic_to_global_ns,
+    apply_wall_clock_skew, local_monotonic_to_global_ns, parse_wasi_property_markers,
 };
 
 // WASI Preview 1 errno values (standard `wasi_snapshot_preview1` ABI).
@@ -150,6 +150,8 @@ pub struct DetWasiP1Host {
     fds: BTreeMap<u32, P1Fd>,
     next_fd: u32,
     limits: StoreLimits,
+    trace_enabled: bool,
+    trace_events: Vec<TraceEntry>,
 }
 
 impl DetWasiP1Host {
@@ -190,9 +192,28 @@ impl DetWasiP1Host {
             fds,
             next_fd: PREOPEN_ROOT_FD + 1,
             limits,
+            trace_enabled: false,
+            trace_events: Vec::new(),
         };
         host.sync_vfs_clock();
         host
+    }
+
+    fn record_trace(&mut self, event_kind: u16, flags: u32, state_merkle_root: [u8; 32]) {
+        if !self.trace_enabled {
+            return;
+        }
+        let seq_id = self.trace_events.len() as u64;
+        self.trace_events.push(TraceEntry {
+            seq_id,
+            sim_time_ns: self.now_ns,
+            node_id: detwasm_types::node_sentinel::to_legacy_u16(self.cfg.node_id.0),
+            event_kind,
+            flags,
+            payload_hash: [0u8; 16],
+            payload_ref: 0,
+            state_merkle_root,
+        });
     }
 
     fn local_monotonic_ns(&self) -> u64 {
@@ -638,6 +659,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     }
                     offset += take;
                 }
+                caller
+                    .data_mut()
+                    .record_trace(trace_kind::TICK, buf_len, [0u8; 32]);
                 ERRNO_SUCCESS as u32
             },
         )
@@ -647,7 +671,18 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
         .func_wrap(
             MOD,
             "proc_exit",
-            |_caller: Caller<'_, DetWasiP1Host>, code: u32| -> wasmtime::Result<()> {
+            |mut caller: Caller<'_, DetWasiP1Host>, code: u32| -> wasmtime::Result<()> {
+                let vfs_root = if caller.data().trace_enabled {
+                    caller.data().vfs.merkle_root().0
+                } else {
+                    [0u8; 32]
+                };
+                let kind = if code == 0 {
+                    trace_kind::COMMIT
+                } else {
+                    trace_kind::NODE_CRASH
+                };
+                caller.data_mut().record_trace(kind, code, vfs_root);
                 Err(wasmtime::Error::new(WasiP1Exit(code as i32)))
             },
         )
@@ -781,6 +816,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         host.now_ns = wake;
                         host.virtual_sleeps += 1;
                         host.sync_vfs_clock();
+                        host.record_trace(trace_kind::TICK, nsubscriptions, [0u8; 32]);
                     }
                 }
                 let now_after = caller.data().now_ns;
@@ -1059,7 +1095,17 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     }
                 };
                 match write_u32(&mem, caller.as_context_mut(), nwritten_ptr, written as u32) {
-                    Ok(()) => ERRNO_SUCCESS as u32,
+                    Ok(()) => {
+                        if caller.data().trace_enabled {
+                            let (kind, merkle) = if fd <= 2 {
+                                (trace_kind::COMMIT, [0u8; 32])
+                            } else {
+                                (trace_kind::DISK_WRITE, caller.data().vfs.merkle_root().0)
+                            };
+                            caller.data_mut().record_trace(kind, written as u32, merkle);
+                        }
+                        ERRNO_SUCCESS as u32
+                    }
                     Err(e) => e as u32,
                 }
             },
@@ -1463,7 +1509,17 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         .data_mut()
                         .charge_disk_latency(crate::vfs::DiskOpKind::Sync);
                     match r {
-                        Ok(()) => ERRNO_SUCCESS as u32,
+                        Ok(()) => {
+                            if caller.data().trace_enabled {
+                                let merkle = caller.data().vfs.merkle_root().0;
+                                caller.data_mut().record_trace(
+                                    trace_kind::SYNC_COMMIT,
+                                    u32::from(data_only),
+                                    merkle,
+                                );
+                            }
+                            ERRNO_SUCCESS as u32
+                        }
                         Err(e) => map_vfs_err(e) as u32,
                     }
                 },
@@ -2295,12 +2351,22 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
     Ok(())
 }
 
-/// Run an unmodified `wasm32-wasip1` core module (`_start`) deterministically.
-pub fn run_wasip1_bytes(
+/// Result of a traced WASI Preview 1 execution, pairing [`WasiRunOutcome`] with its deterministic
+/// syscall/event timeline for Studio scrubbing and audit exports.
+#[derive(Debug, Clone)]
+pub struct WasiP1TracedOutcome {
+    /// Final execution outcome (identical to [`run_wasip1_bytes`]).
+    pub outcome: WasiRunOutcome,
+    /// Ordered deterministic event timeline recorded without perturbing guest fuel, RNG, or clock.
+    pub trace_entries: Vec<TraceEntry>,
+}
+
+fn run_wasip1_bytes_inner(
     wasm_bytes: &[u8],
     cfg: DetWasiConfig,
     vfs: &mut DetVfs,
-) -> Result<WasiRunOutcome, DetError> {
+    trace_enabled: bool,
+) -> Result<(WasiRunOutcome, Vec<TraceEntry>), DetError> {
     let engine = build_wasip1_engine()?;
     let module = Module::new(&engine, wasm_bytes)
         .map_err(|e| DetError::Simulation(format!("compile wasip1 module: {e}")))?;
@@ -2309,7 +2375,8 @@ pub fn run_wasip1_bytes(
 
     let fuel_budget = cfg.fuel_budget;
     let node_id = cfg.node_id;
-    let host = DetWasiP1Host::new(cfg, vfs.clone());
+    let mut host = DetWasiP1Host::new(cfg, vfs.clone());
+    host.trace_enabled = trace_enabled;
     let mut store = Store::new(&engine, host);
     store.limiter(|h| &mut h.limits);
     store
@@ -2335,9 +2402,11 @@ pub fn run_wasip1_bytes(
     };
 
     let remaining_fuel = store.get_fuel().unwrap_or(0);
-    let data = store.data();
+    let data = store.data_mut();
     *vfs = data.vfs.clone();
-    Ok(WasiRunOutcome {
+    let vfs_merkle_root = vfs.merkle_root();
+    let mut trace_entries = std::mem::take(&mut data.trace_events);
+    let outcome = WasiRunOutcome {
         node_id,
         exit_code,
         final_time: SimTimeNs(data.now_ns),
@@ -2345,8 +2414,66 @@ pub fn run_wasip1_bytes(
         fuel_consumed: fuel_budget.saturating_sub(remaining_fuel),
         stdout: data.stdout.clone(),
         stderr: data.stderr.clone(),
-        vfs_merkle_root: vfs.merkle_root(),
+        vfs_merkle_root,
         sockets_merkle_root: PageHash::ZERO,
+    };
+    if trace_enabled {
+        let markers = parse_wasi_property_markers(&outcome.stdout, &outcome.stderr);
+        let violation_count = markers.always_violations.len() + markers.unreachable_hits.len();
+        for _ in 0..violation_count {
+            let seq_id = trace_entries.len() as u64;
+            trace_entries.push(TraceEntry {
+                seq_id,
+                sim_time_ns: outcome.final_time.0,
+                node_id: detwasm_types::node_sentinel::to_legacy_u16(node_id.0),
+                event_kind: trace_kind::VIOLATION,
+                flags: 0,
+                payload_hash: [0u8; 16],
+                payload_ref: 0,
+                state_merkle_root: vfs_merkle_root.0,
+            });
+        }
+        if trace_entries.is_empty() {
+            trace_entries.push(TraceEntry {
+                seq_id: 0,
+                sim_time_ns: outcome.final_time.0,
+                node_id: detwasm_types::node_sentinel::to_legacy_u16(node_id.0),
+                event_kind: if exit_code == 0 {
+                    trace_kind::COMMIT
+                } else {
+                    trace_kind::NODE_CRASH
+                },
+                flags: exit_code as u32,
+                payload_hash: [0u8; 16],
+                payload_ref: 0,
+                state_merkle_root: vfs_merkle_root.0,
+            });
+        }
+    }
+    Ok((outcome, trace_entries))
+}
+
+/// Run an unmodified `wasm32-wasip1` core module (`_start`) deterministically.
+pub fn run_wasip1_bytes(
+    wasm_bytes: &[u8],
+    cfg: DetWasiConfig,
+    vfs: &mut DetVfs,
+) -> Result<WasiRunOutcome, DetError> {
+    let (outcome, _) = run_wasip1_bytes_inner(wasm_bytes, cfg, vfs, false)?;
+    Ok(outcome)
+}
+
+/// Run an unmodified `wasm32-wasip1` core module (`_start`) deterministically while recording an
+/// event-level [`TraceEntry`] timeline for Studio scrubbing and inspection.
+pub fn run_wasip1_bytes_traced(
+    wasm_bytes: &[u8],
+    cfg: DetWasiConfig,
+    vfs: &mut DetVfs,
+) -> Result<WasiP1TracedOutcome, DetError> {
+    let (outcome, trace_entries) = run_wasip1_bytes_inner(wasm_bytes, cfg, vfs, true)?;
+    Ok(WasiP1TracedOutcome {
+        outcome,
+        trace_entries,
     })
 }
 
@@ -3104,5 +3231,45 @@ mod tests {
             vfs.stat("/should_not_exist.txt").is_err(),
             "path_open with OOB opened_fd_ptr must not create file in VFS"
         );
+    }
+
+    #[test]
+    fn wasip1_traced_execution_has_zero_perturbation_and_captures_events() {
+        let wat = r#"
+            (module
+              (import "wasi_snapshot_preview1" "random_get" (func $rand (param i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 16) "hello-p1\n")
+              (func (export "_start")
+                (drop (call $rand (i32.const 64) (i32.const 8)))
+                (i32.store (i32.const 0) (i32.const 16))
+                (i32.store (i32.const 4) (i32.const 9))
+                (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                (call $exit (i32.const 0))
+              )
+            )
+        "#;
+        let wasm = wat::parse_str(wat).expect("parse wat");
+        let cfg = DetWasiConfig {
+            seed: Seed64(77),
+            node_id: NodeId(0),
+            ..DetWasiConfig::default()
+        };
+        let mut vfs_plain = DetVfs::new();
+        let plain = run_wasip1_bytes(&wasm, cfg.clone(), &mut vfs_plain).expect("plain run");
+        let mut vfs_traced = DetVfs::new();
+        let traced = run_wasip1_bytes_traced(&wasm, cfg, &mut vfs_traced).expect("traced run");
+
+        assert_eq!(plain.exit_code, traced.outcome.exit_code);
+        assert_eq!(plain.final_time, traced.outcome.final_time);
+        assert_eq!(plain.fuel_consumed, traced.outcome.fuel_consumed);
+        assert_eq!(plain.stdout, traced.outcome.stdout);
+        assert_eq!(plain.vfs_merkle_root, traced.outcome.vfs_merkle_root);
+        assert!(traced.trace_entries.len() >= 3);
+        assert_eq!(traced.trace_entries[0].event_kind, trace_kind::TICK);
+        assert_eq!(traced.trace_entries[1].event_kind, trace_kind::COMMIT);
+        assert_eq!(traced.trace_entries[2].event_kind, trace_kind::COMMIT);
     }
 }

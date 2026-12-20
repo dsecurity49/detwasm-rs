@@ -374,6 +374,11 @@ pub struct WasmActorBlueprint {
 }
 
 impl WasmActorBlueprint {
+    /// Returns a reference to the underlying deterministic Wasmtime [`Engine`].
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
     /// Compiles and pre-links `raw_wasm` once with optional load-time edge-coverage instrumentation.
     pub fn compile(
         raw_wasm: &[u8],
