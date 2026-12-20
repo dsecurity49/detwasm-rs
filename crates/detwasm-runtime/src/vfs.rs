@@ -434,6 +434,10 @@ pub struct DetVfsSnapshot {
     volatile_healed_sectors: BTreeSet<(u64, usize)>,
     #[serde(default)]
     persistence_write_bytes: BTreeMap<usize, Vec<u8>>,
+    #[serde(default)]
+    persistence_op_inodes: BTreeMap<usize, u64>,
+    #[serde(default)]
+    persistence_discarded_ops: BTreeSet<usize>,
 }
 
 /// Two-tier crash-consistent virtual filesystem (`durable_disk` + `page_cache`).
@@ -486,6 +490,10 @@ pub struct DetVfs {
     volatile_healed_sectors: BTreeSet<(u64, usize)>,
     /// Operation-time write payloads keyed by `persistence_log` index for exact Pathfinder replay.
     persistence_write_bytes: BTreeMap<usize, Vec<u8>>,
+    /// Operation-time inode IDs keyed by `persistence_log` index for exact SyncFile barrier matching.
+    persistence_op_inodes: BTreeMap<usize, u64>,
+    /// `persistence_log` indices of writes discarded by phantom sync or fsyncgate EIO.
+    persistence_discarded_ops: BTreeSet<usize>,
 }
 
 impl Default for DetVfs {
@@ -538,6 +546,8 @@ impl DetVfs {
             pending_dir_renames: BTreeMap::new(),
             volatile_healed_sectors: BTreeSet::new(),
             persistence_write_bytes: BTreeMap::new(),
+            persistence_op_inodes: BTreeMap::new(),
+            persistence_discarded_ops: BTreeSet::new(),
         }
     }
 
@@ -659,11 +669,45 @@ impl DetVfs {
     pub fn clear_persistence_log(&mut self) {
         self.persistence_log.clear();
         self.persistence_write_bytes.clear();
+        self.persistence_op_inodes.clear();
+        self.persistence_discarded_ops.clear();
+        self.persistence_op_inodes.clear();
+        self.persistence_discarded_ops.clear();
     }
 
     fn record_op(&mut self, op: PersistenceOp) {
         if self.persistence_log_enabled {
+            let idx = self.persistence_log.len();
+            let op_ino = match &op {
+                PersistenceOp::Write { path, .. }
+                | PersistenceOp::SetSize { path, .. }
+                | PersistenceOp::SyncFile { path } => self.inodes.get(path).copied(),
+                _ => None,
+            };
+            if let Some(ino) = op_ino {
+                self.persistence_op_inodes.insert(idx, ino);
+            }
             self.persistence_log.push(op);
+        }
+    }
+
+    fn mark_persistence_writes_discarded(&mut self, path: &str, ino_opt: Option<u64>) {
+        if self.persistence_log.is_empty() {
+            return;
+        }
+        for (idx, op) in self.persistence_log.iter().enumerate() {
+            let matches_target = match op {
+                PersistenceOp::Write { path: p, .. } | PersistenceOp::SetSize { path: p, .. } => {
+                    match (ino_opt, self.persistence_op_inodes.get(&idx).copied()) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => p == path,
+                    }
+                }
+                _ => false,
+            };
+            if matches_target {
+                self.persistence_discarded_ops.insert(idx);
+            }
         }
     }
 
@@ -796,6 +840,8 @@ impl DetVfs {
             pending_dir_renames: self.pending_dir_renames.clone(),
             volatile_healed_sectors: self.volatile_healed_sectors.clone(),
             persistence_write_bytes: self.persistence_write_bytes.clone(),
+            persistence_op_inodes: self.persistence_op_inodes.clone(),
+            persistence_discarded_ops: self.persistence_discarded_ops.clone(),
         }
     }
 
@@ -845,6 +891,8 @@ impl DetVfs {
         self.pending_dir_renames = snap.pending_dir_renames.clone();
         self.volatile_healed_sectors = snap.volatile_healed_sectors.clone();
         self.persistence_write_bytes = snap.persistence_write_bytes.clone();
+        self.persistence_op_inodes = snap.persistence_op_inodes.clone();
+        self.persistence_discarded_ops = snap.persistence_discarded_ops.clone();
     }
 
     /// Increments the open descriptor reference count for `ino` so POSIX unlink-while-open
@@ -1326,6 +1374,15 @@ impl DetVfs {
             h.update(&(idx as u64).to_le_bytes());
             h.update(&(bytes.len() as u64).to_le_bytes());
             h.update(bytes);
+        }
+        h.update(&(self.persistence_op_inodes.len() as u64).to_le_bytes());
+        for (&idx, &ino) in &self.persistence_op_inodes {
+            h.update(&(idx as u64).to_le_bytes());
+            h.update(&ino.to_le_bytes());
+        }
+        h.update(&(self.persistence_discarded_ops.len() as u64).to_le_bytes());
+        for &idx in &self.persistence_discarded_ops {
+            h.update(&(idx as u64).to_le_bytes());
         }
         PageHash(*h.finalize().as_bytes())
     }
@@ -2176,6 +2233,10 @@ impl DetVfs {
 
     /// Removes a regular file or symbolic link (rejects directories with `IsDirectory`).
     pub fn unlink(&mut self, path: &str) -> Result<(), VfsError> {
+        self.unlink_inner(path, true)
+    }
+
+    fn unlink_inner(&mut self, path: &str, record_log: bool) -> Result<(), VfsError> {
         let p = self.resolve_path_following(path, false)?;
         let parent = Self::parent_dir(&p).to_string();
         if self.symlink_target(&p).is_some() {
@@ -2186,7 +2247,9 @@ impl DetVfs {
             self.inodes.remove(&p);
             self.times.remove(&p);
             self.stamp_modified(&parent);
-            self.record_op(PersistenceOp::Unlink { path: p });
+            if record_log {
+                self.record_op(PersistenceOp::Unlink { path: p });
+            }
             return Ok(());
         }
         if self.dir_exists(&p) {
@@ -2228,7 +2291,9 @@ impl DetVfs {
             self.orphan_times.insert(ino, orphan_times_snap);
         }
         self.stamp_modified(&parent);
-        self.record_op(PersistenceOp::Unlink { path: p });
+        if record_log {
+            self.record_op(PersistenceOp::Unlink { path: p });
+        }
         Ok(())
     }
 
@@ -2411,9 +2476,9 @@ impl DetVfs {
             let old_ino = self.inodes.get(&old_p).copied();
             let old_times = self.times_for(&old_p);
             if self.entry_exists(&new_p) {
-                self.unlink(&new_p)?;
+                self.unlink_inner(&new_p, false)?;
             }
-            self.unlink(&old_p)?;
+            self.unlink_inner(&old_p, false)?;
             self.pending_unlink_symlinks.remove(&new_p);
             self.pending_symlinks.insert(new_p.clone(), target);
             if let Some(ino) = old_ino {
@@ -2451,7 +2516,7 @@ impl DetVfs {
         let src_was_durable = self.durable_files.contains_key(&old_p)
             || old_ino.is_some_and(|i| self.durable_inodes.contains_key(&i));
         if self.symlink_target(&new_p).is_some() {
-            self.unlink(&new_p)?;
+            self.unlink_inner(&new_p, false)?;
         } else if let Some(&dst_ino) = self.inodes.get(&new_p)
             && Some(dst_ino) != old_ino
             && self.open_inode_refs.get(&dst_ino).copied().unwrap_or(0) > 0
@@ -2474,7 +2539,7 @@ impl DetVfs {
                     .collect()
             })
             .unwrap_or_default();
-        self.unlink(&old_p)?;
+        self.unlink_inner(&old_p, false)?;
         if let Some(ino) = old_ino {
             // `old_ino` is being re-linked at `new_p`, not orphaned; restore latent bitrot.
             self.orphan_inodes.remove(&ino);
@@ -2561,6 +2626,8 @@ impl DetVfs {
                     }
                 }
             }
+            let ino_opt = self.inodes.get(&p).copied();
+            self.mark_persistence_writes_discarded(&p, ino_opt);
             return Err(VfsError::Io);
         }
         // Phantom-write fault (lying SSD/NVMe volatile write cache): returns Ok(()) and clears
@@ -2593,7 +2660,10 @@ impl DetVfs {
                     }
                 }
             }
-            // Phantom sync dropped dirty sectors without persisting them; do NOT record SyncFile barrier.
+            // Phantom sync dropped dirty sectors without persisting them; exclude them from
+            // prefix replay and do NOT record a SyncFile barrier.
+            let ino_opt = self.inodes.get(&p).copied();
+            self.mark_persistence_writes_discarded(&p, ino_opt);
             return Ok(());
         }
         // Real Linux page-cache semantics: if no sectors or size are marked dirty (including after
@@ -3236,6 +3306,8 @@ impl DetVfs {
         self.volatile_healed_sectors.clear();
         self.persistence_log.clear();
         self.persistence_write_bytes.clear();
+        self.persistence_op_inodes.clear();
+        self.persistence_discarded_ops.clear();
 
         let durable_dirs_snapshot = self.durable_dirs.clone();
         let has_durable_ancestors = |path: &str| -> bool {
@@ -3522,17 +3594,21 @@ impl DetVfs {
             // rename is only considered durable once both parent directories have been synced.
             let mut rename_parent_sync: BTreeMap<usize, (bool, bool)> = BTreeMap::new();
             for (idx, op) in self.persistence_log.iter().enumerate() {
+                if self.persistence_discarded_ops.contains(&idx) {
+                    continue;
+                }
                 match op {
                     PersistenceOp::SyncFile { path } => {
-                        let sync_ino = self.inodes.get(path).copied();
+                        let sync_ino = self.persistence_op_inodes.get(&idx).copied();
                         unsynced_indices.retain(|&i| {
                             !matches!(
                                 &self.persistence_log[i],
                                 PersistenceOp::Write { path: p, .. }
                                     | PersistenceOp::SetSize { path: p, .. }
-                                    if p == path
-                                        || (sync_ino.is_some()
-                                            && self.inodes.get(p).copied() == sync_ino)
+                                    if match (sync_ino, self.persistence_op_inodes.get(&i).copied()) {
+                                        (Some(a), Some(b)) => a == b,
+                                        _ => p == path,
+                                    }
                             )
                         });
                     }
@@ -5307,6 +5383,7 @@ mod tests {
     #[test]
     fn phantom_sync_does_not_emit_syncfile_barrier_in_persistence_log() {
         let mut vfs = DetVfs::new();
+        vfs.enable_persistence_log(true);
         vfs.set_disk_faults(DiskFaultConfig {
             phantom_write_prob_ppm: 1_000_000,
             ..Default::default()
@@ -5316,11 +5393,25 @@ mod tests {
         vfs.write_at("/wal", 0, b"entry1").unwrap();
         vfs.sync_file("/wal").unwrap();
         assert!(
+            vfs.persistence_log
+                .iter()
+                .any(|op| matches!(op, PersistenceOp::Write { path, .. } if path == "/wal")),
+            "persistence log must be active and record the write"
+        );
+        assert!(
             !vfs.persistence_log
                 .iter()
                 .any(|op| matches!(op, PersistenceOp::SyncFile { path } if path == "/wal")),
             "phantom sync must not record a SyncFile durability barrier"
         );
+        for img in vfs.enumerate_crash_images(16, Seed64(1)) {
+            assert_ne!(
+                img.vfs.read_at("/wal", 0, 64).unwrap_or_default(),
+                b"entry1",
+                "phantom-discarded write must not resurrect via prefix replay ({})",
+                img.label
+            );
+        }
     }
 
     #[test]
