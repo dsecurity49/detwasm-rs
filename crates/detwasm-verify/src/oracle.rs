@@ -2861,7 +2861,7 @@ pub fn check_elle_isolation(txns: &[ElleTxnOp]) -> ElleIsolationReport {
                                     if min_w != ti && min_w != w_ti {
                                         raw_edges.push((ti as u32, min_w as u32, EDGE_RT_RW));
                                     }
-                                    for &(_, _, next_w) in rt_writers[pos..].iter().take(64) {
+                                    for &(_, _, next_w) in &rt_writers[pos..] {
                                         if next_w != ti && next_w != w_ti && next_w != min_w {
                                             raw_edges.push((ti as u32, next_w as u32, EDGE_RT_RW));
                                         }

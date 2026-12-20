@@ -251,9 +251,8 @@ impl ModuleSymInfo {
                     return Some((file, line, col));
                 }
             }
-            if let Some((_, file, line, col)) = best_match {
-                return Some((file, line, col));
-            }
+            // Do not match arbitrary trailing offsets if a DWARF line sequence was truncated
+            // without an `end_sequence` row providing an upper bound.
         }
         None
     }

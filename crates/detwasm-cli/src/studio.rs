@@ -447,92 +447,92 @@ enum WsClientFrame {
 }
 
 /// Reads and unmasks a single RFC 6455 client WebSocket frame with bounded payload size.
-fn read_ws_client_frame<R: std::io::Read>(reader: &mut R) -> WsClientFrame {
-    let mut b0 = [0u8; 1];
-    match reader.read(&mut b0) {
-        Ok(0) => return WsClientFrame::Closed,
-        Ok(_) => {}
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ) =>
-        {
-            return WsClientFrame::Timeout;
-        }
-        Err(_) => return WsClientFrame::Closed,
+fn try_parse_ws_client_frame(buf: &mut Vec<u8>) -> Option<WsClientFrame> {
+    if buf.len() < 2 {
+        return None;
     }
-    let mut b1 = [0u8; 1];
-    if reader.read_exact(&mut b1).is_err() {
-        return WsClientFrame::Closed;
-    }
-    let fin = (b0[0] & 0x80) != 0;
+    let b0 = buf[0];
+    let b1 = buf[1];
+    let fin = (b0 & 0x80) != 0;
     // RFC 6455 §5.2: RSV1..RSV3 must be 0 when no extensions are negotiated.
-    if (b0[0] & 0x70) != 0 {
-        return WsClientFrame::ProtocolError;
+    if (b0 & 0x70) != 0 {
+        buf.clear();
+        return Some(WsClientFrame::ProtocolError);
     }
-    let opcode = b0[0] & 0x0F;
-    let masked = (b1[0] & 0x80) != 0;
-    let len7 = (b1[0] & 0x7F) as u64;
+    let opcode = b0 & 0x0F;
+    let masked = (b1 & 0x80) != 0;
+    let len7 = (b1 & 0x7F) as u64;
     if !masked {
-        return WsClientFrame::ProtocolError;
+        buf.clear();
+        return Some(WsClientFrame::ProtocolError);
     }
-    let payload_len = match len7 {
-        0..=125 => len7 as usize,
+    let (header_len, payload_len) = match len7 {
+        0..=125 => (2usize, len7 as usize),
         126 => {
-            let mut ext = [0u8; 2];
-            if reader.read_exact(&mut ext).is_err() {
-                return WsClientFrame::Closed;
+            if buf.len() < 4 {
+                return None;
             }
-            let len16 = u16::from_be_bytes(ext);
+            let len16 = u16::from_be_bytes([buf[2], buf[3]]);
             if len16 < 126 {
-                return WsClientFrame::ProtocolError;
+                buf.clear();
+                return Some(WsClientFrame::ProtocolError);
             }
-            len16 as usize
+            (4usize, len16 as usize)
         }
         127 => {
-            let mut ext = [0u8; 8];
-            if reader.read_exact(&mut ext).is_err() {
-                return WsClientFrame::Closed;
+            if buf.len() < 10 {
+                return None;
             }
-            let len64 = u64::from_be_bytes(ext);
+            let len64 = u64::from_be_bytes([
+                buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
+            ]);
             if (len64 >> 63) != 0
                 || len64 < 65_536
                 || len64 > STUDIO_MAX_WS_CLIENT_PAYLOAD_BYTES as u64
             {
-                return WsClientFrame::ProtocolError;
+                buf.clear();
+                return Some(WsClientFrame::ProtocolError);
             }
-            len64 as usize
+            (10usize, len64 as usize)
         }
-        _ => return WsClientFrame::ProtocolError,
+        _ => {
+            buf.clear();
+            return Some(WsClientFrame::ProtocolError);
+        }
     };
     let is_control = opcode >= 0x8;
     if is_control && (!fin || payload_len > 125) {
-        return WsClientFrame::ProtocolError;
+        buf.clear();
+        return Some(WsClientFrame::ProtocolError);
     }
     if payload_len > STUDIO_MAX_WS_CLIENT_PAYLOAD_BYTES {
-        return WsClientFrame::ProtocolError;
+        buf.clear();
+        return Some(WsClientFrame::ProtocolError);
     }
-    let mut mask = [0u8; 4];
-    if reader.read_exact(&mut mask).is_err() {
-        return WsClientFrame::Closed;
+    let total_len = header_len + 4 + payload_len;
+    if buf.len() < total_len {
+        return None;
     }
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 && reader.read_exact(&mut payload).is_err() {
-        return WsClientFrame::Closed;
-    }
+    let mask = [
+        buf[header_len],
+        buf[header_len + 1],
+        buf[header_len + 2],
+        buf[header_len + 3],
+    ];
+    let mut payload = buf[header_len + 4..total_len].to_vec();
+    buf.drain(..total_len);
     for (idx, byte) in payload.iter_mut().enumerate() {
         *byte ^= mask[idx & 3];
     }
-    match opcode {
+    Some(match opcode {
         0x8 => {
             if payload.len() == 1 {
-                return WsClientFrame::ProtocolError;
+                return Some(WsClientFrame::ProtocolError);
             }
             if payload.len() >= 2 {
                 let code = u16::from_be_bytes([payload[0], payload[1]]);
                 if !is_valid_ws_close_code(code) || std::str::from_utf8(&payload[2..]).is_err() {
-                    return WsClientFrame::ProtocolError;
+                    return Some(WsClientFrame::ProtocolError);
                 }
             }
             WsClientFrame::Close(payload)
@@ -540,7 +540,45 @@ fn read_ws_client_frame<R: std::io::Read>(reader: &mut R) -> WsClientFrame {
         0x9 => WsClientFrame::Ping(payload),
         0x0 | 0x1 | 0x2 | 0xA => WsClientFrame::Other,
         _ => WsClientFrame::ProtocolError,
+    })
+}
+
+fn read_ws_client_frame_buffered<R: std::io::Read>(
+    reader: &mut R,
+    pending: &mut Vec<u8>,
+) -> WsClientFrame {
+    let max_frame_bytes = 14 + STUDIO_MAX_WS_CLIENT_PAYLOAD_BYTES;
+    loop {
+        if let Some(frame) = try_parse_ws_client_frame(pending) {
+            return frame;
+        }
+        if pending.len() >= max_frame_bytes {
+            pending.clear();
+            return WsClientFrame::ProtocolError;
+        }
+        let mut tmp = [0u8; 2048];
+        let want = tmp.len().min(max_frame_bytes - pending.len());
+        match reader.read(&mut tmp[..want]) {
+            Ok(0) => return WsClientFrame::Closed,
+            Ok(n) => pending.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return WsClientFrame::Timeout;
+            }
+            Err(_) => return WsClientFrame::Closed,
+        }
     }
+}
+
+#[cfg(test)]
+fn read_ws_client_frame<R: std::io::Read>(reader: &mut R) -> WsClientFrame {
+    let mut pending = Vec::new();
+    read_ws_client_frame_buffered(reader, &mut pending)
 }
 
 /// CoW checkpoint-accelerated simulation timeline supporting `< 20 ms` scrubbing.
@@ -1184,6 +1222,7 @@ fn handle_client_with_timeout(
             let mut heartbeat_seq: u64 = 0;
             let mut last_sent_step: Option<u64> = None;
             let mut last_sent_seq_id: Option<u64> = None;
+            let mut ws_pending: Vec<u8> = Vec::new();
             let mut idle_ticks = 0u32;
             'ws_loop: while !shutdown.load(Ordering::Acquire) {
                 let frame = latest_frame
@@ -1201,6 +1240,8 @@ fn handle_client_with_timeout(
                     last_sent_step = Some(frame.step);
                     if let Some(last_ev) = frame.recent_events.last() {
                         last_sent_seq_id = Some(last_ev.seq_id);
+                    } else if delta.frame_type == "full" {
+                        last_sent_seq_id = None;
                     }
                     idle_ticks = 0;
                     if let Ok(json) = serde_json::to_vec(&delta) {
@@ -1242,7 +1283,7 @@ fn handle_client_with_timeout(
                         .saturating_duration_since(now_inst)
                         .max(Duration::from_millis(1));
                     let _ = reader.get_ref().set_read_timeout(Some(wait));
-                    match read_ws_client_frame(&mut reader) {
+                    match read_ws_client_frame_buffered(&mut reader, &mut ws_pending) {
                         WsClientFrame::Ping(payload) => {
                             let pong = encode_ws_frame(0x8A, &payload);
                             if stream.write_all(&pong).is_err() || stream.flush().is_err() {
@@ -1277,7 +1318,7 @@ fn handle_client_with_timeout(
                 &mut stream,
                 "400 Bad Request",
                 "text/plain",
-                b"missing Sec-WebSocket-Key",
+                b"invalid or missing Sec-WebSocket-Key",
             );
         }
         return;
@@ -2072,5 +2113,68 @@ mod tests {
             read_ws_client_frame(&mut std::io::Cursor::new(&bad_close)),
             WsClientFrame::ProtocolError
         ));
+    }
+
+    #[test]
+    fn ws_frame_reader_resumes_partial_frame_across_timeout() {
+        struct SplitTimeoutReader {
+            part1: Vec<u8>,
+            part2: Vec<u8>,
+            stage: usize,
+        }
+        impl std::io::Read for SplitTimeoutReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.stage {
+                    0 => {
+                        self.stage = 1;
+                        let n = self.part1.len().min(buf.len());
+                        buf[..n].copy_from_slice(&self.part1[..n]);
+                        Ok(n)
+                    }
+                    1 => {
+                        self.stage = 2;
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "timeout",
+                        ))
+                    }
+                    2 => {
+                        self.stage = 3;
+                        let n = self.part2.len().min(buf.len());
+                        buf[..n].copy_from_slice(&self.part2[..n]);
+                        Ok(n)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        // Masked Ping frame with 2-byte payload "hi" split mid-header across a WouldBlock timeout.
+        let mask = [0x11, 0x22, 0x33, 0x44];
+        let frame = [
+            0x89,
+            0x82,
+            mask[0],
+            mask[1],
+            mask[2],
+            mask[3],
+            b'h' ^ mask[0],
+            b'i' ^ mask[1],
+        ];
+        let mut r = SplitTimeoutReader {
+            part1: frame[..3].to_vec(),
+            part2: frame[3..].to_vec(),
+            stage: 0,
+        };
+        let mut pending = Vec::new();
+        assert!(matches!(
+            read_ws_client_frame_buffered(&mut r, &mut pending),
+            WsClientFrame::Timeout
+        ));
+        assert_eq!(pending.len(), 3);
+        assert!(matches!(
+            read_ws_client_frame_buffered(&mut r, &mut pending),
+            WsClientFrame::Ping(p) if p == b"hi"
+        ));
+        assert!(pending.is_empty());
     }
 }

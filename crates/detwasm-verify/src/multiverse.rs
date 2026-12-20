@@ -884,7 +884,7 @@ where
         // while expanding each parent, `candidate_cap = max_live_snaps - (active_parents + 1)`
         // grows as parents are released so live snapshots (`active_parents + next_candidates + 1`)
         // never exceed `max_live_snaps` while still supporting up to `max_live_snaps - 2` beam width.
-        let beam_width = width.max(1).min(max_live_snaps.saturating_sub(2));
+        let beam_width = width.max(1).min(max_live_snaps.saturating_sub(1).max(1));
         let mut current_level: VecDeque<(SnapshotId, usize, Vec<u64>, Vec<String>)> = frontier;
         let mut seen_cov_edges: BTreeSet<u32> = BTreeSet::new();
 
@@ -995,7 +995,7 @@ where
                     // (`active_parents + next_candidates.len() + 1`) NEVER exceed `max_live_snaps`.
                     let active_parents = current_level.len() + 1;
                     let candidate_cap = max_live_snaps
-                        .saturating_sub(active_parents + 1)
+                        .saturating_sub(active_parents)
                         .min(beam_width);
                     if active_parents + next_candidates.len() + 1 > max_live_snaps {
                         if next_depth < cfg.max_depth {
