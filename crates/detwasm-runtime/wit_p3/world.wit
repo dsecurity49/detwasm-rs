@@ -27,3 +27,11 @@ world detwasm-p3-command {
 
   export wasi:cli/run@0.3.0;
 }
+
+world detwasm-p3-http-service {
+  include wasi:http/service@0.3.0;
+}
+
+world detwasm-p3-http-middleware {
+  include wasi:http/middleware@0.3.0;
+}

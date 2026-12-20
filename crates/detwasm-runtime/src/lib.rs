@@ -30,6 +30,8 @@ pub mod sockets;
 pub mod vfs;
 /// Shared WASI virtual clock, fault specification, and cluster manifest primitives.
 pub mod wasi_core;
+/// Deterministic WASI 0.3.0 (`wasi:http@0.3.0`) service and middleware chaos harness.
+pub mod wasi_http_p3;
 /// Pure-Rust deterministic WASI Preview 1 (`wasi_snapshot_preview1`) host.
 pub mod wasi_p1;
 /// Deterministic WASI 0.2.12 Component Model single-node and cluster host.
