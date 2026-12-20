@@ -709,6 +709,7 @@ impl TrackedRegion {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut armed_by_pagemap = false;
         #[cfg(target_os = "linux")]
         if let Some(pm) = self.pagemap_scan.as_ref()
