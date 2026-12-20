@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -122,6 +123,7 @@ pub struct DetWasiP3Host {
     insecure_seed: (u64, u64),
     limits: StoreLimits,
     wait_deadlines: Arc<Mutex<BTreeMap<u64, u64>>>,
+    crashed: Arc<AtomicBool>,
     next_timer_id: u64,
     next_rep: u32,
     descriptors: BTreeMap<u32, P3DescriptorBacking>,
@@ -166,6 +168,7 @@ impl DetWasiP3Host {
             insecure_seed,
             limits,
             wait_deadlines: Arc::new(Mutex::new(BTreeMap::new())),
+            crashed: Arc::new(AtomicBool::new(false)),
             next_timer_id: 1,
             next_rep: 1,
             descriptors: BTreeMap::new(),
@@ -184,10 +187,12 @@ impl DetWasiP3Host {
         vfs: Arc<Mutex<DetVfs>>,
         shared: Arc<Mutex<ClusterShared>>,
         wait_deadlines: Arc<Mutex<BTreeMap<u64, u64>>>,
+        crashed: Arc<AtomicBool>,
     ) -> Self {
         let mut h = Self::new(cfg, DetVfs::new(), shared);
         h.vfs = vfs;
         h.wait_deadlines = wait_deadlines;
+        h.crashed = crashed;
         h
     }
 
@@ -525,6 +530,7 @@ struct VfsWriteConsumer {
     vfs: Arc<Mutex<DetVfs>>,
     shared: Arc<Mutex<ClusterShared>>,
     wait_deadlines: Arc<Mutex<BTreeMap<u64, u64>>>,
+    crashed: Arc<AtomicBool>,
     timer_id: u64,
     pending_write: Option<(Vec<u8>, u64)>,
     path: String,
@@ -641,10 +647,9 @@ impl<D> StreamConsumer<D> for VfsWriteConsumer {
                 return Poll::Ready(Ok(StreamResult::Dropped));
             }
         }
-        let cap = incoming.clamp(1, 65536);
-        let mut chunk = Vec::with_capacity(cap);
-        source.read(&mut store, &mut chunk)?;
-        if chunk.is_empty() {
+        if incoming == 0 {
+            let mut empty = Vec::new();
+            source.read(&mut store, &mut empty)?;
             return Poll::Ready(Ok(StreamResult::Completed));
         }
         let lat_ns = this
@@ -652,7 +657,17 @@ impl<D> StreamConsumer<D> for VfsWriteConsumer {
             .lock()
             .unwrap()
             .sample_io_latency_ns(crate::vfs::DiskOpKind::Write);
-        if lat_ns > 0 && !finish {
+        // Never skip simulated write latency on cancellation (`finish == true`).
+        if lat_ns > 0 && finish {
+            return Poll::Ready(Ok(StreamResult::Cancelled));
+        }
+        let cap = incoming.clamp(1, 65536);
+        let mut chunk = Vec::with_capacity(cap);
+        source.read(&mut store, &mut chunk)?;
+        if chunk.is_empty() {
+            return Poll::Ready(Ok(StreamResult::Completed));
+        }
+        if lat_ns > 0 {
             let mut sh = this.shared.lock().unwrap();
             let deadline_ns = sh.now.0.saturating_add(lat_ns);
             this.pending_write = Some((chunk, deadline_ns));
@@ -672,9 +687,14 @@ impl Drop for VfsWriteConsumer {
         if let Ok(mut dl) = self.wait_deadlines.lock() {
             dl.remove(&self.timer_id);
         }
-        // Flush any accepted buffered chunk before releasing the open inode so data is never silently lost.
+        // Flush any accepted buffered chunk on graceful drop, but discard it on power-loss crash
+        // so dropping the crashed Store never commits a future-dated pending write into VFS.
         let drop_err = if let Some((chunk, _)) = self.pending_write.take() {
-            self.commit_chunk_inner(&chunk).err()
+            if self.crashed.load(Ordering::SeqCst) {
+                None
+            } else {
+                self.commit_chunk_inner(&chunk).err()
+            }
         } else {
             None
         };
@@ -1216,6 +1236,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             vfs,
             shared,
             wait_deadlines,
+            crashed,
             timer_id,
             desc,
         ) = {
@@ -1229,6 +1250,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 host.vfs.clone(),
                 host.shared.clone(),
                 host.wait_deadlines.clone(),
+                host.crashed.clone(),
                 tid,
                 host.descriptors.get(&self_.rep()).cloned(),
             )
@@ -1280,6 +1302,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 vfs,
                 shared,
                 wait_deadlines,
+                crashed,
                 timer_id,
                 pending_write: None,
                 path: d.path,
@@ -1307,6 +1330,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             vfs,
             shared,
             wait_deadlines,
+            crashed,
             timer_id,
             desc,
         ) = {
@@ -1320,6 +1344,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 host.vfs.clone(),
                 host.shared.clone(),
                 host.wait_deadlines.clone(),
+                host.crashed.clone(),
                 tid,
                 host.descriptors.get(&self_.rep()).cloned(),
             )
@@ -1365,6 +1390,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 vfs,
                 shared,
                 wait_deadlines,
+                crashed,
                 timer_id,
                 pending_write: None,
                 path: d.path,
@@ -2755,6 +2781,8 @@ impl sockets::types::HostTcpSocket for DetWasiP3Host {
 
     fn drop(&mut self, rep: Resource<ResP3TcpSocket>) -> wasmtime::Result<()> {
         if let Some(id) = self.tcp_sockets.remove(&rep.rep()) {
+            self.tcp_send_started.remove(&id);
+            self.tcp_recv_started.remove(&id);
             if let Some(lease) = self.tcp_leases.remove(&rep.rep()) {
                 // Shared ownership: closes underlying socket only when all derived streams also drop.
                 drop(lease);
@@ -3409,6 +3437,7 @@ impl DetWasiP3Cluster {
         component: Component,
         vfs: Arc<Mutex<DetVfs>>,
         wait_deadlines: Arc<Mutex<BTreeMap<u64, u64>>>,
+        crashed: Arc<AtomicBool>,
     ) -> Result<P3NodeFuture, DetError> {
         let mut linker: Linker<DetWasiP3Host> = Linker::new(&engine);
         let mut link_opts = bindings::LinkOptions::default();
@@ -3417,7 +3446,7 @@ impl DetWasiP3Cluster {
             .map_err(|e| DetError::Runtime(format!("link wasip3 cluster host: {e}")))?;
 
         let fuel_budget = cfg.fuel_budget;
-        let host = DetWasiP3Host::new_clustered(cfg, vfs, shared.clone(), wait_deadlines);
+        let host = DetWasiP3Host::new_clustered(cfg, vfs, shared.clone(), wait_deadlines, crashed);
         let mut store = Store::new(&engine, host);
         store.limiter(|s| &mut s.limits);
         store
@@ -3485,11 +3514,13 @@ impl DetWasiP3Cluster {
         let mut live_vfs: Vec<Arc<Mutex<DetVfs>>> = Vec::with_capacity(n);
         let mut tasks: Vec<Option<P3NodeFuture>> = Vec::with_capacity(n);
         let mut deadlines: Vec<Arc<Mutex<BTreeMap<u64, u64>>>> = Vec::with_capacity(n);
+        let mut crashed_flags: Vec<Arc<AtomicBool>> = Vec::with_capacity(n);
         let mut outcomes: Vec<Option<WasiRunOutcome>> = (0..n).map(|_| None).collect();
 
         for (cfg, comp, vfs) in self.nodes.drain(..) {
             let shared_vfs = Arc::new(Mutex::new(vfs));
             let dl = Arc::new(Mutex::new(BTreeMap::new()));
+            let crashed = Arc::new(AtomicBool::new(false));
             let fut = Self::spawn_node_task(
                 self.engine.clone(),
                 self.shared.clone(),
@@ -3497,11 +3528,13 @@ impl DetWasiP3Cluster {
                 comp.clone(),
                 shared_vfs.clone(),
                 dl.clone(),
+                crashed.clone(),
             )?;
             node_cfgs.push(cfg);
             node_comps.push(comp);
             live_vfs.push(shared_vfs);
             deadlines.push(dl);
+            crashed_flags.push(crashed);
             tasks.push(Some(fut));
         }
 
@@ -3679,6 +3712,9 @@ impl DetWasiP3Cluster {
                                 sh.io_progress = true;
                                 sh.wake_all_p3();
                             }
+                            // Signal power loss BEFORE dropping the Store so VfsWriteConsumer::drop
+                            // discards in-flight latency-delayed writes rather than committing them.
+                            crashed_flags[pos].store(true, Ordering::SeqCst);
                             let was_active = tasks[pos].take().is_some();
                             deadlines[pos].lock().unwrap().clear();
                             let crash_seed = detwasm_types::Seed64(
@@ -3704,6 +3740,7 @@ impl DetWasiP3Cluster {
                                 node_cfgs[pos].incarnation += 1;
                                 node_cfgs[pos].args = new_args;
                                 let dl = Arc::new(Mutex::new(BTreeMap::new()));
+                                let crashed = Arc::new(AtomicBool::new(false));
                                 let fut = Self::spawn_node_task(
                                     self.engine.clone(),
                                     self.shared.clone(),
@@ -3711,8 +3748,10 @@ impl DetWasiP3Cluster {
                                     node_comps[pos].clone(),
                                     live_vfs[pos].clone(),
                                     dl.clone(),
+                                    crashed.clone(),
                                 )?;
                                 deadlines[pos] = dl;
+                                crashed_flags[pos] = crashed;
                                 tasks[pos] = Some(fut);
                             } else if was_active {
                                 let (now, sm) = {
@@ -4092,6 +4131,7 @@ mod tests {
             vfs: vfs_arc.clone(),
             shared: shared.clone(),
             wait_deadlines: Arc::new(Mutex::new(BTreeMap::new())),
+            crashed: Arc::new(AtomicBool::new(false)),
             timer_id: 1,
             pending_write: Some((b"flushed-on-drop".to_vec(), 9_000_000)),
             path: "/wall.dat".into(),
@@ -4126,6 +4166,7 @@ mod tests {
                 vfs: vfs_arc.clone(),
                 shared,
                 wait_deadlines: Arc::new(Mutex::new(BTreeMap::new())),
+                crashed: Arc::new(AtomicBool::new(false)),
                 timer_id: 2,
                 pending_write: Some((vec![b'X'; 64], 10_000_000)),
                 path: "/wall.dat".into(),
@@ -4161,6 +4202,7 @@ mod tests {
             vfs: vfs_arc.clone(),
             shared,
             wait_deadlines: deadlines.clone(),
+            crashed: Arc::new(AtomicBool::new(false)),
             timer_id: 77,
             pending_write: Some((b"must-not-commit".to_vec(), 9_000_000)),
             path: "/cancel.dat".into(),
@@ -4650,6 +4692,7 @@ mod tests {
                 vfs: vfs_arc.clone(),
                 shared,
                 wait_deadlines: Arc::new(Mutex::new(BTreeMap::new())),
+                crashed: Arc::new(AtomicBool::new(false)),
                 timer_id: 2,
                 pending_write: None,
                 path: "/ephemeral.txt".into(),
@@ -4669,5 +4712,62 @@ mod tests {
             vfs_arc.lock().unwrap().stat_inode(ino),
             Err(VfsError::NotFound)
         );
+    }
+
+    #[test]
+    fn p3_vfs_write_consumer_power_loss_crash_discards_pending_write_on_drop() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/crash.dat", true, false, true).unwrap();
+        let vfs_arc = Arc::new(Mutex::new(vfs));
+        let shared = Arc::new(Mutex::new(ClusterShared::new(
+            SimTimeNs(5_000_000),
+            DetSocketHub::new(),
+        )));
+        let crashed = Arc::new(AtomicBool::new(false));
+        let comp = CompletionState::<filesystem::types::ErrorCode>::new(false);
+        let consumer = VfsWriteConsumer {
+            node_id: NodeId(0),
+            clock_offset_ns: 0,
+            clock_drift_ppm: 0,
+            vfs: vfs_arc.clone(),
+            shared,
+            wait_deadlines: Arc::new(Mutex::new(BTreeMap::new())),
+            crashed: crashed.clone(),
+            timer_id: 99,
+            pending_write: Some((b"future-write-must-not-commit".to_vec(), 50_000_000)),
+            path: "/crash.dat".into(),
+            ino: None,
+            offset: 0,
+            append: false,
+            completion: comp.clone(),
+        };
+        crashed.store(true, Ordering::SeqCst);
+        drop(consumer);
+        let data = vfs_arc
+            .lock()
+            .unwrap()
+            .read_at("/crash.dat", 0, 64)
+            .unwrap();
+        assert!(
+            data.is_empty(),
+            "PowerLossCrash drop must not commit future-dated pending_write"
+        );
+    }
+
+    #[test]
+    fn p3_host_tcp_socket_drop_prunes_started_sets() {
+        let shared = Arc::new(Mutex::new(ClusterShared::new(
+            SimTimeNs(0),
+            DetSocketHub::new(),
+        )));
+        let mut host = DetWasiP3Host::new(DetWasiConfig::default(), DetVfs::new(), shared.clone());
+        let id = shared.lock().unwrap().sockets.create_tcp(NodeId(0));
+        let rep = host.alloc_rep();
+        host.tcp_sockets.insert(rep, id);
+        host.tcp_send_started.insert(id);
+        host.tcp_recv_started.insert(id);
+        sockets::types::HostTcpSocket::drop(&mut host, Resource::new_own(rep)).unwrap();
+        assert!(!host.tcp_send_started.contains(&id));
+        assert!(!host.tcp_recv_started.contains(&id));
     }
 }

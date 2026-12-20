@@ -1246,6 +1246,14 @@ impl DetVfs {
             for &sec in &cf.dirty_sectors {
                 h.update(&(sec as u64).to_le_bytes());
             }
+            h.update(&(cf.fsyncgate_lost_sectors.len() as u64).to_le_bytes());
+            for &sec in &cf.fsyncgate_lost_sectors {
+                h.update(&(sec as u64).to_le_bytes());
+            }
+            h.update(&(cf.phantom_lost_sectors.len() as u64).to_le_bytes());
+            for &sec in &cf.phantom_lost_sectors {
+                h.update(&(sec as u64).to_le_bytes());
+            }
         }
         h.update(&(self.orphan_times.len() as u64).to_le_bytes());
         for (&ino, t) in &self.orphan_times {
@@ -1312,6 +1320,12 @@ impl DetVfs {
             let repr = format!("{op:?}");
             h.update(&(repr.len() as u64).to_le_bytes());
             h.update(repr.as_bytes());
+        }
+        h.update(&(self.persistence_write_bytes.len() as u64).to_le_bytes());
+        for (&idx, bytes) in &self.persistence_write_bytes {
+            h.update(&(idx as u64).to_le_bytes());
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
         }
         PageHash(*h.finalize().as_bytes())
     }
@@ -2172,6 +2186,7 @@ impl DetVfs {
             self.inodes.remove(&p);
             self.times.remove(&p);
             self.stamp_modified(&parent);
+            self.record_op(PersistenceOp::Unlink { path: p });
             return Ok(());
         }
         if self.dir_exists(&p) {
@@ -3503,15 +3518,21 @@ impl DetVfs {
         // 4b. Persistence-log prefix cuts using per-path causal barriers and operation-time bytes.
         if !self.persistence_log.is_empty() && out.len() < max_images {
             let mut unsynced_indices: Vec<usize> = Vec::new();
+            // Track `(from_parent_synced, to_parent_synced)` for cross-directory renames so a
+            // rename is only considered durable once both parent directories have been synced.
+            let mut rename_parent_sync: BTreeMap<usize, (bool, bool)> = BTreeMap::new();
             for (idx, op) in self.persistence_log.iter().enumerate() {
                 match op {
                     PersistenceOp::SyncFile { path } => {
+                        let sync_ino = self.inodes.get(path).copied();
                         unsynced_indices.retain(|&i| {
                             !matches!(
                                 &self.persistence_log[i],
                                 PersistenceOp::Write { path: p, .. }
                                     | PersistenceOp::SetSize { path: p, .. }
                                     if p == path
+                                        || (sync_ino.is_some()
+                                            && self.inodes.get(p).copied() == sync_ino)
                             )
                         });
                     }
@@ -3525,7 +3546,14 @@ impl DetVfs {
                                 p != dir && Self::parent_dir(p) != dir
                             }
                             PersistenceOp::Rename { from, to } => {
-                                Self::parent_dir(from) != dir && Self::parent_dir(to) != dir
+                                let state = rename_parent_sync.entry(i).or_insert((false, false));
+                                if Self::parent_dir(from) == dir {
+                                    state.0 = true;
+                                }
+                                if Self::parent_dir(to) == dir {
+                                    state.1 = true;
+                                }
+                                !(state.0 && state.1)
                             }
                             _ => true,
                         });
@@ -3542,31 +3570,34 @@ impl DetVfs {
                 for &op_idx in &unsynced_indices[..prefix_len] {
                     match &self.persistence_log[op_idx] {
                         PersistenceOp::Write { path, offset, len } => {
+                            // Do not materialize an uncreated/unlinked directory entry or splice
+                            // bytes across a replaced durable inode whose replacement hasn't replayed.
+                            let inode_mismatch = matches!(
+                                (v.durable_path_inodes.get(path), self.inodes.get(path)),
+                                (Some(&dur_ino), Some(&live_ino)) if dur_ino != live_ino
+                            );
+                            if inode_mismatch || !v.durable_files.contains_key(path) {
+                                continue;
+                            }
                             let start = *offset as usize;
+                            let mut updated: Option<Vec<u8>> = None;
                             if let Some(payload) = self.persistence_write_bytes.get(&op_idx) {
-                                let durable = v.durable_files.entry(path.clone()).or_default();
-                                let end = start.saturating_add(payload.len());
-                                if end > durable.len() {
-                                    durable.resize(end, 0);
-                                }
-                                if !payload.is_empty() {
-                                    durable[start..end].copy_from_slice(payload);
-                                    rep.torn_sectors_persisted +=
-                                        payload.len().div_ceil(SECTOR_SIZE);
-                                }
-                                if let Some(ino) = v
-                                    .durable_path_inodes
-                                    .get(path)
-                                    .copied()
-                                    .or_else(|| self.inodes.get(path).copied())
-                                {
-                                    v.durable_inodes.insert(ino, durable.clone());
-                                    v.durable_path_inodes.entry(path.clone()).or_insert(ino);
+                                if let Some(durable) = v.durable_files.get_mut(path) {
+                                    let end = start.saturating_add(payload.len());
+                                    if end > durable.len() {
+                                        durable.resize(end, 0);
+                                    }
+                                    if !payload.is_empty() {
+                                        durable[start..end].copy_from_slice(payload);
+                                        rep.torn_sectors_persisted +=
+                                            payload.len().div_ceil(SECTOR_SIZE);
+                                    }
+                                    updated = Some(durable.clone());
                                 }
                             } else if let Some(cf) = self.cache_files.get(path)
                                 && !cf.unlinked_unfsynced
+                                && let Some(durable) = v.durable_files.get_mut(path)
                             {
-                                let durable = v.durable_files.entry(path.clone()).or_default();
                                 let s = start.min(cf.data.len());
                                 let end = s.saturating_add(*len).min(cf.data.len());
                                 if end > durable.len() {
@@ -3576,37 +3607,71 @@ impl DetVfs {
                                     durable[s..end].copy_from_slice(&cf.data[s..end]);
                                     rep.torn_sectors_persisted += (end - s).div_ceil(SECTOR_SIZE);
                                 }
-                                if let Some(ino) = v
+                                updated = Some(durable.clone());
+                            }
+                            if let Some(new_bytes) = updated
+                                && let Some(ino) = v
                                     .durable_path_inodes
                                     .get(path)
                                     .copied()
                                     .or_else(|| self.inodes.get(path).copied())
-                                {
-                                    v.durable_inodes.insert(ino, durable.clone());
-                                    v.durable_path_inodes.entry(path.clone()).or_insert(ino);
+                            {
+                                v.durable_inodes.insert(ino, new_bytes.clone());
+                                v.durable_path_inodes.entry(path.clone()).or_insert(ino);
+                                let peers: Vec<String> = v
+                                    .durable_path_inodes
+                                    .iter()
+                                    .filter(|(p, i)| **i == ino && *p != path)
+                                    .map(|(p, _)| p.clone())
+                                    .collect();
+                                for peer in peers {
+                                    if let Some(pb) = v.durable_files.get_mut(&peer) {
+                                        *pb = new_bytes.clone();
+                                    }
                                 }
                             }
                         }
                         PersistenceOp::SetSize { path, new_size } => {
-                            if let Some(durable) = v.durable_files.get_mut(path) {
+                            let inode_mismatch = matches!(
+                                (v.durable_path_inodes.get(path), self.inodes.get(path)),
+                                (Some(&dur_ino), Some(&live_ino)) if dur_ino != live_ino
+                            );
+                            if !inode_mismatch && let Some(durable) = v.durable_files.get_mut(path)
+                            {
                                 let target = usize::try_from(*new_size).unwrap_or(durable.len());
                                 durable.resize(target, 0);
+                                let resized = durable.clone();
+                                if let Some(&ino) = v.durable_path_inodes.get(path) {
+                                    v.durable_inodes.insert(ino, resized.clone());
+                                    let peers: Vec<String> = v
+                                        .durable_path_inodes
+                                        .iter()
+                                        .filter(|(p, i)| **i == ino && *p != path)
+                                        .map(|(p, _)| p.clone())
+                                        .collect();
+                                    for peer in peers {
+                                        if let Some(pb) = v.durable_files.get_mut(&peer) {
+                                            *pb = resized.clone();
+                                        }
+                                    }
+                                }
                             }
                         }
                         PersistenceOp::Create { path } => {
                             v.durable_files.entry(path.clone()).or_default();
                             if let Some(&ino) = self.inodes.get(path) {
-                                v.durable_path_inodes.entry(path.clone()).or_insert(ino);
+                                v.durable_path_inodes.insert(path.clone(), ino);
                             }
                         }
                         PersistenceOp::Mkdir { path } => {
                             v.durable_dirs.insert(path.clone());
                             if let Some(&ino) = self.inodes.get(path) {
-                                v.durable_path_inodes.entry(path.clone()).or_insert(ino);
+                                v.durable_path_inodes.insert(path.clone(), ino);
                             }
                         }
                         PersistenceOp::Unlink { path } => {
                             v.durable_files.remove(path);
+                            v.durable_symlinks.remove(path);
                             v.durable_path_inodes.remove(path);
                         }
                         PersistenceOp::Rmdir { path } => {
@@ -3669,6 +3734,13 @@ impl DetVfs {
                             } else if let Some(tgt) = v.durable_symlinks.remove(from) {
                                 v.durable_files.remove(to);
                                 v.durable_symlinks.insert(to.clone(), tgt);
+                            } else if !v.durable_files.contains_key(to)
+                                && let Some(&ino) = self.inodes.get(to)
+                                && let Some(data) = v.durable_inodes.get(&ino).cloned()
+                            {
+                                v.durable_symlinks.remove(to);
+                                v.durable_files.insert(to.clone(), data);
+                                v.durable_path_inodes.insert(to.clone(), ino);
                             }
                             if let Some(ino) = v.durable_path_inodes.remove(from) {
                                 v.durable_path_inodes.insert(to.clone(), ino);
@@ -3677,9 +3749,9 @@ impl DetVfs {
                         PersistenceOp::Link { existing, new_path } => {
                             if let Some(data) = v.durable_files.get(existing).cloned() {
                                 v.durable_files.insert(new_path.clone(), data);
-                            }
-                            if let Some(&ino) = v.durable_path_inodes.get(existing) {
-                                v.durable_path_inodes.insert(new_path.clone(), ino);
+                                if let Some(&ino) = v.durable_path_inodes.get(existing) {
+                                    v.durable_path_inodes.insert(new_path.clone(), ino);
+                                }
                             }
                         }
                         PersistenceOp::Symlink { target, link_path } => {
@@ -5248,6 +5320,97 @@ mod tests {
                 .iter()
                 .any(|op| matches!(op, PersistenceOp::SyncFile { path } if path == "/wal")),
             "phantom sync must not record a SyncFile durability barrier"
+        );
+    }
+
+    #[test]
+    fn persistence_log_step4b_cross_dir_rename_requires_both_parent_syncs() {
+        let mut vfs = DetVfs::new();
+        vfs.enable_persistence_log(true);
+        vfs.mkdir("/a").unwrap();
+        vfs.mkdir("/b").unwrap();
+        vfs.open_file("/a/f.txt", true, false, true).unwrap();
+        vfs.write_at("/a/f.txt", 0, b"payload").unwrap();
+        vfs.sync_file("/a/f.txt").unwrap();
+        vfs.sync_dir("/").unwrap();
+        vfs.sync_dir("/a").unwrap();
+        vfs.sync_dir("/b").unwrap();
+
+        vfs.rename("/a/f.txt", "/b/f.txt").unwrap();
+        // Sync only source parent `/a`; `/b` is not yet synced, so Step 4b must still
+        // include a persistence-log prefix cut where the rename takes effect.
+        vfs.sync_dir("/a").unwrap();
+
+        let images = vfs.enumerate_crash_images(16, Seed64(7));
+        assert!(
+            images
+                .iter()
+                .any(|img| img.label.starts_with("persistence_log_prefix_")),
+            "cross-dir rename with only one parent synced must remain in unsynced prefix cuts"
+        );
+    }
+
+    #[test]
+    fn persistence_log_step4b_write_never_resurrects_uncreated_or_replaced_inode() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/f.txt", true, false, true).unwrap();
+        vfs.write_at("/f.txt", 0, b"OLD_DATA").unwrap();
+        vfs.sync_file("/f.txt").unwrap();
+        vfs.sync_dir("/").unwrap();
+
+        // Replace `/f.txt` BEFORE enabling persistence_log so `Unlink`/`Create` are not in
+        // the log, then write to the new inode. Step 4b must NOT splice new bytes into old inode.
+        vfs.unlink("/f.txt").unwrap();
+        vfs.open_file("/f.txt", true, false, true).unwrap();
+        vfs.enable_persistence_log(true);
+        vfs.write_at("/f.txt", 0, b"NEW").unwrap();
+
+        let images = vfs.enumerate_crash_images(16, Seed64(11));
+        for img in &images {
+            if img.label.starts_with("persistence_log_prefix_") {
+                let data = img.vfs.read_at("/f.txt", 0, 16).unwrap();
+                assert_eq!(
+                    data, b"OLD_DATA",
+                    "Step 4b Write must not splice new-inode bytes into replaced durable inode"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unlink_symlink_logs_persistence_op_and_merkle_covers_write_bytes() {
+        let mut vfs1 = DetVfs::new();
+        vfs1.enable_persistence_log(true);
+        vfs1.symlink("/target", "/sym").unwrap();
+        vfs1.sync_dir("/").unwrap();
+        vfs1.unlink("/sym").unwrap();
+        assert!(
+            vfs1.persistence_log()
+                .iter()
+                .any(|op| matches!(op, PersistenceOp::Unlink { path } if path == "/sym"))
+        );
+
+        let images = vfs1.enumerate_crash_images(16, Seed64(13));
+        assert!(
+            images
+                .iter()
+                .any(|img| img.label.starts_with("persistence_log_prefix_")
+                    && img.vfs.readlink("/sym").is_err()),
+            "Step 4b Unlink must remove durable symlink"
+        );
+
+        let mut a = DetVfs::new();
+        a.enable_persistence_log(true);
+        a.open_file("/x", true, false, true).unwrap();
+        a.write_at("/x", 0, b"AAAA").unwrap();
+        let mut b = a.clone();
+        b.persistence_write_bytes
+            .values_mut()
+            .for_each(|buf| buf.fill(b'B'));
+        assert_ne!(
+            a.merkle_root(),
+            b.merkle_root(),
+            "merkle_root must commit to persistence_write_bytes"
         );
     }
 }
