@@ -137,16 +137,32 @@ mod pagemap_scan {
                 unsafe { libc::close(uffd) };
                 return None;
             }
-            static SHARED_PAGEMAP_FD: std::sync::OnceLock<libc::c_int> = std::sync::OnceLock::new();
-            let pagemap_fd = *SHARED_PAGEMAP_FD.get_or_init(|| unsafe {
-                libc::open(
-                    c"/proc/self/pagemap".as_ptr(),
-                    libc::O_RDONLY | libc::O_CLOEXEC,
-                )
-            });
+            static SHARED_PAGEMAP_FD: std::sync::atomic::AtomicI32 =
+                std::sync::atomic::AtomicI32::new(-1);
+            let mut pagemap_fd = SHARED_PAGEMAP_FD.load(Ordering::Acquire);
             if pagemap_fd < 0 {
-                unsafe { libc::close(uffd) };
-                return None;
+                let opened = unsafe {
+                    libc::open(
+                        c"/proc/self/pagemap".as_ptr(),
+                        libc::O_RDONLY | libc::O_CLOEXEC,
+                    )
+                };
+                if opened < 0 {
+                    unsafe { libc::close(uffd) };
+                    return None;
+                }
+                match SHARED_PAGEMAP_FD.compare_exchange(
+                    -1,
+                    opened,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => pagemap_fd = opened,
+                    Err(existing) => {
+                        unsafe { libc::close(opened) };
+                        pagemap_fd = existing;
+                    }
+                }
             }
             // Probe PAGEMAP_SCAN ioctl on a 1-page range so kernels lacking PAGEMAP_SCAN
             // (e.g. Linux 6.1–6.6) fall back cleanly at initialization rather than at snapshot time.
@@ -657,8 +673,9 @@ impl TrackedRegion {
 
     /// Grows active linear memory without moving [`Self::base_ptr`].
     ///
-    /// Newly mapped pages are set to `PROT_READ` (demand-zeroed by the OS) so reads
-    /// never fault and the first write triggers the normal dirty-page barrier.
+    /// Newly mapped pages are mapped `PROT_READ | PROT_WRITE` (demand-zeroed by the OS) so
+    /// immediate Wasmtime/host writes never fault, and are either WP-armed under `PAGEMAP_SCAN`
+    /// or marked dirty in the bitmap so the next snapshot captures and re-arms them.
     pub fn grow_to(&self, new_len: usize) -> io::Result<()> {
         let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.grow_to_locked(new_len)
@@ -1369,6 +1386,12 @@ impl TrackedRegion {
         F: FnMut(usize, &mut [u8; SNAP_PAGE_SIZE]) -> bool,
     {
         let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if current_tree.is_stripped() || target.is_stripped() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot restore in-place with a stripped PageTree; reconstruct full tree first",
+            ));
+        }
         let cur_len = self.active_len();
         if cur_len > target.byte_len {
             return Err(io::Error::new(
@@ -2039,5 +2062,25 @@ mod tests {
         let (t1, dirty) = unsafe { region.snapshot_into_tree(&valid_base) }.expect("valid snap");
         assert!(dirty >= 1);
         assert_eq!(t1.get_page(0).unwrap()[0], 0x5A);
+    }
+
+    #[test]
+    fn restore_in_place_rejects_stripped_tree_before_growing() {
+        let ps = host_os_page_size();
+        let region = TrackedRegion::new(ps, 4 * ps, ps).unwrap();
+        let cur = PageTree::empty(ps);
+        let page = [0xABu8; SNAP_PAGE_SIZE];
+        let mut stripped_target = PageTree::empty(2 * ps)
+            .try_apply_dirty_batch(2 * ps, &[(0, Some(Arc::new(page)))])
+            .unwrap();
+        stripped_target.strip_leaves_preserving_hashes();
+        assert!(stripped_target.is_stripped());
+        let err = unsafe { region.restore_in_place(&cur, &stripped_target) }.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            region.active_len(),
+            ps,
+            "rejecting a stripped PageTree must not mutate active_len via grow_to_locked"
+        );
     }
 }

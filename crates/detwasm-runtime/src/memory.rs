@@ -12,12 +12,82 @@ use std::sync::{Arc, OnceLock};
 use detwasm_snap::TrackedRegion;
 use wasmtime::{LinearMemory, MemoryCreator, MemoryType};
 
+/// Maximum number of linear-memory regions tracked concurrently by a single store's
+/// async-signal-safe write-fault handler.
+pub const MAX_SIGNAL_REGIONS: usize = 8;
+
+/// Fixed-capacity, async-signal-safe registry of [`TrackedRegion`] handles populated during
+/// instantiation so per-store Unix signal handlers can service `start`-function writes across
+/// multiple linear memories without locks or heap allocation inside the signal handler.
+pub struct SignalRegionSlots {
+    slots: [OnceLock<Arc<TrackedRegion>>; MAX_SIGNAL_REGIONS],
+}
+
+impl Default for SignalRegionSlots {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SignalRegionSlots {
+    /// Creates an empty [`SignalRegionSlots`] registry.
+    pub fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| OnceLock::new()),
+        }
+    }
+
+    /// Registers `region` into the first free slot; returns `true` if stored.
+    pub fn push(&self, region: Arc<TrackedRegion>) -> bool {
+        let mut pending = region;
+        for slot in &self.slots {
+            match slot.set(pending) {
+                Ok(()) => return true,
+                Err(returned) => pending = returned,
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if any registered region has base pointer `base_ptr`.
+    pub fn contains_base(&self, base_ptr: *mut u8) -> bool {
+        for slot in &self.slots {
+            match slot.get() {
+                Some(r) if r.base_ptr() == base_ptr => return true,
+                Some(_) => continue,
+                None => break,
+            }
+        }
+        false
+    }
+
+    /// Dispatches a write fault at `fault_addr` to the matching registered region.
+    ///
+    /// # Safety
+    /// Must only be called from a signal handler handling a write fault (`SIGSEGV`/`SIGBUS`)
+    /// on memory owned by one of the registered [`TrackedRegion`]s. Strictly async-signal-safe:
+    /// performs only `OnceLock::get` atomic loads and `TrackedRegion::handle_write_fault`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub unsafe fn handle_write_fault(&self, fault_addr: usize) -> bool {
+        for slot in &self.slots {
+            let Some(region) = slot.get() else {
+                break;
+            };
+            // SAFETY: caller upholds `TrackedRegion::handle_write_fault` signal-handler contract.
+            if unsafe { region.handle_write_fault(fault_addr) } {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 thread_local! {
     /// Scoped buffer capturing newly allocated `TrackedRegion`s during `Instance::new`.
     static CREATED_REGIONS: RefCell<Vec<Arc<TrackedRegion>>> = const { RefCell::new(Vec::new()) };
-    /// Optional early-binding target populated as soon as the first `TrackedRegion` is created,
+    /// Optional early-binding target populated as each `TrackedRegion` is created,
     /// so signal handlers installed before `linker.instantiate` can handle `start`-function writes.
-    static SIGNAL_TARGET: RefCell<Option<Arc<OnceLock<Arc<TrackedRegion>>>>> = const { RefCell::new(None) };
+    static SIGNAL_TARGET: RefCell<Option<Arc<SignalRegionSlots>>> = const { RefCell::new(None) };
 }
 
 /// RAII scope guard that clears thread-local `CREATED_REGIONS` and `SIGNAL_TARGET` even on panic/error.
@@ -25,7 +95,7 @@ pub struct CreatedRegionsGuard;
 
 impl CreatedRegionsGuard {
     /// Clears stale TLS buffers and installs an optional early-binding `signal_target`.
-    pub fn enter(signal_target: Option<Arc<OnceLock<Arc<TrackedRegion>>>>) -> Self {
+    pub fn enter(signal_target: Option<Arc<SignalRegionSlots>>) -> Self {
         clear_created_regions();
         SIGNAL_TARGET.with(|cell| {
             *cell.borrow_mut() = signal_target;
@@ -86,8 +156,8 @@ impl DetMemoryCreator {
     }
 }
 
-/// Maximum linear memory addressable by `detwasm-snap`'s 4-level 64-way `PageTree` (64 GiB).
-const MAX_PAGE_TREE_BYTES: usize = 64usize * 1024 * 1024 * 1024;
+/// Maximum linear memory addressable by `detwasm-snap`'s 4-level 64-way `PageTree`.
+const MAX_PAGE_TREE_BYTES: usize = detwasm_snap::MAX_PAGE_TREE_BYTES;
 
 struct TrackedLinearMemory {
     region: Arc<TrackedRegion>,
@@ -183,7 +253,7 @@ unsafe impl MemoryCreator for DetMemoryCreator {
 
         SIGNAL_TARGET.with(|cell| {
             if let Some(target) = cell.borrow().as_ref() {
-                let _ = target.set(Arc::clone(&region));
+                let _ = target.push(Arc::clone(&region));
             }
         });
         CREATED_REGIONS.with(|cell| {
@@ -252,5 +322,27 @@ mod tests {
         // Same-size grow_to is a valid no-op.
         mem.grow_to(2 * ps).expect("same-size grow_to");
         assert_eq!(mem.byte_size(), 2 * ps);
+    }
+
+    #[test]
+    fn signal_region_slots_registers_multiple_memories() {
+        let ps = detwasm_snap::host_os_page_size();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let guard = ps;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let guard = 0;
+        let creator = DetMemoryCreator::new(2 * ps, guard);
+        let slots = Arc::new(SignalRegionSlots::new());
+        let scope = CreatedRegionsGuard::enter(Some(Arc::clone(&slots)));
+        let m1 = creator
+            .new_memory(MemoryType::new(1, Some(2)), ps, Some(2 * ps), None, guard)
+            .unwrap();
+        let m2 = creator
+            .new_memory(MemoryType::new(1, Some(2)), ps, Some(2 * ps), None, guard)
+            .unwrap();
+        let regions = scope.take_regions();
+        assert_eq!(regions.len(), 2);
+        assert!(slots.contains_base(m1.as_ptr()));
+        assert!(slots.contains_base(m2.as_ptr()));
     }
 }

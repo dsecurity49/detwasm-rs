@@ -282,7 +282,9 @@ pub fn process_rss_bytes() -> Option<usize> {
 
 /// Queries cgroup v2 or v1 memory utilization ratio (`0.0..=1.0+`) if a finite limit is configured.
 ///
-/// Intended as a high-water circuit breaker (`> 0.82`) alongside [`process_rss_bytes`].
+/// Intended as an opt-in high-water circuit breaker (`> 0.82`) alongside [`process_rss_bytes`].
+/// Because reading host `/sys/fs/cgroup` reflects ambient OS memory pressure, cgroup-based
+/// cache shedding is disabled (`None`) by default to preserve bit-for-bit deterministic eviction.
 pub fn cgroup_memory_ratio() -> Option<f64> {
     #[cfg(target_os = "linux")]
     {
@@ -317,7 +319,8 @@ pub fn cgroup_memory_ratio() -> Option<f64> {
     }
 }
 
-/// Default cgroup memory utilization high-water threshold triggering automatic cache shedding.
+/// Recommended opt-in cgroup memory utilization high-water threshold for host-pressure shedding
+/// (disabled by default; enabling introduces host-dependent eviction timing).
 pub const DEFAULT_CGROUP_HIGH_WATER_RATIO: f64 = 0.82;
 
 /// Maximum evicted [`EliteRecipe`] entries retained before pruning oldest IDs.

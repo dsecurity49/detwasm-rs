@@ -19,8 +19,13 @@ pub const RADIX_BITS: usize = 6;
 pub const RADIX_FANOUT: usize = 1 << RADIX_BITS; // 64
 /// Fixed depth of the radix tree (`64^4 * 4 KiB = 64 GiB` addressable).
 pub const TREE_DEPTH: usize = 4;
-/// Maximum addressable byte length of a [`PageTree`] (`64^4 * 4 KiB = 64 GiB`).
+/// Maximum addressable byte length of a [`PageTree`] (`64^4 * 4 KiB = 64 GiB` on 64-bit targets,
+/// capped to half the address space on 32-bit targets).
+#[cfg(target_pointer_width = "64")]
 pub const MAX_PAGE_TREE_BYTES: usize = (1usize << (TREE_DEPTH * RADIX_BITS)) * SNAP_PAGE_SIZE;
+/// Maximum addressable byte length of a [`PageTree`] on non-64-bit targets.
+#[cfg(not(target_pointer_width = "64"))]
+pub const MAX_PAGE_TREE_BYTES: usize = (usize::MAX / 2) & !(SNAP_PAGE_SIZE - 1);
 
 /// Non-zero 4 KiB memory leaf with its precomputed BLAKE3 digest.
 #[derive(Clone)]

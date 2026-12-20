@@ -1038,12 +1038,12 @@ impl WasmActorNode {
 
         // Install the per-store Unix write-fault handler BEFORE `instance_pre.instantiate` so any
         // module `start` function that writes or grows linear memory is handled cleanly.
-        let sig_region_slot: Arc<OnceLock<Arc<TrackedRegion>>> = Arc::new(OnceLock::new());
+        let sig_region_slots = Arc::new(memory::SignalRegionSlots::new());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            // SAFETY: `OnceLock::get` (atomic load) and `TrackedRegion::handle_write_fault` are
-            // strictly async-signal-safe (zero allocations, zero locks).
-            let slot_for_sig = Arc::clone(&sig_region_slot);
+            // SAFETY: `SignalRegionSlots::handle_write_fault` performs only atomic `OnceLock::get`
+            // loads and `TrackedRegion::handle_write_fault` (zero allocations, zero locks).
+            let slots_for_sig = Arc::clone(&sig_region_slots);
             unsafe {
                 store.set_signal_handler(move |signum, siginfo, _ucontext| {
                     #[cfg(target_os = "linux")]
@@ -1054,16 +1054,13 @@ impl WasmActorNode {
                     if !is_write_sig || siginfo.is_null() {
                         return false;
                     }
-                    let Some(region) = slot_for_sig.get() else {
-                        return false;
-                    };
                     let fault_addr = (*siginfo).si_addr() as usize;
-                    region.handle_write_fault(fault_addr)
+                    slots_for_sig.handle_write_fault(fault_addr)
                 });
             }
         }
 
-        let regions_guard = memory::CreatedRegionsGuard::enter(Some(Arc::clone(&sig_region_slot)));
+        let regions_guard = memory::CreatedRegionsGuard::enter(Some(Arc::clone(&sig_region_slots)));
         let inst_res = instance_pre.instantiate(&mut store);
         let regions = regions_guard.take_regions();
         let instance =
@@ -1082,9 +1079,9 @@ impl WasmActorNode {
                         .into(),
                 )
             })?;
-        // Ensure the signal handler binds to the exact exported `memory` if a module had multiple memories.
+        // Ensure the signal handler binds to the exact exported `memory` if a module exceeded slot capacity.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if sig_region_slot.get().map(|r| r.base_ptr()) != Some(mem_ptr) {
+        if !sig_region_slots.contains_base(mem_ptr) {
             let region_for_sig = Arc::clone(&tracked);
             unsafe {
                 store.set_signal_handler(move |signum, siginfo, _ucontext| {
