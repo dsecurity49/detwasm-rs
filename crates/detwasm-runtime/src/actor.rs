@@ -442,7 +442,7 @@ impl WasmActorBlueprint {
         rng: DetRng,
         max_memory_bytes: usize,
     ) -> Result<WasmActorNode, DetError> {
-        let mut node = WasmActorNode::new_with_pre(
+        let mut node = WasmActorNode::new_with_pre_instrumented(
             self.engine.clone(),
             self.module.clone(),
             self.instance_pre.clone(),
@@ -450,8 +450,8 @@ impl WasmActorBlueprint {
             incarnation,
             rng,
             max_memory_bytes,
+            self.is_instrumented,
         )?;
-        node.set_instrumented(self.is_instrumented);
         if let Some(map) = &self.inst_map {
             node.set_instrumentation_map(Arc::clone(map));
         }
@@ -583,6 +583,29 @@ impl WasmActorNode {
         max_memory_bytes: usize,
     ) -> Result<Self, DetError> {
         let is_instrumented = is_instrumented_module(&module);
+        Self::new_with_pre_instrumented(
+            engine,
+            module,
+            instance_pre,
+            node_id,
+            incarnation,
+            rng,
+            max_memory_bytes,
+            is_instrumented,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_pre_instrumented(
+        engine: Engine,
+        module: Module,
+        instance_pre: InstancePre<ActorHostState>,
+        node_id: NodeId,
+        incarnation: IncarnationId,
+        rng: DetRng,
+        max_memory_bytes: usize,
+        is_instrumented: bool,
+    ) -> Result<Self, DetError> {
         let (
             store,
             instance,
@@ -1526,6 +1549,13 @@ impl SimNode for WasmActorNode {
         let now = self.store.data().now;
         let nid = self.node_id.0 as i32;
         let (outcome, outbox) = self.run_step(now, DEFAULT_START_FUEL, |store, inst| {
+            // Host-driven recovery hook: clear any stale BORROWED StateCell left by a prior trap
+            // before calling `init` (safe because no guest callback frame is on the Wasm stack).
+            if let Ok(reset_fn) =
+                inst.get_typed_func::<(), ()>(&mut *store, "__detwasm_reset_after_trap")
+            {
+                reset_fn.call(&mut *store, ())?;
+            }
             let f = inst.get_typed_func::<(i32, i32, i32), ()>(&mut *store, "init")?;
             f.call(&mut *store, (nid, num_nodes as i32, bug_mode))
         })?;

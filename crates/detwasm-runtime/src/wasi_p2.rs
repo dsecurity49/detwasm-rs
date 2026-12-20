@@ -548,39 +548,15 @@ pub(crate) fn append_bounded_stdio(buf: &mut Vec<u8>, chunk: &[u8]) {
     }
 }
 
-/// Validates that a symlink target returned by `readlink_at` does not escape `base_dir`.
+/// Validates that a raw symlink target returned by `readlink_at` is non-absolute.
+/// Relative targets (including multi-hop `s/../../keep`) are preserved verbatim; sandbox
+/// containment is enforced on actual symlink traversal in [`resolve_contained_path`].
 pub(crate) fn validate_contained_symlink_target(
-    base_dir: &str,
-    link_full_path: &str,
+    _base_dir: &str,
+    _link_full_path: &str,
     target: &str,
 ) -> Result<(), VfsError> {
-    if target.starts_with('/') {
-        return Err(VfsError::NotPermitted);
-    }
-    let link_parent = link_full_path
-        .rsplit_once('/')
-        .map_or("/", |(p, _)| if p.is_empty() { "/" } else { p });
-    let base_parts: Vec<&str> = base_dir
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    let mut parts: Vec<&str> = link_parent
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    for seg in target.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                if parts.len() <= base_parts.len() {
-                    return Err(VfsError::NotPermitted);
-                }
-                parts.pop();
-            }
-            s => parts.push(s),
-        }
-    }
-    if parts.len() < base_parts.len() || parts[..base_parts.len()] != base_parts[..] {
+    if target.starts_with('/') || target.contains(' ') {
         return Err(VfsError::NotPermitted);
     }
     Ok(())
@@ -2162,7 +2138,7 @@ impl filesystem::types::HostDescriptor for DetWasiP2Host {
         // Capability attenuation: child descriptor cannot exceed parent directory authority.
         if (req_read && !d.readable)
             || ((req_write || truncate) && !d.writable)
-            || ((req_mutate_dir || create) && !d.mutate_directory)
+            || ((req_mutate_dir || create || truncate) && !d.mutate_directory)
         {
             return Ok(Err(filesystem::types::ErrorCode::NotPermitted));
         }
@@ -5405,9 +5381,9 @@ mod tests {
     #[test]
     fn readlink_containment_and_bounded_stdio_enforce_limits() {
         assert!(validate_contained_symlink_target("/app", "/app/sub/link", "../ok.txt").is_ok());
-        assert!(
-            validate_contained_symlink_target("/app", "/app/sub/link", "../../escape").is_err()
-        );
+        // Relative targets (including multi-hop `s/../../keep`) are preserved by readlink_at;
+        // actual escape containment is enforced when following links via `resolve_contained_path`.
+        assert!(validate_contained_symlink_target("/app", "/app/sub/link", "s/../../keep").is_ok());
         assert!(validate_contained_symlink_target("/app", "/app/link", "/etc/passwd").is_err());
 
         let mut buf = vec![b'x'; MAX_CAPTURED_STDIO_BYTES - 4];

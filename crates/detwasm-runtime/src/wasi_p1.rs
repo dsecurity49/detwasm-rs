@@ -451,7 +451,10 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     {
                         return ERRNO_FAULT as u32;
                     }
-                    argv_buf_ptr += byte_len;
+                    let Some(next_buf_ptr) = argv_buf_ptr.checked_add(byte_len) else {
+                        return ERRNO_FAULT as u32;
+                    };
+                    argv_buf_ptr = next_buf_ptr;
                 }
                 ERRNO_SUCCESS as u32
             },
@@ -555,7 +558,10 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     {
                         return ERRNO_FAULT as u32;
                     }
-                    env_buf_ptr += entry_len;
+                    let Some(next_buf_ptr) = env_buf_ptr.checked_add(entry_len) else {
+                        return ERRNO_FAULT as u32;
+                    };
+                    env_buf_ptr = next_buf_ptr;
                 }
                 ERRNO_SUCCESS as u32
             },

@@ -600,8 +600,13 @@ impl VfsWriteConsumer {
         if sh.now.0 < deadline_ns {
             if finish {
                 // Explicit cancellation before the simulated disk-latency deadline:
-                // discard `pending_write` so `Drop` never commits a cancelled write.
+                // discard `pending_write` and fail completion with `Interrupted` so already-pulled
+                // bytes are never silently reported as a successful write on `Drop`.
                 self.wait_deadlines.lock().unwrap().remove(&self.timer_id);
+                CompletionState::finish(
+                    &self.completion,
+                    Some(filesystem::types::ErrorCode::Interrupted),
+                );
                 return Some(Poll::Ready(Ok(StreamResult::Cancelled)));
             }
             self.pending_write = Some((chunk, deadline_ns));
@@ -4227,10 +4232,14 @@ mod tests {
         assert!(!deadlines.lock().unwrap().contains_key(&77));
         assert!(consumer.pending_write.is_none());
 
-        // Dropping after cancellation must NOT commit the cancelled chunk.
+        // Dropping after cancellation must NOT commit the cancelled chunk, and completion
+        // must report `Interrupted` so already-pulled bytes are never silently treated as written.
         drop(consumer);
         assert!(comp.lock().unwrap().done);
-        assert!(comp.lock().unwrap().err.is_none());
+        assert!(matches!(
+            comp.lock().unwrap().err,
+            Some(bindings::wasi::filesystem::types::ErrorCode::Interrupted)
+        ));
         let data = vfs_arc
             .lock()
             .unwrap()

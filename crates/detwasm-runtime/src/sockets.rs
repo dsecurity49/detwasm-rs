@@ -76,6 +76,12 @@ impl VirtIp {
             (id & 0xFF) as u8,
         ])
     }
+
+    /// Returns the deterministic unique cluster IPv6 address `fd00::<id+1>` for `node`.
+    pub fn node_cluster_ipv6(node: NodeId) -> Self {
+        let host = node.0.saturating_add(1).min(u32::from(u16::MAX)) as u16;
+        VirtIp::V6([0xfd00, 0, 0, 0, 0, 0, 0, host])
+    }
 }
 
 /// Per-node virtual network namespace descriptor (isolated loopback + unique `10.0.<hi>.<lo>` IP).
@@ -1401,9 +1407,23 @@ impl DetSocketHub {
                     self.is_link_blocked(src_owner, dst_owner)
                         || self.is_link_clogged(src_owner, dst_owner, now)
                 });
+            let deliverable_rst_at = self
+                .sockets
+                .get(&id)
+                .and_then(|st| st.pending_rst)
+                .filter(|&(rst_at, src_owner)| {
+                    rst_at <= now
+                        && !self.is_link_blocked(src_owner, dst_owner)
+                        && !self.is_link_clogged(src_owner, dst_owner, now)
+                })
+                .map(|(rst_at, _)| rst_at);
             if !data_blocked_or_clogged && let Some(st) = self.sockets.get_mut(&id) {
                 while let Some((at, _)) = st.in_flight.front() {
-                    if *at <= now {
+                    let due = match deliverable_rst_at {
+                        Some(rst_at) => *at < rst_at,
+                        None => *at <= now,
+                    };
+                    if due {
                         let (_, bytes) = st.in_flight.pop_front().unwrap();
                         if st.phase != TcpPhase::Closed && !st.read_shutdown && !st.peer_reset {
                             st.recv_buf.extend(bytes);
@@ -1415,41 +1435,56 @@ impl DetSocketHub {
                     }
                 }
             }
-            // Deliver queued FIN once all preceding in-flight bytes are drained and link is open.
-            let pending_fin = self.sockets.get(&id).and_then(|st| {
-                if st.in_flight.is_empty() {
-                    st.pending_fin
-                } else {
-                    None
+            if let Some(rst_at) = deliverable_rst_at {
+                // Deliver any FIN strictly before RST, then apply RST and discard later segments.
+                let pending_fin = self.sockets.get(&id).and_then(|st| {
+                    st.pending_fin.filter(|&(fin_at, _)| {
+                        fin_at < rst_at && st.in_flight.front().is_none_or(|(at, _)| *at >= rst_at)
+                    })
+                });
+                if let Some((_, src_owner)) = pending_fin
+                    && !self.is_link_blocked(src_owner, dst_owner)
+                    && !self.is_link_clogged(src_owner, dst_owner, now)
+                    && let Some(st) = self.sockets.get_mut(&id)
+                {
+                    st.pending_fin = None;
+                    if !st.peer_closed {
+                        st.peer_closed = true;
+                        st.last_activity_ns = st.last_activity_ns.max(now.0);
+                        delivered_any = true;
+                    }
                 }
-            });
-            if let Some((fin_at, src_owner)) = pending_fin
-                && fin_at <= now
-                && !self.is_link_blocked(src_owner, dst_owner)
-                && !self.is_link_clogged(src_owner, dst_owner, now)
-                && let Some(st) = self.sockets.get_mut(&id)
-            {
-                st.pending_fin = None;
-                if !st.peer_closed {
-                    st.peer_closed = true;
-                    st.last_activity_ns = st.last_activity_ns.max(now.0);
-                    delivered_any = true;
+                if let Some(st) = self.sockets.get_mut(&id) {
+                    st.pending_rst = None;
+                    st.pending_fin = None;
+                    st.in_flight.clear();
+                    if !st.peer_reset {
+                        st.peer_reset = true;
+                        st.last_activity_ns = st.last_activity_ns.max(now.0);
+                        delivered_any = true;
+                    }
                 }
-            }
-            let pending_rst = self.sockets.get(&id).and_then(|st| st.pending_rst);
-            if let Some((rst_at, src_owner)) = pending_rst
-                && rst_at <= now
-                && !self.is_link_blocked(src_owner, dst_owner)
-                && !self.is_link_clogged(src_owner, dst_owner, now)
-                && let Some(st) = self.sockets.get_mut(&id)
-            {
-                st.pending_rst = None;
-                st.pending_fin = None;
-                st.in_flight.clear();
-                if !st.peer_reset {
-                    st.peer_reset = true;
-                    st.last_activity_ns = st.last_activity_ns.max(now.0);
-                    delivered_any = true;
+            } else {
+                // Deliver queued FIN once all preceding in-flight bytes are drained and link is open.
+                let pending_fin = self.sockets.get(&id).and_then(|st| {
+                    if st.in_flight.is_empty() {
+                        st.pending_fin
+                    } else {
+                        None
+                    }
+                });
+                if let Some((fin_at, src_owner)) = pending_fin
+                    && fin_at <= now
+                    && !self.is_link_blocked(src_owner, dst_owner)
+                    && !self.is_link_clogged(src_owner, dst_owner, now)
+                    && let Some(st) = self.sockets.get_mut(&id)
+                {
+                    st.pending_fin = None;
+                    if !st.peer_closed {
+                        st.peer_closed = true;
+                        st.last_activity_ns = st.last_activity_ns.max(now.0);
+                        delivered_any = true;
+                    }
                 }
             }
         }
@@ -2913,8 +2948,12 @@ impl DetSocketHub {
         }
         let sender_addr = VirtAddr {
             ip: if local.ip.is_unspecified() {
-                if self.loopback_isolated && !dst.ip.is_loopback() && !is_v6 {
-                    VirtIp::node_cluster_ipv4(src_owner)
+                if self.loopback_isolated && !dst.ip.is_loopback() {
+                    if is_v6 {
+                        VirtIp::node_cluster_ipv6(src_owner)
+                    } else {
+                        VirtIp::node_cluster_ipv4(src_owner)
+                    }
                 } else {
                     VirtIp::loopback(is_v6)
                 }
