@@ -437,9 +437,8 @@ fn current_thread_tag() -> u64 {
 ///   releases the cell (zero spurious panics), and panics that unwind through `extern "C-unwind"`
 ///   entrypoints mark the cell `POISONED` until recovered by `init` (`reset_and_with`).
 /// - On `wasm32` (`panic=abort`) or `no_std`, unwinding destructors do not run: a trapped Wasm
-///   call leaves the cell `BORROWED` so accidental non-reset re-entry fails fast instead of reading
-///   half-mutated state, while calling `init` (`reset == true`) clears the stale `BORROWED` state
-///   and reinitializes cleanly so guests under non-crash `TrapPolicy` are never permanently bricked.
+///   call leaves the cell `BORROWED`, and neither normal nor reset access may steal `BORROWED`
+///   because a live re-entrant borrow would alias `&mut T`; trapped instances must be re-instantiated.
 #[doc(hidden)]
 pub struct StateCell<T> {
     #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
@@ -552,8 +551,8 @@ impl<T: Default> StateCell<T> {
         {
             loop {
                 let cur = self.state.load(Ordering::Acquire);
-                if cur == Self::IDLE || (reset && (cur == Self::POISONED || cur == Self::BORROWED))
-                {
+                // Never steal `BORROWED` even on `reset == true`: stealing a live borrow aliases `&mut T`.
+                if cur == Self::IDLE || (reset && cur == Self::POISONED) {
                     if self
                         .state
                         .compare_exchange_weak(
@@ -623,6 +622,38 @@ impl<T: Default> StateCell<T> {
             Err(StateError::Poisoned) => panic!("detwasm StateCell is poisoned"),
         }
     }
+
+    /// Marks a stale `BORROWED` cell as `POISONED` after a Wasm trap unwound the guest stack
+    /// without running `Drop`, allowing a subsequent host-driven `init` to recover safely.
+    ///
+    /// # Safety
+    /// Caller must guarantee no live `&mut T` borrow of this cell exists on any active call stack
+    /// (e.g., invoked directly by the Wasm host after catching a guest trap, never re-entrantly).
+    #[inline]
+    pub unsafe fn recover_after_trap(&self) {
+        use core::sync::atomic::Ordering;
+        #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
+        {
+            let cur = self.state.load(Ordering::Acquire);
+            if cur != Self::IDLE && cur != Self::POISONED {
+                let _ = self.state.compare_exchange(
+                    cur,
+                    Self::POISONED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
+        #[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
+        {
+            let _ = self.state.compare_exchange(
+                Self::BORROWED,
+                Self::POISONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
 }
 
 impl<T: Default> Default for StateCell<T> {
@@ -640,6 +671,15 @@ impl<T: Default> Default for StateCell<T> {
 macro_rules! export_det_state_machine {
     ($ty:ty) => {
         static __DETWASM_STATE: $crate::StateCell<$ty> = $crate::StateCell::new();
+
+        #[unsafe(no_mangle)]
+        pub extern "C-unwind" fn __detwasm_reset_after_trap() {
+            // SAFETY: Only invoked directly by the Wasm host after a completed guest trap
+            // when no guest callback frame remains on the Wasm stack.
+            unsafe {
+                __DETWASM_STATE.recover_after_trap();
+            }
+        }
 
         #[unsafe(no_mangle)]
         pub extern "C-unwind" fn init(node_id: i32, num_nodes: i32, bug_mode: i32) {

@@ -884,7 +884,7 @@ where
         // while expanding each parent, `candidate_cap = max_live_snaps - (active_parents + 1)`
         // grows as parents are released so live snapshots (`active_parents + next_candidates + 1`)
         // never exceed `max_live_snaps` while still supporting up to `max_live_snaps - 2` beam width.
-        let beam_width = width.max(1).min(max_live_snaps.saturating_sub(2));
+        let beam_width = width.max(1).min(max_live_snaps.saturating_sub(1).max(1));
         let mut current_level: VecDeque<(SnapshotId, usize, Vec<u64>, Vec<String>)> = frontier;
         let mut seen_cov_edges: BTreeSet<u32> = BTreeSet::new();
 
@@ -994,9 +994,10 @@ where
                     // Reserve 1 slot for the transient `child_id` snapshot so live snapshots
                     // (`active_parents + next_candidates.len() + 1`) NEVER exceed `max_live_snaps`.
                     let active_parents = current_level.len() + 1;
-                    let candidate_cap = max_live_snaps
-                        .saturating_sub(active_parents + 1)
-                        .min(beam_width);
+                    let avail = max_live_snaps.saturating_sub(active_parents);
+                    // Reserve 1 transient slot for top-K replacement whenever headroom >= 2;
+                    // when avail == 1 (e.g. max_live_snapshots == 2), allow 1 child to advance.
+                    let candidate_cap = if avail >= 2 { avail - 1 } else { avail }.min(beam_width);
                     if active_parents + next_candidates.len() + 1 > max_live_snaps {
                         if next_depth < cfg.max_depth {
                             states_pruned += 1;
@@ -1238,8 +1239,10 @@ where
                 .protocol_state_hash(child_id)
                 .unwrap_or(PageHash([0u8; 32]));
             let child_128 = u128::from_le_bytes(child_hash.0[0..16].try_into().unwrap());
-            let novel_bitstate = bitstate.insert_and_check(child_128);
-            if novel_bitstate && visited.insert(child_hash) {
+            // Record in SpinBitstate for telemetry, but gate exact BFS/DFS strictly on
+            // the lossless `visited` set so bloom collisions never drop unseen states.
+            let _ = bitstate.insert_and_check(child_128);
+            if visited.insert(child_hash) {
                 // Account for `snap_id` + `child_id` currently held alongside `frontier`.
                 let max_frontier_len = max_live_snaps.saturating_sub(2);
                 if next_depth < cfg.max_depth && frontier.len() < max_frontier_len {
@@ -1718,7 +1721,7 @@ mod tests {
     }
 
     #[test]
-    fn explore_bfs_and_dfs_honor_spin_bitstate_insert_and_check_return_value() {
+    fn explore_bfs_and_dfs_preserve_exact_completeness_under_saturated_spin_bitstate() {
         let chaos = ChaosConfig {
             drop_prob_ppm: 0,
             partition_prob_ppm: 0,
@@ -1778,15 +1781,9 @@ mod tests {
                 saturated,
             )
             .unwrap();
-            assert!(
-                tiny_rep.unique_states < full_rep.unique_states,
-                "{strategy:?}: tiny SpinBitstate must prune states via insert_and_check return value (tiny={}, full={})",
-                tiny_rep.unique_states,
-                full_rep.unique_states
-            );
-            assert!(
-                tiny_rep.states_pruned > 0,
-                "{strategy:?}: expected pruned states from SpinBitstate"
+            assert_eq!(
+                tiny_rep.states_explored, full_rep.states_explored,
+                "{strategy:?} must not drop unseen states on saturated SpinBitstate collisions"
             );
         }
     }

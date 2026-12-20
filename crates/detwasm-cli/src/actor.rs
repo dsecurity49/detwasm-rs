@@ -561,6 +561,16 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 rep
             };
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            let actual_merkle = rep.cluster_merkle_root.to_hex();
+            if !art.merkle_root.is_empty()
+                && !art.merkle_root.eq_ignore_ascii_case("n/a")
+                && !art.merkle_root.eq_ignore_ascii_case(&actual_merkle)
+            {
+                return Err(DetError::Simulation(format!(
+                    "replay merkle_root mismatch: artifact={} vs actual={}",
+                    art.merkle_root, actual_merkle
+                )));
+            }
 
             if let Some(ref tp) = trace {
                 write_dettrace_v2(tp, art.seed, wasm_hash, &rep.trace_entries_v2)?;
@@ -702,7 +712,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 rep.steps,
                 rep.violations.len(),
                 dt,
-                &rep.cluster_merkle_root.to_hex()[..16]
+                &actual_merkle[..16]
             );
             if let Some(v) = rep.violations.first() {
                 println!("  REPRODUCED [{}]: {}", v.kind, v.message);

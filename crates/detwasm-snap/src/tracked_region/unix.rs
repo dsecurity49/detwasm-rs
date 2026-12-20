@@ -137,16 +137,32 @@ mod pagemap_scan {
                 unsafe { libc::close(uffd) };
                 return None;
             }
-            static SHARED_PAGEMAP_FD: std::sync::OnceLock<libc::c_int> = std::sync::OnceLock::new();
-            let pagemap_fd = *SHARED_PAGEMAP_FD.get_or_init(|| unsafe {
-                libc::open(
-                    c"/proc/self/pagemap".as_ptr(),
-                    libc::O_RDONLY | libc::O_CLOEXEC,
-                )
-            });
+            static SHARED_PAGEMAP_FD: std::sync::atomic::AtomicI32 =
+                std::sync::atomic::AtomicI32::new(-1);
+            let mut pagemap_fd = SHARED_PAGEMAP_FD.load(Ordering::Acquire);
             if pagemap_fd < 0 {
-                unsafe { libc::close(uffd) };
-                return None;
+                let opened = unsafe {
+                    libc::open(
+                        c"/proc/self/pagemap".as_ptr(),
+                        libc::O_RDONLY | libc::O_CLOEXEC,
+                    )
+                };
+                if opened < 0 {
+                    unsafe { libc::close(uffd) };
+                    return None;
+                }
+                match SHARED_PAGEMAP_FD.compare_exchange(
+                    -1,
+                    opened,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => pagemap_fd = opened,
+                    Err(existing) => {
+                        unsafe { libc::close(opened) };
+                        pagemap_fd = existing;
+                    }
+                }
             }
             // Probe PAGEMAP_SCAN ioctl on a 1-page range so kernels lacking PAGEMAP_SCAN
             // (e.g. Linux 6.1–6.6) fall back cleanly at initialization rather than at snapshot time.
@@ -657,8 +673,9 @@ impl TrackedRegion {
 
     /// Grows active linear memory without moving [`Self::base_ptr`].
     ///
-    /// Newly mapped pages are set to `PROT_READ` (demand-zeroed by the OS) so reads
-    /// never fault and the first write triggers the normal dirty-page barrier.
+    /// Newly mapped pages are mapped `PROT_READ | PROT_WRITE` (demand-zeroed by the OS) so
+    /// immediate Wasmtime/host writes never fault, and are either WP-armed under `PAGEMAP_SCAN`
+    /// or marked dirty in the bitmap so the next snapshot captures and re-arms them.
     pub fn grow_to(&self, new_len: usize) -> io::Result<()> {
         let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.grow_to_locked(new_len)
@@ -684,36 +701,35 @@ impl TrackedRegion {
             self.auto_promote_on_grow.load(Ordering::Acquire) && new_len > SMALL_HEAP_THRESHOLD;
         let degraded_now =
             self.degraded_full_scan.load(Ordering::Acquire) && !promoting_from_small_heap;
-        let prot = if degraded_now || self.has_pagemap_scan() {
-            libc::PROT_READ | libc::PROT_WRITE
-        } else {
-            libc::PROT_READ
-        };
+        // Always map newly grown pages RW so Wasmtime LinearMemory::grow_to and host-side
+        // writes never fault on PROT_READ; dirty bits ensure the next snapshot diffs & re-arms them.
+        let prot = libc::PROT_READ | libc::PROT_WRITE;
         // SAFETY: `[old_len, new_len)` lies strictly inside our reserved mmap region.
         let rc = unsafe { libc::mprotect(self.base.as_ptr().add(old_len).cast(), delta, prot) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut armed_by_pagemap = false;
         #[cfg(target_os = "linux")]
         if let Some(pm) = self.pagemap_scan.as_ref()
             && !degraded_now
+            && pm.is_initial_armed()
         {
-            if pm.is_initial_armed() {
-                if pm
-                    .write_protect_range(self.base.as_ptr() as usize + old_len, delta)
-                    .is_err()
-                {
-                    self.degraded_full_scan.store(true, Ordering::Release);
-                }
+            if pm
+                .write_protect_range(self.base.as_ptr() as usize + old_len, delta)
+                .is_ok()
+            {
+                armed_by_pagemap = true;
             } else {
-                // Before the first snapshot arms WP-async, newly grown RW pages MUST be marked
-                // dirty in `dirty_bitmap` so the initial `snapshot_into_tree` captures writes
-                // made to `[old_len, new_len)` instead of recording them as zeros.
-                let first_new = old_len >> self.os_page_shift;
-                let end_new = new_len >> self.os_page_shift;
-                for p in first_new..end_new {
-                    self.set_dirty_bit(p);
-                }
+                self.degraded_full_scan.store(true, Ordering::Release);
+            }
+        }
+        if !armed_by_pagemap && !degraded_now {
+            let first_new = old_len >> self.os_page_shift;
+            let end_new = new_len >> self.os_page_shift;
+            for p in first_new..end_new {
+                self.set_dirty_bit(p);
             }
         }
         if promoting_from_small_heap {
@@ -961,7 +977,35 @@ impl TrackedRegion {
         let word = os_page >> 6;
         let bit = os_page & 63;
         if let Some(w) = self.dirty_bitmap.get(word) {
+            // Leave `l1_summary` conservative here so a concurrent `set_dirty_bit` in the same
+            // 64-bit word can never have its summary bit cleared; quiescent rearm resets `l1_summary`.
             w.fetch_and(!(1u64 << bit), Ordering::Release);
+        }
+    }
+
+    /// Collects all dirty OS page indices (sorted ascending) without clearing any bitmap bits.
+    fn peek_dirty_os_pages(&self, out: &mut Vec<usize>) {
+        out.clear();
+        let active_words = (self.active_len() >> self.os_page_shift)
+            .div_ceil(64)
+            .min(self.dirty_bitmap.len());
+        let active_l1 = active_words.div_ceil(64).min(self.l1_summary.len());
+        for (l1_idx, l1_word) in self.l1_summary[..active_l1].iter().enumerate() {
+            let mut summary_bits = l1_word.load(Ordering::Acquire);
+            while summary_bits != 0 {
+                let l1_tz = summary_bits.trailing_zeros() as usize;
+                summary_bits &= summary_bits - 1;
+                let word_idx = (l1_idx << 6) + l1_tz;
+                if word_idx >= active_words {
+                    continue;
+                }
+                let mut bits = self.dirty_bitmap[word_idx].load(Ordering::Acquire);
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    out.push((word_idx << 6) + tz);
+                    bits &= bits - 1;
+                }
+            }
         }
     }
 
@@ -1140,6 +1184,13 @@ impl TrackedRegion {
             i += 1;
         }
         if !self.has_any_dirty_bits() {
+            let active_words = (self.active_len() >> self.os_page_shift)
+                .div_ceil(64)
+                .min(self.dirty_bitmap.len());
+            let active_l1 = active_words.div_ceil(64).min(self.l1_summary.len());
+            for w in &self.l1_summary[..active_l1] {
+                w.store(0, Ordering::Release);
+            }
             let prev = self.dirty_vma_count.swap(0, Ordering::Relaxed);
             saturating_sub_global_vma_splits(prev);
         } else {
@@ -1207,6 +1258,12 @@ impl TrackedRegion {
     /// Caller must guarantee the Wasm store is quiescent (no concurrent guest or host writes
     /// to this linear memory region during snapshotting).
     pub unsafe fn snapshot_into_tree(&self, prev_tree: &PageTree) -> io::Result<(PageTree, usize)> {
+        if prev_tree.is_stripped() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot snapshot_into_tree against a stripped PageTree",
+            ));
+        }
         let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
         let active_len = self.active_len();
 
@@ -1217,11 +1274,14 @@ impl TrackedRegion {
         let mut dirty_os_pages = Vec::new();
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut pagemap_active = false;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut clear_bitmap_after_apply = false;
         #[cfg(target_os = "linux")]
         if let Some(pm) = self.pagemap_scan.as_ref() {
             pagemap_active = true;
             if !pm.is_initial_armed() {
-                self.drain_dirty_os_pages(&mut dirty_os_pages);
+                self.peek_dirty_os_pages(&mut dirty_os_pages);
+                clear_bitmap_after_apply = true;
             } else if pm
                 .scan_and_rearm_written_os_pages(
                     self.base.as_ptr() as usize,
@@ -1237,7 +1297,9 @@ impl TrackedRegion {
             }
         }
         if !pagemap_active {
-            self.drain_dirty_os_pages(&mut dirty_os_pages);
+            // Peek without draining so dirty bits remain intact if try_apply_dirty_batch or
+            // rearm_os_pages_readonly_locked fails; rearm clears each extent after mprotect.
+            self.peek_dirty_os_pages(&mut dirty_os_pages);
         }
 
         let sub_pages = self.os_page_size / SNAP_PAGE_SIZE;
@@ -1264,6 +1326,11 @@ impl TrackedRegion {
 
         let dirty_4k_count = updates.len();
         let new_tree = prev_tree.try_apply_dirty_batch(active_len, &updates)?;
+        if clear_bitmap_after_apply {
+            for &p in &dirty_os_pages {
+                self.clear_dirty_bit(p);
+            }
+        }
         #[cfg(target_os = "linux")]
         if let Some(pm) = self.pagemap_scan.as_ref() {
             if !pm.is_initial_armed() && active_len > 0 {
@@ -1320,6 +1387,12 @@ impl TrackedRegion {
         F: FnMut(usize, &mut [u8; SNAP_PAGE_SIZE]) -> bool,
     {
         let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if current_tree.is_stripped() || target.is_stripped() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot restore in-place with a stripped PageTree; reconstruct full tree first",
+            ));
+        }
         let cur_len = self.active_len();
         if cur_len > target.byte_len {
             return Err(io::Error::new(
@@ -1949,5 +2022,66 @@ mod tests {
                 libc::PROT_READ | libc::PROT_WRITE,
             )
         };
+    }
+
+    #[test]
+    fn grow_to_keeps_newly_grown_pages_writable_and_dirty_for_snapshot() {
+        let ps = host_os_page_size();
+        let region =
+            TrackedRegion::new_with_tier(ps, 4 * ps, ps, DirtyBackendTier::MprotectSigsegv)
+                .expect("create region");
+        let base = PageTree::empty(ps);
+        let (t0, _) = unsafe { region.snapshot_into_tree(&base) }.expect("initial snap");
+        region.grow_to(2 * ps).expect("grow_to");
+        // Host write directly to newly grown page must succeed without SIGSEGV.
+        unsafe {
+            *region.base_ptr().add(ps) = 0xAB;
+        }
+        let (t1, dirty) = unsafe { region.snapshot_into_tree(&t0) }.expect("post-grow snap");
+        assert!(dirty >= 1);
+        assert_eq!(t1.get_page(ps / SNAP_PAGE_SIZE).unwrap()[0], 0xAB);
+    }
+
+    #[test]
+    fn snapshot_into_tree_preserves_dirty_bitmap_when_apply_fails() {
+        let ps = host_os_page_size();
+        let region =
+            TrackedRegion::new_with_tier(ps, 2 * ps, ps, DirtyBackendTier::MprotectSigsegv)
+                .expect("create region");
+        unsafe {
+            *region.base_ptr() = 0x5A;
+        }
+        let mut page = [0u8; SNAP_PAGE_SIZE];
+        page[0] = 0x11;
+        let mut stripped = PageTree::empty(ps).apply_dirty_batch(ps, &[(0, Some(Arc::new(page)))]);
+        stripped.strip_leaves_preserving_hashes();
+        assert!(stripped.is_stripped());
+        let err = unsafe { region.snapshot_into_tree(&stripped) };
+        assert!(err.is_err(), "stripped prev_tree must return error");
+        // Dirty bitmap must still contain page 0 so a subsequent valid snapshot captures 0x5A.
+        let valid_base = PageTree::empty(ps);
+        let (t1, dirty) = unsafe { region.snapshot_into_tree(&valid_base) }.expect("valid snap");
+        assert!(dirty >= 1);
+        assert_eq!(t1.get_page(0).unwrap()[0], 0x5A);
+    }
+
+    #[test]
+    fn restore_in_place_rejects_stripped_tree_before_growing() {
+        let ps = host_os_page_size();
+        let region = TrackedRegion::new(ps, 4 * ps, ps).unwrap();
+        let cur = PageTree::empty(ps);
+        let page = [0xABu8; SNAP_PAGE_SIZE];
+        let mut stripped_target = PageTree::empty(2 * ps)
+            .try_apply_dirty_batch(2 * ps, &[(0, Some(Arc::new(page)))])
+            .unwrap();
+        stripped_target.strip_leaves_preserving_hashes();
+        assert!(stripped_target.is_stripped());
+        let err = unsafe { region.restore_in_place(&cur, &stripped_target) }.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            region.active_len(),
+            ps,
+            "rejecting a stripped PageTree must not mutate active_len via grow_to_locked"
+        );
     }
 }

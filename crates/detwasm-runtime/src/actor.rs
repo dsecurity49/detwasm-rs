@@ -2,7 +2,7 @@
 #![warn(missing_docs)]
 //! Single-node deterministic WebAssembly actor runner with CoW memory snapshots.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use detwasm_sim::{HostOutbox, NetMessage, SimNode};
@@ -37,26 +37,143 @@ pub const MAX_STEP_COV_EDGES: usize = 65_536;
 /// Hard per-step ceiling on total probe fuel refunds even for instrumented modules.
 pub const MAX_STEP_FUEL_REFUND: u64 = 2_000_000;
 
-static INSTRUMENTED_MODULES: OnceLock<Mutex<BTreeSet<(usize, usize)>>> = OnceLock::new();
+const MAX_INSTRUMENTED_MODULES: usize = 4_096;
+/// Default deterministic fuel budget allocated to module `start` and `init` entrypoints.
+pub const DEFAULT_START_FUEL: u64 = 1_000_000;
+
+struct InstrumentedModuleRegistry {
+    by_range: BTreeMap<(usize, usize), (u64, [u8; 32])>,
+    by_seq: BTreeMap<u64, (usize, usize)>,
+    next_seq: u64,
+}
+
+impl InstrumentedModuleRegistry {
+    fn new() -> Self {
+        Self {
+            by_range: BTreeMap::new(),
+            by_seq: BTreeMap::new(),
+            next_seq: 0,
+        }
+    }
+
+    fn insert(&mut self, key: (usize, usize), fingerprint: [u8; 32]) {
+        if let Some((old_seq, _)) = self.by_range.remove(&key) {
+            self.by_seq.remove(&old_seq);
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.by_range.insert(key, (seq, fingerprint));
+        self.by_seq.insert(seq, key);
+        while self.by_range.len() > MAX_INSTRUMENTED_MODULES {
+            if let Some((_, oldest_key)) = self.by_seq.pop_first() {
+                self.by_range.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &(usize, usize)) {
+        if let Some((old_seq, _)) = self.by_range.remove(key) {
+            self.by_seq.remove(&old_seq);
+        }
+    }
+}
+
+static INSTRUMENTED_MODULES: OnceLock<Mutex<InstrumentedModuleRegistry>> = OnceLock::new();
 
 fn module_image_key(module: &Module) -> (usize, usize) {
     let r = module.image_range();
     (r.start as usize, r.end as usize)
 }
 
+fn module_structural_fingerprint(module: &Module) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    let (start, end) = module_image_key(module);
+    h.update(&(end.saturating_sub(start) as u64).to_le_bytes());
+    if let Some(name) = module.name() {
+        h.update(&[1u8]);
+        h.update(&(name.len() as u64).to_le_bytes());
+        h.update(name.as_bytes());
+    } else {
+        h.update(&[0u8]);
+    }
+    let mut imp_count = 0u64;
+    for imp in module.imports() {
+        imp_count += 1;
+        h.update(b"I");
+        h.update(&(imp.module().len() as u64).to_le_bytes());
+        h.update(imp.module().as_bytes());
+        h.update(&(imp.name().len() as u64).to_le_bytes());
+        h.update(imp.name().as_bytes());
+        let ty = format!("{:?}", imp.ty());
+        h.update(&(ty.len() as u64).to_le_bytes());
+        h.update(ty.as_bytes());
+    }
+    h.update(&imp_count.to_le_bytes());
+    let mut exp_count = 0u64;
+    for exp in module.exports() {
+        exp_count += 1;
+        h.update(b"E");
+        h.update(&(exp.name().len() as u64).to_le_bytes());
+        h.update(exp.name().as_bytes());
+        let ty = format!("{:?}", exp.ty());
+        h.update(&(ty.len() as u64).to_le_bytes());
+        h.update(ty.as_bytes());
+    }
+    h.update(&exp_count.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn module_has_all_coverage_imports(module: &Module) -> bool {
+    let (mut cov, mut cmp32, mut cmp64) = (false, false, false);
+    for imp in module.imports() {
+        if imp.module() == "env" && matches!(imp.ty(), wasmtime::ExternType::Func(_)) {
+            match imp.name() {
+                "__detwasm_cov_hit" => cov = true,
+                "__detwasm_cmp_i32" => cmp32 = true,
+                "__detwasm_cmp_i64" => cmp64 = true,
+                _ => {}
+            }
+        }
+    }
+    cov && cmp32 && cmp64
+}
+
 fn register_instrumented_module(module: &Module) {
-    let set = INSTRUMENTED_MODULES.get_or_init(|| Mutex::new(BTreeSet::new()));
-    if let Ok(mut guard) = set.lock() {
-        guard.insert(module_image_key(module));
+    let reg = INSTRUMENTED_MODULES.get_or_init(|| Mutex::new(InstrumentedModuleRegistry::new()));
+    if let Ok(mut guard) = reg.lock() {
+        guard.insert(
+            module_image_key(module),
+            module_structural_fingerprint(module),
+        );
+    }
+}
+
+fn unregister_instrumented_module(module: &Module) {
+    if let Some(reg) = INSTRUMENTED_MODULES.get()
+        && let Ok(mut guard) = reg.lock()
+    {
+        guard.remove(&module_image_key(module));
     }
 }
 
 fn is_instrumented_module(module: &Module) -> bool {
-    let Some(set) = INSTRUMENTED_MODULES.get() else {
+    if !module_has_all_coverage_imports(module) {
+        return false;
+    }
+    let Some(reg) = INSTRUMENTED_MODULES.get() else {
         return false;
     };
-    set.lock()
-        .map(|guard| guard.contains(&module_image_key(module)))
+    let key = module_image_key(module);
+    let fp = module_structural_fingerprint(module);
+    reg.lock()
+        .map(|guard| {
+            guard
+                .by_range
+                .get(&key)
+                .is_some_and(|(_, saved)| *saved == fp)
+        })
         .unwrap_or(false)
 }
 
@@ -293,6 +410,7 @@ impl WasmActorBlueprint {
             let (patched, map) = export_mutable_globals_with_map(raw_wasm)?;
             let m = Module::new(&engine, &patched)
                 .map_err(|e| DetError::Runtime(format!("Module::new failed: {e}")))?;
+            unregister_instrumented_module(&m);
             (m, 0, Some(Arc::new(map)))
         };
         let instance_pre = WasmActorNode::precompile(&engine, &module)?;
@@ -324,7 +442,7 @@ impl WasmActorBlueprint {
         rng: DetRng,
         max_memory_bytes: usize,
     ) -> Result<WasmActorNode, DetError> {
-        let mut node = WasmActorNode::new_with_pre(
+        let mut node = WasmActorNode::new_with_pre_instrumented(
             self.engine.clone(),
             self.module.clone(),
             self.instance_pre.clone(),
@@ -332,8 +450,8 @@ impl WasmActorBlueprint {
             incarnation,
             rng,
             max_memory_bytes,
+            self.is_instrumented,
         )?;
-        node.set_instrumented(self.is_instrumented);
         if let Some(map) = &self.inst_map {
             node.set_instrumentation_map(Arc::clone(map));
         }
@@ -364,6 +482,7 @@ pub struct WasmActorNode {
     last_bug_mode: i32,
     is_instrumented: bool,
     inst_map: Option<Arc<InstrumentationMap>>,
+    last_init_outbox: Option<HostOutbox>,
 }
 
 impl WasmActorNode {
@@ -371,8 +490,10 @@ impl WasmActorNode {
     /// compiling so CoW snapshots capture compiler-internal state like `__stack_pointer`.
     pub fn compile_instrumented(engine: &Engine, raw_wasm: &[u8]) -> Result<Module, DetError> {
         let instrumented = export_mutable_globals(raw_wasm)?;
-        Module::new(engine, &instrumented)
-            .map_err(|e| DetError::Runtime(format!("Module::new failed: {e}")))
+        let module = Module::new(engine, &instrumented)
+            .map_err(|e| DetError::Runtime(format!("Module::new failed: {e}")))?;
+        unregister_instrumented_module(&module);
+        Ok(module)
     }
 
     /// Runs load-time Wasm bytecode branch-edge coverage instrumentation and compiles `raw_wasm`.
@@ -397,6 +518,11 @@ impl WasmActorNode {
             .map_err(|e| DetError::Runtime(format!("Module::new failed: {e}")))?;
         register_instrumented_module(&module);
         Ok((module, res.total_edges, Arc::new(res.map)))
+    }
+
+    /// Takes the [`HostOutbox`] emitted by the most recent `init` call, if any.
+    pub fn take_init_outbox(&mut self) -> Option<HostOutbox> {
+        self.last_init_outbox.take()
     }
 
     /// Explicitly marks whether this actor runs coverage-instrumented bytecode.
@@ -457,6 +583,29 @@ impl WasmActorNode {
         max_memory_bytes: usize,
     ) -> Result<Self, DetError> {
         let is_instrumented = is_instrumented_module(&module);
+        Self::new_with_pre_instrumented(
+            engine,
+            module,
+            instance_pre,
+            node_id,
+            incarnation,
+            rng,
+            max_memory_bytes,
+            is_instrumented,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_pre_instrumented(
+        engine: Engine,
+        module: Module,
+        instance_pre: InstancePre<ActorHostState>,
+        node_id: NodeId,
+        incarnation: IncarnationId,
+        rng: DetRng,
+        max_memory_bytes: usize,
+        is_instrumented: bool,
+    ) -> Result<Self, DetError> {
         let (
             store,
             instance,
@@ -502,6 +651,7 @@ impl WasmActorNode {
             last_bug_mode: 0,
             is_instrumented,
             inst_map: None,
+            last_init_outbox: None,
         })
     }
 
@@ -895,9 +1045,9 @@ impl WasmActorNode {
             outbox: HostOutbox::default(),
             cmplog: CmpLogRing::new(),
             cov_prev_loc: 0,
-            step_fuel_budget: 1_000_000,
+            step_fuel_budget: DEFAULT_START_FUEL,
             is_instrumented,
-            last_probe_fuel: 1_000_000,
+            last_probe_fuel: DEFAULT_START_FUEL,
             step_fuel_refunded: 0,
             inst_map,
             limits,
@@ -906,17 +1056,17 @@ impl WasmActorNode {
         let mut store = Store::new(engine, host_state);
         store.limiter(|s| &mut s.limits);
         store
-            .set_fuel(1_000_000)
+            .set_fuel(DEFAULT_START_FUEL)
             .map_err(|e| DetError::Runtime(format!("set_fuel failed: {e}")))?;
 
         // Install the per-store Unix write-fault handler BEFORE `instance_pre.instantiate` so any
         // module `start` function that writes or grows linear memory is handled cleanly.
-        let sig_region_slot: Arc<OnceLock<Arc<TrackedRegion>>> = Arc::new(OnceLock::new());
+        let sig_region_slots = Arc::new(memory::SignalRegionSlots::new());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            // SAFETY: `OnceLock::get` (atomic load) and `TrackedRegion::handle_write_fault` are
-            // strictly async-signal-safe (zero allocations, zero locks).
-            let slot_for_sig = Arc::clone(&sig_region_slot);
+            // SAFETY: `SignalRegionSlots::handle_write_fault` performs only atomic `OnceLock::get`
+            // loads and `TrackedRegion::handle_write_fault` (zero allocations, zero locks).
+            let slots_for_sig = Arc::clone(&sig_region_slots);
             unsafe {
                 store.set_signal_handler(move |signum, siginfo, _ucontext| {
                     #[cfg(target_os = "linux")]
@@ -927,16 +1077,13 @@ impl WasmActorNode {
                     if !is_write_sig || siginfo.is_null() {
                         return false;
                     }
-                    let Some(region) = slot_for_sig.get() else {
-                        return false;
-                    };
                     let fault_addr = (*siginfo).si_addr() as usize;
-                    region.handle_write_fault(fault_addr)
+                    slots_for_sig.handle_write_fault(fault_addr)
                 });
             }
         }
 
-        let regions_guard = memory::CreatedRegionsGuard::enter(Some(Arc::clone(&sig_region_slot)));
+        let regions_guard = memory::CreatedRegionsGuard::enter(Some(Arc::clone(&sig_region_slots)));
         let inst_res = instance_pre.instantiate(&mut store);
         let regions = regions_guard.take_regions();
         let instance =
@@ -955,9 +1102,9 @@ impl WasmActorNode {
                         .into(),
                 )
             })?;
-        // Ensure the signal handler binds to the exact exported `memory` if a module had multiple memories.
+        // Ensure the signal handler binds to the exact exported `memory` if a module exceeded slot capacity.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if sig_region_slot.get().map(|r| r.base_ptr()) != Some(mem_ptr) {
+        if !sig_region_slots.contains_base(mem_ptr) {
             let region_for_sig = Arc::clone(&tracked);
             unsafe {
                 store.set_signal_handler(move |signum, siginfo, _ucontext| {
@@ -1401,10 +1548,18 @@ impl SimNode for WasmActorNode {
         self.last_bug_mode = bug_mode;
         let now = self.store.data().now;
         let nid = self.node_id.0 as i32;
-        let (outcome, _) = self.run_step(now, 1_000_000, |store, inst| {
+        let (outcome, outbox) = self.run_step(now, DEFAULT_START_FUEL, |store, inst| {
+            // Host-driven recovery hook: clear any stale BORROWED StateCell left by a prior trap
+            // before calling `init` (safe because no guest callback frame is on the Wasm stack).
+            if let Ok(reset_fn) =
+                inst.get_typed_func::<(), ()>(&mut *store, "__detwasm_reset_after_trap")
+            {
+                reset_fn.call(&mut *store, ())?;
+            }
             let f = inst.get_typed_func::<(i32, i32, i32), ()>(&mut *store, "init")?;
             f.call(&mut *store, (nid, num_nodes as i32, bug_mode))
         })?;
+        self.last_init_outbox = Some(outbox);
         Ok(outcome)
     }
 
@@ -1491,6 +1646,7 @@ impl SimNode for WasmActorNode {
 
         self.current_tree = PageTree::empty(self.tracked.active_len());
         self.incarnation = next_inc;
+        self.last_init_outbox = None;
         if self.last_num_nodes > 0 {
             let outcome = self.call_init(self.last_num_nodes, self.last_bug_mode)?;
             if !matches!(outcome, StepOutcome::Completed { .. }) {
@@ -1585,6 +1741,18 @@ impl SimNode for WasmActorNode {
             self.funcref_tables = funcref_tables;
             self.func_by_idx = func_by_idx;
             self.idx_by_raw = idx_by_raw;
+            if self.tracked.active_len() > snap.memory.byte_len {
+                return Err(DetError::Snapshot(format!(
+                    "re-instantiated start function grew memory to {} bytes, exceeding snapshot size {}",
+                    self.tracked.active_len(),
+                    snap.memory.byte_len
+                )));
+            }
+            if self.any_table_exceeds(&snap.tables) {
+                return Err(DetError::Snapshot(
+                    "re-instantiated start function grew table past snapshot size".into(),
+                ));
+            }
             if self.tracked.active_len() < snap.memory.byte_len {
                 let delta_pages =
                     ((snap.memory.byte_len - self.tracked.active_len()) / 65536) as u64;
@@ -1614,8 +1782,12 @@ impl SimNode for WasmActorNode {
 
         self.current_tree = snap.memory.clone();
         self.incarnation = snap.incarnation;
+        self.last_init_outbox = None;
         self.store.data_mut().rng = DetRng::restore(&snap.rng);
         self.store.data_mut().cmplog.clear();
+        // Reset cov_prev_loc identically across in-place and re-instantiated restores
+        // (`SimCluster::restore` subsequently restores the saved edge cursor if tracked).
+        self.store.data_mut().cov_prev_loc = 0;
         if let Some(fr) = &snap.fault_rng {
             self.store.data_mut().fault_rng = DetRng::restore(fr);
         }
@@ -2875,5 +3047,73 @@ mod tests {
         node.restore_snapshot(&snap0).unwrap();
         assert_eq!(node.store.data().now, SimTimeNs::from_ms(5555));
         assert_eq!(node.store.data().realtime_ns, 1_234_567_890);
+    }
+
+    #[test]
+    fn instrumented_module_registry_stays_bounded_and_avoids_stale_aba_eviction() {
+        let mut reg = InstrumentedModuleRegistry::new();
+        let k0 = (0x1000, 0x2000);
+        let fp1 = [1u8; 32];
+        let fp2 = [2u8; 32];
+
+        // Churn insert/remove on the same key must keep both maps bounded to <= 1.
+        for _ in 0..10_000 {
+            reg.insert(k0, fp1);
+            reg.remove(&k0);
+        }
+        assert!(reg.by_range.is_empty());
+        assert!(reg.by_seq.is_empty());
+
+        // Re-inserting k0 after filling up to MAX_INSTRUMENTED_MODULES must not be prematurely evicted.
+        reg.insert(k0, fp1);
+        reg.remove(&k0);
+        for i in 1..=MAX_INSTRUMENTED_MODULES {
+            reg.insert((i * 0x1000, i * 0x1000 + 0x100), [3u8; 32]);
+        }
+        reg.insert(k0, fp2);
+        assert_eq!(reg.by_range.len(), MAX_INSTRUMENTED_MODULES);
+        assert_eq!(reg.by_seq.len(), MAX_INSTRUMENTED_MODULES);
+        assert_eq!(reg.by_range.get(&k0).map(|(_, fp)| *fp), Some(fp2));
+    }
+
+    #[test]
+    fn restore_snapshot_resets_cov_prev_loc_consistently_and_retains_init_outbox() {
+        let engine = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "env" "send_msg" (func $send_msg (param i32 i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (func (export "init") (param i32 i32 i32)
+                    (drop (call $send_msg (i32.const 1) (i32.const 7) (i32.const 1) (i32.const 2) (i32.const 3)))
+                )
+                (func (export "on_tick"))
+            )"#,
+        )
+        .unwrap();
+        let module = Module::new(&engine, &wasm).unwrap();
+        let mut node = WasmActorNode::new(
+            engine,
+            module,
+            NodeId(0),
+            IncarnationId(0),
+            detwasm_types::Seed64(42).derive_node_rng(NodeId(0), IncarnationId(0)),
+            4 * 1024 * 1024,
+        )
+        .unwrap();
+        node.call_init(2, 0).unwrap();
+        let outbox = node
+            .take_init_outbox()
+            .expect("call_init should retain emitted HostOutbox");
+        assert_eq!(outbox.sent_msgs.len(), 1);
+        assert_eq!(outbox.sent_msgs[0].msg_type, 7);
+
+        let (snap, _) = node.capture_snapshot().unwrap();
+        node.set_cov_prev_loc(0x1234);
+        node.restore_snapshot(&snap).unwrap();
+        assert_eq!(
+            node.cov_prev_loc(),
+            0,
+            "in-place restore_snapshot must reset cov_prev_loc identically to reinstantiation"
+        );
     }
 }
