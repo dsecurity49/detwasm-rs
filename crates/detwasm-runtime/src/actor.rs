@@ -749,8 +749,8 @@ impl WasmActorNode {
                 "env",
                 "det_always",
                 move |mut caller: Caller<'_, ActorHostState>, ptr: i32, len: i32, cond: i32| {
+                    let id = read_guest_str(&mut caller, ptr, len);
                     if cond == 0 {
-                        let id = read_guest_str(&mut caller, ptr, len);
                         let bt = WasmBacktrace::force_capture(&caller);
                         let frames =
                             extract_backtrace_frames(&bt, caller.data().inst_map.as_deref());
@@ -759,6 +759,8 @@ impl WasmActorNode {
                         if outbox.trap_frames.is_empty() {
                             outbox.trap_frames = frames;
                         }
+                    } else {
+                        caller.data_mut().outbox.always_passes.push(id);
                     }
                 },
             )
@@ -769,9 +771,11 @@ impl WasmActorNode {
                 "env",
                 "det_sometimes",
                 move |mut caller: Caller<'_, ActorHostState>, ptr: i32, len: i32, cond: i32| {
+                    let id = read_guest_str(&mut caller, ptr, len);
                     if cond != 0 {
-                        let id = read_guest_str(&mut caller, ptr, len);
                         caller.data_mut().outbox.sometimes_hits.push(id);
+                    } else {
+                        caller.data_mut().outbox.sometimes_misses.push(id);
                     }
                 },
             )

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use detwasm_sim::AssertionEntry;
 use detwasm_types::{DetError, TraceEntry, WasmTrapFrame, trace_kind};
 use gimli::{Dwarf, EndianSlice, LittleEndian, SectionId};
 use serde::{Deserialize, Serialize};
@@ -943,6 +944,9 @@ pub struct TriageBundle {
     pub trace_tail: Vec<TriageTraceRow>,
     /// Optional symbolized locations from DWARF or Wasm `name` sections.
     pub symbolized_frames: Vec<SymbolLocation>,
+    /// Optional 5-state Antithesis assertion matrix rows observed on this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assertion_matrix: Vec<AssertionEntry>,
     /// `true` if any array or string was trimmed to enforce [`MAX_TRIAGE_BUNDLE_BYTES`].
     pub truncated: bool,
 }
@@ -987,6 +991,13 @@ impl TriageBundle {
         while json.len() > MAX_TRIAGE_BUNDLE_BYTES && !bounded.symbolized_frames.is_empty() {
             let keep = bounded.symbolized_frames.len() / 2;
             bounded.symbolized_frames.truncate(keep);
+            json = encode(&bounded, false)?;
+        }
+
+        // Next trim assertion matrix rows.
+        while json.len() > MAX_TRIAGE_BUNDLE_BYTES && !bounded.assertion_matrix.is_empty() {
+            let keep = bounded.assertion_matrix.len() / 2;
+            bounded.assertion_matrix.truncate(keep);
             json = encode(&bounded, false)?;
         }
 
@@ -1207,6 +1218,7 @@ mod tests {
             fault_summary: huge_faults,
             trace_tail: huge_trace,
             symbolized_frames: Vec::new(),
+            assertion_matrix: Vec::new(),
             truncated: false,
         };
         let encoded = bundle.to_bounded_json().expect("encode bounded bundle");
@@ -1220,10 +1232,19 @@ mod tests {
         assert!(parsed.truncated);
 
         // Adversarial JSON-escaping + huge violation_kind / replay_command must also stay <= 32 KiB.
+        let huge_assertions: Vec<AssertionEntry> = (0..1000)
+            .map(|i| AssertionEntry {
+                id: format!("prop_{i:04}_{}", "z".repeat(40)),
+                status: detwasm_sim::AssertionStatus::AlwaysFailed,
+                pass_count: i,
+                fail_count: 1,
+            })
+            .collect();
         let adversarial = TriageBundle {
             violation_kind: "\u{0000}".repeat(20_000),
             replay_command: "\"".repeat(20_000),
             violation_message: "\\".repeat(20_000),
+            assertion_matrix: huge_assertions,
             ..bundle
         };
         let adv_json = adversarial

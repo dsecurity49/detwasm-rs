@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use detwasm_sim::GuidanceSummary;
+use detwasm_sim::{AssertionMatrix, AssertionStatus, GuidanceSummary};
 use detwasm_types::{DetError, TraceEntry, trace_kind};
 
 /// High-level pass/fail/vacuous classification for an audit report.
@@ -45,6 +45,8 @@ pub struct HtmlReportInput {
     pub missing_sometimes: Vec<String>,
     /// Optional merged numeric/boolean guidance extrema.
     pub guidance: Option<GuidanceSummary>,
+    /// Optional 5-state Antithesis assertion matrix (`AlwaysPassed`, `AlwaysFailed`, `SometimesReached`, `SometimesUnreached`, `UnreachableHit`).
+    pub assertion_matrix: Option<AssertionMatrix>,
 }
 
 fn escape_html(s: &str) -> String {
@@ -317,13 +319,44 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
     }
     html.push_str("    </svg>\n  </div>\n");
 
-    // Property & Guidance Scorecard
-    if !input.sometimes_counts.is_empty()
+    // 5-State Assertion Matrix & Guidance Scorecard
+    let has_matrix = input
+        .assertion_matrix
+        .as_ref()
+        .is_some_and(|m| !m.is_empty());
+    if has_matrix
+        || !input.sometimes_counts.is_empty()
         || !input.missing_sometimes.is_empty()
         || input.guidance.is_some()
     {
         html.push_str("  <h2>Property &amp; Guidance Scorecard</h2>\n  <div class=\"card\">\n");
-        if !input.sometimes_counts.is_empty() || !input.missing_sometimes.is_empty() {
+        if let Some(ref matrix) = input.assertion_matrix
+            && !matrix.is_empty()
+        {
+            let (ap, af, sr, su, uh) = matrix.counts_by_status();
+            let _ = writeln!(
+                html,
+                r#"    <div class="legend"><span><span class="badge pass">ALWAYS PASSED</span> {ap}</span><span><span class="badge fail">ALWAYS FAILED</span> {af}</span><span><span class="badge pass">SOMETIMES REACHED</span> {sr}</span><span><span class="badge warn">SOMETIMES UNREACHED</span> {su}</span><span><span class="badge fail">UNREACHABLE HIT</span> {uh}</span></div>"#
+            );
+            html.push_str("    <table><thead><tr><th>Assertion</th><th>Pass</th><th>Fail</th><th>Status</th></tr></thead><tbody>\n");
+            for entry in matrix.entries.values() {
+                let (cls, lbl) = match entry.status {
+                    AssertionStatus::AlwaysPassed => ("pass", "ALWAYS PASSED"),
+                    AssertionStatus::AlwaysFailed => ("fail", "ALWAYS FAILED"),
+                    AssertionStatus::SometimesReached => ("pass", "SOMETIMES REACHED"),
+                    AssertionStatus::SometimesUnreached => ("warn", "SOMETIMES UNREACHED"),
+                    AssertionStatus::UnreachableHit => ("fail", "UNREACHABLE HIT"),
+                };
+                let _ = writeln!(
+                    html,
+                    r#"      <tr><td><code>{}</code></td><td>{}</td><td>{}</td><td><span class="badge {cls}">{lbl}</span></td></tr>"#,
+                    escape_html(&entry.id),
+                    entry.pass_count,
+                    entry.fail_count,
+                );
+            }
+            html.push_str("    </tbody></table>\n");
+        } else if !input.sometimes_counts.is_empty() || !input.missing_sometimes.is_empty() {
             html.push_str("    <table><thead><tr><th>Property (sometimes!)</th><th>Hits</th><th>Status</th></tr></thead><tbody>\n");
             let mut all_props: BTreeSet<&str> = BTreeSet::new();
             for k in input.sometimes_counts.keys() {
@@ -480,6 +513,7 @@ mod tests {
             sometimes_counts: sometimes,
             missing_sometimes: vec!["rare_recovery".to_string()],
             guidance: None,
+            assertion_matrix: None,
         };
         let a = render_html_report(&input);
         let b = render_html_report(&input);
@@ -488,5 +522,38 @@ mod tests {
         assert!(a.contains("STALE_LEADER_SPLIT_BRAIN"));
         assert!(a.contains("commit_recorded"));
         assert!(a.contains("VACUOUS"));
+    }
+
+    #[test]
+    fn html_report_renders_five_state_assertion_matrix() {
+        let mut matrix = AssertionMatrix::default();
+        matrix.record_always("a_ok", true);
+        matrix.record_always("a_fail", false);
+        matrix.record_sometimes("s_hit", true);
+        matrix.require_sometimes(&["s_miss"]);
+        matrix.record_unreachable("u_hit");
+
+        let input = HtmlReportInput {
+            title: "5-State Matrix".to_string(),
+            seed: 9,
+            status: ReportStatus::Failed("ALWAYS_VIOLATION:a_fail".to_string()),
+            merkle_root: "0123456789abcdef".to_string(),
+            replay_cmd: None,
+            entries: Vec::new(),
+            sometimes_counts: BTreeMap::new(),
+            missing_sometimes: Vec::new(),
+            guidance: None,
+            assertion_matrix: Some(matrix),
+        };
+        let html = render_html_report(&input);
+        for badge in [
+            "ALWAYS PASSED",
+            "ALWAYS FAILED",
+            "SOMETIMES REACHED",
+            "SOMETIMES UNREACHED",
+            "UNREACHABLE HIT",
+        ] {
+            assert!(html.contains(badge), "missing badge {badge}");
+        }
     }
 }

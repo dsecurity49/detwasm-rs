@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use detwasm_sim::{
-    ChaosConfig, GuidanceSummary, InvariantViolation, ScheduledFault, SimCluster, SimNode,
-    SometimesSummary, SwarmProfile,
+    AssertionMatrix, ChaosConfig, GuidanceSummary, InvariantViolation, ScheduledFault, SimCluster,
+    SimNode, SometimesSummary, SwarmProfile,
 };
 use detwasm_snap::SpinBitstate;
 use detwasm_types::{DetError, PageHash, Seed64};
@@ -45,6 +45,8 @@ pub struct SwarmFailure {
     pub recorded_faults: Vec<ScheduledFault>,
     /// Cluster Merkle root at failure.
     pub merkle_root: PageHash,
+    /// Rolling BLAKE3 digest of the failing run's executed event trace.
+    pub trace_hash: PageHash,
     /// Optional per-seed [`ChaosConfig`] override used (e.g., from a VOPR [`SwarmProfile`]).
     pub chaos_used: Option<ChaosConfig>,
     /// Multi-stage prefix branch chain if this failure was reached via guided trace-prefix branching.
@@ -64,6 +66,8 @@ pub struct SwarmReport {
     pub failures: Vec<SwarmFailure>,
     /// Merged reachability counters across all executed seeds.
     pub sometimes: SometimesSummary,
+    /// Merged 5-state Antithesis assertion matrix across all executed seeds.
+    pub assertions: AssertionMatrix,
     /// Any `required_sometimes` properties that remained unhit (`0` hits).
     pub missing_sometimes: Vec<String>,
     /// Total unique happens-before causality pairs discovered across all seeds in the swarm.
@@ -91,6 +95,7 @@ where
     struct OffsetOutcome {
         offset: u64,
         sometimes: SometimesSummary,
+        assertions: AssertionMatrix,
         hb_novelty: BTreeSet<(u16, u16, u16, u16)>,
         cov_edges: BTreeSet<u32>,
         failure: Option<SwarmFailure>,
@@ -146,6 +151,7 @@ where
                             violation: v,
                             recorded_faults: report.recorded_faults,
                             merkle_root: report.cluster_merkle_root,
+                            trace_hash: report.trace_hash,
                             chaos_used: None,
                             branch_chain: Vec::new(),
                         }
@@ -153,6 +159,7 @@ where
                     local_outcomes.push(OffsetOutcome {
                         offset,
                         sometimes: report.sometimes,
+                        assertions: report.assertions,
                         hb_novelty: report.hb_novelty,
                         cov_edges: report.cov_edges,
                         failure,
@@ -180,6 +187,7 @@ where
     let mut seeds_executed = 0u64;
     let mut all_failures: Vec<SwarmFailure> = Vec::new();
     let mut sometimes = SometimesSummary::default();
+    let mut assertions = AssertionMatrix::default();
     let mut merged_hb_novelty: BTreeSet<(u16, u16, u16, u16)> = BTreeSet::new();
     let mut global_cov: BTreeSet<u32> = BTreeSet::new();
 
@@ -189,6 +197,7 @@ where
         }
         seeds_executed += 1;
         sometimes.merge(&o.sometimes);
+        assertions.merge(&o.assertions);
         merged_hb_novelty.extend(o.hb_novelty);
         global_cov.extend(o.cov_edges);
         if let Some(f) = o.failure {
@@ -200,11 +209,13 @@ where
     }
     let req_refs: Vec<&str> = cfg.required_sometimes.iter().map(String::as_str).collect();
     let missing_sometimes = sometimes.missing(&req_refs);
+    assertions.require_sometimes(&req_refs);
 
     Ok(SwarmReport {
         seeds_executed,
         failures: all_failures,
         sometimes,
+        assertions,
         missing_sometimes,
         hb_novelty_edges: merged_hb_novelty.len(),
         total_cov_edges: global_cov.len(),
@@ -390,6 +401,8 @@ pub struct GuidedSwarmReport {
     pub failures: Vec<SwarmFailure>,
     /// Merged `sometimes!` reachability counters.
     pub sometimes: SometimesSummary,
+    /// Merged 5-state Antithesis assertion matrix across all guided runs.
+    pub assertions: AssertionMatrix,
     /// Required `sometimes!` properties with zero hits.
     pub missing_sometimes: Vec<String>,
     /// Merged monotonic guidance extrema per assertion ID.
@@ -508,6 +521,7 @@ where
     let mut unique_states_bitstate = 0u64;
     let mut all_failures: Vec<SwarmFailure> = Vec::new();
     let mut merged_sometimes = SometimesSummary::default();
+    let mut merged_assertions = AssertionMatrix::default();
     let mut merged_guidance = GuidanceSummary::default();
     let mut merged_hb: BTreeSet<(u16, u16, u16, u16)> = BTreeSet::new();
     let mut merged_cov: BTreeSet<u32> = BTreeSet::new();
@@ -744,6 +758,7 @@ where
                 prefix_branches_executed += 1;
             }
             merged_sometimes.merge(&o.report.sometimes);
+            merged_assertions.merge(&o.report.assertions);
             merged_guidance.merge(&o.report.guidance);
 
             // Build canonical 4-signal species feature vector for Entropic power scheduling.
@@ -846,6 +861,7 @@ where
                     violation: v.clone(),
                     recorded_faults: o.report.recorded_faults,
                     merkle_root: o.report.cluster_merkle_root,
+                    trace_hash: o.report.trace_hash,
                     chaos_used: Some(o.root_profile.apply(base_chaos)),
                     branch_chain: o.branch_chain,
                 });
@@ -862,6 +878,7 @@ where
 
     let req_refs: Vec<&str> = cfg.required_sometimes.iter().map(String::as_str).collect();
     let missing_sometimes = merged_sometimes.missing(&req_refs);
+    merged_assertions.require_sometimes(&req_refs);
     let champions: Vec<ChampionRecipe> = champions_by_id.into_values().flatten().collect();
 
     Ok(GuidedSwarmReport {
@@ -869,6 +886,7 @@ where
         prefix_branches_executed,
         failures: all_failures,
         sometimes: merged_sometimes,
+        assertions: merged_assertions,
         missing_sometimes,
         guidance: merged_guidance,
         total_hb_novelty: merged_hb.len(),

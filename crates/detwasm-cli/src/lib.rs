@@ -227,6 +227,9 @@ pub struct ReplayArgs {
     /// Optional path to write captured host-side probe records as JSON.
     #[arg(long)]
     pub probe_out: Option<PathBuf>,
+    /// Retroactively capture full per-step verbose NDJSON trace to PATH while verifying strict `trace_hash` equality.
+    #[arg(long)]
+    pub verbose_sink: Option<PathBuf>,
 }
 
 /// Arguments for the `trace` subcommand.

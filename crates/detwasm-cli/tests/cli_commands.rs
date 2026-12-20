@@ -1074,3 +1074,105 @@ fn cli_v04_init_validate_inspect_completions_sarif_and_triage_bundle() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_replay_verbose_sink_verifies_trace_hash_and_rejects_mismatch() {
+    let tmp = temp_test_dir("verbose_sink_replay");
+    let wasm = workspace_root().join("guests/kv_raft.wasm");
+    let repro = tmp.join("fail.detrepro");
+    let sink = tmp.join("verbose.ndjson");
+
+    let sw = Command::new(detwasm_bin())
+        .args([
+            "swarm",
+            wasm.to_str().unwrap(),
+            "--base-seed",
+            "80",
+            "--seeds",
+            "50",
+            "-j",
+            "2",
+            "--stop-on-first",
+            "--out",
+            repro.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run detwasm swarm");
+    assert_eq!(sw.status.code(), Some(10));
+    assert!(repro.exists());
+
+    // 1. Replay with --verbose-sink succeeds and writes structured NDJSON with verified trace_hash.
+    let rep = Command::new(detwasm_bin())
+        .args([
+            "replay",
+            repro.to_str().unwrap(),
+            "--verbose-sink",
+            sink.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run detwasm replay --verbose-sink");
+    assert_eq!(
+        rep.status.code(),
+        Some(10),
+        "stderr={}",
+        String::from_utf8_lossy(&rep.stderr)
+    );
+    let rep_stdout = String::from_utf8_lossy(&rep.stdout);
+    assert!(
+        rep_stdout.contains("verbose_sink exported=") && rep_stdout.contains("verified"),
+        "stdout={rep_stdout}"
+    );
+    let ndjson = std::fs::read_to_string(&sink).expect("read verbose sink");
+    let first_line = ndjson.lines().next().expect("non-empty ndjson");
+    let parsed: serde_json::Value = serde_json::from_str(first_line).expect("valid ndjson line");
+    assert!(parsed.get("seq_id").is_some());
+    assert!(parsed.get("event_name").is_some());
+    assert!(parsed.get("trace_hash").is_some());
+
+    // 2. Corrupting trace_hash in the .detrepro must fail strict trace_hash verification.
+    let mut art_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&repro).unwrap()).unwrap();
+    art_json["trace_hash"] = serde_json::Value::String("00".repeat(32));
+    let bad_repro = tmp.join("bad_trace_hash.detrepro");
+    std::fs::write(&bad_repro, serde_json::to_string_pretty(&art_json).unwrap()).unwrap();
+    let bad_rep = Command::new(detwasm_bin())
+        .args([
+            "replay",
+            bad_repro.to_str().unwrap(),
+            "--verbose-sink",
+            sink.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run replay with mismatched trace_hash");
+    assert_ne!(bad_rep.status.code(), Some(10));
+    assert_ne!(bad_rep.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&bad_rep.stderr).contains("trace_hash mismatch"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_rep.stderr)
+    );
+
+    // 3. Legacy artifact (no saved trace_hash) still succeeds via silent control-replay verification.
+    art_json.as_object_mut().unwrap().remove("trace_hash");
+    let legacy_repro = tmp.join("legacy.detrepro");
+    std::fs::write(
+        &legacy_repro,
+        serde_json::to_string_pretty(&art_json).unwrap(),
+    )
+    .unwrap();
+    let leg_rep = Command::new(detwasm_bin())
+        .args([
+            "replay",
+            legacy_repro.to_str().unwrap(),
+            "--verbose-sink",
+            sink.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run legacy replay --verbose-sink");
+    assert_eq!(
+        leg_rep.status.code(),
+        Some(10),
+        "stderr={}",
+        String::from_utf8_lossy(&leg_rep.stderr)
+    );
+}

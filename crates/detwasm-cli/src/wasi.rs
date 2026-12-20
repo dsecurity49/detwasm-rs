@@ -584,6 +584,17 @@ fn save_shrunk_manifest(
         .map_err(|e| DetError::Simulation(format!("write shrunk manifest: {e}")))
 }
 
+fn wasi_report_assertion_matrix(
+    rep: &detwasm_runtime::wasi_core::WasiClusterReport,
+) -> detwasm_sim::AssertionMatrix {
+    let mut merged = detwasm_sim::AssertionMatrix::default();
+    for o in &rep.outcomes {
+        let props = detwasm_runtime::wasi_core::parse_wasi_property_markers(&o.stdout, &o.stderr);
+        merged.merge(&props.to_assertion_matrix(&[]));
+    }
+    merged
+}
+
 fn violation_class(msg: &str) -> &str {
     msg.split(':').next().unwrap_or(msg).trim()
 }
@@ -1134,6 +1145,10 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                             sometimes_counts: std::collections::BTreeMap::new(),
                             missing_sometimes: Vec::new(),
                             guidance: None,
+                            assertion_matrix: {
+                                let m = wasi_report_assertion_matrix(&rep1);
+                                (!m.is_empty()).then_some(m)
+                            },
                         },
                     )?;
                     println!("  html_report exported={} ({bytes}B)", hp.display());
@@ -1177,6 +1192,10 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                                 .map(TriageTraceRow::from_entry)
                                 .collect(),
                             symbolized_frames: Vec::new(),
+                            assertion_matrix: wasi_report_assertion_matrix(&rep1)
+                                .entries
+                                .into_values()
+                                .collect(),
                             truncated: false,
                         };
                         let bytes = bundle.write_to_file(tb_path)?;
@@ -1367,6 +1386,10 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                             sometimes_counts: std::collections::BTreeMap::new(),
                             missing_sometimes: Vec::new(),
                             guidance: None,
+                            assertion_matrix: {
+                                let m = wasi_report_assertion_matrix(fail_rep);
+                                (!m.is_empty()).then_some(m)
+                            },
                         },
                     )?;
                     println!("  html_report exported={} ({bytes}B)", hp.display());
@@ -1406,6 +1429,10 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                             .map(TriageTraceRow::from_entry)
                             .collect(),
                         symbolized_frames: Vec::new(),
+                        assertion_matrix: wasi_report_assertion_matrix(fail_rep)
+                            .entries
+                            .into_values()
+                            .collect(),
                         truncated: false,
                     };
                     let bytes = bundle.write_to_file(tb_path)?;
@@ -1471,6 +1498,10 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                             sometimes_counts: std::collections::BTreeMap::new(),
                             missing_sometimes: Vec::new(),
                             guidance: None,
+                            assertion_matrix: {
+                                let m = wasi_report_assertion_matrix(&rep1);
+                                (!m.is_empty()).then_some(m)
+                            },
                         },
                     )?;
                     println!("  html_report exported={} ({bytes}B)", hp.display());

@@ -111,6 +111,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                         sometimes_counts: std::collections::BTreeMap::new(),
                         missing_sometimes: Vec::new(),
                         guidance: None,
+                        assertion_matrix: None,
                     },
                 )?;
                 println!(
@@ -306,6 +307,8 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                         sometimes_counts: rep_bad.sometimes.counts.clone(),
                         missing_sometimes: Vec::new(),
                         guidance: Some(rep_bad.guidance.clone()),
+                        assertion_matrix: (!rep_bad.assertions.is_empty())
+                            .then(|| rep_bad.assertions.clone()),
                     },
                 )?;
                 println!("  html_report exported={} ({bytes}B)", hp.display());

@@ -851,16 +851,44 @@ pub fn sort_cluster_faults(faults: &mut [WasiClusterFault]) {
 /// - `DETWASM_UNREACHABLE <id>`
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WasiPropertyReport {
+    /// Property IDs where `DETWASM_ALWAYS <id> 1` was emitted.
+    pub always_passes: Vec<String>,
     /// Property IDs where `DETWASM_ALWAYS <id> 0` was emitted.
     pub always_violations: Vec<String>,
     /// Property IDs where `DETWASM_SOMETIMES <id> 1` was emitted.
     pub sometimes_hits: Vec<String>,
+    /// Property IDs where `DETWASM_SOMETIMES <id> 0` was emitted.
+    pub sometimes_misses: Vec<String>,
     /// Property IDs where `DETWASM_UNREACHABLE <id>` was emitted.
     pub unreachable_hits: Vec<String>,
     /// Numeric guidance observations (`DETWASM_GUIDE_NUM <id> <signed_gap>`).
     pub guidance_numeric: Vec<(String, i64)>,
     /// Boolean guidance observations (`DETWASM_GUIDE_BOOL <id> <bitmask>`).
     pub guidance_bool: Vec<(String, u64)>,
+}
+
+impl WasiPropertyReport {
+    /// Builds a 5-state Antithesis [`detwasm_sim::AssertionMatrix`] from parsed WASI property markers.
+    pub fn to_assertion_matrix(&self, required_sometimes: &[&str]) -> detwasm_sim::AssertionMatrix {
+        let mut matrix = detwasm_sim::AssertionMatrix::default();
+        for id in &self.always_passes {
+            matrix.record_always(id, true);
+        }
+        for id in &self.always_violations {
+            matrix.record_always(id, false);
+        }
+        for id in &self.sometimes_hits {
+            matrix.record_sometimes(id, true);
+        }
+        for id in &self.sometimes_misses {
+            matrix.record_sometimes(id, false);
+        }
+        for id in &self.unreachable_hits {
+            matrix.record_unreachable(id);
+        }
+        matrix.require_sometimes(required_sometimes);
+        matrix
+    }
 }
 
 /// Parses `DETWASM_ALWAYS`, `DETWASM_SOMETIMES`, `DETWASM_UNREACHABLE`, `DETWASM_GUIDE_NUM`,
@@ -872,11 +900,17 @@ pub fn parse_wasi_property_markers(stdout: &[u8], stderr: &[u8]) -> WasiProperty
         for line in text.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
             match parts.as_slice() {
+                ["DETWASM_ALWAYS", id, "1" | "true"] => {
+                    rep.always_passes.push((*id).to_string());
+                }
                 ["DETWASM_ALWAYS", id, "0" | "false"] => {
                     rep.always_violations.push((*id).to_string());
                 }
                 ["DETWASM_SOMETIMES", id, "1" | "true"] => {
                     rep.sometimes_hits.push((*id).to_string());
+                }
+                ["DETWASM_SOMETIMES", id, "0" | "false"] => {
+                    rep.sometimes_misses.push((*id).to_string());
                 }
                 ["DETWASM_UNREACHABLE", id] => {
                     rep.unreachable_hits.push((*id).to_string());
@@ -1131,5 +1165,13 @@ mod tests {
                 .iter()
                 .any(|e| e.event_kind == trace_kind::NODE_RESTART && e.flags == 0x0B6D_0001)
         );
+    }
+
+    #[test]
+    fn wasi_property_markers_build_five_state_assertion_matrix() {
+        let stdout = b"DETWASM_ALWAYS a_ok 1\nDETWASM_ALWAYS a_bad 0\nDETWASM_SOMETIMES s_hit 1\nDETWASM_SOMETIMES s_miss 0\nDETWASM_UNREACHABLE u_hit\n";
+        let rep = parse_wasi_property_markers(stdout, b"");
+        let m = rep.to_assertion_matrix(&["s_req"]);
+        assert_eq!(m.counts_by_status(), (1, 1, 1, 2, 1));
     }
 }

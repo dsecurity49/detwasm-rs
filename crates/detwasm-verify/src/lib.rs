@@ -34,6 +34,7 @@ use detwasm_sim::{ChaosConfig, InvariantViolation, ScheduledFault};
 use detwasm_types::{DetError, PageHash, Seed64};
 use serde::{Deserialize, Serialize};
 
+pub use detwasm_sim::{AssertionEntry, AssertionMatrix, AssertionStatus};
 pub use multiverse::DEFAULT_MAX_LIVE_SNAPSHOTS;
 pub use shrink::{
     FailureSignature, ShrinkAlgorithm, ShrinkConfig, ShrinkResult, compute_adaptive_probdd_priors,
@@ -97,6 +98,9 @@ pub struct ReproArtifact {
     /// `true` when reproducing this fault tape requires [`detwasm_sim::FaultTapeMode::ReplayAnchored`].
     #[serde(default)]
     pub replay_anchored: bool,
+    /// Optional hex-encoded rolling BLAKE3 `trace_hash` captured when this artifact was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_hash: Option<String>,
 }
 
 impl ReproArtifact {
@@ -362,6 +366,7 @@ mod tests {
             merkle_root: PageHash::ZERO.to_hex(),
             branch_chain: Vec::new(),
             replay_anchored: true,
+            trace_hash: None,
         };
         let path = std::env::temp_dir().join(format!("detwasm_repro_{}.json", std::process::id()));
         art.save(&path).unwrap();
