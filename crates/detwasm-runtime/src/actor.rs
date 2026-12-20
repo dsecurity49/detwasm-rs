@@ -1619,6 +1619,7 @@ impl SimNode for WasmActorNode {
 
         self.current_tree = PageTree::empty(self.tracked.active_len());
         self.incarnation = next_inc;
+        self.last_init_outbox = None;
         if self.last_num_nodes > 0 {
             let outcome = self.call_init(self.last_num_nodes, self.last_bug_mode)?;
             if !matches!(outcome, StepOutcome::Completed { .. }) {

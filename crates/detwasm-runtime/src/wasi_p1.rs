@@ -1121,9 +1121,6 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     };
                     payload.extend_from_slice(slice);
                 }
-                if let Err(e) = check_mem_range(&mem, caller.as_context(), nwritten_ptr, 4) {
-                    return e as u32;
-                }
                 caller.data_mut().sync_vfs_clock();
                 let res = caller
                     .data_mut()
