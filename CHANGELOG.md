@@ -2,7 +2,7 @@
 
 All notable changes to `detwasm-rs` are listed below.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-21
 
 ### Added & Improved
 - Upgraded `wasmtime` to `51.0` (`51.0.2` in `Cargo.lock`, with `rr` feature enabled), aligned Windows WASI component guard-size and `signals_based_traps(false)` parity, and refreshed stale runtime doc comments.

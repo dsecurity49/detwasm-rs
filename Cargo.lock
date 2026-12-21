@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "detwasm-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "clap",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "detwasm-runtime"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "detwasm-sansio",
@@ -472,11 +472,11 @@ dependencies = [
 
 [[package]]
 name = "detwasm-sansio"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "detwasm-sim"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "detwasm-snap",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "detwasm-snap"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "detwasm-types",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "detwasm-types"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -507,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "detwasm-verify"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "bytemuck",
