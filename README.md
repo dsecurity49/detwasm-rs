@@ -12,7 +12,7 @@ Compared to native Rust simulators (`turmoil`, `madsim`), Wasmtime isolation tes
 
 ## Install
 
-Requires **Rust 1.85+** (edition 2024) when building from source or scaffolding Rust WASI guests.
+Requires **Rust 1.97+** (edition 2024, required by Wasmtime 51.0.2) when building the host CLI/workspace from source, and **Rust 1.85+** for Rust WASI guests.
 
 ```sh
 cargo install detwasm-cli
@@ -61,7 +61,7 @@ guided_swarm workers=4 executed=16/64 branches=0 champions=91 elapsed=99.1ms fai
 shrink faults: 11 -> 5 | evals=53 | snapshots_cached=3 | steps_skipped_via_snap=0 | elapsed=115.0ms | saved=min.detrepro
 ```
 
-From there, replay `min.detrepro` with `--html-report`, `--perfetto`, `--verbose-sink`, or `--export-rr`, or open it in `detwasm studio`. See [`docs/cli-guide.md`](docs/cli-guide.md) for the full CLI workflow, WASI crash-bug walkthroughs, and GitHub Action setup.
+From there, replay `min.detrepro` with `--html-report`, `--perfetto`, `--verbose-sink`, or `--export-rr`, or scrub a guest or manifest in `detwasm studio <guest.wasm|cluster.json>`. See [`docs/cli-guide.md`](docs/cli-guide.md) for the full CLI workflow, WASI crash-bug walkthroughs, and GitHub Action setup.
 
 ### 3. Run deterministic WASI clusters inside `cargo test`
 

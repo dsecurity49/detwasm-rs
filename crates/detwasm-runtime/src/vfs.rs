@@ -2714,6 +2714,19 @@ impl DetVfs {
             if clean {
                 if sync_metadata && let Some(&t) = self.times.get(&p) {
                     self.durable_times.insert(p.clone(), t);
+                    if let Some(&ino) = self.inodes.get(&p) {
+                        let peers: Vec<String> = self
+                            .durable_files
+                            .keys()
+                            .filter(|peer| {
+                                peer.as_str() != p && self.inodes.get(*peer).copied() == Some(ino)
+                            })
+                            .cloned()
+                            .collect();
+                        for peer in peers {
+                            self.durable_times.insert(peer, t);
+                        }
+                    }
                 }
                 self.record_op(PersistenceOp::SyncFile { path: p });
             }
@@ -3102,6 +3115,9 @@ impl DetVfs {
             }
             self.times.remove(&p);
         }
+        if let Some(&t) = self.times.get(&dir) {
+            self.durable_times.insert(dir.clone(), t);
+        }
         self.record_op(PersistenceOp::SyncDir { path: dir });
         Ok(())
     }
@@ -3487,9 +3503,15 @@ impl DetVfs {
                 || self.durable_dirs.contains(p)
                 || self.durable_symlinks.contains_key(p)
         });
-        // Roll back non-fsynced timestamps (e.g. modified after `fdatasync` without `fsync`).
-        for (p, &dt) in &self.durable_times {
-            self.times.insert(p.clone(), dt);
+        // Roll back non-fsynced timestamps, including surviving fdatasync-only paths with no record.
+        let surviving: Vec<String> = self.times.keys().cloned().collect();
+        for p in surviving {
+            let dt = self
+                .durable_times
+                .get(&p)
+                .copied()
+                .unwrap_or_else(|| VfsTimes::at(0));
+            self.times.insert(p, dt);
         }
         self.durable_inodes.clear();
         for (p, bytes) in &self.durable_files {
@@ -5666,6 +5688,17 @@ mod tests {
         vfs.crash_power_loss(&mut rng, &DiskFaultConfig::default());
         assert_eq!(vfs.read_at("/wal.log", 0, 64).unwrap(), b"v3-full");
         assert_eq!(vfs.stat("/wal.log").unwrap().mtime_ns, 9_000);
+
+        // First flush via fdatasync only (no prior fsync): crash must not keep unfsynced mtime.
+        vfs.open_file("/fdatasync_only.log", true, false, true)
+            .unwrap();
+        vfs.write_at("/fdatasync_only.log", 0, b"first").unwrap();
+        vfs.set_times("/fdatasync_only.log", Some(7_777), Some(7_777), true)
+            .unwrap();
+        vfs.sync_file_data("/fdatasync_only.log").unwrap();
+        vfs.crash_power_loss(&mut rng, &DiskFaultConfig::default());
+        assert_eq!(vfs.read_at("/fdatasync_only.log", 0, 64).unwrap(), b"first");
+        assert_eq!(vfs.stat("/fdatasync_only.log").unwrap().mtime_ns, 0);
     }
 
     #[test]

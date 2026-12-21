@@ -94,7 +94,7 @@ detwasm explore --wasm guests/kv_raft.wasm --strategy beam:16 --max-depth 5
 
 ### Retroactive Replay Flags
 
-- **`--verbose-sink <PATH>`**: Re-executes a `.detrepro` with full per-step NDJSON logging enabled and fails if the resulting `trace_hash` differs from the recorded artifact (proving zero observer perturbation).
+- **`--verbose-sink <PATH>`**: Re-executes a `.detrepro` with full per-step NDJSON logging enabled and fails if the resulting `trace_hash` differs from the recorded artifact (proving zero observer perturbation). Legacy artifacts without a recorded `trace_hash` are compared against a fresh silent control replay instead.
 - **`--export-rr <PATH>`**: Compiles the guest under Wasmtime's `RRConfig::Recording` determinism mode, verifies bit-identical `cluster_merkle_root` and `trace_hash` against the normal replay, and writes a `detwasm-rr-v1` JSON trace bundle.
 - **`--probe <seq_id|start..=end>`** & **`--probe-mem <node:offset:len>`**: Reads host-side state and linear-memory slices at specific sequence IDs without perturbing guest fuel or RNG.
 

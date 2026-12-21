@@ -713,16 +713,23 @@ impl TrackedRegion {
                 }
             }
             if old_len > new_active_len {
-                // SAFETY: `[new_active_len, old_len)` lies inside our reserved mmap region.
-                let rc = unsafe {
-                    libc::mprotect(
-                        self.base.as_ptr().add(new_active_len).cast(),
-                        old_len - new_active_len,
-                        libc::PROT_NONE,
-                    )
-                };
-                if rc != 0 {
-                    return Err(io::Error::last_os_error());
+                let tail_len = old_len - new_active_len;
+                // Zero tail before PROT_NONE so a later grow_to() cannot leak prior instance bytes.
+                // SAFETY: `[new_active_len, old_len)` lies inside our reserved mmap region and caller holds unique ownership.
+                unsafe {
+                    let tail_ptr = self.base.as_ptr().add(new_active_len);
+                    if libc::mprotect(
+                        tail_ptr.cast(),
+                        tail_len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                    ) != 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    std::ptr::write_bytes(tail_ptr, 0, tail_len);
+                    if libc::mprotect(tail_ptr.cast(), tail_len, libc::PROT_NONE) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
             }
             for w in self.dirty_bitmap.iter() {
@@ -2190,5 +2197,10 @@ mod tests {
         // SAFETY: `[0, ps)` is active and readable.
         let slice = unsafe { std::slice::from_raw_parts(base, ps) };
         assert!(slice.iter().all(|&b| b == 0));
+        // Growing back over the previously truncated tail must expose only zeroes.
+        region.grow_to(3 * ps).expect("regrow to 3*ps");
+        // SAFETY: `[0, 3*ps)` is active and readable after grow_to.
+        let full = unsafe { std::slice::from_raw_parts(base, 3 * ps) };
+        assert!(full.iter().all(|&b| b == 0));
     }
 }

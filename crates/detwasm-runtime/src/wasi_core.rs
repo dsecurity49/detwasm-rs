@@ -562,6 +562,19 @@ pub struct WasiClusterReport {
     pub final_sockets_merkle: PageHash,
     /// Unified Perfetto-compatible deterministic cluster timeline entries.
     pub trace_entries: Vec<TraceEntry>,
+    /// Assertion observations preserved from earlier node incarnations cleared on restart.
+    pub prior_assertions: detwasm_sim::AssertionMatrix,
+}
+
+/// Folds any guest property markers from `prev` into `prior` before clearing a node's outcome on restart.
+pub fn preserve_prior_assertions(
+    prior: &mut detwasm_sim::AssertionMatrix,
+    prev: &Option<WasiRunOutcome>,
+) {
+    if let Some(o) = prev.as_ref() {
+        let props = parse_wasi_property_markers(&o.stdout, &o.stderr);
+        prior.merge(&props.to_assertion_matrix(&[]));
+    }
 }
 
 /// Builds a canonical Perfetto-compatible [`TraceEntry`] timeline from scheduled WASI cluster

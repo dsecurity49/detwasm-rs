@@ -54,6 +54,10 @@ inputs:
     description: "Upload generated repro, SARIF, and triage artifacts via actions/upload-artifact."
     required: false
     default: "true"
+  artifact-name:
+    description: "Optional artifact name for actions/upload-artifact (defaults to a unique name per job and invocation)."
+    required: false
+    default: ""
 
 outputs:
   exit-code:
@@ -91,18 +95,32 @@ runs:
           exit 0
         fi
 
-        if command -v detwasm >/dev/null 2>&1; then
+        if [ "${INPUT_VERSION}" = "latest" ]; then
+          if command -v detwasm >/dev/null 2>&1; then
+            echo "bin=$(command -v detwasm)" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          cargo install --locked detwasm-cli
           echo "bin=$(command -v detwasm)" >> "${GITHUB_OUTPUT}"
           exit 0
         fi
 
-        if [ "${INPUT_VERSION}" = "latest" ]; then
-          cargo install --locked detwasm-cli
-        else
-          CLEAN_VER="${INPUT_VERSION#v}"
-          cargo install --locked detwasm-cli --version "${CLEAN_VER}"
+        CLEAN_VER="${INPUT_VERSION#v}"
+        if command -v detwasm >/dev/null 2>&1; then
+          INST_VER="$(detwasm --version 2>/dev/null | awk '{print $2}' || true)"
+          if [ "${INST_VER}" = "${CLEAN_VER}" ]; then
+            echo "bin=$(command -v detwasm)" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
         fi
-        echo "bin=$(command -v detwasm)" >> "${GITHUB_OUTPUT}"
+        INSTALL_ROOT="${RUNNER_TEMP}/detwasm-${CLEAN_VER}"
+        cargo install --locked --root "${INSTALL_ROOT}" detwasm-cli --version "${CLEAN_VER}"
+        echo "${INSTALL_ROOT}/bin" >> "${GITHUB_PATH}"
+        if [ -f "${INSTALL_ROOT}/bin/detwasm.exe" ]; then
+          echo "bin=${INSTALL_ROOT}/bin/detwasm.exe" >> "${GITHUB_OUTPUT}"
+        else
+          echo "bin=${INSTALL_ROOT}/bin/detwasm" >> "${GITHUB_OUTPUT}"
+        fi
 
     - name: Run detwasm simulation
       id: run
@@ -148,8 +166,9 @@ runs:
           ARGS+=(--triage-bundle "${INPUT_TRIAGE}")
         fi
         if [ -n "${INPUT_EXTRA_ARGS}" ]; then
-          read -r -a EXTRA <<< "${INPUT_EXTRA_ARGS}"
-          ARGS+=("${EXTRA[@]}")
+          while IFS= read -r -d '' tok; do
+            [ -n "${tok}" ] && ARGS+=("${tok}")
+          done < <(printf '%s' "${INPUT_EXTRA_ARGS}" | tr '[:space:]' '\0')
         fi
 
         echo "Running: ${DETWASM_BIN} ${ARGS[*]}"
@@ -179,7 +198,7 @@ runs:
       if: ${{ inputs.upload-artifacts == 'true' && (steps.run.outputs.repro_path != '' || steps.run.outputs.sarif_path != '' || steps.run.outputs.triage_path != '') }}
       uses: actions/upload-artifact@v4
       with:
-        name: detwasm-artifacts-${{ github.run_id }}-${{ github.run_attempt }}
+        name: ${{ inputs.artifact-name != '' && inputs.artifact-name || format('detwasm-artifacts-{0}-{1}-{2}-{3}', github.run_id, github.run_attempt, github.job, strategy.job-index) }}
         path: |
           ${{ steps.run.outputs.repro_path }}
           ${{ steps.run.outputs.sarif_path }}

@@ -1551,6 +1551,7 @@ impl<N: SimNode> SimCluster<N> {
 
         for (term, key, val) in outbox.commits {
             self.sometimes.hit("commit_recorded");
+            self.assertions.record_sometimes("commit_recorded", true);
             let mut p = [0u8; 12];
             p[0..4].copy_from_slice(&term.to_le_bytes());
             p[4..8].copy_from_slice(&key.to_le_bytes());

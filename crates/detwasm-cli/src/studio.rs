@@ -875,8 +875,24 @@ impl StudioTimelineEngine {
                 (traced.outcome.exit_code != 0)
                     .then(|| format!("[WASI-P1 exit] exit_code={}", traced.outcome.exit_code))
             });
+        let mut events = traced.trace_entries;
+        if traced.outcome.exit_code != 0
+            && !events.iter().any(|e| e.event_kind == trace_kind::VIOLATION)
+        {
+            let seq_id = events.len() as u64;
+            events.push(TraceEntry {
+                sim_time_ns: traced.outcome.final_time.0,
+                seq_id,
+                node_id: 0,
+                event_kind: trace_kind::VIOLATION,
+                flags: traced.outcome.exit_code as u32,
+                state_merkle_root: traced.outcome.vfs_merkle_root.0,
+                payload_hash: [0u8; 16],
+                payload_ref: 0,
+            });
+        }
         let timeline = EventTimelineState::from_events(
-            traced.trace_entries,
+            events,
             1,
             traced.outcome.vfs_merkle_root.to_hex(),
             first_viol,
@@ -894,6 +910,7 @@ impl StudioTimelineEngine {
         workspace_root: &Path,
         seed_override: Option<u64>,
         wasi_version_override: Option<&str>,
+        mem_limit_override_bytes: Option<usize>,
     ) -> Result<Self, DetError> {
         let safe_manifest = validate_workspace_path(workspace_root, manifest_path)?;
         let base_dir = safe_manifest
@@ -905,6 +922,11 @@ impl StudioTimelineEngine {
             .map_err(|e| DetError::Simulation(format!("parse cluster manifest: {e}")))?;
         if let Some(seed) = seed_override {
             spec.seed = seed;
+        }
+        if let Some(limit) = mem_limit_override_bytes {
+            spec.pool_config
+                .get_or_insert_with(Default::default)
+                .max_memory_bytes = limit;
         }
         if let Some(ver) = wasi_version_override {
             spec.wasi_version = match ver.trim().to_ascii_lowercase().as_str() {
@@ -938,27 +960,79 @@ impl StudioTimelineEngine {
         }
         let num_nodes = u32::try_from(spec.nodes.len()).unwrap_or(1).max(1);
         let report = run_wasi_manifest(base_dir, &spec)?;
-        let mut first_viol = None;
-        for out in &report.outcomes {
+        let mut events = report.trace_entries.clone();
+        let outcome_msg = |out: &detwasm_runtime::wasi_core::WasiRunOutcome| {
             let m = parse_wasi_property_markers(&out.stdout, &out.stderr);
             if let Some(id) = m.always_violations.first() {
-                first_viol = Some(format!("[N{} always] {id}", out.node_id.0));
-                break;
+                return Some(format!("[N{} always] {id}", out.node_id.0));
             }
             if let Some(id) = m.unreachable_hits.first() {
-                first_viol = Some(format!("[N{} unreachable] {id}", out.node_id.0));
-                break;
+                return Some(format!("[N{} unreachable] {id}", out.node_id.0));
             }
             if out.exit_code != 0 {
-                first_viol = Some(format!(
+                return Some(format!(
                     "[N{} exit] exit_code={}",
                     out.node_id.0, out.exit_code
                 ));
-                break;
+            }
+            None
+        };
+        // Match the message to the earliest VIOLATION event in sorted trace order.
+        let mut first_viol = events
+            .iter()
+            .find(|ev| ev.event_kind == trace_kind::VIOLATION)
+            .and_then(|ev| {
+                report
+                    .outcomes
+                    .iter()
+                    .find(|o| o.node_id.0 == u32::from(ev.node_id))
+                    .and_then(outcome_msg)
+            })
+            .or_else(|| report.outcomes.iter().find_map(outcome_msg));
+        if first_viol.is_none() {
+            if spec.check_kv_linearizability {
+                let hist = crate::wasi::parse_kv_history_from_outcomes(&report.outcomes);
+                match detwasm_verify::oracle::LinearizabilityOracle::check(
+                    &detwasm_verify::oracle::KvRegisterModel,
+                    &hist,
+                    10_000,
+                ) {
+                    detwasm_verify::oracle::LinearizabilityResult::Linearizable { .. } => {}
+                    detwasm_verify::oracle::LinearizabilityResult::NonLinearizable {
+                        reason,
+                        ..
+                    } => {
+                        first_viol = Some(format!("NON-LINEARIZABLE: {reason}"));
+                    }
+                    detwasm_verify::oracle::LinearizabilityResult::Unknown { reason, .. } => {
+                        first_viol = Some(format!("LINEARIZABILITY UNKNOWN: {reason}"));
+                    }
+                }
+            }
+            if first_viol.is_none()
+                && spec.check_liveness
+                && let Some(err) = crate::wasi::evaluate_manifest_liveness(&spec, &report)
+            {
+                first_viol = Some(err);
+            }
+            if first_viol.is_some() && !events.iter().any(|e| e.event_kind == trace_kind::VIOLATION)
+            {
+                let sim_time_ns = events.last().map(|e| e.sim_time_ns).unwrap_or(0);
+                let seq_id = events.len() as u64;
+                events.push(TraceEntry {
+                    sim_time_ns,
+                    seq_id,
+                    node_id: 0,
+                    event_kind: trace_kind::VIOLATION,
+                    flags: 0,
+                    state_merkle_root: report.final_sockets_merkle.0,
+                    payload_hash: [0u8; 16],
+                    payload_ref: 0,
+                });
             }
         }
         let timeline = EventTimelineState::from_events(
-            report.trace_entries,
+            events,
             num_nodes,
             report.final_sockets_merkle.to_hex(),
             first_viol,
@@ -1787,6 +1861,8 @@ pub struct StudioConfig {
     pub port: u16,
     /// Per-actor linear memory limit in bytes.
     pub max_memory_bytes: usize,
+    /// Optional explicit `--mem-limit-mib` override for WASI manifest execution.
+    pub mem_limit_override_bytes: Option<usize>,
     /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
     pub scheduler: String,
     /// PCTCP bug depth when `scheduler == "pctcp"`.
@@ -1832,6 +1908,7 @@ pub fn run_studio(cfg: StudioConfig) -> Result<ExitCode, DetError> {
             &cfg.workspace_root,
             cfg.seed,
             cfg.wasi_version.as_deref(),
+            cfg.mem_limit_override_bytes,
         )?,
         StudioMode::Auto => unreachable!("auto mode resolved above"),
     };
@@ -2611,9 +2688,10 @@ mod tests {
             detect_studio_mode(&escape_manifest, b"{}"),
             StudioMode::WasiManifest
         );
-        let err = StudioTimelineEngine::from_wasi_manifest(&escape_manifest, &dir, None, None)
-            .err()
-            .expect("path traversal in manifest node must be rejected");
+        let err =
+            StudioTimelineEngine::from_wasi_manifest(&escape_manifest, &dir, None, None, None)
+                .err()
+                .expect("path traversal in manifest node must be rejected");
         assert!(
             err.to_string().contains("path traversal")
                 || err.to_string().contains("cannot resolve"),

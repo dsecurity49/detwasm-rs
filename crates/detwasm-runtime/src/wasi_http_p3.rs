@@ -526,6 +526,57 @@ struct HttpRequestOptionsBacking {
     immutable: bool,
 }
 
+#[derive(Default)]
+struct CompletionInner {
+    result: Option<Result<(), http::types::ErrorCode>>,
+    waker: Option<std::task::Waker>,
+}
+
+impl CompletionInner {
+    fn new() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self::default()))
+    }
+
+    fn resolve(state: &Arc<Mutex<Self>>, res: Result<(), http::types::ErrorCode>) {
+        let w = {
+            let mut st = state.lock().unwrap();
+            if st.result.is_some() {
+                return;
+            }
+            st.result = Some(res);
+            st.waker.take()
+        };
+        if let Some(w) = w {
+            w.wake();
+        }
+    }
+}
+
+struct CompletionFutureProducer {
+    state: Arc<Mutex<CompletionInner>>,
+}
+
+impl<D> FutureProducer<D> for CompletionFutureProducer {
+    type Item = Result<(), http::types::ErrorCode>;
+
+    fn poll_produce(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _store: StoreContextMut<D>,
+        finish: bool,
+    ) -> Poll<wasmtime::Result<Option<Self::Item>>> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(res) = st.result.take() {
+            Poll::Ready(Ok(Some(res)))
+        } else if finish {
+            Poll::Ready(Ok(None))
+        } else {
+            st.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
 struct HttpRequestBacking {
     method: http::types::Method,
     path_with_query: Option<String>,
@@ -539,6 +590,7 @@ struct HttpRequestBacking {
     trailers_future:
         Option<FutureReader<Result<Option<Resource<ResHttpFields>>, http::types::ErrorCode>>>,
     body_truncated: bool,
+    completion: Option<Arc<Mutex<CompletionInner>>>,
 }
 
 struct HttpResponseBacking {
@@ -550,6 +602,7 @@ struct HttpResponseBacking {
     trailers_future:
         Option<FutureReader<Result<Option<Resource<ResHttpFields>>, http::types::ErrorCode>>>,
     body_truncated: bool,
+    completion: Option<Arc<Mutex<CompletionInner>>>,
 }
 
 struct ChunkedBytesProducer {
@@ -645,6 +698,7 @@ impl std::future::Future for WaitFlagFuture {
 
 struct HttpByteConsumer {
     target: Arc<Mutex<Vec<u8>>>,
+    overflowed: Arc<std::sync::atomic::AtomicBool>,
     done: Arc<Mutex<WaitFlag>>,
 }
 
@@ -664,6 +718,10 @@ impl<D> StreamConsumer<D> for HttpByteConsumer {
         if !chunk.is_empty() {
             let mut dst = self.target.lock().unwrap();
             let avail = MAX_HTTP_BODY_BYTES.saturating_sub(dst.len());
+            if chunk.len() > avail {
+                self.overflowed
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             if avail > 0 {
                 let take = chunk.len().min(avail);
                 dst.extend_from_slice(&chunk[..take]);
@@ -801,7 +859,7 @@ impl DetWasiHttpP3Host {
 
     fn insert_incoming_request(&mut self, req: &DetHttpRequest) -> Resource<ResHttpRequest> {
         let headers_rep = self.insert_fields(req.headers.clone(), true);
-        let method = match req.method.to_ascii_uppercase().as_str() {
+        let method = match req.method.as_str() {
             "GET" => http::types::Method::Get,
             "HEAD" => http::types::Method::Head,
             "POST" => http::types::Method::Post,
@@ -834,6 +892,7 @@ impl DetWasiHttpP3Host {
                 trailers_entries: req.trailers.clone(),
                 trailers_future: None,
                 body_truncated: false,
+                completion: None,
             },
         );
         Resource::new_own(rep)
@@ -879,30 +938,41 @@ async fn route_guest_request(
             .remove(&req.headers_rep)
             .map(|f| f.entries)
             .unwrap_or_default();
-        if let Some(opt_rep) = req.options_rep {
-            host.options.remove(&opt_rep);
-        }
-        Ok((req, headers))
+        let first_byte_timeout = req
+            .options_rep
+            .and_then(|opt_rep| host.options.remove(&opt_rep))
+            .and_then(|o| o.first_byte_timeout);
+        Ok((req, headers, first_byte_timeout))
     });
-    let (mut req_backing, headers) = match extracted {
+    let (mut req_backing, headers, first_byte_timeout) = match extracted {
         Ok(v) => v,
         Err(e) => return Ok(Err(e)),
     };
+    let req_completion = req_backing.completion.take();
 
     let mut body = req_backing.body_bytes.take().unwrap_or_default();
     if let Some(stream) = req_backing.body_stream.take() {
         let buf = Arc::new(Mutex::new(Vec::new()));
+        let overflowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done = WaitFlag::new();
         accessor.with(|mut store| {
             stream.pipe(
                 &mut store,
                 HttpByteConsumer {
                     target: buf.clone(),
+                    overflowed: overflowed.clone(),
                     done: done.clone(),
                 },
             )
         })?;
         WaitFlagFuture { flag: done }.await;
+        if overflowed.load(std::sync::atomic::Ordering::Acquire) {
+            let err = http::types::ErrorCode::HttpRequestBodySize(Some(MAX_HTTP_BODY_BYTES as u64));
+            if let Some(ref c) = req_completion {
+                CompletionInner::resolve(c, Err(err.clone()));
+            }
+            return Ok(Err(err));
+        }
         body.extend_from_slice(&buf.lock().unwrap());
     }
     let trailers = if let Some(fut) = req_backing.trailers_future.take() {
@@ -921,11 +991,16 @@ async fn route_guest_request(
         match slot.lock().unwrap().take() {
             Some(Ok(Some(tr_res))) => accessor
                 .with(|mut store| store.get().fields.remove(&tr_res.rep()).map(|f| f.entries)),
-            Some(Err(e)) => return Ok(Err(e)),
+            Some(Err(e)) => {
+                if let Some(ref c) = req_completion {
+                    CompletionInner::resolve(c, Err(e.clone()));
+                }
+                return Ok(Err(e));
+            }
             _ => None,
         }
     } else {
-        None
+        req_backing.trailers_entries.take()
     };
 
     let det_req = DetHttpRequest {
@@ -942,7 +1017,17 @@ async fn route_guest_request(
 
     let resp_res = accessor.with(|mut store| {
         let host = store.get();
-        let dispatched = host.router.lock().unwrap().dispatch(&det_req);
+        let (dispatched, elapsed_ns) = {
+            let mut router = host.router.lock().unwrap();
+            let t0 = router.now.0;
+            let res = router.dispatch(&det_req);
+            (res, router.now.0.saturating_sub(t0))
+        };
+        if let Some(timeout_ns) = first_byte_timeout
+            && elapsed_ns > timeout_ns
+        {
+            return Err(http::types::ErrorCode::ConnectionReadTimeout);
+        }
         match dispatched {
             Ok((resp, _fault)) => {
                 let headers_rep = host.insert_fields(resp.headers, true);
@@ -957,6 +1042,7 @@ async fn route_guest_request(
                         trailers_entries: resp.trailers,
                         trailers_future: None,
                         body_truncated: resp.body_truncated,
+                        completion: None,
                     },
                 );
                 Ok(Resource::new_own(rep))
@@ -964,6 +1050,13 @@ async fn route_guest_request(
             Err(e) => Err(e),
         }
     });
+    if let Some(ref c) = req_completion {
+        let status = match &resp_res {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e.clone()),
+        };
+        CompletionInner::resolve(c, status);
+    }
     Ok(resp_res)
 }
 
@@ -1095,6 +1188,7 @@ impl cli::stdout::HostWithStore<DetWasiHttpP3Host> for HttpP3HostData {
             &mut store,
             HttpByteConsumer {
                 target,
+                overflowed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 done: done.clone(),
             },
         )?;
@@ -1120,6 +1214,7 @@ impl cli::stderr::HostWithStore<DetWasiHttpP3Host> for HttpP3HostData {
             &mut store,
             HttpByteConsumer {
                 target,
+                overflowed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 done: done.clone(),
             },
         )?;
@@ -1351,7 +1446,10 @@ impl http::types::HostRequestOptions for DetWasiHttpP3Host {
         if o.immutable {
             return Ok(Err(http::types::RequestOptionsError::Immutable));
         }
-        o.connect_timeout = duration;
+        if duration.is_some() {
+            return Ok(Err(http::types::RequestOptionsError::NotSupported));
+        }
+        o.connect_timeout = None;
         Ok(Ok(()))
     }
 
@@ -1401,7 +1499,10 @@ impl http::types::HostRequestOptions for DetWasiHttpP3Host {
         if o.immutable {
             return Ok(Err(http::types::RequestOptionsError::Immutable));
         }
-        o.between_bytes_timeout = duration;
+        if duration.is_some() {
+            return Ok(Err(http::types::RequestOptionsError::NotSupported));
+        }
+        o.between_bytes_timeout = None;
         Ok(Ok(()))
     }
 
@@ -1467,7 +1568,7 @@ impl http::types::HostRequest for DetWasiHttpP3Host {
         path_with_query: Option<String>,
     ) -> wasmtime::Result<Result<(), ()>> {
         if let Some(ref p) = path_with_query
-            && p.bytes().any(|b| b <= 0x20 || b == 0x7F)
+            && p.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'#')
         {
             return Ok(Err(()));
         }
@@ -1495,6 +1596,7 @@ impl http::types::HostRequest for DetWasiHttpP3Host {
     ) -> wasmtime::Result<Result<(), ()>> {
         if let Some(http::types::Scheme::Other(ref s)) = scheme
             && (s.is_empty()
+                || !s.as_bytes()[0].is_ascii_alphabetic()
                 || !s
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
@@ -1524,7 +1626,8 @@ impl http::types::HostRequest for DetWasiHttpP3Host {
         authority: Option<String>,
     ) -> wasmtime::Result<Result<(), ()>> {
         if let Some(ref a) = authority
-            && a.bytes().any(|b| b <= 0x20 || b == 0x7F)
+            && a.bytes()
+                .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'?' | b'#'))
         {
             return Ok(Err(()));
         }
@@ -1585,6 +1688,7 @@ impl http::types::HostRequestWithStore<DetWasiHttpP3Host> for HttpP3HostData {
         Resource<ResHttpRequest>,
         FutureReader<Result<(), http::types::ErrorCode>>,
     )> {
+        let completion = CompletionInner::new();
         let rep = {
             let host = store.get();
             if let Some(f) = host.fields.get_mut(&headers.rep()) {
@@ -1611,16 +1715,13 @@ impl http::types::HostRequestWithStore<DetWasiHttpP3Host> for HttpP3HostData {
                     trailers_entries: None,
                     trailers_future: Some(trailers),
                     body_truncated: false,
+                    completion: Some(completion.clone()),
                 },
             );
             rep
         };
-        let done_fut = FutureReader::new(
-            &mut store,
-            ReadyFutureProducer {
-                value: Some(Ok(())),
-            },
-        )?;
+        let done_fut =
+            FutureReader::new(&mut store, CompletionFutureProducer { state: completion })?;
         Ok((Resource::new_own(rep), done_fut))
     }
 
@@ -1757,6 +1858,7 @@ impl http::types::HostResponseWithStore<DetWasiHttpP3Host> for HttpP3HostData {
         Resource<ResHttpResponse>,
         FutureReader<Result<(), http::types::ErrorCode>>,
     )> {
+        let completion = CompletionInner::new();
         let rep = {
             let host = store.get();
             if let Some(f) = host.fields.get_mut(&headers.rep()) {
@@ -1773,16 +1875,13 @@ impl http::types::HostResponseWithStore<DetWasiHttpP3Host> for HttpP3HostData {
                     trailers_entries: None,
                     trailers_future: Some(trailers),
                     body_truncated: false,
+                    completion: Some(completion.clone()),
                 },
             );
             rep
         };
-        let done_fut = FutureReader::new(
-            &mut store,
-            ReadyFutureProducer {
-                value: Some(Ok(())),
-            },
-        )?;
+        let done_fut =
+            FutureReader::new(&mut store, CompletionFutureProducer { state: completion })?;
         Ok((Resource::new_own(rep), done_fut))
     }
 
@@ -2023,20 +2122,33 @@ impl DetWasiHttpP3Harness {
                                     .unwrap_or_default();
                                 Ok::<_, wasmtime::Error>((b, hdrs))
                             })?;
+                            let resp_completion = backing.completion.take();
                             let mut body = backing.body_bytes.take().unwrap_or_default();
                             if let Some(stream) = backing.body_stream.take() {
                                 let buf = Arc::new(Mutex::new(Vec::new()));
+                                let overflowed =
+                                    Arc::new(std::sync::atomic::AtomicBool::new(false));
                                 let done = WaitFlag::new();
                                 accessor.with(|mut st| {
                                     stream.pipe(
                                         &mut st,
                                         HttpByteConsumer {
                                             target: buf.clone(),
+                                            overflowed: overflowed.clone(),
                                             done: done.clone(),
                                         },
                                     )
                                 })?;
                                 WaitFlagFuture { flag: done }.await;
+                                if overflowed.load(std::sync::atomic::Ordering::Acquire) {
+                                    let err = http::types::ErrorCode::HttpResponseBodySize(Some(
+                                        MAX_HTTP_BODY_BYTES as u64,
+                                    ));
+                                    if let Some(ref c) = resp_completion {
+                                        CompletionInner::resolve(c, Err(err.clone()));
+                                    }
+                                    return Ok(Err(format!("{err:?}")));
+                                }
                                 body.extend_from_slice(&buf.lock().unwrap());
                             }
                             let mut body_truncated = backing.body_truncated;
@@ -2062,13 +2174,19 @@ impl DetWasiHttpP3Harness {
                                         None
                                     }
                                     Some(Err(e)) => {
+                                        if let Some(ref c) = resp_completion {
+                                            CompletionInner::resolve(c, Err(e.clone()));
+                                        }
                                         return Ok(Err(format!("{e:?}")));
                                     }
                                     _ => None,
                                 }
                             } else {
-                                None
+                                backing.trailers_entries.take()
                             };
+                            if let Some(ref c) = resp_completion {
+                                CompletionInner::resolve(c, Ok(()));
+                            }
                             Ok(Ok(DetHttpResponse {
                                 status: backing.status_code,
                                 headers,

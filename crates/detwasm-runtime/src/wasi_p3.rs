@@ -3413,6 +3413,8 @@ pub struct DetWasiP3Cluster {
     swizzle_clog: Option<(SwizzleClogConfig, u64)>,
     /// Disk power-loss reports emitted for each injected `CrashAndRestart` fault.
     pub crash_reports: Vec<(NodeId, CrashDiskReport)>,
+    /// Assertion observations preserved across node restarts.
+    pub prior_assertions: std::sync::Arc<std::sync::Mutex<detwasm_sim::AssertionMatrix>>,
 }
 
 impl DetWasiP3Cluster {
@@ -3425,6 +3427,9 @@ impl DetWasiP3Cluster {
             faults: Vec::new(),
             swizzle_clog: None,
             crash_reports: Vec::new(),
+            prior_assertions: std::sync::Arc::new(std::sync::Mutex::new(
+                detwasm_sim::AssertionMatrix::default(),
+            )),
         }
     }
 
@@ -3769,6 +3774,10 @@ impl DetWasiP3Cluster {
                                 [0u8; 32],
                             );
                             if let Some(new_args) = restart_args {
+                                crate::wasi_core::preserve_prior_assertions(
+                                    &mut self.prior_assertions.lock().unwrap(),
+                                    &outcomes[pos],
+                                );
                                 outcomes[pos] = None;
                                 node_cfgs[pos].incarnation += 1;
                                 node_cfgs[pos].args = new_args;
@@ -3828,6 +3837,10 @@ impl DetWasiP3Cluster {
                                 [0u8; 32],
                             );
                             if let Some(new_args) = restart_args {
+                                crate::wasi_core::preserve_prior_assertions(
+                                    &mut self.prior_assertions.lock().unwrap(),
+                                    &outcomes[pos],
+                                );
                                 outcomes[pos] = None;
                                 node_cfgs[pos].incarnation += 1;
                                 node_cfgs[pos].args = new_args;
@@ -3885,6 +3898,10 @@ impl DetWasiP3Cluster {
                             }
                             crashed_flags[pos].store(true, Ordering::SeqCst);
                             let _ = tasks[pos].take();
+                            crate::wasi_core::preserve_prior_assertions(
+                                &mut self.prior_assertions.lock().unwrap(),
+                                &outcomes[pos],
+                            );
                             outcomes[pos] = None;
                             deadlines[pos].lock().unwrap().clear();
                             let crash_seed = detwasm_types::Seed64(
@@ -4159,6 +4176,7 @@ pub fn run_wasip3_manifest(
     }
 
     let shared_handle = cluster.shared_handle();
+    let prior_assertions_handle = cluster.prior_assertions.clone();
     let (outcomes, _, final_socks) = cluster.run(manifest.max_rounds)?;
     let final_sockets_merkle = final_socks.merkle_root();
     let mut trace_entries = std::mem::take(&mut shared_handle.lock().unwrap().trace_events);
@@ -4179,6 +4197,7 @@ pub fn run_wasip3_manifest(
         outcomes,
         final_sockets_merkle,
         trace_entries,
+        prior_assertions: prior_assertions_handle.lock().unwrap().clone(),
     })
 }
 

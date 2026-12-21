@@ -890,6 +890,8 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, DetError> {
                 steps,
                 port,
                 max_memory_bytes: actor_memory_limit_bytes(mem_limit_mib),
+                mem_limit_override_bytes: mem_limit_mib
+                    .map(|_| actor_memory_limit_bytes(mem_limit_mib)),
                 scheduler,
                 pctcp_depth,
                 mode,

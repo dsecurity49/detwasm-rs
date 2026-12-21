@@ -36,7 +36,7 @@ use crate::triage::{
 };
 use crate::{Command, actor_memory_limit_bytes, hash_file_bytes, parse_directed_link};
 
-fn parse_kv_history_from_outcomes(
+pub(crate) fn parse_kv_history_from_outcomes(
     outcomes: &[detwasm_runtime::wasi_p2::WasiP2RunOutcome],
 ) -> Vec<HistoryOp<KvInput, KvOutput>> {
     let mut history = Vec::new();
@@ -331,6 +331,7 @@ fn check_manifest_violation(
                 outcomes: Vec::new(),
                 final_sockets_merkle: PageHash::ZERO,
                 trace_entries: Vec::new(),
+                prior_assertions: detwasm_sim::AssertionMatrix::default(),
             };
             return Ok((empty, Some(format!("GUEST TRAP: {summary}"))));
         }
@@ -339,6 +340,7 @@ fn check_manifest_violation(
                 outcomes: Vec::new(),
                 final_sockets_merkle: PageHash::ZERO,
                 trace_entries: Vec::new(),
+                prior_assertions: detwasm_sim::AssertionMatrix::default(),
             };
             return Ok((empty, Some(format!("CLUSTER DEADLOCK: {msg}"))));
         }
@@ -390,7 +392,7 @@ fn check_manifest_violation(
     Ok((report, None))
 }
 
-fn evaluate_manifest_liveness(
+pub(crate) fn evaluate_manifest_liveness(
     manifest: &WasiClusterManifest,
     report: &detwasm_runtime::wasi_p2::WasiClusterReport,
 ) -> Option<String> {
@@ -587,7 +589,7 @@ fn save_shrunk_manifest(
 fn wasi_report_assertion_matrix(
     rep: &detwasm_runtime::wasi_core::WasiClusterReport,
 ) -> detwasm_sim::AssertionMatrix {
-    let mut merged = detwasm_sim::AssertionMatrix::default();
+    let mut merged = rep.prior_assertions.clone();
     for o in &rep.outcomes {
         let props = detwasm_runtime::wasi_core::parse_wasi_property_markers(&o.stdout, &o.stderr);
         merged.merge(&props.to_assertion_matrix(&[]));
@@ -1868,6 +1870,7 @@ mod cli_unit_tests {
             }],
             final_sockets_merkle: PageHash::ZERO,
             trace_entries: Vec::new(),
+            prior_assertions: detwasm_sim::AssertionMatrix::default(),
         };
 
         // Healthy stabilization during the post-fault healing tail passes.
@@ -1942,6 +1945,7 @@ mod cli_unit_tests {
             ],
             final_sockets_merkle: PageHash::ZERO,
             trace_entries: Vec::new(),
+            prior_assertions: detwasm_sim::AssertionMatrix::default(),
         };
         let multi_err = evaluate_manifest_liveness(&manifest, &multi)
             .expect("node 1 unhealthy must not be masked by node 0 ok=true");
@@ -1962,6 +1966,7 @@ mod cli_unit_tests {
             }],
             final_sockets_merkle: PageHash::ZERO,
             trace_entries: Vec::new(),
+            prior_assertions: detwasm_sim::AssertionMatrix::default(),
         };
         let early_err = evaluate_manifest_liveness(&manifest, &crashed_early)
             .expect("pre-fault non-zero exit must fail liveness");

@@ -391,6 +391,7 @@ impl ClusterTestHarness {
             outcomes,
             final_sockets_merkle,
             trace_entries,
+            prior_assertions: detwasm_sim::AssertionMatrix::default(),
         })
     }
 
