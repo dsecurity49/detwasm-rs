@@ -215,7 +215,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
 
             #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
             let t0 = Instant::now();
-            let (failures, missing_sometimes) = if guided {
+            let (failures, missing_sometimes, assertions_matrix) = if guided {
                 let gcfg = GuidedSwarmConfig {
                     base_seed,
                     total_runs: seeds,
@@ -260,7 +260,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     grep.total_hb_novelty,
                     grep.sometimes.counts
                 );
-                (grep.failures, grep.missing_sometimes)
+                (grep.failures, grep.missing_sometimes, grep.assertions)
             } else {
                 let rep = run_swarm(&cfg, |seed| {
                     build_cluster_from_blueprint(
@@ -294,8 +294,11 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     rep.hb_novelty_edges,
                     rep.sometimes.counts
                 );
-                (rep.failures, rep.missing_sometimes)
+                (rep.failures, rep.missing_sometimes, rep.assertions)
             };
+            if !assertions_matrix.is_empty() {
+                println!("  assertions: {}", assertions_matrix.format_summary_line());
+            }
 
             if let Some(first) = failures.first() {
                 println!(
@@ -336,6 +339,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                         violation: first.violation.clone(),
                         merkle_root: first.merkle_root.to_hex(),
                         branch_chain: first.branch_chain.clone(),
+                        trace_hash: Some(first.trace_hash.to_hex()),
                     };
                     repro.save(out_path)?;
                     println!("  saved repro: {}", out_path.display());
@@ -405,6 +409,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                         fault_summary,
                         trace_tail: Vec::new(),
                         symbolized_frames: frames,
+                        assertion_matrix: assertions_matrix.entries.values().cloned().collect(),
                         truncated: false,
                     };
                     let bytes = bundle.write_to_file(tb_path)?;
@@ -461,6 +466,8 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 probes,
                 probe_mem,
                 probe_out,
+                verbose_sink,
+                export_rr,
             } = *args;
             let art = ReproArtifact::load(&repro)?;
             let wasm_path = wasm.unwrap_or_else(|| PathBuf::from(&art.wasm_path));
@@ -489,6 +496,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 || perfetto.is_some()
                 || html_report.is_some()
                 || triage_bundle.is_some()
+                || verbose_sink.is_some()
                 || !probe_ranges.is_empty();
 
             let blueprint =
@@ -562,6 +570,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             };
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
             let actual_merkle = rep.cluster_merkle_root.to_hex();
+            let actual_trace_hash = rep.trace_hash.to_hex();
             if !art.merkle_root.is_empty()
                 && !art.merkle_root.eq_ignore_ascii_case("n/a")
                 && !art.merkle_root.eq_ignore_ascii_case(&actual_merkle)
@@ -570,6 +579,185 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     "replay merkle_root mismatch: artifact={} vs actual={}",
                     art.merkle_root, actual_merkle
                 )));
+            }
+            let expected_trace_hash = art.trace_hash.as_deref().filter(|s| !s.is_empty());
+            if let Some(expected_th) = expected_trace_hash
+                && !expected_th.eq_ignore_ascii_case(&actual_trace_hash)
+            {
+                return Err(DetError::Simulation(format!(
+                    "replay trace_hash mismatch: artifact={} vs actual={}",
+                    expected_th, actual_trace_hash
+                )));
+            }
+            if let Some(ref sink_path) = verbose_sink {
+                // On legacy artifacts without a saved `trace_hash`, run a silent control replay
+                // to prove zero perturbation from retroactive verbose capture.
+                if expected_trace_hash.is_none() {
+                    let mut ctrl = build_cluster_from_blueprint_with_rng_version(
+                        &blueprint,
+                        art.seed,
+                        art.num_nodes,
+                        art.bug_mode,
+                        art.chaos.clone(),
+                        art.fault_tape_mode(),
+                        max_memory_bytes,
+                        art.rng_version(),
+                    )?;
+                    ctrl.enable_trace_recording(false);
+                    let ctrl_rep = if art.branch_chain.is_empty() {
+                        ctrl.run(art.max_steps, true)?
+                    } else {
+                        let mut chain_cursor = 0usize;
+                        while ctrl.steps_executed < art.max_steps {
+                            while chain_cursor < art.branch_chain.len()
+                                && art.branch_chain[chain_cursor].at_step <= ctrl.steps_executed
+                            {
+                                let st = &art.branch_chain[chain_cursor];
+                                ctrl.apply_branch_replay(st.branch_seed, st.chaos.clone());
+                                chain_cursor += 1;
+                            }
+                            if !ctrl.step_once()? || !ctrl.violations.is_empty() {
+                                break;
+                            }
+                        }
+                        ctrl.run(0, true)?
+                    };
+                    let ctrl_th = ctrl_rep.trace_hash.to_hex();
+                    if ctrl_th != actual_trace_hash {
+                        return Err(DetError::Simulation(format!(
+                            "verbose-sink trace_hash perturbation detected: control={} vs verbose={}",
+                            ctrl_th, actual_trace_hash
+                        )));
+                    }
+                }
+                use std::io::Write as _;
+                let f = std::fs::File::create(sink_path)?;
+                let mut w = std::io::BufWriter::new(f);
+                for entry in &rep.trace_entries {
+                    let mut merkle_hex = String::with_capacity(64);
+                    for b in &entry.state_merkle_root {
+                        use std::fmt::Write as _;
+                        let _ = write!(merkle_hex, "{b:02x}");
+                    }
+                    let line = serde_json::json!({
+                        "seq_id": entry.seq_id,
+                        "sim_time_ns": entry.sim_time_ns,
+                        "node_id": entry.node_id,
+                        "event_kind": entry.event_kind,
+                        "event_name": detwasm_types::trace_kind::name(entry.event_kind),
+                        "flags": entry.flags,
+                        "state_merkle_root": merkle_hex,
+                        "trace_hash": actual_trace_hash,
+                    });
+                    serde_json::to_writer(&mut w, &line)
+                        .map_err(|e| DetError::Simulation(format!("write verbose_sink: {e}")))?;
+                    w.write_all(b"\n")?;
+                }
+                w.flush()?;
+                println!(
+                    "  verbose_sink exported={} ({} events, trace_hash={} verified)",
+                    sink_path.display(),
+                    rep.trace_entries.len(),
+                    &actual_trace_hash[..16]
+                );
+            }
+            if let Some(ref rr_path) = export_rr {
+                let rr_opts = DetEngineOptions {
+                    rr_mode: detwasm_runtime::RrEngineMode::Recording,
+                    ..DetEngineOptions::default()
+                };
+                let rr_blueprint = WasmActorBlueprint::compile(&wasm_bytes, &rr_opts, false)?;
+                if !detwasm_runtime::engine_is_rr_recording(rr_blueprint.engine()) {
+                    return Err(DetError::Runtime(
+                        "wasmtime RR recording mode was not active on compiled engine".to_string(),
+                    ));
+                }
+                let mut rr_cluster = build_cluster_from_blueprint_with_rng_version(
+                    &rr_blueprint,
+                    art.seed,
+                    art.num_nodes,
+                    art.bug_mode,
+                    art.chaos.clone(),
+                    art.fault_tape_mode(),
+                    max_memory_bytes,
+                    art.rng_version(),
+                )?;
+                rr_cluster.enable_trace_recording(true);
+                let rr_rep = if art.branch_chain.is_empty() {
+                    rr_cluster.run(art.max_steps, true)?
+                } else {
+                    let mut chain_cursor = 0usize;
+                    while rr_cluster.steps_executed < art.max_steps {
+                        while chain_cursor < art.branch_chain.len()
+                            && art.branch_chain[chain_cursor].at_step <= rr_cluster.steps_executed
+                        {
+                            let st = &art.branch_chain[chain_cursor];
+                            rr_cluster.apply_branch_replay(st.branch_seed, st.chaos.clone());
+                            chain_cursor += 1;
+                        }
+                        if !rr_cluster.step_once()? || !rr_cluster.violations.is_empty() {
+                            break;
+                        }
+                    }
+                    let executed_steps = rr_cluster.steps_executed;
+                    let mut out = rr_cluster.run(0, true)?;
+                    out.steps = executed_steps;
+                    out
+                };
+                let rr_merkle = rr_rep.cluster_merkle_root.to_hex();
+                let rr_trace_hash = rr_rep.trace_hash.to_hex();
+                if rr_merkle != actual_merkle || rr_trace_hash != actual_trace_hash {
+                    return Err(DetError::Simulation(format!(
+                        "wasmtime RR recording perturbed replay: merkle {} vs {}, trace_hash {} vs {}",
+                        actual_merkle, rr_merkle, actual_trace_hash, rr_trace_hash
+                    )));
+                }
+                let rr_events: Vec<serde_json::Value> = rr_rep
+                    .trace_entries
+                    .iter()
+                    .map(|entry| {
+                        let mut merkle_hex = String::with_capacity(64);
+                        for b in &entry.state_merkle_root {
+                            use std::fmt::Write as _;
+                            let _ = write!(merkle_hex, "{b:02x}");
+                        }
+                        serde_json::json!({
+                            "seq_id": entry.seq_id,
+                            "sim_time_ns": entry.sim_time_ns,
+                            "node_id": entry.node_id,
+                            "event_kind": entry.event_kind,
+                            "event_name": detwasm_types::trace_kind::name(entry.event_kind),
+                            "flags": entry.flags,
+                            "state_merkle_root": merkle_hex,
+                        })
+                    })
+                    .collect();
+                let rr_bundle = serde_json::json!({
+                    "schema_version": "detwasm-rr-v1",
+                    "wasmtime_rr_recording": true,
+                    "wasm_blake3": wasm_hash.to_hex(),
+                    "seed": art.seed.0,
+                    "num_nodes": art.num_nodes,
+                    "bug_mode": art.bug_mode,
+                    "max_steps": art.max_steps,
+                    "rng_version": art.rng_version(),
+                    "chaos": art.chaos,
+                    "steps": rr_rep.steps,
+                    "cluster_merkle_root": rr_merkle,
+                    "trace_hash": rr_trace_hash,
+                    "recorded_faults": rr_rep.recorded_faults,
+                    "violations": rr_rep.violations,
+                    "events": rr_events,
+                });
+                let rr_bytes = serde_json::to_vec_pretty(&rr_bundle)
+                    .map_err(|e| DetError::Simulation(format!("serialize rr bundle: {e}")))?;
+                std::fs::write(rr_path, rr_bytes)?;
+                println!(
+                    "  rr_trace exported={} (wasmtime_rr=recording, events={}, trace_hash={} verified)",
+                    rr_path.display(),
+                    rr_rep.trace_entries.len(),
+                    &rr_trace_hash[..16]
+                );
             }
 
             if let Some(ref tp) = trace {
@@ -611,6 +799,8 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                         sometimes_counts: rep.sometimes.counts.clone(),
                         missing_sometimes: Vec::new(),
                         guidance: Some(rep.guidance.clone()),
+                        assertion_matrix: (!rep.assertions.is_empty())
+                            .then(|| rep.assertions.clone()),
                     },
                 )?;
                 println!("  html_report exported={} ({bytes}B)", hp.display());
@@ -699,6 +889,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     fault_summary,
                     trace_tail,
                     symbolized_frames: frames,
+                    assertion_matrix: rep.assertions.entries.values().cloned().collect(),
                     truncated: false,
                 };
                 let bytes = bundle.write_to_file(tb_path)?;
@@ -714,6 +905,9 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 dt,
                 &actual_merkle[..16]
             );
+            if !rep.assertions.is_empty() {
+                println!("  assertions: {}", rep.assertions.format_summary_line());
+            }
             if let Some(v) = rep.violations.first() {
                 println!("  REPRODUCED [{}]: {}", v.kind, v.message);
                 return Ok(to_exit_code(EXIT_VIOLATION));
@@ -809,14 +1003,15 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     c.run(0, true)
                 }
             })
-            .map(|r| r.cluster_merkle_root.to_hex())?;
+            .map(|r| (r.cluster_merkle_root.to_hex(), r.trace_hash.to_hex()))?;
 
             let min_art = ReproArtifact {
                 schema_version: art.schema_version,
                 fault_tape: res.minimal_faults.clone(),
                 replay_anchored: res.replay_anchored,
                 violation: res.reproduced_violation.clone(),
-                merkle_root: shrunk_merkle,
+                merkle_root: shrunk_merkle.0,
+                trace_hash: Some(shrunk_merkle.1),
                 ..art
             };
             min_art.save(&out)?;

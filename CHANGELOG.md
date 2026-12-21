@@ -2,9 +2,15 @@
 
 All notable changes to `detwasm-rs` are listed below.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-21
 
 ### Added & Improved
+- Upgraded `wasmtime` to `51.0` (`51.0.2` in `Cargo.lock`, with `rr` feature enabled), aligned Windows WASI component guard-size and `signals_based_traps(false)` parity, and refreshed stale runtime doc comments.
+- Added `WasiClusterFault::WipeDisk` and `UpgradeNode` (with pre-loop compilation, restart state clearing, and P2/P3/CLI trace parity), honest `fdatasync` vs `fsync` metadata rollback (`durable_times` across WASI P1/P2/P3 and `DetVfs`), and decoupled `NodeClockConfig::realtime_drift_ppm`.
+- Added a monotonic 5-state Antithesis `AssertionMatrix` (`AlwaysPassed`, `AlwaysFailed`, `SometimesReached`, `SometimesUnreached`, `UnreachableHit`) across simulation, swarm, HTML reports, triage bundles, and CLI output, plus `detwasm replay --verbose-sink` with strict `trace_hash` verification.
+- Added a zero-Tokio deterministic `wasi:http@0.3.0` service and middleware chaos harness (`wit_p3/deps/http.wit`, `wasi_http_p3.rs`) over in-memory `stream<u8>` + completion `future` pipes with seeded L7 fault injection and BLAKE3 trace Merkle roots.
+- Extended `detwasm studio` with `--mode auto|actor|wasip1|wasi-manifest` and `--wasi-version` for zero-perturbation WASI P1 tracing and O(1) event-level WASI P2/P3 manifest scrubbing (with full workspace path confinement), and added `detwasm replay --export-rr` (`detwasm-rr-v1` JSON verified under Wasmtime `RRConfig::Recording`).
+- Added a reusable `TrackedRegionPool` (`TrackedRegion::reset_for_reuse`, `PooledRegionHandle`) wired into `DetMemoryCreator` and `WasmActorBlueprint` to recycle linear-memory mappings without `mmap`/`munmap` churn, plus a reusable composite GitHub Action (`action.yml`).
 - Added `PersistenceProfile::Ext4Writeback` CLI parsing (`--persistence-profile ext4-writeback`), `ClusterTestHarness::with_last_node_fuel`, `export_perfetto_pftrace_v2` CLI export wiring, and `IsolationAnomaly::StrongSiViolation` separating Adya SI from Strong SI.
 - Added RFC 6455 Ping/Pong and Close handling, IPv6 `[::1]` loopback support, and strict single-`Host` header validation in `detwasm studio`.
 - Added `rand::thread_rng` to `clippy.toml` disallowed methods and added Studio rustdoc checks to CI.

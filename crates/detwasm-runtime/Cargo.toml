@@ -7,21 +7,21 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Wasmtime 50 deterministic engine, crash-consistent DetVfs, DetSocketHub, and WASI 0.1/0.2/0.3 hosts"
+description = "Wasmtime 51 deterministic engine, crash-consistent DetVfs, DetSocketHub, and WASI 0.1/0.2/0.3 hosts"
 
 [dependencies]
 blake3.workspace = true
-detwasm-sim = { path = "../detwasm-sim", version = "0.4.0" }
-detwasm-snap = { path = "../detwasm-snap", version = "0.4.0" }
-detwasm-types = { path = "../detwasm-types", version = "0.4.0" }
+detwasm-sim = { path = "../detwasm-sim", version = "0.5.0" }
+detwasm-snap = { path = "../detwasm-snap", version = "0.5.0" }
+detwasm-types = { path = "../detwasm-types", version = "0.5.0" }
 serde.workspace = true
 wasm-encoder.workspace = true
 wasmparser.workspace = true
 wasmtime.workspace = true
 
 [dev-dependencies]
-detwasm-sansio = { path = "../detwasm-sansio", version = "0.4.0" }
-detwasm-verify = { path = "../detwasm-verify", version = "0.4.0" }
+detwasm-sansio = { path = "../detwasm-sansio", version = "0.5.0" }
+detwasm-verify = { path = "../detwasm-verify", version = "0.5.0" }
 wat.workspace = true
 wit-parser = "0.261.0"
 

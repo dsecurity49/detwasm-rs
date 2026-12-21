@@ -7,10 +7,12 @@
 //! instantiation.
 
 use std::cell::RefCell;
-use std::sync::{Arc, OnceLock};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use detwasm_snap::TrackedRegion;
-use wasmtime::{LinearMemory, MemoryCreator, MemoryType};
+use wasmtime::{LinearMemory, MemoryCreator, MemoryKind, MemoryRequest, MemoryType};
 
 /// Maximum number of linear-memory regions tracked concurrently by a single store's
 /// async-signal-safe write-fault handler.
@@ -138,21 +140,198 @@ pub fn take_last_created_region() -> Option<Arc<TrackedRegion>> {
     })
 }
 
+/// Default maximum number of idle [`TrackedRegion`] mappings retained in a [`TrackedRegionPool`].
+pub const DEFAULT_REGION_POOL_CAPACITY: usize = 32;
+
+/// Thread-safe bounded pool of reusable [`TrackedRegion`] virtual-memory reservations.
+///
+/// Recycled regions are reset and zeroed deterministically via [`TrackedRegion::reset_for_reuse`]
+/// before being handed to a new Wasm instance, avoiding repeated `mmap`/`munmap` churn across
+/// swarm seeds, shrink evaluations, and node restarts.
+pub struct TrackedRegionPool {
+    max_cached: usize,
+    free: Mutex<Vec<Arc<TrackedRegion>>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl Default for TrackedRegionPool {
+    fn default() -> Self {
+        Self::new(DEFAULT_REGION_POOL_CAPACITY)
+    }
+}
+
+impl std::fmt::Debug for TrackedRegionPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackedRegionPool")
+            .field("max_cached", &self.max_cached)
+            .field("cached", &self.cached_len())
+            .field("hits", &self.hits())
+            .field("misses", &self.misses())
+            .finish()
+    }
+}
+
+impl TrackedRegionPool {
+    /// Creates a new [`TrackedRegionPool`] retaining at most `max_cached` idle regions.
+    pub fn new(max_cached: usize) -> Self {
+        Self {
+            max_cached,
+            free: Mutex::new(Vec::with_capacity(max_cached.min(32))),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    /// Acquires a recycled region matching `(reserved_capacity == cap, guard_bytes >= guard)`
+    /// and resets it cleanly to `[0, init_len)`.
+    pub fn acquire(
+        &self,
+        init_len: usize,
+        cap: usize,
+        guard: usize,
+        has_signal_handler: bool,
+    ) -> Option<Arc<TrackedRegion>> {
+        if self.max_cached == 0 {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let candidate = {
+            let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            let pos = free.iter().position(|r| {
+                Arc::strong_count(r) == 1
+                    && r.reserved_capacity() == cap
+                    && r.guard_bytes() >= guard
+            });
+            pos.map(|idx| free.swap_remove(idx))
+        };
+        if let Some(region) = candidate
+            && region.reset_for_reuse(init_len, has_signal_handler).is_ok()
+        {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(region);
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    /// Returns a uniquely owned [`TrackedRegion`] to the pool if capacity permits.
+    ///
+    /// Regions with `Arc::strong_count > 1` are silently dropped rather than pooled to guarantee
+    /// zero aliasing across concurrent or live instances.
+    pub fn release(&self, region: Arc<TrackedRegion>) {
+        if self.max_cached == 0 || Arc::strong_count(&region) != 1 {
+            return;
+        }
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < self.max_cached && Arc::strong_count(&region) == 1 {
+            free.push(region);
+        }
+    }
+
+    /// Number of successful pool reuses (`reset_for_reuse` hits).
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    /// Number of pool misses that fell back to fresh OS allocation.
+    pub fn misses(&self) -> u64 {
+        self.misses.load(Ordering::Relaxed)
+    }
+
+    /// Number of idle regions currently cached in the pool.
+    pub fn cached_len(&self) -> usize {
+        self.free.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Drops all cached idle regions immediately.
+    pub fn clear(&self) {
+        self.free.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// RAII handle wrapping an `Arc<TrackedRegion>` that returns the region to its
+/// [`TrackedRegionPool`] on drop once no other strong references remain.
+#[derive(Clone)]
+pub struct PooledRegionHandle {
+    region: Option<Arc<TrackedRegion>>,
+    pool: Option<Arc<TrackedRegionPool>>,
+}
+
+impl PooledRegionHandle {
+    /// Wraps `region` with an optional [`TrackedRegionPool`] for automatic recycling on drop.
+    pub fn new(region: Arc<TrackedRegion>, pool: Option<Arc<TrackedRegionPool>>) -> Self {
+        Self {
+            region: Some(region),
+            pool,
+        }
+    }
+
+    /// Returns the underlying `Arc<TrackedRegion>`.
+    pub fn arc(&self) -> &Arc<TrackedRegion> {
+        self.region
+            .as_ref()
+            .expect("PooledRegionHandle region present until drop")
+    }
+
+    /// Attaches a [`TrackedRegionPool`] for recycling when this handle drops.
+    pub fn set_pool(&mut self, pool: Arc<TrackedRegionPool>) {
+        self.pool = Some(pool);
+    }
+}
+
+impl Deref for PooledRegionHandle {
+    type Target = TrackedRegion;
+
+    fn deref(&self) -> &Self::Target {
+        self.arc()
+    }
+}
+
+impl Drop for PooledRegionHandle {
+    fn drop(&mut self) {
+        if let (Some(region), Some(pool)) = (self.region.take(), self.pool.take()) {
+            pool.release(region);
+        }
+    }
+}
+
 /// Custom Wasmtime [`MemoryCreator`] backed by `detwasm-snap::TrackedRegion`.
 pub struct DetMemoryCreator {
     /// Default virtual address space reservation (bytes) when Wasmtime leaves reservation unspecified.
     pub default_reservation_bytes: usize,
     /// Minimum trailing `PROT_NONE` guard size in bytes.
     pub guard_bytes: usize,
+    /// Shared pool of reusable [`TrackedRegion`] virtual-memory reservations.
+    pool: Arc<TrackedRegionPool>,
 }
 
 impl DetMemoryCreator {
-    /// Creates a shared [`DetMemoryCreator`] with the given reservation and guard sizes.
+    /// Creates a shared [`DetMemoryCreator`] with a default [`TrackedRegionPool`].
     pub fn new(default_reservation_bytes: usize, guard_bytes: usize) -> Arc<Self> {
+        Self::new_with_pool(
+            default_reservation_bytes,
+            guard_bytes,
+            Arc::new(TrackedRegionPool::default()),
+        )
+    }
+
+    /// Creates a shared [`DetMemoryCreator`] backed by an explicit [`TrackedRegionPool`].
+    pub fn new_with_pool(
+        default_reservation_bytes: usize,
+        guard_bytes: usize,
+        pool: Arc<TrackedRegionPool>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             default_reservation_bytes,
             guard_bytes,
+            pool,
         })
+    }
+
+    /// Returns the underlying [`TrackedRegionPool`].
+    pub fn pool(&self) -> &Arc<TrackedRegionPool> {
+        &self.pool
     }
 }
 
@@ -160,9 +339,26 @@ impl DetMemoryCreator {
 const MAX_PAGE_TREE_BYTES: usize = detwasm_snap::MAX_PAGE_TREE_BYTES;
 
 struct TrackedLinearMemory {
-    region: Arc<TrackedRegion>,
+    region: Option<Arc<TrackedRegion>>,
+    pool: Arc<TrackedRegionPool>,
     /// Exact logical Wasm byte size required by Wasmtime's `LinearMemory::byte_size` contract.
     logical_byte_size: usize,
+}
+
+impl TrackedLinearMemory {
+    fn region(&self) -> &Arc<TrackedRegion> {
+        self.region
+            .as_ref()
+            .expect("TrackedLinearMemory region present until drop")
+    }
+}
+
+impl Drop for TrackedLinearMemory {
+    fn drop(&mut self) {
+        if let Some(region) = self.region.take() {
+            self.pool.release(region);
+        }
+    }
 }
 
 // SAFETY: `TrackedRegion` guarantees fixed `base_ptr()`, proper OS alignment, and `PROT_NONE` guard pages.
@@ -172,7 +368,7 @@ unsafe impl LinearMemory for TrackedLinearMemory {
     }
 
     fn byte_capacity(&self) -> usize {
-        self.region.reserved_capacity()
+        self.region().reserved_capacity()
     }
 
     fn grow_to(&mut self, new_size: usize) -> wasmtime::Result<()> {
@@ -186,8 +382,8 @@ unsafe impl LinearMemory for TrackedLinearMemory {
         let aligned = new_size
             .checked_next_multiple_of(os_page)
             .ok_or_else(|| wasmtime::Error::msg(format!("detwasm grow_to({new_size}) overflow")))?;
-        if aligned > self.region.active_len() {
-            self.region.grow_to(aligned).map_err(|e| {
+        if aligned > self.region().active_len() {
+            self.region().grow_to(aligned).map_err(|e| {
                 wasmtime::Error::msg(format!("detwasm grow_to({new_size}) failed: {e}"))
             })?;
         }
@@ -196,13 +392,12 @@ unsafe impl LinearMemory for TrackedLinearMemory {
     }
 
     fn as_ptr(&self) -> *mut u8 {
-        self.region.base_ptr()
+        self.region().base_ptr()
     }
 }
 
-// SAFETY: `TrackedLinearMemory` obeys all Wasmtime `MemoryCreator` alignment, guard, and lifetime contracts.
-unsafe impl MemoryCreator for DetMemoryCreator {
-    fn new_memory(
+impl DetMemoryCreator {
+    fn create_tracked_memory(
         &self,
         ty: MemoryType,
         minimum: usize,
@@ -243,13 +438,16 @@ unsafe impl MemoryCreator for DetMemoryCreator {
         let guard = align_up(guard_size_in_bytes.max(self.guard_bytes))?;
 
         let has_signal_handler = SIGNAL_TARGET.with(|cell| cell.borrow().is_some());
-        let region = TrackedRegion::new_adaptive_with_signal_handler(
-            init_len,
-            cap,
-            guard,
-            has_signal_handler,
-        )
-        .map_err(|e| format!("TrackedRegion::new_adaptive_with_signal_handler failed: {e}"))?;
+        let region = match self.pool.acquire(init_len, cap, guard, has_signal_handler) {
+            Some(reused) => reused,
+            None => TrackedRegion::new_adaptive_with_signal_handler(
+                init_len,
+                cap,
+                guard,
+                has_signal_handler,
+            )
+            .map_err(|e| format!("TrackedRegion::new_adaptive_with_signal_handler failed: {e}"))?,
+        };
 
         SIGNAL_TARGET.with(|cell| {
             if let Some(target) = cell.borrow().as_ref() {
@@ -261,9 +459,34 @@ unsafe impl MemoryCreator for DetMemoryCreator {
         });
 
         Ok(Box::new(TrackedLinearMemory {
-            region,
+            region: Some(region),
+            pool: Arc::clone(&self.pool),
             logical_byte_size: minimum,
         }))
+    }
+}
+
+// SAFETY: `TrackedLinearMemory` obeys all Wasmtime `MemoryCreator` alignment, guard, and lifetime contracts.
+unsafe impl MemoryCreator for DetMemoryCreator {
+    fn new_memory(&self, request: &MemoryRequest<'_>) -> wasmtime::Result<Box<dyn LinearMemory>> {
+        if request.kind() != MemoryKind::LinearMemory {
+            return Err(wasmtime::Error::msg(format!(
+                "DetMemoryCreator only supports linear memory (got {:?})",
+                request.kind()
+            )));
+        }
+        let reserved = match request.reserved_size_in_bytes() {
+            0 => None,
+            n => Some(n),
+        };
+        self.create_tracked_memory(
+            request.ty(),
+            request.minimum(),
+            request.maximum(),
+            reserved,
+            request.guard_size_in_bytes(),
+        )
+        .map_err(wasmtime::Error::msg)
     }
 }
 
@@ -279,11 +502,11 @@ mod tests {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let guard = 0;
         let creator = DetMemoryCreator::new(4 * ps, guard);
-        let mem_ty = MemoryType::new(1, Some(4));
+        let mem_ty = MemoryType::new(1, Some(4)).expect("valid memory type");
 
         // Non-aligned minimum (100 bytes) must round up to OS page size.
         let mut mem = creator
-            .new_memory(mem_ty, 100, Some(4 * ps), None, 0)
+            .create_tracked_memory(mem_ty, 100, Some(4 * ps), None, 0)
             .expect("new_memory");
         assert_eq!(mem.byte_size(), 100);
         assert_eq!(mem.byte_capacity(), 4 * ps);
@@ -307,10 +530,10 @@ mod tests {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let guard = 0;
         let creator = DetMemoryCreator::new(4 * ps, guard);
-        let mem_ty = MemoryType::new(1, Some(4));
+        let mem_ty = MemoryType::new(1, Some(4)).expect("valid memory type");
 
         let mut mem = creator
-            .new_memory(mem_ty, ps, Some(4 * ps), None, 0)
+            .create_tracked_memory(mem_ty, ps, Some(4 * ps), None, 0)
             .expect("new_memory");
         let _ = take_last_created_region();
 
@@ -335,14 +558,67 @@ mod tests {
         let slots = Arc::new(SignalRegionSlots::new());
         let scope = CreatedRegionsGuard::enter(Some(Arc::clone(&slots)));
         let m1 = creator
-            .new_memory(MemoryType::new(1, Some(2)), ps, Some(2 * ps), None, guard)
+            .create_tracked_memory(
+                MemoryType::new(1, Some(2)).expect("valid memory type"),
+                ps,
+                Some(2 * ps),
+                None,
+                guard,
+            )
             .unwrap();
         let m2 = creator
-            .new_memory(MemoryType::new(1, Some(2)), ps, Some(2 * ps), None, guard)
+            .create_tracked_memory(
+                MemoryType::new(1, Some(2)).expect("valid memory type"),
+                ps,
+                Some(2 * ps),
+                None,
+                guard,
+            )
             .unwrap();
         let regions = scope.take_regions();
         assert_eq!(regions.len(), 2);
         assert!(slots.contains_base(m1.as_ptr()));
         assert!(slots.contains_base(m2.as_ptr()));
+    }
+
+    #[test]
+    fn memory_creator_reuses_pooled_tracked_region_and_zeroes_bytes() {
+        let ps = detwasm_snap::host_os_page_size();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let guard = ps;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let guard = 0;
+        let pool = Arc::new(TrackedRegionPool::new(4));
+        let creator = DetMemoryCreator::new_with_pool(4 * ps, guard, Arc::clone(&pool));
+        let mem_ty = MemoryType::new(1, Some(4)).expect("valid memory type");
+
+        let first_ptr = {
+            let mem = creator
+                .create_tracked_memory(mem_ty.clone(), ps, Some(4 * ps), None, guard)
+                .expect("first alloc");
+            let ptr = mem.as_ptr();
+            // SAFETY: `[0, ps)` is active and RW.
+            unsafe {
+                std::ptr::write_bytes(ptr, 0x5A, ps);
+            }
+            let _ = take_last_created_region();
+            ptr
+        };
+        assert_eq!(pool.misses(), 1);
+        assert_eq!(pool.hits(), 0);
+        assert_eq!(pool.cached_len(), 1);
+
+        let mem2 = creator
+            .create_tracked_memory(mem_ty, ps, Some(4 * ps), None, guard)
+            .expect("second alloc");
+        assert_eq!(mem2.as_ptr(), first_ptr, "must reuse pooled base_ptr");
+        assert_eq!(pool.hits(), 1);
+        // SAFETY: `[0, ps)` is active and readable.
+        let bytes = unsafe { std::slice::from_raw_parts(mem2.as_ptr(), ps) };
+        assert!(
+            bytes.iter().all(|&b| b == 0),
+            "pooled region must be zeroed"
+        );
+        let _ = take_last_created_region();
     }
 }

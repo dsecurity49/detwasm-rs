@@ -2,6 +2,7 @@
 #![warn(missing_docs)]
 //! Single-node deterministic WebAssembly actor runner with CoW memory snapshots.
 
+use crate::memory::{PooledRegionHandle, TrackedRegionPool};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -371,9 +372,15 @@ pub struct WasmActorBlueprint {
     total_edges: u32,
     is_instrumented: bool,
     inst_map: Option<Arc<InstrumentationMap>>,
+    region_pool: Arc<TrackedRegionPool>,
 }
 
 impl WasmActorBlueprint {
+    /// Returns a reference to the underlying deterministic Wasmtime [`Engine`].
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
     /// Compiles and pre-links `raw_wasm` once with optional load-time edge-coverage instrumentation.
     pub fn compile(
         raw_wasm: &[u8],
@@ -398,7 +405,13 @@ impl WasmActorBlueprint {
                 "WasmActorBlueprint requires OnDemand DetMemoryCreator (use_pooling_allocator is unsupported)".into(),
             ));
         }
-        let engine = crate::engine::build_deterministic_engine(options)?;
+        let region_pool = options
+            .region_pool
+            .clone()
+            .unwrap_or_else(|| Arc::new(TrackedRegionPool::default()));
+        let mut pooled_opts = options.clone();
+        pooled_opts.region_pool = Some(Arc::clone(&region_pool));
+        let engine = crate::engine::build_deterministic_engine(&pooled_opts)?;
         let is_instrumented = coverage_opts.is_some();
         let (module, total_edges, inst_map) = if let Some(cov_opts) = coverage_opts {
             let res = crate::instrument::instrument_edge_coverage_with_options(raw_wasm, cov_opts)?;
@@ -421,6 +434,7 @@ impl WasmActorBlueprint {
             total_edges,
             is_instrumented,
             inst_map,
+            region_pool,
         })
     }
 
@@ -432,6 +446,11 @@ impl WasmActorBlueprint {
     /// Optional instrumentation coordinate map back to the original uninstrumented Wasm module.
     pub fn instrumentation_map(&self) -> Option<&Arc<InstrumentationMap>> {
         self.inst_map.as_ref()
+    }
+
+    /// Returns the shared [`TrackedRegionPool`] used to recycle linear-memory reservations across nodes.
+    pub fn region_pool(&self) -> &Arc<TrackedRegionPool> {
+        &self.region_pool
     }
 
     /// Instantiates a fresh [`WasmActorNode`] directly from the hoisted [`InstancePre`].
@@ -455,6 +474,7 @@ impl WasmActorBlueprint {
         if let Some(map) = &self.inst_map {
             node.set_instrumentation_map(Arc::clone(map));
         }
+        node.set_region_pool(Arc::clone(&self.region_pool));
         Ok(node)
     }
 }
@@ -470,7 +490,8 @@ pub struct WasmActorNode {
     store: Store<ActorHostState>,
     instance: Instance,
     memory: Memory,
-    tracked: Arc<TrackedRegion>,
+    tracked: PooledRegionHandle,
+    region_pool: Option<Arc<TrackedRegionPool>>,
     current_tree: PageTree,
     mutable_globals: Vec<(String, Global)>,
     funcref_tables: Vec<(String, Table)>,
@@ -639,7 +660,8 @@ impl WasmActorNode {
             store,
             instance,
             memory,
-            tracked,
+            tracked: PooledRegionHandle::new(tracked, None),
+            region_pool: None,
             current_tree,
             mutable_globals,
             funcref_tables,
@@ -749,8 +771,8 @@ impl WasmActorNode {
                 "env",
                 "det_always",
                 move |mut caller: Caller<'_, ActorHostState>, ptr: i32, len: i32, cond: i32| {
+                    let id = read_guest_str(&mut caller, ptr, len);
                     if cond == 0 {
-                        let id = read_guest_str(&mut caller, ptr, len);
                         let bt = WasmBacktrace::force_capture(&caller);
                         let frames =
                             extract_backtrace_frames(&bt, caller.data().inst_map.as_deref());
@@ -759,6 +781,8 @@ impl WasmActorNode {
                         if outbox.trap_frames.is_empty() {
                             outbox.trap_frames = frames;
                         }
+                    } else {
+                        caller.data_mut().outbox.always_passes.push(id);
                     }
                 },
             )
@@ -769,9 +793,11 @@ impl WasmActorNode {
                 "env",
                 "det_sometimes",
                 move |mut caller: Caller<'_, ActorHostState>, ptr: i32, len: i32, cond: i32| {
+                    let id = read_guest_str(&mut caller, ptr, len);
                     if cond != 0 {
-                        let id = read_guest_str(&mut caller, ptr, len);
                         caller.data_mut().outbox.sometimes_hits.push(id);
+                    } else {
+                        caller.data_mut().outbox.sometimes_misses.push(id);
                     }
                 },
             )
@@ -1195,7 +1221,13 @@ impl WasmActorNode {
 
     /// Returns the underlying `mprotect` [`TrackedRegion`] backing linear memory.
     pub fn tracked_region(&self) -> &Arc<TrackedRegion> {
-        &self.tracked
+        self.tracked.arc()
+    }
+
+    /// Attaches a [`TrackedRegionPool`] so this node recycles its linear memory on drop/restart.
+    pub fn set_region_pool(&mut self, pool: Arc<TrackedRegionPool>) {
+        self.region_pool = Some(Arc::clone(&pool));
+        self.tracked.set_pool(pool);
     }
 
     /// Returns the actor's bounded 4,096-slot CmpLog operand ring buffer.
@@ -1638,7 +1670,7 @@ impl SimNode for WasmActorNode {
         self.store = store;
         self.instance = instance;
         self.memory = memory;
-        self.tracked = tracked;
+        self.tracked = PooledRegionHandle::new(tracked, self.region_pool.clone());
         self.mutable_globals = mutable_globals;
         self.funcref_tables = funcref_tables;
         self.func_by_idx = func_by_idx;
@@ -1736,7 +1768,7 @@ impl SimNode for WasmActorNode {
             self.store = store;
             self.instance = instance;
             self.memory = memory;
-            self.tracked = tracked;
+            self.tracked = PooledRegionHandle::new(tracked, self.region_pool.clone());
             self.mutable_globals = mutable_globals;
             self.funcref_tables = funcref_tables;
             self.func_by_idx = func_by_idx;
@@ -3115,5 +3147,57 @@ mod tests {
             0,
             "in-place restore_snapshot must reset cov_prev_loc identically to reinstantiation"
         );
+    }
+
+    #[test]
+    fn blueprint_reuses_pooled_tracked_regions_across_instantiations() {
+        let wat = r#"
+            (module
+              (memory (export "memory") 1 4)
+              (func (export "init") (param i32 i32 i32)
+                (i32.store (i32.const 0) (i32.const 42))
+              )
+              (func (export "on_tick") (param i64))
+              (func (export "on_message") (param i32 i32 i32))
+              (func (export "on_client_write") (param i32 i32))
+            )
+        "#;
+        let wasm = wat::parse_str(wat).expect("parse wat");
+        let bp = WasmActorBlueprint::compile(&wasm, &DetEngineOptions::default(), false)
+            .expect("compile blueprint");
+        let pool = bp.region_pool();
+        assert_eq!(pool.hits(), 0);
+
+        let first_base = {
+            let node = bp
+                .instantiate_node(
+                    NodeId(0),
+                    IncarnationId(0),
+                    Seed64(1).derive_node_rng(NodeId(0), IncarnationId(0)),
+                    16 * 1024 * 1024,
+                )
+                .expect("instantiate 1");
+            node.tracked_region().base_ptr()
+        };
+        assert_eq!(
+            pool.cached_len(),
+            1,
+            "dropped node must recycle region into pool"
+        );
+
+        let node2 = bp
+            .instantiate_node(
+                NodeId(0),
+                IncarnationId(0),
+                Seed64(2).derive_node_rng(NodeId(0), IncarnationId(0)),
+                16 * 1024 * 1024,
+            )
+            .expect("instantiate 2");
+        assert_eq!(
+            node2.tracked_region().base_ptr(),
+            first_base,
+            "second instantiation must reuse pooled virtual mapping"
+        );
+        assert!(pool.hits() >= 1);
     }
 }

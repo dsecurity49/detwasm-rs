@@ -36,7 +36,7 @@ use crate::triage::{
 };
 use crate::{Command, actor_memory_limit_bytes, hash_file_bytes, parse_directed_link};
 
-fn parse_kv_history_from_outcomes(
+pub(crate) fn parse_kv_history_from_outcomes(
     outcomes: &[detwasm_runtime::wasi_p2::WasiP2RunOutcome],
 ) -> Vec<HistoryOp<KvInput, KvOutput>> {
     let mut history = Vec::new();
@@ -331,6 +331,7 @@ fn check_manifest_violation(
                 outcomes: Vec::new(),
                 final_sockets_merkle: PageHash::ZERO,
                 trace_entries: Vec::new(),
+                prior_assertions: detwasm_sim::AssertionMatrix::default(),
             };
             return Ok((empty, Some(format!("GUEST TRAP: {summary}"))));
         }
@@ -339,6 +340,7 @@ fn check_manifest_violation(
                 outcomes: Vec::new(),
                 final_sockets_merkle: PageHash::ZERO,
                 trace_entries: Vec::new(),
+                prior_assertions: detwasm_sim::AssertionMatrix::default(),
             };
             return Ok((empty, Some(format!("CLUSTER DEADLOCK: {msg}"))));
         }
@@ -390,7 +392,7 @@ fn check_manifest_violation(
     Ok((report, None))
 }
 
-fn evaluate_manifest_liveness(
+pub(crate) fn evaluate_manifest_liveness(
     manifest: &WasiClusterManifest,
     report: &detwasm_runtime::wasi_p2::WasiClusterReport,
 ) -> Option<String> {
@@ -569,9 +571,30 @@ fn save_shrunk_manifest(
             node.component = resolved.to_string_lossy().to_string();
         }
     }
+    for fault in &mut portable.faults {
+        if let detwasm_runtime::wasi_p2::WasiClusterFault::UpgradeNode { new_wasm, .. } = fault {
+            let p = std::path::Path::new(new_wasm.as_str());
+            if p.is_relative() {
+                let joined = base_dir.join(p);
+                let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
+                *new_wasm = resolved.to_string_lossy().to_string();
+            }
+        }
+    }
     let f = std::fs::File::create(out_path)?;
     serde_json::to_writer_pretty(f, &portable)
         .map_err(|e| DetError::Simulation(format!("write shrunk manifest: {e}")))
+}
+
+fn wasi_report_assertion_matrix(
+    rep: &detwasm_runtime::wasi_core::WasiClusterReport,
+) -> detwasm_sim::AssertionMatrix {
+    let mut merged = rep.prior_assertions.clone();
+    for o in &rep.outcomes {
+        let props = detwasm_runtime::wasi_core::parse_wasi_property_markers(&o.stdout, &o.stderr);
+        merged.merge(&props.to_assertion_matrix(&[]));
+    }
+    merged
 }
 
 fn violation_class(msg: &str) -> &str {
@@ -1124,6 +1147,10 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                             sometimes_counts: std::collections::BTreeMap::new(),
                             missing_sometimes: Vec::new(),
                             guidance: None,
+                            assertion_matrix: {
+                                let m = wasi_report_assertion_matrix(&rep1);
+                                (!m.is_empty()).then_some(m)
+                            },
                         },
                     )?;
                     println!("  html_report exported={} ({bytes}B)", hp.display());
@@ -1167,6 +1194,10 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                                 .map(TriageTraceRow::from_entry)
                                 .collect(),
                             symbolized_frames: Vec::new(),
+                            assertion_matrix: wasi_report_assertion_matrix(&rep1)
+                                .entries
+                                .into_values()
+                                .collect(),
                             truncated: false,
                         };
                         let bytes = bundle.write_to_file(tb_path)?;
@@ -1357,6 +1388,10 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                             sometimes_counts: std::collections::BTreeMap::new(),
                             missing_sometimes: Vec::new(),
                             guidance: None,
+                            assertion_matrix: {
+                                let m = wasi_report_assertion_matrix(fail_rep);
+                                (!m.is_empty()).then_some(m)
+                            },
                         },
                     )?;
                     println!("  html_report exported={} ({bytes}B)", hp.display());
@@ -1396,6 +1431,10 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                             .map(TriageTraceRow::from_entry)
                             .collect(),
                         symbolized_frames: Vec::new(),
+                        assertion_matrix: wasi_report_assertion_matrix(fail_rep)
+                            .entries
+                            .into_values()
+                            .collect(),
                         truncated: false,
                     };
                     let bytes = bundle.write_to_file(tb_path)?;
@@ -1461,6 +1500,10 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                             sometimes_counts: std::collections::BTreeMap::new(),
                             missing_sometimes: Vec::new(),
                             guidance: None,
+                            assertion_matrix: {
+                                let m = wasi_report_assertion_matrix(&rep1);
+                                (!m.is_empty()).then_some(m)
+                            },
                         },
                     )?;
                     println!("  html_report exported={} ({bytes}B)", hp.display());
@@ -1827,6 +1870,7 @@ mod cli_unit_tests {
             }],
             final_sockets_merkle: PageHash::ZERO,
             trace_entries: Vec::new(),
+            prior_assertions: detwasm_sim::AssertionMatrix::default(),
         };
 
         // Healthy stabilization during the post-fault healing tail passes.
@@ -1901,6 +1945,7 @@ mod cli_unit_tests {
             ],
             final_sockets_merkle: PageHash::ZERO,
             trace_entries: Vec::new(),
+            prior_assertions: detwasm_sim::AssertionMatrix::default(),
         };
         let multi_err = evaluate_manifest_liveness(&manifest, &multi)
             .expect("node 1 unhealthy must not be masked by node 0 ok=true");
@@ -1921,6 +1966,7 @@ mod cli_unit_tests {
             }],
             final_sockets_merkle: PageHash::ZERO,
             trace_entries: Vec::new(),
+            prior_assertions: detwasm_sim::AssertionMatrix::default(),
         };
         let early_err = evaluate_manifest_liveness(&manifest, &crashed_early)
             .expect("pre-fault non-zero exit must fail liveness");

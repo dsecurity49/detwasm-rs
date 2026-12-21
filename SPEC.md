@@ -1,7 +1,7 @@
 # Technical Specification
 
-**Version:** `0.4.0`  
-**Wasm Engine:** `wasmtime 50.0.3` (Cranelift backend, NaN canonicalization enabled, optional pooling allocator; threads and relaxed SIMD disabled)  
+**Version:** `0.5.0`  
+**Wasm Engine:** `wasmtime 51.0.2` (Cranelift backend, NaN canonicalization enabled, optional pooling allocator and `RRConfig` record/replay mode; threads and relaxed SIMD disabled)  
 **Platforms:** Linux (`x86_64`, `aarch64`), macOS (Apple Silicon and Intel), Windows (`x86_64`)
 
 This document describes how `detwasm-rs` is structured and how it guarantees deterministic execution, memory snapshots, virtual I/O, verification checks, and CLI reporting.
@@ -43,9 +43,11 @@ Given the same seed, `.wasm` binary, workload, and fault config, every run produ
 
 ## 3. Snapshots, Bytecode Instrumentation & Time Travel (`detwasm-snap`, `detwasm-runtime`)
 
-- **Full Wasm state capture:** Before compiling a core actor, `detwasm-runtime::instrument` exports private mutable globals (`__detwasm_g*`), tables (`__detwasm_t*`), and function references so stack pointers and indirect-call tables restore cleanly alongside linear memory. Compiled `Engine`, `Module`, and `InstancePre` are hoisted in `WasmActorBlueprint` and reused across swarm seeds, exploration branches, blame checkpoints, and shrink candidates.
+- **Full Wasm state capture:** Before compiling a core actor, `detwasm-runtime::instrument` exports private mutable globals (`__detwasm_g*`), tables (`__detwasm_t*`), and function references so stack pointers and indirect-call tables restore cleanly alongside linear memory. Compiled `Engine`, `Module`, `InstancePre`, and a bounded `TrackedRegionPool` are hoisted in `WasmActorBlueprint` and reused across swarm seeds, exploration branches, blame checkpoints, and shrink candidates.
 - **Canonical 4 KiB page tree:** Regardless of host page size (4 KiB on Linux/Windows, 16 KiB on Apple Silicon), linear memory maps into canonical 4 KiB (`SNAP_PAGE_SIZE = 4096`) BLAKE3 `PageTree` leaves with incremental 128-bit Zobrist hashes.
-- **3-tier dirty tracking & delta storage:** Linux uses `mprotect` + `SIGSEGV` (or `PAGEMAP_SCAN` when supported), macOS uses `mprotect` + `SIGBUS`, and Windows uses portable SIMD-accelerated 4 KiB chunk diffing without signal handlers. Modified pages are XOR-delta compressed (with opt-in `CasSlabArena` via `SnapshotStore::with_slab_arena()`), evicted with reference-counted GC (`PurgeTag` / cache tiers), and scheduled via `Revolve` checkpoints for fast interactive timeline scrubbing.
+- **3-tier dirty tracking & delta storage:**
+  - Linux uses `mprotect` + `SIGSEGV` (or `PAGEMAP_SCAN` when supported), macOS uses `mprotect` + `SIGBUS`, and Windows uses portable SIMD 4 KiB chunk diffing without signal handlers.
+  - Modified pages are XOR-delta compressed (with opt-in `CasSlabArena` via `SnapshotStore::with_slab_arena()`), evicted with reference-counted GC (`PurgeTag` / cache tiers), and scheduled via `Revolve` checkpoints for fast timeline scrubbing.
 - **Load-time coverage & symbolization:** Optional branch-edge probes and a bounded CmpLog ring run with automatic fuel headroom/refunds so guest fuel limits stay unchanged. Bytecode offsets are remapped back to the uninstrumented binary so DWARF (`gimli`) and Wasm `name` stack traces resolve accurately.
 
 ---
@@ -54,8 +56,13 @@ Given the same seed, `.wasm` binary, workload, and fault config, every run produ
 
 `detwasm-runtime` serves WASI Preview 1, Preview 2 (`wit/`), and 0.3 (`wit_p3/`) over shared pure-Rust virtual devices without `wasmtime-wasi` or `tokio`:
 
-- **Virtual filesystem (`vfs`):** Two-tier volatile page cache + durable storage modeling `StrictPosix`, `Ext4Ordered`, `Ext4Writeback` (zero-filled un-fsynced appends), and `XfsReorder` crash semantics, parent-directory `fsync` ordering on hard links/renames, lying `fsync` phantom writes, torn 512-byte writes, quotas (`ENOSPC`), `EIO`, bitrot, misdirected writes, disk latency spikes, and offline double-crash `pathfinder` enumeration.
-- **Virtual networking (`sockets`):** IPv4/IPv6 TCP, UDP, DNS, and deterministic HTTP/1.1 with per-node loopback isolation (`NodeNetNs`), RFC socket lifecycle/GC, rolling `SwizzleClog` clogs, and grey failures (asymmetric drops, deterministic Pareto tail latency, token-bucket bandwidth throttling, and slow-loris 1-byte reads). Idle-time advancement considers pending clog recovery timers so clusters never false-deadlock waiting on a clogged link.
+- **Virtual filesystem (`vfs`):**
+  - Two-tier volatile page cache + durable storage modeling `StrictPosix`, `Ext4Ordered`, `Ext4Writeback` (zero-filled un-fsynced appends), and `XfsReorder` crash profiles.
+  - Models parent-directory `fsync` ordering on hard links/renames, honest `fdatasync` vs `fsync` metadata rollback, lying `fsync` phantom writes, torn 512-byte writes, and `WipeDisk` / `UpgradeNode` faults.
+  - Supports quotas (`ENOSPC`), `EIO`, bitrot, misdirected writes, disk latency spikes, and offline double-crash `pathfinder` enumeration.
+- **Virtual networking (`sockets`):**
+  - IPv4/IPv6 TCP, UDP, DNS, deterministic HTTP/1.1, and `wasi:http@0.3.0` (`service`/`middleware`) L7 chaos with per-node loopback isolation (`NodeNetNs`) and RFC socket lifecycle/GC.
+  - Injects rolling `SwizzleClog` clogs and grey failures (asymmetric drops, deterministic Pareto tail latency, token-bucket bandwidth throttling, slow-loris 1-byte reads); idle-time advancement tracks clog recovery timers to avoid false deadlocks.
 
 ---
 
@@ -69,7 +76,9 @@ Given the same seed, `.wasm` binary, workload, and fault config, every run produ
   - **Liveness:** Evaluates per-node health and recovery over fault-free healing tails, including pre-fault unexpected node exits.
 - **Artifacts, Triage & Studio:**
   - `.detrepro` (v1/v2), `.dettrace` / `.dettrace.zst` (v1/v2), Perfetto `.pftrace`, and standalone HTML/SVG audit reports.
-  - SARIF 2.1.0 (`DETWASM001`–`DETWASM008`), strict `<= 32 KiB` `TriageBundle` JSON, and opt-in `detwasm studio` (`--features studio`) over localhost HTTP/WebSocket with per-session `?token=` auth and `--workspace-root` path confinement.
+  - Monotonic 5-state `AssertionMatrix` (`AlwaysPassed`, `AlwaysFailed`, `SometimesReached`, `SometimesUnreached`, `UnreachableHit`) and retroactive `replay --verbose-sink` / `--export-rr` (`detwasm-rr-v1`).
+  - SARIF 2.1.0 (`DETWASM001`–`DETWASM008`), strict `<= 32 KiB` `TriageBundle` JSON, and a reusable composite GitHub Action (`action.yml`).
+  - Opt-in `detwasm studio` (`--features studio`) supporting Core Actor CoW scrubbing and event-level WASI P1/P2/P3 scrubbing over localhost HTTP/WebSocket with `?token=` auth and `--workspace-root` path confinement.
 
 ---
 

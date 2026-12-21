@@ -5,7 +5,21 @@
 use detwasm_types::DetError;
 use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
 
-use crate::memory::DetMemoryCreator;
+use std::sync::Arc;
+
+use crate::memory::{DetMemoryCreator, TrackedRegionPool};
+
+/// Wasmtime record/replay (`rr`) execution mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RrEngineMode {
+    /// Standard deterministic execution without Wasmtime RR instrumentation.
+    #[default]
+    None,
+    /// Enable Wasmtime RR recording mode (`RRConfig::Recording`) with strict determinism checks.
+    Recording,
+    /// Enable Wasmtime RR replaying mode (`RRConfig::Replaying`) with strict determinism checks.
+    Replaying,
+}
 
 /// Validated deterministic Wasmtime engine configuration.
 #[derive(Debug, Clone)]
@@ -25,6 +39,10 @@ pub struct DetEngineOptions {
     pub use_pooling_allocator: bool,
     /// Maximum concurrent instances in the pooling allocator when `use_pooling_allocator` is `true`.
     pub pooling_max_instances: u32,
+    /// Optional Wasmtime record/replay (`rr`) engine mode.
+    pub rr_mode: RrEngineMode,
+    /// Optional shared [`TrackedRegionPool`] used by `DetMemoryCreator` to recycle linear-memory mappings.
+    pub region_pool: Option<Arc<TrackedRegionPool>>,
 }
 
 impl Default for DetEngineOptions {
@@ -36,6 +54,8 @@ impl Default for DetEngineOptions {
             allow_relaxed_simd: false,
             use_pooling_allocator: false,
             pooling_max_instances: 64,
+            rr_mode: RrEngineMode::None,
+            region_pool: None,
         }
     }
 }
@@ -67,6 +87,17 @@ pub(crate) fn deterministic_core_config(opts: &DetEngineOptions) -> Config {
     cfg.max_wasm_stack(opts.max_wasm_stack_bytes);
     #[cfg(target_os = "macos")]
     cfg.macos_use_mach_ports(false);
+    match opts.rr_mode {
+        RrEngineMode::None => {}
+        RrEngineMode::Recording => {
+            cfg.relaxed_simd_deterministic(true);
+            cfg.rr(wasmtime::RRConfig::Recording);
+        }
+        RrEngineMode::Replaying => {
+            cfg.relaxed_simd_deterministic(true);
+            cfg.rr(wasmtime::RRConfig::Replaying);
+        }
+    }
     cfg
 }
 
@@ -98,8 +129,16 @@ pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, Det
         pool.table_keep_resident(0);
         cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
     } else {
-        let mem_creator =
-            DetMemoryCreator::new(opts.memory_reservation_bytes as usize, guard_bytes as usize);
+        let mem_creator = match &opts.region_pool {
+            Some(pool) => DetMemoryCreator::new_with_pool(
+                opts.memory_reservation_bytes as usize,
+                guard_bytes as usize,
+                Arc::clone(pool),
+            ),
+            None => {
+                DetMemoryCreator::new(opts.memory_reservation_bytes as usize, guard_bytes as usize)
+            }
+        };
         cfg.allocation_strategy(InstanceAllocationStrategy::OnDemand);
         // Portable TrackedRegion allocates RW heap memory without PROT_NONE guards,
         // so non-Unix targets must rely on explicit bounds checks.
@@ -110,6 +149,16 @@ pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, Det
     cfg.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
 
     Engine::new(&cfg).map_err(|e| DetError::Runtime(format!("Engine::new failed: {e}")))
+}
+
+/// Returns `true` when `engine` was built with Wasmtime `RRConfig::Recording`.
+pub fn engine_is_rr_recording(engine: &Engine) -> bool {
+    engine.is_recording()
+}
+
+/// Returns `true` when `engine` was built with Wasmtime `RRConfig::Replaying`.
+pub fn engine_is_rr_replaying(engine: &Engine) -> bool {
+    engine.is_replaying()
 }
 
 #[cfg(test)]
@@ -142,5 +191,28 @@ mod tests {
             .get_typed_func::<(i32, i32), i32>(&mut store, "add")
             .expect("get_typed_func");
         assert_eq!(add.call(&mut store, (19, 23)).expect("call"), 42);
+    }
+
+    #[test]
+    fn wasmtime_rr_modes_configure_engine_deterministically() {
+        let base = build_deterministic_engine(&DetEngineOptions::default()).unwrap();
+        assert!(!engine_is_rr_recording(&base));
+        assert!(!engine_is_rr_replaying(&base));
+
+        let rec = build_deterministic_engine(&DetEngineOptions {
+            rr_mode: RrEngineMode::Recording,
+            ..DetEngineOptions::default()
+        })
+        .unwrap();
+        assert!(engine_is_rr_recording(&rec));
+        assert!(!engine_is_rr_replaying(&rec));
+
+        let rep = build_deterministic_engine(&DetEngineOptions {
+            rr_mode: RrEngineMode::Replaying,
+            ..DetEngineOptions::default()
+        })
+        .unwrap();
+        assert!(!engine_is_rr_recording(&rep));
+        assert!(engine_is_rr_replaying(&rep));
     }
 }

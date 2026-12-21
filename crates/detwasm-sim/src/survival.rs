@@ -774,6 +774,10 @@ pub struct NodeClockConfig {
     pub drift_ppm: i32,
     /// Signed wall-clock jump applied to `REALTIME` only (supports backward NTP jumps).
     pub realtime_jump_ns: i64,
+    /// Optional independent frequency drift (ppm) for `CLOCK_REALTIME` decoupled from `CLOCK_MONOTONIC`.
+    /// When `None`, `CLOCK_REALTIME` inherits `drift_ppm`.
+    #[serde(default)]
+    pub realtime_drift_ppm: Option<i32>,
 }
 
 /// Deterministic per-node affine clock state using exact `i128` fixed-point arithmetic.
@@ -795,9 +799,9 @@ impl NodeClockState {
     }
 
     #[inline]
-    fn affine_raw_ns(&self, cluster_now: SimTimeNs) -> i128 {
+    fn affine_raw_with_ppm(&self, cluster_now: SimTimeNs, drift_ppm: i32) -> i128 {
         // Clamp drift to [-500_000, +500_000] ppm so clock rate stays strictly positive.
-        let clamped_ppm = self.config.drift_ppm.clamp(-500_000, 500_000);
+        let clamped_ppm = drift_ppm.clamp(-500_000, 500_000);
         let rate = 1_000_000i128 + i128::from(clamped_ppm);
         let scaled = (i128::from(cluster_now.0) * rate) / 1_000_000i128;
         scaled + i128::from(self.config.offset_ns)
@@ -806,7 +810,7 @@ impl NodeClockState {
     /// Reads the node's strictly non-decreasing `CLOCK_MONOTONIC` in nanoseconds.
     pub fn read_monotonic_ns(&mut self, cluster_now: SimTimeNs) -> u64 {
         let raw = self
-            .affine_raw_ns(cluster_now)
+            .affine_raw_with_ppm(cluster_now, self.config.drift_ppm)
             .clamp(0, i128::from(u64::MAX)) as u64;
         if raw > self.last_monotonic_ns {
             self.last_monotonic_ns = raw;
@@ -814,9 +818,14 @@ impl NodeClockState {
         self.last_monotonic_ns
     }
 
-    /// Reads the node's `CLOCK_REALTIME` in nanoseconds (may jump backward when `realtime_jump_ns < 0`).
+    /// Reads the node's `CLOCK_REALTIME` in nanoseconds (may jump backward when `realtime_jump_ns < 0`
+    /// and may drift independently from `CLOCK_MONOTONIC` when `realtime_drift_ppm` is set).
     pub fn read_realtime_ns(&self, cluster_now: SimTimeNs) -> i128 {
-        self.affine_raw_ns(cluster_now) + i128::from(self.config.realtime_jump_ns)
+        let rt_ppm = self
+            .config
+            .realtime_drift_ppm
+            .unwrap_or(self.config.drift_ppm);
+        self.affine_raw_with_ppm(cluster_now, rt_ppm) + i128::from(self.config.realtime_jump_ns)
     }
 }
 
@@ -1109,6 +1118,7 @@ mod tests {
             offset_ns: 5_000_000,
             drift_ppm: 1_000, // +0.1% fast
             realtime_jump_ns: 0,
+            realtime_drift_ppm: None,
         });
         let m1 = clk.read_monotonic_ns(SimTimeNs(1_000_000_000));
         assert_eq!(m1, 1_006_000_000);
@@ -1218,6 +1228,32 @@ mod tests {
             wheel.buckets[bidx].capacity(),
             cap_before,
             "cascade must retain bucket Vec capacity instead of deallocating"
+        );
+    }
+
+    #[test]
+    fn decoupled_realtime_drift_ppm_independent_of_monotonic() {
+        let mut clk = NodeClockState::new(NodeClockConfig {
+            offset_ns: 0,
+            drift_ppm: 10_000, // +1% monotonic
+            realtime_jump_ns: 0,
+            realtime_drift_ppm: Some(-50_000), // -5% realtime
+        });
+        let mono = clk.read_monotonic_ns(SimTimeNs(1_000_000_000));
+        let real = clk.read_realtime_ns(SimTimeNs(1_000_000_000));
+        assert_eq!(mono, 1_010_000_000);
+        assert_eq!(real, 950_000_000);
+
+        // When realtime_drift_ppm is None, realtime inherits drift_ppm.
+        let inherited = NodeClockState::new(NodeClockConfig {
+            offset_ns: 0,
+            drift_ppm: 10_000,
+            realtime_jump_ns: 0,
+            realtime_drift_ppm: None,
+        });
+        assert_eq!(
+            inherited.read_realtime_ns(SimTimeNs(1_000_000_000)),
+            1_010_000_000
         );
     }
 }

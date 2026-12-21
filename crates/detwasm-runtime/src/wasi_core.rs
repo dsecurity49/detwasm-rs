@@ -261,6 +261,18 @@ pub fn build_wasi_component_engine_with_options(
     build_wasi_component_engine_with_pool_config(use_pooling_allocator, WasiPoolConfig::default())
 }
 
+#[inline]
+const fn wasi_component_guard_bytes() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        64 * 1024
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        0
+    }
+}
+
 /// Builds a deterministic Component Model WASI engine with explicit [`WasiPoolConfig`] sizing.
 pub fn build_wasi_component_engine_with_pool_config(
     use_pooling_allocator: bool,
@@ -276,7 +288,9 @@ pub fn build_wasi_component_engine_with_pool_config(
     cfg.consume_fuel(true);
     cfg.epoch_interruption(false);
     cfg.memory_init_cow(false);
-    cfg.memory_guard_size(64 * 1024);
+    cfg.memory_guard_size(wasi_component_guard_bytes());
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    cfg.signals_based_traps(false);
     cfg.max_wasm_stack(1024 * 1024);
     cfg.async_stack_zeroing(true);
     cfg.wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Enable);
@@ -373,6 +387,32 @@ pub enum WasiClusterFault {
         /// Bitmask XORed into the target byte (e.g. `0xFF`).
         xor_mask: u8,
     },
+    /// Permanently wipes all durable and cached filesystem state on `node` (simulating
+    /// bare-metal disk replacement or total storage loss), drops its live Store and sockets,
+    /// and optionally restarts incarnation + 1 against an empty disk.
+    WipeDisk {
+        /// Virtual timestamp (ms) when the disk wipe occurs.
+        at_ms: u64,
+        /// Target node ID.
+        node: NodeId,
+        /// If `Some(args)`, immediately reboot the node with those arguments on the wiped disk.
+        #[serde(default)]
+        restart_args: Option<Vec<String>>,
+    },
+    /// Performs a rolling binary upgrade on `node`: drops its live Store and sockets, rolls
+    /// `DetVfs` cleanly back to durable storage, compiles `new_wasm`, and restarts
+    /// incarnation + 1 running the replacement WASI component.
+    UpgradeNode {
+        /// Virtual timestamp (ms) when the upgrade occurs.
+        at_ms: u64,
+        /// Target node ID.
+        node: NodeId,
+        /// Path to the replacement `.wasm` component binary.
+        new_wasm: String,
+        /// Optional argv override on restart; `None` preserves the node's existing arguments.
+        #[serde(default)]
+        restart_args: Option<Vec<String>>,
+    },
 }
 
 impl WasiClusterFault {
@@ -385,7 +425,9 @@ impl WasiClusterFault {
             | WasiClusterFault::SetDiskQuota { at_ms, .. }
             | WasiClusterFault::InjectNextSyncEio { at_ms, .. }
             | WasiClusterFault::ClogLink { at_ms, .. }
-            | WasiClusterFault::CorruptDiskSector { at_ms, .. } => *at_ms,
+            | WasiClusterFault::CorruptDiskSector { at_ms, .. }
+            | WasiClusterFault::WipeDisk { at_ms, .. }
+            | WasiClusterFault::UpgradeNode { at_ms, .. } => *at_ms,
         };
         ms.saturating_mul(1_000_000)
     }
@@ -435,7 +477,7 @@ pub enum WasiVersion {
     /// WASI 0.2.12 (`wasi:cli@0.2.12`).
     #[default]
     P2,
-    /// WASI 0.3.0 (`wasi:cli@0.3.0-rc-*` async streams/futures).
+    /// WASI 0.3.0 (`wasi:cli@0.3.0` async streams/futures).
     P3,
 }
 
@@ -520,6 +562,19 @@ pub struct WasiClusterReport {
     pub final_sockets_merkle: PageHash,
     /// Unified Perfetto-compatible deterministic cluster timeline entries.
     pub trace_entries: Vec<TraceEntry>,
+    /// Assertion observations preserved from earlier node incarnations cleared on restart.
+    pub prior_assertions: detwasm_sim::AssertionMatrix,
+}
+
+/// Folds any guest property markers from `prev` into `prior` before clearing a node's outcome on restart.
+pub fn preserve_prior_assertions(
+    prior: &mut detwasm_sim::AssertionMatrix,
+    prev: &Option<WasiRunOutcome>,
+) {
+    if let Some(o) = prev.as_ref() {
+        let props = parse_wasi_property_markers(&o.stdout, &o.stderr);
+        prior.merge(&props.to_assertion_matrix(&[]));
+    }
 }
 
 /// Builds a canonical Perfetto-compatible [`TraceEntry`] timeline from scheduled WASI cluster
@@ -623,6 +678,32 @@ pub fn build_wasi_cluster_trace(
                     s16,
                     trace_kind::PARTITION_OFF,
                     dst.0,
+                    [0u8; 32],
+                ));
+            }
+            WasiClusterFault::WipeDisk {
+                node, restart_args, ..
+            } => {
+                let n16 = detwasm_types::node_sentinel::to_legacy_u16(node.0);
+                raw.push((t, n16, trace_kind::NODE_CRASH, 0xD15C_0000, [0u8; 32]));
+                if restart_args.is_some() {
+                    raw.push((
+                        t.saturating_add(1),
+                        n16,
+                        trace_kind::NODE_RESTART,
+                        0xD15C_0001,
+                        [0u8; 32],
+                    ));
+                }
+            }
+            WasiClusterFault::UpgradeNode { node, .. } => {
+                let n16 = detwasm_types::node_sentinel::to_legacy_u16(node.0);
+                raw.push((t, n16, trace_kind::NODE_CRASH, 0x0B6D_0000, [0u8; 32]));
+                raw.push((
+                    t.saturating_add(1),
+                    n16,
+                    trace_kind::NODE_RESTART,
+                    0x0B6D_0001,
                     [0u8; 32],
                 ));
             }
@@ -783,16 +864,44 @@ pub fn sort_cluster_faults(faults: &mut [WasiClusterFault]) {
 /// - `DETWASM_UNREACHABLE <id>`
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WasiPropertyReport {
+    /// Property IDs where `DETWASM_ALWAYS <id> 1` was emitted.
+    pub always_passes: Vec<String>,
     /// Property IDs where `DETWASM_ALWAYS <id> 0` was emitted.
     pub always_violations: Vec<String>,
     /// Property IDs where `DETWASM_SOMETIMES <id> 1` was emitted.
     pub sometimes_hits: Vec<String>,
+    /// Property IDs where `DETWASM_SOMETIMES <id> 0` was emitted.
+    pub sometimes_misses: Vec<String>,
     /// Property IDs where `DETWASM_UNREACHABLE <id>` was emitted.
     pub unreachable_hits: Vec<String>,
     /// Numeric guidance observations (`DETWASM_GUIDE_NUM <id> <signed_gap>`).
     pub guidance_numeric: Vec<(String, i64)>,
     /// Boolean guidance observations (`DETWASM_GUIDE_BOOL <id> <bitmask>`).
     pub guidance_bool: Vec<(String, u64)>,
+}
+
+impl WasiPropertyReport {
+    /// Builds a 5-state Antithesis [`detwasm_sim::AssertionMatrix`] from parsed WASI property markers.
+    pub fn to_assertion_matrix(&self, required_sometimes: &[&str]) -> detwasm_sim::AssertionMatrix {
+        let mut matrix = detwasm_sim::AssertionMatrix::default();
+        for id in &self.always_passes {
+            matrix.record_always(id, true);
+        }
+        for id in &self.always_violations {
+            matrix.record_always(id, false);
+        }
+        for id in &self.sometimes_hits {
+            matrix.record_sometimes(id, true);
+        }
+        for id in &self.sometimes_misses {
+            matrix.record_sometimes(id, false);
+        }
+        for id in &self.unreachable_hits {
+            matrix.record_unreachable(id);
+        }
+        matrix.require_sometimes(required_sometimes);
+        matrix
+    }
 }
 
 /// Parses `DETWASM_ALWAYS`, `DETWASM_SOMETIMES`, `DETWASM_UNREACHABLE`, `DETWASM_GUIDE_NUM`,
@@ -804,11 +913,17 @@ pub fn parse_wasi_property_markers(stdout: &[u8], stderr: &[u8]) -> WasiProperty
         for line in text.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
             match parts.as_slice() {
+                ["DETWASM_ALWAYS", id, "1" | "true"] => {
+                    rep.always_passes.push((*id).to_string());
+                }
                 ["DETWASM_ALWAYS", id, "0" | "false"] => {
                     rep.always_violations.push((*id).to_string());
                 }
                 ["DETWASM_SOMETIMES", id, "1" | "true"] => {
                     rep.sometimes_hits.push((*id).to_string());
+                }
+                ["DETWASM_SOMETIMES", id, "0" | "false"] => {
+                    rep.sometimes_misses.push((*id).to_string());
                 }
                 ["DETWASM_UNREACHABLE", id] => {
                     rep.unreachable_hits.push((*id).to_string());
@@ -847,6 +962,14 @@ mod tests {
     #[test]
     fn det_wasi_exit_formats_code() {
         assert_eq!(DetWasiExit(42).to_string(), "wasi:cli/exit(42)");
+    }
+
+    #[test]
+    fn wasi_component_guard_bytes_matches_platform_policy() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(wasi_component_guard_bytes(), 64 * 1024);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        assert_eq!(wasi_component_guard_bytes(), 0);
     }
 
     #[test]
@@ -1014,5 +1137,54 @@ mod tests {
             }
         }
         assert!(saw_eio && saw_quota && saw_clog);
+    }
+
+    #[test]
+    fn wipe_disk_and_upgrade_node_trace_and_timestamp() {
+        let wipe = WasiClusterFault::WipeDisk {
+            at_ms: 25,
+            node: NodeId(1),
+            restart_args: Some(vec!["guest.wasm".to_string()]),
+        };
+        assert_eq!(wipe.at_ns(), 25_000_000);
+
+        let upgrade = WasiClusterFault::UpgradeNode {
+            at_ms: 50,
+            node: NodeId(2),
+            new_wasm: "v2.wasm".to_string(),
+            restart_args: None,
+        };
+        assert_eq!(upgrade.at_ns(), 50_000_000);
+
+        let trace =
+            build_wasi_cluster_trace(&[wipe, upgrade], &[], detwasm_types::PageHash([0u8; 32]));
+        assert!(
+            trace
+                .iter()
+                .any(|e| e.event_kind == trace_kind::NODE_CRASH && e.flags == 0xD15C_0000)
+        );
+        assert!(
+            trace
+                .iter()
+                .any(|e| e.event_kind == trace_kind::NODE_RESTART && e.flags == 0xD15C_0001)
+        );
+        assert!(
+            trace
+                .iter()
+                .any(|e| e.event_kind == trace_kind::NODE_CRASH && e.flags == 0x0B6D_0000)
+        );
+        assert!(
+            trace
+                .iter()
+                .any(|e| e.event_kind == trace_kind::NODE_RESTART && e.flags == 0x0B6D_0001)
+        );
+    }
+
+    #[test]
+    fn wasi_property_markers_build_five_state_assertion_matrix() {
+        let stdout = b"DETWASM_ALWAYS a_ok 1\nDETWASM_ALWAYS a_bad 0\nDETWASM_SOMETIMES s_hit 1\nDETWASM_SOMETIMES s_miss 0\nDETWASM_UNREACHABLE u_hit\n";
+        let rep = parse_wasi_property_markers(stdout, b"");
+        let m = rep.to_assertion_matrix(&["s_req"]);
+        assert_eq!(m.counts_by_status(), (1, 1, 1, 2, 1));
     }
 }

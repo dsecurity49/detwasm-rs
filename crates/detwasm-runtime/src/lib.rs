@@ -1,6 +1,6 @@
 #![deny(clippy::disallowed_types)]
 #![warn(missing_docs)]
-//! Deterministic WebAssembly execution runtime built on Wasmtime 50 (zero Tokio).
+//! Deterministic WebAssembly execution runtime built on Wasmtime 51 (zero Tokio).
 //!
 //! `detwasm-runtime` is the sole crate in the workspace depending on `wasmtime`. It seals
 //! non-determinism (NaN canonicalization, fuel metering, disabled relaxed SIMD, fixed stack
@@ -30,6 +30,8 @@ pub mod sockets;
 pub mod vfs;
 /// Shared WASI virtual clock, fault specification, and cluster manifest primitives.
 pub mod wasi_core;
+/// Deterministic WASI 0.3.0 (`wasi:http@0.3.0`) service and middleware chaos harness.
+pub mod wasi_http_p3;
 /// Pure-Rust deterministic WASI Preview 1 (`wasi_snapshot_preview1`) host.
 pub mod wasi_p1;
 /// Deterministic WASI 0.2.12 Component Model single-node and cluster host.
@@ -43,11 +45,15 @@ pub use actor::{
     ActorHostState, CMPLOG_PER_PC_CAP, CMPLOG_RING_CAPACITY, CmpLogEntry, CmpLogRing,
     WasmActorBlueprint, WasmActorNode,
 };
-pub use engine::{DetEngineOptions, build_deterministic_engine};
+pub use engine::{
+    DetEngineOptions, RrEngineMode, build_deterministic_engine, engine_is_rr_recording,
+    engine_is_rr_replaying,
+};
 pub use instrument::{
     COV_BR_TABLE_FLAG, CoverageInstrumentOptions, InstrumentationMap, MAX_CMPLOG_SITES,
     export_mutable_globals_with_map, instrument_edge_coverage_with_options,
 };
+pub use memory::{PooledRegionHandle, TrackedRegionPool};
 pub use sockets::{
     DetHttpRequest, DetHttpResponse, GreyFailureConfig, NodeNetNs, SwizzleClogConfig, TcpRfcState,
 };

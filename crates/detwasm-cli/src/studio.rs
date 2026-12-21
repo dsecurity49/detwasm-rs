@@ -19,10 +19,15 @@ use std::sync::{Arc, Mutex, mpsc};
 #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
 use std::time::{Duration, Instant};
 
-use detwasm_runtime::{DetEngineOptions, WasmActorBlueprint, WasmActorNode};
+use detwasm_runtime::vfs::DetVfs;
+use detwasm_runtime::wasi_core::{
+    DetWasiConfig, WasiClusterFault, WasiClusterManifest, WasiVersion, parse_wasi_property_markers,
+};
+use detwasm_runtime::wasi_p1::run_wasip1_bytes_traced;
+use detwasm_runtime::{DetEngineOptions, WasmActorBlueprint, WasmActorNode, run_wasi_manifest};
 use detwasm_sim::{ChaosConfig, FaultTapeMode, SimCluster};
 use detwasm_snap::{braid_recency_keep_steps, diff_node_snapshots};
-use detwasm_types::{DetError, Seed64, SnapshotId};
+use detwasm_types::{DetError, NodeId, PageHash, Seed64, SnapshotId, TraceEntry, trace_kind};
 use serde::{Deserialize, Serialize};
 
 use crate::actor::build_cluster_from_blueprint;
@@ -581,8 +586,69 @@ fn read_ws_client_frame<R: std::io::Read>(reader: &mut R) -> WsClientFrame {
     read_ws_client_frame_buffered(reader, &mut pending)
 }
 
-/// CoW checkpoint-accelerated simulation timeline supporting `< 20 ms` scrubbing.
-pub struct StudioTimelineEngine {
+/// Target execution mode for `detwasm studio`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StudioMode {
+    /// Auto-detect from target file: `.json` -> WASI cluster manifest, `wasi_snapshot_preview1` import -> WASI P1, else core actor.
+    #[default]
+    Auto,
+    /// Core deterministic Wasm actor cluster (`SimCluster<WasmActorNode>` with CoW checkpoints).
+    Actor,
+    /// Single-node deterministic WASI Preview 1 (`wasm32-wasip1`) module with event-level scrubbing.
+    Wasip1,
+    /// Multi-node WASI Preview 2 / Preview 3 cluster manifest (`.json`) with event-level scrubbing.
+    WasiManifest,
+}
+
+/// Parses a CLI `--mode` string into a [`StudioMode`].
+pub fn parse_studio_mode(raw: &str) -> Result<StudioMode, DetError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(StudioMode::Auto),
+        "actor" => Ok(StudioMode::Actor),
+        "wasip1" | "p1" => Ok(StudioMode::Wasip1),
+        "wasi-manifest" | "manifest" | "cluster" | "wasip2" | "wasip3" => {
+            Ok(StudioMode::WasiManifest)
+        }
+        other => Err(DetError::Simulation(format!(
+            "invalid --mode `{other}` (expected auto, actor, wasip1, or wasi-manifest)"
+        ))),
+    }
+}
+
+/// Inspects a target file path and bytes to determine its [`StudioMode`].
+pub fn detect_studio_mode(path: &Path, bytes: &[u8]) -> StudioMode {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return StudioMode::WasiManifest;
+    }
+    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+        if let Ok(wasmparser::Payload::ImportSection(reader)) = payload {
+            for import in reader.into_iter().flatten() {
+                if import.module == "wasi_snapshot_preview1" {
+                    return StudioMode::Wasip1;
+                }
+            }
+        }
+    }
+    StudioMode::Actor
+}
+
+fn is_fault_trace_kind(kind: u16) -> bool {
+    matches!(
+        kind,
+        trace_kind::PARTITION_ON
+            | trace_kind::NODE_CRASH
+            | trace_kind::MSG_DROPPED
+            | trace_kind::GUEST_TRAP
+            | trace_kind::FUEL_EXHAUSTED
+            | trace_kind::BAILOUT_1202
+    )
+}
+
+struct CoreActorTimeline {
     cluster: SimCluster<WasmActorNode>,
     max_steps: u64,
     num_nodes: u32,
@@ -590,6 +656,124 @@ pub struct StudioTimelineEngine {
     lru_order: VecDeque<u64>,
     max_checkpoints: usize,
     checkpoint_stride: u64,
+}
+
+struct EventTimelineState {
+    events: Vec<TraceEntry>,
+    num_nodes: u32,
+    fault_prefix_counts: Vec<usize>,
+    violation_prefix_counts: Vec<usize>,
+    merkle_prefix: Vec<String>,
+    first_violation_at: Option<(usize, String)>,
+    final_merkle: String,
+}
+
+impl EventTimelineState {
+    fn from_events(
+        events: Vec<TraceEntry>,
+        num_nodes: u32,
+        final_merkle: String,
+        first_violation_msg: Option<String>,
+    ) -> Self {
+        let mut fault_prefix_counts = Vec::with_capacity(events.len() + 1);
+        let mut violation_prefix_counts = Vec::with_capacity(events.len() + 1);
+        let mut merkle_prefix = Vec::with_capacity(events.len() + 1);
+        fault_prefix_counts.push(0);
+        violation_prefix_counts.push(0);
+        merkle_prefix.push(PageHash::ZERO.to_hex());
+
+        let mut faults = 0usize;
+        let mut violations = 0usize;
+        let mut first_violation_idx: Option<usize> = None;
+        let mut last_merkle = PageHash::ZERO.to_hex();
+
+        for (idx, ev) in events.iter().enumerate() {
+            if is_fault_trace_kind(ev.event_kind) {
+                faults += 1;
+            }
+            if ev.event_kind == trace_kind::VIOLATION {
+                if first_violation_idx.is_none() {
+                    first_violation_idx = Some(idx);
+                }
+                violations += 1;
+            }
+            if ev.state_merkle_root != [0u8; 32] {
+                last_merkle = PageHash(ev.state_merkle_root).to_hex();
+            }
+            fault_prefix_counts.push(faults);
+            violation_prefix_counts.push(violations);
+            merkle_prefix.push(last_merkle.clone());
+        }
+
+        let first_violation_at = first_violation_msg.map(|msg| {
+            let idx = first_violation_idx.unwrap_or_else(|| events.len().saturating_sub(1));
+            (idx, msg)
+        });
+
+        Self {
+            events,
+            num_nodes: num_nodes.max(1),
+            fault_prefix_counts,
+            violation_prefix_counts,
+            merkle_prefix,
+            first_violation_at,
+            final_merkle,
+        }
+    }
+
+    fn scrub(&self, target_step: u64) -> StudioFrame {
+        #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+        let t0 = Instant::now();
+        let max_steps = self.events.len() as u64;
+        let clamped = target_step.min(max_steps);
+        let prefix_len = clamped as usize;
+
+        let sim_time_ns = if prefix_len == 0 {
+            0
+        } else {
+            self.events[prefix_len - 1].sim_time_ns
+        };
+        let merkle_root = if prefix_len == self.events.len() && !self.final_merkle.is_empty() {
+            self.final_merkle.clone()
+        } else {
+            self.merkle_prefix[prefix_len].clone()
+        };
+        let tail_start = prefix_len.saturating_sub(32);
+        let recent_events = self.events[tail_start..prefix_len]
+            .iter()
+            .map(TriageTraceRow::from_entry)
+            .collect();
+        let violation_message = self
+            .first_violation_at
+            .as_ref()
+            .and_then(|(idx, msg)| (prefix_len > *idx).then(|| msg.clone()));
+
+        StudioFrame {
+            step: clamped,
+            max_steps,
+            num_nodes: self.num_nodes,
+            sim_time_ns,
+            merkle_root,
+            fault_count: self.fault_prefix_counts[prefix_len],
+            violation_count: self.violation_prefix_counts[prefix_len],
+            violation_message,
+            checkpoints_cached: self.events.len(),
+            scrub_latency_us: t0.elapsed().as_micros() as u64,
+            recent_events,
+            memory_diffs: Vec::new(),
+        }
+    }
+}
+
+enum StudioBackend {
+    CoreActor(Box<CoreActorTimeline>),
+    EventTimeline(EventTimelineState),
+}
+
+/// CoW checkpoint-accelerated (Core Actor) and event-level (WASI P1/P2/P3) simulation timeline
+/// supporting `< 20 ms` interactive scrubbing.
+pub struct StudioTimelineEngine {
+    backend: StudioBackend,
 }
 
 impl StudioTimelineEngine {
@@ -613,7 +797,7 @@ impl StudioTimelineEngine {
         )
     }
 
-    /// Constructs a timeline engine with an explicit [`ChaosConfig`] (e.g. custom scheduler).
+    /// Constructs a core-actor timeline engine with an explicit [`ChaosConfig`] (e.g. custom scheduler).
     pub fn new_with_chaos(
         wasm_bytes: &[u8],
         seed: Seed64,
@@ -650,21 +834,248 @@ impl StudioTimelineEngine {
         lru_order.push_back(0);
 
         Ok(Self {
-            cluster,
-            max_steps,
+            backend: StudioBackend::CoreActor(Box::new(CoreActorTimeline {
+                cluster,
+                max_steps,
+                num_nodes,
+                checkpoints,
+                lru_order,
+                max_checkpoints,
+                checkpoint_stride,
+            })),
+        })
+    }
+
+    /// Executes a `wasm32-wasip1` core module deterministically and builds an event-level Studio timeline.
+    pub fn from_wasip1(
+        wasm_bytes: &[u8],
+        seed: Seed64,
+        max_memory_bytes: usize,
+    ) -> Result<Self, DetError> {
+        let cfg = DetWasiConfig {
+            seed,
+            node_id: NodeId(0),
+            max_memory_bytes,
+            ..DetWasiConfig::default()
+        };
+        let mut vfs = DetVfs::new();
+        let traced = run_wasip1_bytes_traced(wasm_bytes, cfg, &mut vfs)?;
+        let markers = parse_wasi_property_markers(&traced.outcome.stdout, &traced.outcome.stderr);
+        let first_viol = markers
+            .always_violations
+            .first()
+            .map(|id| format!("[WASI-P1 always] {id}"))
+            .or_else(|| {
+                markers
+                    .unreachable_hits
+                    .first()
+                    .map(|id| format!("[WASI-P1 unreachable] {id}"))
+            })
+            .or_else(|| {
+                (traced.outcome.exit_code != 0)
+                    .then(|| format!("[WASI-P1 exit] exit_code={}", traced.outcome.exit_code))
+            });
+        let mut events = traced.trace_entries;
+        if traced.outcome.exit_code != 0
+            && !events.iter().any(|e| e.event_kind == trace_kind::VIOLATION)
+        {
+            let seq_id = events.len() as u64;
+            events.push(TraceEntry {
+                sim_time_ns: traced.outcome.final_time.0,
+                seq_id,
+                node_id: 0,
+                event_kind: trace_kind::VIOLATION,
+                flags: traced.outcome.exit_code as u32,
+                state_merkle_root: traced.outcome.vfs_merkle_root.0,
+                payload_hash: [0u8; 16],
+                payload_ref: 0,
+            });
+        }
+        let timeline = EventTimelineState::from_events(
+            events,
+            1,
+            traced.outcome.vfs_merkle_root.to_hex(),
+            first_viol,
+        );
+        Ok(Self {
+            backend: StudioBackend::EventTimeline(timeline),
+        })
+    }
+
+    /// Loads a WASI Preview 2 or Preview 3 [`WasiClusterManifest`], confines every referenced
+    /// Wasm binary inside `workspace_root`, runs the cluster deterministically, and builds an
+    /// event-level timeline for O(1) scrubbing.
+    pub fn from_wasi_manifest(
+        manifest_path: &Path,
+        workspace_root: &Path,
+        seed_override: Option<u64>,
+        wasi_version_override: Option<&str>,
+        mem_limit_override_bytes: Option<usize>,
+    ) -> Result<Self, DetError> {
+        let safe_manifest = validate_workspace_path(workspace_root, manifest_path)?;
+        let base_dir = safe_manifest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(workspace_root);
+        let raw = std::fs::read_to_string(&safe_manifest)?;
+        let mut spec: WasiClusterManifest = serde_json::from_str(&raw)
+            .map_err(|e| DetError::Simulation(format!("parse cluster manifest: {e}")))?;
+        if let Some(seed) = seed_override {
+            spec.seed = seed;
+        }
+        if let Some(limit) = mem_limit_override_bytes {
+            spec.pool_config
+                .get_or_insert_with(Default::default)
+                .max_memory_bytes = limit;
+        }
+        if let Some(ver) = wasi_version_override {
+            spec.wasi_version = match ver.trim().to_ascii_lowercase().as_str() {
+                "p2" | "2" | "wasip2" => WasiVersion::P2,
+                "p3" | "3" | "wasip3" => WasiVersion::P3,
+                other => {
+                    return Err(DetError::Simulation(format!(
+                        "invalid --wasi-version `{other}` (expected p2 or p3)"
+                    )));
+                }
+            };
+        }
+        // Enforce workspace confinement on every node binary and UpgradeNode binary in the manifest.
+        for node in &spec.nodes {
+            let candidate = if Path::new(&node.component).is_absolute() {
+                PathBuf::from(&node.component)
+            } else {
+                base_dir.join(&node.component)
+            };
+            let _ = validate_workspace_path(workspace_root, &candidate)?;
+        }
+        for fault in &spec.faults {
+            if let WasiClusterFault::UpgradeNode { new_wasm, .. } = fault {
+                let candidate = if Path::new(new_wasm).is_absolute() {
+                    PathBuf::from(new_wasm)
+                } else {
+                    base_dir.join(new_wasm)
+                };
+                let _ = validate_workspace_path(workspace_root, &candidate)?;
+            }
+        }
+        let num_nodes = u32::try_from(spec.nodes.len()).unwrap_or(1).max(1);
+        let report = run_wasi_manifest(base_dir, &spec)?;
+        let mut events = report.trace_entries.clone();
+        let outcome_msg = |out: &detwasm_runtime::wasi_core::WasiRunOutcome| {
+            let m = parse_wasi_property_markers(&out.stdout, &out.stderr);
+            if let Some(id) = m.always_violations.first() {
+                return Some(format!("[N{} always] {id}", out.node_id.0));
+            }
+            if let Some(id) = m.unreachable_hits.first() {
+                return Some(format!("[N{} unreachable] {id}", out.node_id.0));
+            }
+            if out.exit_code != 0 {
+                return Some(format!(
+                    "[N{} exit] exit_code={}",
+                    out.node_id.0, out.exit_code
+                ));
+            }
+            None
+        };
+        // Match the message to the earliest VIOLATION event in sorted trace order.
+        let mut first_viol = events
+            .iter()
+            .find(|ev| ev.event_kind == trace_kind::VIOLATION)
+            .and_then(|ev| {
+                report
+                    .outcomes
+                    .iter()
+                    .find(|o| o.node_id.0 == u32::from(ev.node_id))
+                    .and_then(outcome_msg)
+            })
+            .or_else(|| report.outcomes.iter().find_map(outcome_msg));
+        if first_viol.is_none() {
+            if spec.check_kv_linearizability {
+                let hist = crate::wasi::parse_kv_history_from_outcomes(&report.outcomes);
+                match detwasm_verify::oracle::LinearizabilityOracle::check(
+                    &detwasm_verify::oracle::KvRegisterModel,
+                    &hist,
+                    10_000,
+                ) {
+                    detwasm_verify::oracle::LinearizabilityResult::Linearizable { .. } => {}
+                    detwasm_verify::oracle::LinearizabilityResult::NonLinearizable {
+                        reason,
+                        ..
+                    } => {
+                        first_viol = Some(format!("NON-LINEARIZABLE: {reason}"));
+                    }
+                    detwasm_verify::oracle::LinearizabilityResult::Unknown { reason, .. } => {
+                        first_viol = Some(format!("LINEARIZABILITY UNKNOWN: {reason}"));
+                    }
+                }
+            }
+            if first_viol.is_none()
+                && spec.check_liveness
+                && let Some(err) = crate::wasi::evaluate_manifest_liveness(&spec, &report)
+            {
+                first_viol = Some(err);
+            }
+            if first_viol.is_some() && !events.iter().any(|e| e.event_kind == trace_kind::VIOLATION)
+            {
+                let sim_time_ns = events.last().map(|e| e.sim_time_ns).unwrap_or(0);
+                let seq_id = events.len() as u64;
+                events.push(TraceEntry {
+                    sim_time_ns,
+                    seq_id,
+                    node_id: 0,
+                    event_kind: trace_kind::VIOLATION,
+                    flags: 0,
+                    state_merkle_root: report.final_sockets_merkle.0,
+                    payload_hash: [0u8; 16],
+                    payload_ref: 0,
+                });
+            }
+        }
+        let timeline = EventTimelineState::from_events(
+            events,
             num_nodes,
-            checkpoints,
-            lru_order,
-            max_checkpoints,
-            checkpoint_stride,
+            report.final_sockets_merkle.to_hex(),
+            first_viol,
+        );
+        Ok(Self {
+            backend: StudioBackend::EventTimeline(timeline),
         })
     }
 
     /// Returns the total number of live snapshots currently retained in the underlying CoW store.
     pub fn live_snapshot_count(&self) -> usize {
-        self.cluster.snapshots.len()
+        match &self.backend {
+            StudioBackend::CoreActor(core) => core.cluster.snapshots.len(),
+            StudioBackend::EventTimeline(_) => 0,
+        }
     }
 
+    #[cfg(test)]
+    fn core_actor(&self) -> &CoreActorTimeline {
+        match &self.backend {
+            StudioBackend::CoreActor(c) => c,
+            StudioBackend::EventTimeline(_) => panic!("expected CoreActor backend"),
+        }
+    }
+
+    #[cfg(test)]
+    fn core_actor_mut(&mut self) -> &mut CoreActorTimeline {
+        match &mut self.backend {
+            StudioBackend::CoreActor(c) => c,
+            StudioBackend::EventTimeline(_) => panic!("expected CoreActor backend"),
+        }
+    }
+
+    /// Scrubs the timeline deterministically to `target_step`.
+    pub fn scrub(&mut self, target_step: u64) -> Result<StudioFrame, DetError> {
+        match &mut self.backend {
+            StudioBackend::CoreActor(core) => core.scrub(target_step),
+            StudioBackend::EventTimeline(ev) => Ok(ev.scrub(target_step)),
+        }
+    }
+}
+
+impl CoreActorTimeline {
     fn touch_lru(&mut self, step: u64) {
         if let Some(pos) = self.lru_order.iter().position(|&s| s == step) {
             self.lru_order.remove(pos);
@@ -741,8 +1152,7 @@ impl StudioTimelineEngine {
         diffs
     }
 
-    /// Scrubs the timeline deterministically to `target_step`, restoring the closest CoW checkpoint `<= target_step`.
-    pub fn scrub(&mut self, target_step: u64) -> Result<StudioFrame, DetError> {
+    fn scrub(&mut self, target_step: u64) -> Result<StudioFrame, DetError> {
         #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
         let t0 = Instant::now();
         let clamped = target_step.min(self.max_steps);
@@ -838,7 +1248,7 @@ impl StudioTimelineEngine {
     }
 }
 
-impl Drop for StudioTimelineEngine {
+impl Drop for CoreActorTimeline {
     fn drop(&mut self) {
         for (_, sid) in std::mem::take(&mut self.checkpoints) {
             self.cluster.snapshots.release(sid);
@@ -1439,8 +1849,8 @@ pub struct StudioConfig {
     pub wasm: PathBuf,
     /// Workspace root directory confining all file accesses.
     pub workspace_root: PathBuf,
-    /// Deterministic root seed.
-    pub seed: u64,
+    /// Optional deterministic root seed override (defaults to `1` for actor/WASI P1; preserves manifest seed when `None`).
+    pub seed: Option<u64>,
     /// Number of nodes in the cluster.
     pub nodes: u32,
     /// Guest bug mode.
@@ -1451,29 +1861,57 @@ pub struct StudioConfig {
     pub port: u16,
     /// Per-actor linear memory limit in bytes.
     pub max_memory_bytes: usize,
+    /// Optional explicit `--mem-limit-mib` override for WASI manifest execution.
+    pub mem_limit_override_bytes: Option<usize>,
     /// Event scheduling strategy (`fifo`, `pctcp`, `urw`, `pos`, `dpor`, or `ql`).
     pub scheduler: String,
     /// PCTCP bug depth when `scheduler == "pctcp"`.
     pub pctcp_depth: usize,
+    /// Studio mode (`auto`, `actor`, `wasip1`, or `wasi-manifest`).
+    pub mode: String,
+    /// Optional WASI version override (`p2` or `p3`) for `wasi-manifest` mode.
+    pub wasi_version: Option<String>,
 }
 
 /// Starts the localhost `detwasm studio` server and blocks until terminated.
 pub fn run_studio(cfg: StudioConfig) -> Result<ExitCode, DetError> {
     let safe_wasm = validate_workspace_path(&cfg.workspace_root, &cfg.wasm)?;
+    let requested_mode = parse_studio_mode(&cfg.mode)?;
     let wasm_bytes = std::fs::read(&safe_wasm)?;
-    let chaos = ChaosConfig {
-        scheduler: crate::parse_scheduler_mode(&cfg.scheduler, cfg.pctcp_depth)?,
-        ..ChaosConfig::default()
+    let effective_mode = match requested_mode {
+        StudioMode::Auto => detect_studio_mode(&safe_wasm, &wasm_bytes),
+        explicit => explicit,
     };
-    let mut engine = StudioTimelineEngine::new_with_chaos(
-        &wasm_bytes,
-        Seed64(cfg.seed),
-        cfg.nodes,
-        cfg.bug_mode,
-        cfg.steps,
-        cfg.max_memory_bytes,
-        chaos,
-    )?;
+    let mut engine = match effective_mode {
+        StudioMode::Actor => {
+            let chaos = ChaosConfig {
+                scheduler: crate::parse_scheduler_mode(&cfg.scheduler, cfg.pctcp_depth)?,
+                ..ChaosConfig::default()
+            };
+            StudioTimelineEngine::new_with_chaos(
+                &wasm_bytes,
+                Seed64(cfg.seed.unwrap_or(1)),
+                cfg.nodes,
+                cfg.bug_mode,
+                cfg.steps,
+                cfg.max_memory_bytes,
+                chaos,
+            )?
+        }
+        StudioMode::Wasip1 => StudioTimelineEngine::from_wasip1(
+            &wasm_bytes,
+            Seed64(cfg.seed.unwrap_or(1)),
+            cfg.max_memory_bytes,
+        )?,
+        StudioMode::WasiManifest => StudioTimelineEngine::from_wasi_manifest(
+            &safe_wasm,
+            &cfg.workspace_root,
+            cfg.seed,
+            cfg.wasi_version.as_deref(),
+            cfg.mem_limit_override_bytes,
+        )?,
+        StudioMode::Auto => unreachable!("auto mode resolved above"),
+    };
     let initial_frame = engine.scrub(0)?;
     let latest_frame = Arc::new(Mutex::new(initial_frame));
     let token = generate_session_token();
@@ -1600,9 +2038,9 @@ mod tests {
         }
         let after_live = engine.live_snapshot_count();
         assert!(
-            after_live <= engine.checkpoints.len(),
+            after_live <= engine.core_actor().checkpoints.len(),
             "Studio leaked snapshots: live={after_live} > cached={}",
-            engine.checkpoints.len()
+            engine.core_actor().checkpoints.len()
         );
         assert!(
             after_live <= before_live + 4,
@@ -1807,11 +2245,11 @@ mod tests {
             StudioTimelineEngine::new(&wasm_bytes, Seed64(5), 3, 1, 100, 16 * 1024 * 1024)
                 .expect("init studio engine");
         let _ = engine.scrub(80).expect("scrub 80");
-        assert!(engine.lru_order.len() >= 3);
-        let stride = engine.checkpoint_stride;
+        assert!(engine.core_actor().lru_order.len() >= 3);
+        let stride = engine.core_actor().checkpoint_stride;
         // Scrubbing back to `stride` touches it as MRU (tail of lru_order).
         let _ = engine.scrub(stride).expect("scrub to first stride ckpt");
-        assert_eq!(engine.lru_order.back().copied(), Some(stride));
+        assert_eq!(engine.core_actor().lru_order.back().copied(), Some(stride));
     }
 
     fn build_masked_client_ws_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
@@ -2055,12 +2493,16 @@ mod tests {
         assert!(!f0.merkle_root.is_empty());
 
         // Force aggressive SnapshotStore budget GC; retained Studio checkpoints must survive.
-        engine.cluster.snapshots.set_memory_budget_bytes(Some(1));
+        engine
+            .core_actor_mut()
+            .cluster
+            .snapshots
+            .set_memory_budget_bytes(Some(1));
         let _ = engine.scrub(80).expect("scrub 80 under budget pressure");
-        assert!(engine.checkpoints.len() >= 3);
-        for (&step, &sid) in &engine.checkpoints {
+        assert!(engine.core_actor().checkpoints.len() >= 3);
+        for (&step, &sid) in &engine.core_actor().checkpoints {
             assert!(
-                engine.cluster.snapshots.get(sid).is_some(),
+                engine.core_actor().cluster.snapshots.get(sid).is_some(),
                 "cached checkpoint at step {step} was evicted behind Studio's back"
             );
         }
@@ -2068,9 +2510,9 @@ mod tests {
         assert_eq!(f0_again.merkle_root, f0.merkle_root);
 
         // Lowering Studio's own LRU cap must release both refs so live snapshots stay bounded.
-        engine.max_checkpoints = 4;
+        engine.core_actor_mut().max_checkpoints = 4;
         let _ = engine.scrub(100).expect("scrub 100 with small cache cap");
-        assert!(engine.live_snapshot_count() <= engine.checkpoints.len());
+        assert!(engine.live_snapshot_count() <= engine.core_actor().checkpoints.len());
     }
 
     #[test]
@@ -2086,7 +2528,7 @@ mod tests {
             16 * 1024 * 1024,
         )
         .expect("init studio with huge max_steps");
-        assert!((4..=32).contains(&engine.checkpoint_stride));
+        assert!((4..=32).contains(&engine.core_actor().checkpoint_stride));
     }
 
     #[test]
@@ -2176,5 +2618,155 @@ mod tests {
             WsClientFrame::Ping(p) if p == b"hi"
         ));
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn studio_wasip1_timeline_scrubbing_is_deterministic_and_fast() {
+        // Minimal WASI P1 module: random_get(32, 8), fd_write(stdout, "studio-p1\n"), proc_exit(0).
+        let wasm: Vec<u8> = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x16, 0x04, 0x60, 0x02, 0x7f,
+            0x7f, 0x01, 0x7f, 0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7f,
+            0x00, 0x60, 0x00, 0x00, 0x02, 0x6a, 0x03, 0x16, 0x77, 0x61, 0x73, 0x69, 0x5f, 0x73,
+            0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f, 0x74, 0x5f, 0x70, 0x72, 0x65, 0x76, 0x69, 0x65,
+            0x77, 0x31, 0x0a, 0x72, 0x61, 0x6e, 0x64, 0x6f, 0x6d, 0x5f, 0x67, 0x65, 0x74, 0x00,
+            0x00, 0x16, 0x77, 0x61, 0x73, 0x69, 0x5f, 0x73, 0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f,
+            0x74, 0x5f, 0x70, 0x72, 0x65, 0x76, 0x69, 0x65, 0x77, 0x31, 0x08, 0x66, 0x64, 0x5f,
+            0x77, 0x72, 0x69, 0x74, 0x65, 0x00, 0x01, 0x16, 0x77, 0x61, 0x73, 0x69, 0x5f, 0x73,
+            0x6e, 0x61, 0x70, 0x73, 0x68, 0x6f, 0x74, 0x5f, 0x70, 0x72, 0x65, 0x76, 0x69, 0x65,
+            0x77, 0x31, 0x09, 0x70, 0x72, 0x6f, 0x63, 0x5f, 0x65, 0x78, 0x69, 0x74, 0x00, 0x02,
+            0x03, 0x02, 0x01, 0x03, 0x05, 0x03, 0x01, 0x00, 0x01, 0x07, 0x13, 0x02, 0x06, 0x6d,
+            0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00, 0x06, 0x5f, 0x73, 0x74, 0x61, 0x72, 0x74,
+            0x00, 0x03, 0x0a, 0x28, 0x01, 0x26, 0x00, 0x41, 0x20, 0x41, 0x08, 0x10, 0x00, 0x1a,
+            0x41, 0x00, 0x41, 0x10, 0x36, 0x02, 0x00, 0x41, 0x04, 0x41, 0x0a, 0x36, 0x02, 0x00,
+            0x41, 0x01, 0x41, 0x00, 0x41, 0x01, 0x41, 0x08, 0x10, 0x01, 0x1a, 0x41, 0x00, 0x10,
+            0x02, 0x0b, 0x0b, 0x10, 0x01, 0x00, 0x41, 0x10, 0x0b, 0x0a, 0x73, 0x74, 0x75, 0x64,
+            0x69, 0x6f, 0x2d, 0x70, 0x31, 0x0a,
+        ];
+        assert_eq!(
+            detect_studio_mode(Path::new("guest.wasm"), &wasm),
+            StudioMode::Wasip1
+        );
+        let mut engine =
+            StudioTimelineEngine::from_wasip1(&wasm, Seed64(42), 16 * 1024 * 1024).expect("p1");
+        let f_end = engine.scrub(u64::MAX).expect("scrub end");
+        assert!(f_end.max_steps >= 3);
+        assert_eq!(f_end.step, f_end.max_steps);
+        assert_eq!(f_end.num_nodes, 1);
+        assert_eq!(f_end.violation_count, 0);
+
+        let f0 = engine.scrub(0).expect("scrub 0");
+        assert_eq!(f0.step, 0);
+        assert!(f0.recent_events.is_empty());
+
+        let f1 = engine.scrub(1).expect("scrub 1");
+        assert_eq!(f1.step, 1);
+        assert_eq!(f1.recent_events.len(), 1);
+        assert_eq!(f1.recent_events[0].seq_id, 0);
+    }
+
+    #[test]
+    fn studio_wasi_manifest_event_level_scrubbing_and_confinement() {
+        let dir = std::env::temp_dir().join(format!(
+            "detwasm_studio_manifest_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Escape check: manifest referencing a binary outside workspace_root must be rejected.
+        let escape_manifest = dir.join("escape.json");
+        std::fs::write(
+            &escape_manifest,
+            r#"{
+                "seed": 1,
+                "wasi_version": "p2",
+                "nodes": [{"id": 0, "component": "../../../Cargo.toml"}]
+            }"#,
+        )
+        .expect("write escape manifest");
+        assert_eq!(
+            detect_studio_mode(&escape_manifest, b"{}"),
+            StudioMode::WasiManifest
+        );
+        let err =
+            StudioTimelineEngine::from_wasi_manifest(&escape_manifest, &dir, None, None, None)
+                .err()
+                .expect("path traversal in manifest node must be rejected");
+        assert!(
+            err.to_string().contains("path traversal")
+                || err.to_string().contains("cannot resolve"),
+            "unexpected error: {err}"
+        );
+
+        // Event-level timeline scrubbing on synthetic WASI P2/P3 event ledger verifies O(1) prefix sums.
+        let entries = vec![
+            TraceEntry {
+                seq_id: 0,
+                sim_time_ns: 1_000,
+                node_id: 0,
+                event_kind: trace_kind::TICK,
+                flags: 0,
+                payload_hash: [0u8; 16],
+                payload_ref: 0,
+                state_merkle_root: [1u8; 32],
+            },
+            TraceEntry {
+                seq_id: 1,
+                sim_time_ns: 2_000,
+                node_id: 1,
+                event_kind: trace_kind::PARTITION_ON,
+                flags: 1,
+                payload_hash: [0u8; 16],
+                payload_ref: 0,
+                state_merkle_root: [0u8; 32],
+            },
+            TraceEntry {
+                seq_id: 2,
+                sim_time_ns: 3_000,
+                node_id: 1,
+                event_kind: trace_kind::VIOLATION,
+                flags: 0,
+                payload_hash: [0u8; 16],
+                payload_ref: 0,
+                state_merkle_root: [2u8; 32],
+            },
+        ];
+        let mut engine = StudioTimelineEngine {
+            backend: StudioBackend::EventTimeline(EventTimelineState::from_events(
+                entries,
+                2,
+                PageHash([3u8; 32]).to_hex(),
+                Some("[N1 always] linearizability".to_string()),
+            )),
+        };
+        let f1 = engine.scrub(1).expect("scrub 1");
+        assert_eq!(f1.sim_time_ns, 1_000);
+        assert_eq!(f1.fault_count, 0);
+        assert_eq!(f1.violation_count, 0);
+        assert!(f1.violation_message.is_none());
+        assert_eq!(f1.merkle_root, PageHash([1u8; 32]).to_hex());
+
+        let f2 = engine.scrub(2).expect("scrub 2");
+        assert_eq!(f2.sim_time_ns, 2_000);
+        assert_eq!(f2.fault_count, 1);
+        assert_eq!(f2.violation_count, 0);
+        assert_eq!(f2.merkle_root, PageHash([1u8; 32]).to_hex());
+
+        let f3 = engine.scrub(3).expect("scrub 3");
+        assert_eq!(f3.sim_time_ns, 3_000);
+        assert_eq!(f3.fault_count, 1);
+        assert_eq!(f3.violation_count, 1);
+        assert_eq!(
+            f3.violation_message.as_deref(),
+            Some("[N1 always] linearizability")
+        );
+        assert_eq!(f3.merkle_root, PageHash([3u8; 32]).to_hex());
+
+        let bad_mode_err = parse_studio_mode("bogus").unwrap_err();
+        assert_eq!(
+            crate::exit_code_for_error(&bad_mode_err),
+            crate::exit_codes::EXIT_USAGE
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

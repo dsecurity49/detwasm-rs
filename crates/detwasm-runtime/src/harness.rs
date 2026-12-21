@@ -131,6 +131,38 @@ impl ClusterTestHarness {
         self
     }
 
+    /// Schedules a permanent disk wipe on `node` at `at_ms`, optionally rebooting with `restart_args`.
+    pub fn wipe_disk(
+        mut self,
+        at_ms: u64,
+        node: NodeId,
+        restart_args: Option<Vec<String>>,
+    ) -> Self {
+        self.faults.push(WasiClusterFault::WipeDisk {
+            at_ms,
+            node,
+            restart_args,
+        });
+        self
+    }
+
+    /// Schedules a rolling binary upgrade on `node` at `at_ms` to `new_wasm`.
+    pub fn upgrade_node(
+        mut self,
+        at_ms: u64,
+        node: NodeId,
+        new_wasm: impl Into<String>,
+        restart_args: Option<Vec<String>>,
+    ) -> Self {
+        self.faults.push(WasiClusterFault::UpgradeNode {
+            at_ms,
+            node,
+            new_wasm: new_wasm.into(),
+            restart_args,
+        });
+        self
+    }
+
     /// Selects the WASI adapter generation ([`WasiVersion::P2`] or [`WasiVersion::P3`]).
     pub fn wasi_version(mut self, version: WasiVersion) -> Self {
         self.wasi_version = version;
@@ -359,6 +391,7 @@ impl ClusterTestHarness {
             outcomes,
             final_sockets_merkle,
             trace_entries,
+            prior_assertions: detwasm_sim::AssertionMatrix::default(),
         })
     }
 

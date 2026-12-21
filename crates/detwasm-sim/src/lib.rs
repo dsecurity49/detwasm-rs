@@ -277,6 +277,201 @@ impl GuidanceSummary {
     }
 }
 
+/// Antithesis-style 5-state classification for a single guest assertion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AssertionStatus {
+    /// `always!` evaluated at least once and never failed.
+    AlwaysPassed,
+    /// `always!` evaluated to `false` at least once.
+    AlwaysFailed,
+    /// `sometimes!` evaluated to `true` at least once.
+    SometimesReached,
+    /// `sometimes!` was declared/required or evaluated `false`, but never `true`.
+    SometimesUnreached,
+    /// `unreachable!` was reached at least once.
+    UnreachableHit,
+}
+
+impl AssertionStatus {
+    /// Returns a compact canonical label for CLI and HTML scorecards.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AlwaysPassed => "ALWAYS_PASSED",
+            Self::AlwaysFailed => "ALWAYS_FAILED",
+            Self::SometimesReached => "SOMETIMES_REACHED",
+            Self::SometimesUnreached => "SOMETIMES_UNREACHED",
+            Self::UnreachableHit => "UNREACHABLE_HIT",
+        }
+    }
+
+    /// Monotonic lattice rank: `UnreachableHit > AlwaysFailed > AlwaysPassed > SometimesReached > SometimesUnreached`.
+    fn rank(self) -> u8 {
+        match self {
+            Self::SometimesUnreached => 0,
+            Self::SometimesReached => 1,
+            Self::AlwaysPassed => 2,
+            Self::AlwaysFailed => 3,
+            Self::UnreachableHit => 4,
+        }
+    }
+
+    /// Monotonic join: never downgrades a higher-severity status on ID reuse or merge.
+    fn join(self, other: Self) -> Self {
+        if other.rank() > self.rank() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// Per-assertion telemetry row inside an [`AssertionMatrix`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssertionEntry {
+    /// Assertion identifier.
+    pub id: String,
+    /// 5-state Antithesis classification.
+    pub status: AssertionStatus,
+    /// Total times the assertion evaluated `true`.
+    pub pass_count: u64,
+    /// Total times the assertion evaluated `false` (or was hit for `unreachable!`).
+    pub fail_count: u64,
+}
+
+/// Complete 5-state Antithesis assertion matrix aggregated across a run or swarm.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssertionMatrix {
+    /// Deterministic map from assertion ID to its [`AssertionEntry`].
+    pub entries: BTreeMap<String, AssertionEntry>,
+}
+
+impl AssertionMatrix {
+    /// Returns `true` when no assertions have been recorded.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Records a single `always!(id, cond)` evaluation.
+    pub fn record_always(&mut self, id: &str, cond: bool) {
+        let next = if cond {
+            AssertionStatus::AlwaysPassed
+        } else {
+            AssertionStatus::AlwaysFailed
+        };
+        let entry = self
+            .entries
+            .entry(id.to_string())
+            .or_insert_with(|| AssertionEntry {
+                id: id.to_string(),
+                status: next,
+                pass_count: 0,
+                fail_count: 0,
+            });
+        if cond {
+            entry.pass_count = entry.pass_count.saturating_add(1);
+        } else {
+            entry.fail_count = entry.fail_count.saturating_add(1);
+        }
+        entry.status = entry.status.join(next);
+    }
+
+    /// Records a single `sometimes!(id, cond)` evaluation.
+    pub fn record_sometimes(&mut self, id: &str, cond: bool) {
+        let next = if cond {
+            AssertionStatus::SometimesReached
+        } else {
+            AssertionStatus::SometimesUnreached
+        };
+        let entry = self
+            .entries
+            .entry(id.to_string())
+            .or_insert_with(|| AssertionEntry {
+                id: id.to_string(),
+                status: next,
+                pass_count: 0,
+                fail_count: 0,
+            });
+        if cond {
+            entry.pass_count = entry.pass_count.saturating_add(1);
+        } else {
+            entry.fail_count = entry.fail_count.saturating_add(1);
+        }
+        entry.status = entry.status.join(next);
+    }
+
+    /// Records a hit on an `unreachable!(id)` assertion.
+    pub fn record_unreachable(&mut self, id: &str) {
+        let entry = self
+            .entries
+            .entry(id.to_string())
+            .or_insert_with(|| AssertionEntry {
+                id: id.to_string(),
+                status: AssertionStatus::UnreachableHit,
+                pass_count: 0,
+                fail_count: 0,
+            });
+        entry.fail_count = entry.fail_count.saturating_add(1);
+        entry.status = AssertionStatus::UnreachableHit;
+    }
+
+    /// Ensures every required `sometimes!` property is present, marking unseen ones as [`AssertionStatus::SometimesUnreached`].
+    pub fn require_sometimes(&mut self, required: &[&str]) {
+        for &id in required {
+            self.entries
+                .entry(id.to_string())
+                .or_insert_with(|| AssertionEntry {
+                    id: id.to_string(),
+                    status: AssertionStatus::SometimesUnreached,
+                    pass_count: 0,
+                    fail_count: 0,
+                });
+        }
+    }
+
+    /// Merges another [`AssertionMatrix`] into `self` monotonically across swarm runs.
+    pub fn merge(&mut self, other: &AssertionMatrix) {
+        for (id, o) in &other.entries {
+            match self.entries.get_mut(id) {
+                None => {
+                    self.entries.insert(id.clone(), o.clone());
+                }
+                Some(cur) => {
+                    cur.pass_count = cur.pass_count.saturating_add(o.pass_count);
+                    cur.fail_count = cur.fail_count.saturating_add(o.fail_count);
+                    cur.status = cur.status.join(o.status);
+                }
+            }
+        }
+    }
+
+    /// Returns counts `(always_passed, always_failed, sometimes_reached, sometimes_unreached, unreachable_hit)`.
+    pub fn counts_by_status(&self) -> (usize, usize, usize, usize, usize) {
+        let mut ap = 0;
+        let mut af = 0;
+        let mut sr = 0;
+        let mut su = 0;
+        let mut uh = 0;
+        for e in self.entries.values() {
+            match e.status {
+                AssertionStatus::AlwaysPassed => ap += 1,
+                AssertionStatus::AlwaysFailed => af += 1,
+                AssertionStatus::SometimesReached => sr += 1,
+                AssertionStatus::SometimesUnreached => su += 1,
+                AssertionStatus::UnreachableHit => uh += 1,
+            }
+        }
+        (ap, af, sr, su, uh)
+    }
+
+    /// Formats a concise one-line CLI summary of the 5-state assertion matrix.
+    pub fn format_summary_line(&self) -> String {
+        let (ap, af, sr, su, uh) = self.counts_by_status();
+        format!(
+            "always_passed={ap} always_failed={af} sometimes_reached={sr} sometimes_unreached={su} unreachable_hit={uh}"
+        )
+    }
+}
+
 /// Antithesis-style reachability counters that catch vacuous test runs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SometimesSummary {
@@ -314,10 +509,14 @@ pub struct HostOutbox {
     pub sent_msgs: Vec<NetMessage>,
     /// Protocol commits logged as `(term, key, val)`.
     pub commits: Vec<(i32, i32, i32)>,
+    /// Guest `always!(id, true)` property passes reported during the step.
+    pub always_passes: Vec<String>,
     /// Guest `always!(id, false)` property failures reported during the step.
     pub always_violations: Vec<String>,
     /// Guest `sometimes!(id, true)` reachability hits reported during the step.
     pub sometimes_hits: Vec<String>,
+    /// Guest `sometimes!(id, false)` non-hits reported during the step.
+    pub sometimes_misses: Vec<String>,
     /// Guest `unreachable!(id)` hits reported during the step.
     pub unreachable_hits: Vec<String>,
     /// Guest numeric/boolean guidance observations emitted during the step.
@@ -433,6 +632,9 @@ pub struct SimStateSnapshot {
     pub replay_cursor: usize,
     /// Reachability counters accumulated so far.
     pub sometimes: SometimesSummary,
+    /// 5-state Antithesis assertion matrix accumulated so far.
+    #[serde(default)]
+    pub assertions: AssertionMatrix,
     /// Monotonic guidance extrema accumulated so far.
     #[serde(default)]
     pub guidance: GuidanceSummary,
@@ -516,6 +718,8 @@ pub struct RunReport {
     pub recorded_faults: Vec<ScheduledFault>,
     /// Reachability hit counters.
     pub sometimes: SometimesSummary,
+    /// Complete 5-state Antithesis assertion matrix observed during the run.
+    pub assertions: AssertionMatrix,
     /// Monotonic numeric/boolean guidance extrema observed during the run.
     pub guidance: GuidanceSummary,
     /// Binary trace entries (populated when `enable_trace_recording(true)` was set).
@@ -586,6 +790,8 @@ pub struct SimCluster<N: SimNode> {
     pub replay_cursor: usize,
     /// Reachability counters for Antithesis-style "sometimes" checks.
     pub sometimes: SometimesSummary,
+    /// 5-state Antithesis assertion matrix accumulated during this run.
+    pub assertions: AssertionMatrix,
     /// Monotonic numeric/boolean guidance extrema observed during this run.
     pub guidance: GuidanceSummary,
     /// Distinct Wasm bytecode branch-edge IDs reached during this run (Briggs-Torczon $O(1)$-clear sparse set).
@@ -741,6 +947,7 @@ impl<N: SimNode> SimCluster<N> {
             recorded_faults: Vec::new(),
             replay_cursor: 0,
             sometimes: SometimesSummary::default(),
+            assertions: AssertionMatrix::default(),
             guidance: GuidanceSummary::default(),
             cov_edges: SparseSetU32::with_universe(4096),
             snapshots: SnapshotStore::new(),
@@ -1344,6 +1551,7 @@ impl<N: SimNode> SimCluster<N> {
 
         for (term, key, val) in outbox.commits {
             self.sometimes.hit("commit_recorded");
+            self.assertions.record_sometimes("commit_recorded", true);
             let mut p = [0u8; 12];
             p[0..4].copy_from_slice(&term.to_le_bytes());
             p[4..8].copy_from_slice(&key.to_le_bytes());
@@ -1399,10 +1607,18 @@ impl<N: SimNode> SimCluster<N> {
             });
         }
 
+        for id in outbox.always_passes {
+            self.assertions.record_always(&id, true);
+        }
         for id in outbox.sometimes_hits {
             self.sometimes.hit(&id);
+            self.assertions.record_sometimes(&id, true);
+        }
+        for id in outbox.sometimes_misses {
+            self.assertions.record_sometimes(&id, false);
         }
         for id in outbox.always_violations {
+            self.assertions.record_always(&id, false);
             let vseq =
                 self.record_trace_full(src, trace_kind::VIOLATION, 0, None, None, id.as_bytes());
             self.violations.push(InvariantViolation {
@@ -1435,6 +1651,7 @@ impl<N: SimNode> SimCluster<N> {
         }
 
         for id in outbox.unreachable_hits {
+            self.assertions.record_unreachable(&id);
             let vseq =
                 self.record_trace_full(src, trace_kind::VIOLATION, 0, None, None, id.as_bytes());
             self.violations.push(InvariantViolation {
@@ -2267,6 +2484,23 @@ impl<N: SimNode> SimCluster<N> {
             violations: self.violations.clone(),
             recorded_faults: self.recorded_faults.clone(),
             sometimes: self.sometimes.clone(),
+            assertions: {
+                let mut m = self.assertions.clone();
+                for (k, &v) in &self.sometimes.counts {
+                    if !m.entries.contains_key(k) && v > 0 {
+                        m.entries.insert(
+                            k.clone(),
+                            AssertionEntry {
+                                id: k.clone(),
+                                status: AssertionStatus::SometimesReached,
+                                pass_count: v,
+                                fail_count: 0,
+                            },
+                        );
+                    }
+                }
+                m
+            },
             guidance: self.guidance.clone(),
             trace_entries: self.trace_entries.clone(),
             trace_entries_v2: self.trace_entries_v2.clone(),
@@ -2313,6 +2547,7 @@ impl<N: SimNode> SimCluster<N> {
             recorded_faults: self.recorded_faults.clone(),
             replay_cursor: self.replay_cursor,
             sometimes: self.sometimes.clone(),
+            assertions: self.assertions.clone(),
             guidance: self.guidance.clone(),
             cov_edges: self.cov_edges.to_btree_set(),
             violations: self.violations.clone(),
@@ -2569,6 +2804,7 @@ impl<N: SimNode> SimCluster<N> {
         self.recorded_faults = st.recorded_faults.clone();
         self.replay_cursor = st.replay_cursor;
         self.sometimes = st.sometimes.clone();
+        self.assertions = st.assertions.clone();
         self.guidance = st.guidance.clone();
         self.cov_edges
             .restore_from_iter(st.cov_edges.iter().copied());
@@ -3106,8 +3342,10 @@ mod tests {
         let outbox = HostOutbox {
             sent_msgs: Vec::new(),
             commits: Vec::new(),
+            always_passes: vec!["inv_ok".to_string()],
             always_violations: vec!["inv_a".to_string()],
             sometimes_hits: vec!["saw_recovery".to_string()],
+            sometimes_misses: vec!["never_hit".to_string()],
             unreachable_hits: vec!["impossible_branch".to_string()],
             guidance_hits: vec![GuidanceHit::Numeric {
                 id: "margin".into(),
@@ -3779,6 +4017,7 @@ mod tests {
                 offset_ns: 10_000_000,
                 drift_ppm: 10_000,
                 realtime_jump_ns: 0,
+                realtime_drift_ppm: None,
             },
         );
         let frame_h = cluster
@@ -4853,6 +5092,71 @@ mod tests {
             c.evaluate_survival_now(),
             SurvivalTier::Tier0Green,
             "reclaiming unreferenced NetFrameArena tail must restore Tier0Green"
+        );
+    }
+
+    #[test]
+    fn assertion_matrix_tracks_all_five_states_and_merges_monotonically() {
+        let mut a = AssertionMatrix::default();
+        a.record_always("inv_clean", true);
+        a.record_always("inv_broken", true);
+        a.record_sometimes("rare_path", false);
+        a.require_sometimes(&["vacuous_req"]);
+
+        let mut b = AssertionMatrix::default();
+        b.record_always("inv_clean", true);
+        b.record_always("inv_broken", false);
+        b.record_sometimes("rare_path", true);
+        b.record_unreachable("impossible");
+
+        a.merge(&b);
+        assert_eq!(a.entries["inv_clean"].status, AssertionStatus::AlwaysPassed);
+        assert_eq!(a.entries["inv_clean"].pass_count, 2);
+        assert_eq!(
+            a.entries["inv_broken"].status,
+            AssertionStatus::AlwaysFailed
+        );
+        assert_eq!(a.entries["inv_broken"].pass_count, 1);
+        assert_eq!(a.entries["inv_broken"].fail_count, 1);
+        assert_eq!(
+            a.entries["rare_path"].status,
+            AssertionStatus::SometimesReached
+        );
+        assert_eq!(
+            a.entries["vacuous_req"].status,
+            AssertionStatus::SometimesUnreached
+        );
+        assert_eq!(
+            a.entries["impossible"].status,
+            AssertionStatus::UnreachableHit
+        );
+        assert_eq!(a.counts_by_status(), (1, 1, 1, 1, 1));
+
+        // Cross-kind ID collisions must never downgrade higher-severity states or falsely fail AlwaysPassed.
+        let mut c = AssertionMatrix::default();
+        c.record_always("shared_fail", false);
+        c.record_sometimes("shared_fail", true);
+        assert_eq!(
+            c.entries["shared_fail"].status,
+            AssertionStatus::AlwaysFailed
+        );
+
+        c.record_unreachable("shared_unreach");
+        c.record_always("shared_unreach", true);
+        c.record_sometimes("shared_unreach", true);
+        assert_eq!(
+            c.entries["shared_unreach"].status,
+            AssertionStatus::UnreachableHit
+        );
+
+        let mut d1 = AssertionMatrix::default();
+        d1.record_always("shared_pass", true);
+        let mut d2 = AssertionMatrix::default();
+        d2.record_sometimes("shared_pass", false);
+        d1.merge(&d2);
+        assert_eq!(
+            d1.entries["shared_pass"].status,
+            AssertionStatus::AlwaysPassed
         );
     }
 }

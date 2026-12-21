@@ -111,6 +111,37 @@ impl TrackedRegion {
         self.reserved_capacity
     }
 
+    /// Returns the trailing guard size in bytes (`0` on the portable backend).
+    pub fn guard_bytes(&self) -> usize {
+        0
+    }
+
+    /// Resets a uniquely owned region to a clean, zeroed `[0, new_active_len)` buffer for pool reuse.
+    pub fn reset_for_reuse(
+        &self,
+        new_active_len: usize,
+        _has_signal_handler: bool,
+    ) -> io::Result<()> {
+        let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if new_active_len > self.reserved_capacity
+            || new_active_len > MAX_PAGE_TREE_BYTES
+            || !new_active_len.is_multiple_of(self.os_page_size)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid reset_for_reuse length",
+            ));
+        }
+        if new_active_len > 0 {
+            // SAFETY: `[0, new_active_len)` lies inside our pre-allocated buffer.
+            unsafe {
+                std::ptr::write_bytes(self.base_ptr(), 0, new_active_len);
+            }
+        }
+        self.active_len.store(new_active_len, Ordering::Release);
+        Ok(())
+    }
+
     /// Returns the logical page size in bytes (4 KiB).
     pub fn os_page_size(&self) -> usize {
         self.os_page_size
