@@ -1,6 +1,6 @@
 #![deny(clippy::disallowed_types)]
 #![warn(missing_docs)]
-//! Deterministic WebAssembly execution runtime built on Wasmtime 50 (zero Tokio).
+//! Deterministic WebAssembly execution runtime built on Wasmtime 51 (zero Tokio).
 //!
 //! `detwasm-runtime` is the sole crate in the workspace depending on `wasmtime`. It seals
 //! non-determinism (NaN canonicalization, fuel metering, disabled relaxed SIMD, fixed stack
@@ -53,6 +53,7 @@ pub use instrument::{
     COV_BR_TABLE_FLAG, CoverageInstrumentOptions, InstrumentationMap, MAX_CMPLOG_SITES,
     export_mutable_globals_with_map, instrument_edge_coverage_with_options,
 };
+pub use memory::{PooledRegionHandle, TrackedRegionPool};
 pub use sockets::{
     DetHttpRequest, DetHttpResponse, GreyFailureConfig, NodeNetNs, SwizzleClogConfig, TcpRfcState,
 };

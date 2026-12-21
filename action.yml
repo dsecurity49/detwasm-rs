@@ -1,0 +1,194 @@
+name: "DetWasm Deterministic Simulation"
+description: "Run deterministic WebAssembly swarm fuzzing, WASI cluster chaos tests, and reproducible failure triage in CI."
+author: "detwasm-rs"
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  command:
+    description: "detwasm subcommand to execute (swarm, cluster, run, wasip1, wasip2, wasip3, pathfinder)."
+    required: false
+    default: "swarm"
+  target:
+    description: "Path to the guest .wasm binary or WASI cluster manifest .json file."
+    required: true
+  version:
+    description: "detwasm-cli version to install ('latest', a tag like 'v0.5.0', or 'source' to build from the checked-out workspace)."
+    required: false
+    default: "latest"
+  seeds:
+    description: "Number of deterministic seeds to run (used for swarm/cluster commands)."
+    required: false
+    default: "64"
+  jobs:
+    description: "Parallel worker thread count (used for swarm/cluster commands)."
+    required: false
+    default: "4"
+  nodes:
+    description: "Number of simulated cluster nodes (used for swarm/run commands)."
+    required: false
+    default: "3"
+  steps:
+    description: "Maximum simulation steps per seed (used for swarm/run commands)."
+    required: false
+    default: "600"
+  repro-output:
+    description: "Optional path to write a .detrepro failure artifact (swarm --out)."
+    required: false
+    default: ""
+  sarif-output:
+    description: "Optional path to write a SARIF 2.1.0 report for GitHub Code Scanning."
+    required: false
+    default: ""
+  triage-bundle:
+    description: "Optional path to write a bounded <= 32 KiB triage JSON bundle."
+    required: false
+    default: ""
+  extra-args:
+    description: "Additional whitespace-separated flags forwarded verbatim to detwasm."
+    required: false
+    default: ""
+  upload-artifacts:
+    description: "Upload generated repro, SARIF, and triage artifacts via actions/upload-artifact."
+    required: false
+    default: "true"
+
+outputs:
+  exit-code:
+    description: "Semantic exit code returned by detwasm (0=pass, 10=violation, 11=sometimes-miss, 12=nondeterminism)."
+    value: ${{ steps.run.outputs.exit_code }}
+  repro-path:
+    description: "Path to the generated .detrepro artifact, if present."
+    value: ${{ steps.run.outputs.repro_path }}
+  sarif-path:
+    description: "Path to the generated SARIF 2.1.0 report, if present."
+    value: ${{ steps.run.outputs.sarif_path }}
+  triage-path:
+    description: "Path to the generated triage JSON bundle, if present."
+    value: ${{ steps.run.outputs.triage_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve or install detwasm binary
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [ "${INPUT_VERSION}" = "source" ]; then
+          cargo build --release --locked -p detwasm-cli
+          BIN_DIR="$(pwd)/target/release"
+          echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+          if [ -f "${BIN_DIR}/detwasm.exe" ]; then
+            echo "bin=${BIN_DIR}/detwasm.exe" >> "${GITHUB_OUTPUT}"
+          else
+            echo "bin=${BIN_DIR}/detwasm" >> "${GITHUB_OUTPUT}"
+          fi
+          exit 0
+        fi
+
+        if command -v detwasm >/dev/null 2>&1; then
+          echo "bin=$(command -v detwasm)" >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+
+        if [ "${INPUT_VERSION}" = "latest" ]; then
+          cargo install --locked detwasm-cli
+        else
+          CLEAN_VER="${INPUT_VERSION#v}"
+          cargo install --locked detwasm-cli --version "${CLEAN_VER}"
+        fi
+        echo "bin=$(command -v detwasm)" >> "${GITHUB_OUTPUT}"
+
+    - name: Run detwasm simulation
+      id: run
+      shell: bash
+      env:
+        DETWASM_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_SEEDS: ${{ inputs.seeds }}
+        INPUT_JOBS: ${{ inputs.jobs }}
+        INPUT_NODES: ${{ inputs.nodes }}
+        INPUT_STEPS: ${{ inputs.steps }}
+        INPUT_REPRO: ${{ inputs.repro-output }}
+        INPUT_SARIF: ${{ inputs.sarif-output }}
+        INPUT_TRIAGE: ${{ inputs.triage-bundle }}
+        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+      run: |
+        set -uo pipefail
+        case "${INPUT_COMMAND}" in
+          swarm|cluster|run|wasip1|wasip2|wasip3|pathfinder) ;;
+          *)
+            echo "::error::Unsupported detwasm command '${INPUT_COMMAND}'"
+            exit 2
+            ;;
+        esac
+
+        ARGS=("${INPUT_COMMAND}" "${INPUT_TARGET}")
+        if [ "${INPUT_COMMAND}" = "swarm" ]; then
+          ARGS+=(--seeds "${INPUT_SEEDS}" --jobs "${INPUT_JOBS}" --nodes "${INPUT_NODES}" --steps "${INPUT_STEPS}")
+          if [ -n "${INPUT_REPRO}" ]; then
+            ARGS+=(--out "${INPUT_REPRO}")
+          fi
+        elif [ "${INPUT_COMMAND}" = "cluster" ]; then
+          ARGS+=(--seeds "${INPUT_SEEDS}" --jobs "${INPUT_JOBS}")
+        elif [ "${INPUT_COMMAND}" = "run" ]; then
+          ARGS+=(--nodes "${INPUT_NODES}" --steps "${INPUT_STEPS}")
+        fi
+
+        if [ -n "${INPUT_SARIF}" ] && { [ "${INPUT_COMMAND}" = "swarm" ] || [ "${INPUT_COMMAND}" = "cluster" ]; }; then
+          ARGS+=(--sarif "${INPUT_SARIF}")
+        fi
+        if [ -n "${INPUT_TRIAGE}" ] && { [ "${INPUT_COMMAND}" = "swarm" ] || [ "${INPUT_COMMAND}" = "cluster" ]; }; then
+          ARGS+=(--triage-bundle "${INPUT_TRIAGE}")
+        fi
+        if [ -n "${INPUT_EXTRA_ARGS}" ]; then
+          read -r -a EXTRA <<< "${INPUT_EXTRA_ARGS}"
+          ARGS+=("${EXTRA[@]}")
+        fi
+
+        echo "Running: ${DETWASM_BIN} ${ARGS[*]}"
+        set +e
+        "${DETWASM_BIN}" "${ARGS[@]}"
+        RC=$?
+        set -e
+
+        echo "exit_code=${RC}" >> "${GITHUB_OUTPUT}"
+        if [ -n "${INPUT_REPRO}" ] && [ -f "${INPUT_REPRO}" ]; then
+          echo "repro_path=${INPUT_REPRO}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "repro_path=" >> "${GITHUB_OUTPUT}"
+        fi
+        if [ -n "${INPUT_SARIF}" ] && [ -f "${INPUT_SARIF}" ]; then
+          echo "sarif_path=${INPUT_SARIF}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "sarif_path=" >> "${GITHUB_OUTPUT}"
+        fi
+        if [ -n "${INPUT_TRIAGE}" ] && [ -f "${INPUT_TRIAGE}" ]; then
+          echo "triage_path=${INPUT_TRIAGE}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "triage_path=" >> "${GITHUB_OUTPUT}"
+        fi
+
+    - name: Upload simulation artifacts
+      if: ${{ inputs.upload-artifacts == 'true' && (steps.run.outputs.repro_path != '' || steps.run.outputs.sarif_path != '' || steps.run.outputs.triage_path != '') }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: detwasm-artifacts-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          ${{ steps.run.outputs.repro_path }}
+          ${{ steps.run.outputs.sarif_path }}
+          ${{ steps.run.outputs.triage_path }}
+        if-no-files-found: ignore
+
+    - name: Propagate detwasm exit code
+      shell: bash
+      env:
+        RC: ${{ steps.run.outputs.exit_code }}
+      run: |
+        exit "${RC}"

@@ -7,7 +7,7 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Wasmtime 50 deterministic engine, crash-consistent DetVfs, DetSocketHub, and WASI 0.1/0.2/0.3 hosts"
+description = "Wasmtime 51 deterministic engine, crash-consistent DetVfs, DetSocketHub, and WASI 0.1/0.2/0.3 hosts"
 
 [dependencies]
 blake3.workspace = true

@@ -216,6 +216,10 @@ mod pagemap_scan {
             self.initial_armed.store(true, Ordering::Release);
         }
 
+        pub(super) fn reset_initial_armed(&self) {
+            self.initial_armed.store(false, Ordering::Release);
+        }
+
         pub(super) fn write_protect_range(&self, start: usize, len: usize) -> io::Result<()> {
             if len == 0 {
                 return Ok(());
@@ -664,6 +668,89 @@ impl TrackedRegion {
     /// Returns the maximum growth capacity reserved for this mapping in bytes.
     pub fn reserved_capacity(&self) -> usize {
         self.reserved_capacity
+    }
+
+    /// Returns the trailing `PROT_NONE` guard size in bytes.
+    pub fn guard_bytes(&self) -> usize {
+        self.total_mmap_len.saturating_sub(self.reserved_capacity)
+    }
+
+    /// Resets a uniquely owned region to a clean, zeroed `[0, new_active_len)` mapping so
+    /// pooled actors can reuse the virtual reservation without `mmap`/`munmap` churn.
+    pub fn reset_for_reuse(
+        &self,
+        new_active_len: usize,
+        has_signal_handler: bool,
+    ) -> io::Result<()> {
+        {
+            let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if new_active_len > self.reserved_capacity
+                || new_active_len > MAX_PAGE_TREE_BYTES
+                || !new_active_len.is_multiple_of(self.os_page_size)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid reset_for_reuse length",
+                ));
+            }
+            let old_len = self.active_len.load(Ordering::Acquire);
+            if new_active_len > 0 {
+                // SAFETY: `[0, new_active_len)` lies strictly within our reserved mmap region.
+                let rc = unsafe {
+                    libc::mprotect(
+                        self.base.as_ptr().cast(),
+                        new_active_len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Zero deterministically across Linux and macOS (avoid MADV_DONTNEED semantics drift).
+                // SAFETY: `[0, new_active_len)` was just mapped RW above and caller holds unique ownership.
+                unsafe {
+                    std::ptr::write_bytes(self.base.as_ptr(), 0, new_active_len);
+                }
+            }
+            if old_len > new_active_len {
+                // SAFETY: `[new_active_len, old_len)` lies inside our reserved mmap region.
+                let rc = unsafe {
+                    libc::mprotect(
+                        self.base.as_ptr().add(new_active_len).cast(),
+                        old_len - new_active_len,
+                        libc::PROT_NONE,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            for w in self.dirty_bitmap.iter() {
+                w.store(0, Ordering::Relaxed);
+            }
+            for s_word in self.l1_summary.iter() {
+                s_word.store(0, Ordering::Relaxed);
+            }
+            let new_pages = new_active_len >> self.os_page_shift;
+            for p_idx in 0..new_pages {
+                self.set_dirty_bit(p_idx);
+            }
+            let prev_vma = self.dirty_vma_count.swap(0, Ordering::Relaxed);
+            saturating_sub_global_vma_splits(prev_vma);
+            #[cfg(target_os = "linux")]
+            if let Some(pm) = self.pagemap_scan.as_ref() {
+                pm.reset_initial_armed();
+            }
+            self.degraded_full_scan.store(false, Ordering::Release);
+            self.auto_promote_on_grow.store(false, Ordering::Release);
+            self.active_len.store(new_active_len, Ordering::Release);
+        }
+        self.configure_adaptive_tier(
+            probe_dirty_backend_tier(),
+            new_active_len,
+            has_signal_handler,
+        )?;
+        Ok(())
     }
 
     /// Returns the host OS hardware page size in bytes.
@@ -2083,5 +2170,25 @@ mod tests {
             ps,
             "rejecting a stripped PageTree must not mutate active_len via grow_to_locked"
         );
+    }
+
+    #[test]
+    fn reset_for_reuse_zeroes_memory_shrinks_active_len_and_preserves_base() {
+        let ps = host_os_page_size();
+        let region = TrackedRegion::new_adaptive_with_signal_handler(ps, 4 * ps, ps, false)
+            .expect("new region");
+        let base = region.base_ptr();
+        assert_eq!(region.guard_bytes(), ps);
+        region.grow_to(3 * ps).expect("grow to 3*ps");
+        // SAFETY: `[0, 3*ps)` is active and RW.
+        unsafe {
+            std::ptr::write_bytes(base, 0xAB, 3 * ps);
+        }
+        region.reset_for_reuse(ps, false).expect("reset_for_reuse");
+        assert_eq!(region.base_ptr(), base);
+        assert_eq!(region.active_len(), ps);
+        // SAFETY: `[0, ps)` is active and readable.
+        let slice = unsafe { std::slice::from_raw_parts(base, ps) };
+        assert!(slice.iter().all(|&b| b == 0));
     }
 }

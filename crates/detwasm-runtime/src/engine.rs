@@ -5,7 +5,9 @@
 use detwasm_types::DetError;
 use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig};
 
-use crate::memory::DetMemoryCreator;
+use std::sync::Arc;
+
+use crate::memory::{DetMemoryCreator, TrackedRegionPool};
 
 /// Wasmtime record/replay (`rr`) execution mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,6 +41,8 @@ pub struct DetEngineOptions {
     pub pooling_max_instances: u32,
     /// Optional Wasmtime record/replay (`rr`) engine mode.
     pub rr_mode: RrEngineMode,
+    /// Optional shared [`TrackedRegionPool`] used by `DetMemoryCreator` to recycle linear-memory mappings.
+    pub region_pool: Option<Arc<TrackedRegionPool>>,
 }
 
 impl Default for DetEngineOptions {
@@ -51,6 +55,7 @@ impl Default for DetEngineOptions {
             use_pooling_allocator: false,
             pooling_max_instances: 64,
             rr_mode: RrEngineMode::None,
+            region_pool: None,
         }
     }
 }
@@ -124,8 +129,16 @@ pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, Det
         pool.table_keep_resident(0);
         cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
     } else {
-        let mem_creator =
-            DetMemoryCreator::new(opts.memory_reservation_bytes as usize, guard_bytes as usize);
+        let mem_creator = match &opts.region_pool {
+            Some(pool) => DetMemoryCreator::new_with_pool(
+                opts.memory_reservation_bytes as usize,
+                guard_bytes as usize,
+                Arc::clone(pool),
+            ),
+            None => {
+                DetMemoryCreator::new(opts.memory_reservation_bytes as usize, guard_bytes as usize)
+            }
+        };
         cfg.allocation_strategy(InstanceAllocationStrategy::OnDemand);
         // Portable TrackedRegion allocates RW heap memory without PROT_NONE guards,
         // so non-Unix targets must rely on explicit bounds checks.
