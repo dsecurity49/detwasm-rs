@@ -3780,7 +3780,11 @@ impl DetWasiP3Cluster {
                                 );
                                 outcomes[pos] = None;
                                 node_cfgs[pos].incarnation += 1;
-                                node_cfgs[pos].args = new_args;
+                                node_cfgs[pos].args = crate::wasi_core::normalize_restart_args(
+                                    &node_cfgs[pos].args,
+                                    new_args,
+                                    None,
+                                );
                                 let dl = Arc::new(Mutex::new(BTreeMap::new()));
                                 let crashed = Arc::new(AtomicBool::new(false));
                                 let fut = Self::spawn_node_task(
@@ -3843,7 +3847,11 @@ impl DetWasiP3Cluster {
                                 );
                                 outcomes[pos] = None;
                                 node_cfgs[pos].incarnation += 1;
-                                node_cfgs[pos].args = new_args;
+                                node_cfgs[pos].args = crate::wasi_core::normalize_restart_args(
+                                    &node_cfgs[pos].args,
+                                    new_args,
+                                    None,
+                                );
                                 let dl = Arc::new(Mutex::new(BTreeMap::new()));
                                 let crashed = Arc::new(AtomicBool::new(false));
                                 let fut = Self::spawn_node_task(
@@ -3926,7 +3934,14 @@ impl DetWasiP3Cluster {
                             node_comps[pos] = new_comp;
                             node_cfgs[pos].incarnation += 1;
                             if let Some(new_args) = restart_args {
-                                node_cfgs[pos].args = new_args;
+                                let new_argv0 = std::path::Path::new(&new_wasm)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string());
+                                node_cfgs[pos].args = crate::wasi_core::normalize_restart_args(
+                                    &node_cfgs[pos].args,
+                                    new_args,
+                                    new_argv0.as_deref(),
+                                );
                             } else if let Some(fname) = std::path::Path::new(&new_wasm)
                                 .file_name()
                                 .map(|n| n.to_string_lossy().to_string())

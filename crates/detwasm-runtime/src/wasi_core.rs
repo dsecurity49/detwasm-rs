@@ -343,6 +343,7 @@ pub enum WasiClusterFault {
         /// Target node ID.
         node: NodeId,
         /// Torn-write and sync-loss parameters applied to `DetVfs`.
+        #[serde(default)]
         disk_cfg: DiskFaultConfig,
         /// If `Some(args)`, immediately reboot the node with those arguments.
         restart_args: Option<Vec<String>>,
@@ -564,6 +565,32 @@ pub struct WasiClusterReport {
     pub trace_entries: Vec<TraceEntry>,
     /// Assertion observations preserved from earlier node incarnations cleared on restart.
     pub prior_assertions: detwasm_sim::AssertionMatrix,
+}
+
+/// Normalizes `restart_args` so callers can pass either full argv (`["guest.wasm", "recover"]`)
+/// or flag-only args (`["recover"]`) matching `WasiNodeSpec::args` without losing `argv[0]`.
+pub fn normalize_restart_args(
+    current_args: &[String],
+    restart_args: Vec<String>,
+    override_argv0: Option<&str>,
+) -> Vec<String> {
+    let default_argv0 = override_argv0.or_else(|| current_args.first().map(String::as_str));
+    let Some(argv0) = default_argv0 else {
+        return restart_args;
+    };
+    let already_has_argv0 = restart_args.first().is_some_and(|first| {
+        first == argv0
+            || current_args.first().is_some_and(|c| c == first)
+            || first.ends_with(".wasm")
+    });
+    if already_has_argv0 {
+        restart_args
+    } else {
+        let mut out = Vec::with_capacity(restart_args.len() + 1);
+        out.push(argv0.to_string());
+        out.extend(restart_args);
+        out
+    }
 }
 
 /// Folds any guest property markers from `prev` into `prior` before clearing a node's outcome on restart.
@@ -1137,6 +1164,27 @@ mod tests {
             }
         }
         assert!(saw_eio && saw_quota && saw_clog);
+    }
+
+    #[test]
+    fn normalize_restart_args_preserves_or_prepends_argv0_and_power_loss_defaults_disk_cfg() {
+        let cur = vec!["app.wasm".to_string(), "workload".to_string()];
+        assert_eq!(
+            normalize_restart_args(&cur, vec!["recover".to_string()], None),
+            vec!["app.wasm", "recover"]
+        );
+        assert_eq!(
+            normalize_restart_args(
+                &cur,
+                vec!["app.wasm".to_string(), "recover".to_string()],
+                None
+            ),
+            vec!["app.wasm", "recover"]
+        );
+        assert_eq!(
+            normalize_restart_args(&cur, vec!["v2".to_string()], Some("app_v2.wasm")),
+            vec!["app_v2.wasm", "v2"]
+        );
     }
 
     #[test]

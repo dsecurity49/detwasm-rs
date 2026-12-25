@@ -326,7 +326,7 @@ fn check_manifest_violation(
         Err(DetError::Runtime(msg))
             if msg.contains("wasi p2 trap") || msg.contains("wasip3 trap") =>
         {
-            let summary = msg.lines().next().unwrap_or(&msg).to_string();
+            let summary = format_wasi_trap_summary(&msg);
             let empty = detwasm_runtime::wasi_p2::WasiClusterReport {
                 outcomes: Vec::new(),
                 final_sockets_merkle: PageHash::ZERO,
@@ -595,6 +595,43 @@ fn wasi_report_assertion_matrix(
         merged.merge(&props.to_assertion_matrix(&[]));
     }
     merged
+}
+
+fn format_wasi_trap_summary(msg: &str) -> String {
+    let first = msg.lines().next().unwrap_or(msg).trim();
+    let before_stderr = msg.split("| stderr=").next().unwrap_or(msg);
+    let caused = before_stderr.lines().map(str::trim).find_map(|l| {
+        if l.starts_with("wasm trap:") {
+            Some(l)
+        } else {
+            l.strip_prefix("Caused by:")
+                .map(str::trim)
+                .filter(|rest| !rest.is_empty())
+        }
+    });
+    let stderr_part = msg
+        .find("| stderr=")
+        .map(|idx| msg[idx + 9..].trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\n', " "));
+    let top_frame = msg
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("0:") || l.starts_with("1:"));
+    let mut parts = vec![first.to_string()];
+    if let Some(c) = caused
+        && !c.is_empty()
+        && !first.contains(c)
+    {
+        parts.push(c.to_string());
+    }
+    if let Some(se) = stderr_part {
+        let clipped: String = se.chars().take(240).collect();
+        parts.push(format!("stderr={clipped}"));
+    } else if let Some(fr) = top_frame {
+        parts.push(format!("frame=[{fr}]"));
+    }
+    parts.join(" | ")
 }
 
 fn violation_class(msg: &str) -> &str {
@@ -2029,6 +2066,46 @@ mod cli_unit_tests {
         ] {
             assert!(cmd.contains(expected), "missing `{expected}` in `{cmd}`");
         }
+    }
+
+    #[test]
+    fn partial_disk_fault_config_and_power_loss_crash_use_serde_defaults() {
+        let partial: detwasm_runtime::vfs::DiskFaultConfig =
+            serde_json::from_str(r#"{"persistence_profile":"Ext4Writeback"}"#).unwrap();
+        assert_eq!(partial.torn_write_prob_ppm, 500_000);
+        assert!(partial.drop_unfsynced_creates);
+        assert!(!partial.require_parent_dir_sync);
+        assert_eq!(
+            partial.persistence_profile,
+            detwasm_runtime::vfs::PersistenceProfile::Ext4Writeback
+        );
+
+        let fault: detwasm_runtime::wasi_core::WasiClusterFault = serde_json::from_str(
+            r#"{"PowerLossCrash":{"at_ms":5,"node":0,"restart_args":["recover"]}}"#,
+        )
+        .unwrap();
+        match fault {
+            detwasm_runtime::wasi_core::WasiClusterFault::PowerLossCrash { disk_cfg, .. } => {
+                assert_eq!(disk_cfg, detwasm_runtime::vfs::DiskFaultConfig::default());
+            }
+            other => panic!("unexpected fault: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn format_wasi_trap_summary_preserves_cause_and_guest_stderr() {
+        let msg = "node 1 wasi p2 trap: error while executing at wasm backtrace:
+    0: 0x10 - app.wasm!abort
+
+Caused by:
+    wasm trap: wasm `unreachable` instruction executed | stderr=thread 'main' panicked at 'boom'";
+        let s = super::format_wasi_trap_summary(msg);
+        assert!(s.contains("node 1 wasi p2 trap"), "got: {s}");
+        assert!(s.contains("wasm trap:"), "got: {s}");
+        assert!(
+            s.contains("stderr=thread 'main' panicked at 'boom'"),
+            "got: {s}"
+        );
     }
 
     #[test]

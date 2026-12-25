@@ -3510,10 +3510,19 @@ impl DetWasiP2Cluster {
                     if let Some(exit) = err.downcast_ref::<DetWasiExit>() {
                         exit.0
                     } else {
-                        return Err(DetError::Runtime(format!(
-                            "node {} wasi p2 trap: {err}",
-                            node_id.0
-                        )));
+                        let se_raw = String::from_utf8_lossy(&host_data.stderr_buf);
+                        let se_trimmed = se_raw.trim();
+                        let se_tail = if se_trimmed.len() > 512 {
+                            &se_trimmed[se_trimmed.floor_char_boundary(se_trimmed.len() - 512)..]
+                        } else {
+                            se_trimmed
+                        };
+                        let detail = if se_tail.is_empty() {
+                            format!("node {} wasi p2 trap: {err}", node_id.0)
+                        } else {
+                            format!("node {} wasi p2 trap: {err} | stderr={se_tail}", node_id.0)
+                        };
+                        return Err(DetError::Runtime(detail));
                     }
                 }
             };
@@ -3850,7 +3859,11 @@ impl DetWasiP2Cluster {
                                 outcomes[pos] = None;
                                 final_vfs[pos] = None;
                                 node_cfgs[pos].incarnation += 1;
-                                node_cfgs[pos].args = new_args;
+                                node_cfgs[pos].args = crate::wasi_core::normalize_restart_args(
+                                    &node_cfgs[pos].args,
+                                    new_args,
+                                    None,
+                                );
                                 wait_handles[pos]
                                     .deadline_ns
                                     .store(NO_DEADLINE, Ordering::Release);
@@ -3920,7 +3933,11 @@ impl DetWasiP2Cluster {
                                 outcomes[pos] = None;
                                 final_vfs[pos] = None;
                                 node_cfgs[pos].incarnation += 1;
-                                node_cfgs[pos].args = new_args;
+                                node_cfgs[pos].args = crate::wasi_core::normalize_restart_args(
+                                    &node_cfgs[pos].args,
+                                    new_args,
+                                    None,
+                                );
                                 wait_handles[pos]
                                     .deadline_ns
                                     .store(NO_DEADLINE, Ordering::Release);
@@ -4013,7 +4030,14 @@ impl DetWasiP2Cluster {
                             node_comps[pos] = new_comp;
                             node_cfgs[pos].incarnation += 1;
                             if let Some(new_args) = restart_args {
-                                node_cfgs[pos].args = new_args;
+                                let new_argv0 = std::path::Path::new(&new_wasm)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string());
+                                node_cfgs[pos].args = crate::wasi_core::normalize_restart_args(
+                                    &node_cfgs[pos].args,
+                                    new_args,
+                                    new_argv0.as_deref(),
+                                );
                             } else if let Some(fname) = std::path::Path::new(&new_wasm)
                                 .file_name()
                                 .map(|n| n.to_string_lossy().to_string())

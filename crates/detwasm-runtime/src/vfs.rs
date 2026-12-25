@@ -135,6 +135,7 @@ pub enum PersistenceProfile {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 /// Parameters controlling torn writes and unfsynced-file loss during [`DetVfs::crash_power_loss`].
 pub struct DiskFaultConfig {
     /// Probability (in parts-per-million) that an individual dirty 512 B sector from the
