@@ -100,6 +100,18 @@ impl RadixTimingWheel {
         }
     }
 
+    /// Visits every currently queued event's `seq_id` without allocating or mutating the wheel.
+    pub(crate) fn for_each_seq_id(&self, mut f: impl FnMut(u64)) {
+        for slot in &self.pool {
+            if let Some(ev) = &slot.event {
+                f(ev.seq_id.0);
+            }
+        }
+        for ev in &self.deferred {
+            f(ev.seq_id.0);
+        }
+    }
+
     #[inline]
     fn bucket_idx(level: usize, bucket: usize) -> usize {
         level * WHEEL_BUCKETS + bucket

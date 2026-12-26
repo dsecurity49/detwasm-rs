@@ -36,8 +36,8 @@ use serde::{Deserialize, Serialize};
 pub use faults::{
     ChaosConfig, FaultOp, FaultTapeMode, PartitionMatrix, ScheduledFault, SwarmProfile,
 };
-use scheduler::{DporState, PctcpState, PosState, QlState, UrwState};
 pub use scheduler::{EventKind, NodeLifecycle, ScheduledEvent, SchedulerMode, events_conflict};
+use scheduler::{PctcpState, PosState, QlState, SleepSetState, UrwState};
 pub use survival::{
     DEFAULT_MAX_ARENA_BYTES, DEFAULT_PARACHUTE_RESERVE_BYTES, EmergencyReproInput,
     MAX_NET_FRAME_BYTES, MAX_SPARSE_UNIVERSE, MemoryParachute, MemoryParachuteState, NetFrameArena,
@@ -650,7 +650,7 @@ pub struct SimStateSnapshot {
     #[serde(default)]
     pos: PosState,
     #[serde(default)]
-    dpor: DporState,
+    dpor: SleepSetState,
     #[serde(default)]
     ql: QlState,
     #[serde(default)]
@@ -801,7 +801,7 @@ pub struct SimCluster<N: SimNode> {
     pctcp: PctcpState,
     urw: UrwState,
     pos: PosState,
-    dpor: DporState,
+    dpor: SleepSetState,
     ql: QlState,
     /// When `true`, network drops and latencies use stateless [`detwasm_types::OrthogonalPrf`] draws keyed by `(src, dst, edge_seq)`.
     pub use_orthogonal_prf: bool,
@@ -913,8 +913,8 @@ impl<N: SimNode> SimCluster<N> {
             _ => PosState::default(),
         };
         let dpor = match chaos.scheduler {
-            SchedulerMode::Dpor { .. } => DporState::new(seed),
-            _ => DporState::default(),
+            SchedulerMode::Dpor { .. } => SleepSetState::new(seed),
+            _ => SleepSetState::default(),
         };
         let ql = match chaos.scheduler {
             SchedulerMode::Ql { .. } => QlState::new(seed),
@@ -1241,7 +1241,7 @@ impl<N: SimNode> SimCluster<N> {
                 self.pos = PosState::new(branch_seed);
             }
             SchedulerMode::Dpor { .. } => {
-                self.dpor = DporState::new(branch_seed);
+                self.dpor = SleepSetState::new(branch_seed);
             }
             SchedulerMode::Ql { .. } => {
                 self.ql = QlState::new(branch_seed);
@@ -1804,16 +1804,7 @@ impl<N: SimNode> SimCluster<N> {
                     return None;
                 }
                 let mut candidates = std::mem::take(&mut self.scratch.candidates);
-                // Epoch-frozen causal frontier: advance watermark only when no active-epoch
-                // event remains in the window so self-rearming ticks cannot starve peers.
-                let has_epoch_event = candidates
-                    .iter()
-                    .any(|c| c.seq_id.0 <= self.pctcp.epoch_watermark_seq);
-                if !has_epoch_event {
-                    self.pctcp.epoch_watermark_seq =
-                        candidates.iter().map(|c| c.seq_id.0).max().unwrap_or(0);
-                }
-                let watermark = self.pctcp.epoch_watermark_seq;
+                // Strict Burckhardt PCT selection: pure priority order without aging or watermark overrides.
                 let mut best_idx = 0usize;
                 let lc0 = self
                     .lifecycle
@@ -1822,8 +1813,7 @@ impl<N: SimNode> SimCluster<N> {
                     .unwrap_or(NodeLifecycle::Running);
                 let mut best_key = (
                     candidates[0].kind.is_eligible(lc0),
-                    candidates[0].seq_id.0 <= watermark,
-                    self.pctcp.effective_priority(candidates[0].target),
+                    self.pctcp.priority_of(candidates[0].target),
                     Reverse(candidates[0].deliver_at),
                     Reverse(candidates[0].seq_id),
                 );
@@ -1835,8 +1825,7 @@ impl<N: SimNode> SimCluster<N> {
                         .unwrap_or(NodeLifecycle::Running);
                     let key = (
                         c.kind.is_eligible(lc),
-                        c.seq_id.0 <= watermark,
-                        self.pctcp.effective_priority(c.target),
+                        self.pctcp.priority_of(c.target),
                         Reverse(c.deliver_at),
                         Reverse(c.seq_id),
                     );
@@ -1846,8 +1835,6 @@ impl<N: SimNode> SimCluster<N> {
                     }
                 }
                 let chosen = candidates.swap_remove(best_idx);
-                self.pctcp
-                    .note_dispatch(chosen.target, &candidates, &self.lifecycle);
                 for rem in candidates.drain(..) {
                     self.queue.push(rem);
                 }
@@ -1876,6 +1863,13 @@ impl<N: SimNode> SimCluster<N> {
                 let chosen = candidates.swap_remove(best_idx);
                 for rem in candidates.drain(..) {
                     self.queue.push(rem);
+                }
+                if self.pos.needs_prune() {
+                    let mut live_seqs = BTreeSet::new();
+                    self.queue.for_each_seq_id(|seq| {
+                        live_seqs.insert(seq);
+                    });
+                    self.pos.retain_live_seqs(&live_seqs);
                 }
                 self.scratch.candidates = candidates;
                 Some(chosen)
@@ -2450,6 +2444,12 @@ impl<N: SimNode> SimCluster<N> {
     where
         F: FnMut(u64, SimTimeNs, &[TraceEntry], &mut [N]),
     {
+        if self.steps_executed == 0
+            && max_steps > 0
+            && matches!(self.chaos.scheduler, SchedulerMode::Urw { .. })
+        {
+            self.urw.configure_horizon(max_steps);
+        }
         let mut steps = 0;
         while steps < max_steps {
             let prev_trace_len = self.trace_entries.len();
@@ -3645,7 +3645,7 @@ mod tests {
     }
 
     #[test]
-    fn pctcp_tick_aging_prevents_indefinite_starvation_of_low_priority_node() {
+    fn pctcp_strict_burckhardt_priority_holds_without_aging_override() {
         let seed = Seed64(808);
         let nodes = vec![
             MockNode::new(NodeId(0), seed, 1),
@@ -3662,21 +3662,30 @@ mod tests {
             ..ChaosConfig::default()
         };
         let mut cluster = SimCluster::new(seed, nodes, chaos, 0).unwrap();
+        let high_node =
+            if cluster.pctcp.priority_of(NodeId(0)) > cluster.pctcp.priority_of(NodeId(1)) {
+                0u16
+            } else {
+                1u16
+            };
+        let low_node = 1 - high_node;
         cluster.enable_trace_recording(true);
-        cluster.run(40, false).unwrap();
-        let node0_ticks = cluster
+        // Under strict Burckhardt PCT (depth=1, no aging override), high_node runs exclusively
+        // while its re-armed ticks remain inside the 500ms window around low_node's tick.
+        cluster.run(20, false).unwrap();
+        let high_ticks = cluster
             .trace_entries
             .iter()
-            .filter(|e| e.node_id == 0 && e.event_kind == trace_kind::TICK)
+            .filter(|e| e.node_id == high_node && e.event_kind == trace_kind::TICK)
             .count();
-        let node1_ticks = cluster
+        let low_ticks = cluster
             .trace_entries
             .iter()
-            .filter(|e| e.node_id == 1 && e.event_kind == trace_kind::TICK)
+            .filter(|e| e.node_id == low_node && e.event_kind == trace_kind::TICK)
             .count();
         assert!(
-            node0_ticks > 0 && node1_ticks > 0,
-            "PCTCP aging must allow both nodes to progress (node0={node0_ticks}, node1={node1_ticks})"
+            high_ticks > 0 && low_ticks == 0,
+            "expected strict priority without aging (high={high_ticks}, low={low_ticks})"
         );
     }
 
@@ -4542,9 +4551,10 @@ mod tests {
     fn non_fifo_window_reordering_does_not_clamp_deferred_events_or_fire_anchored_faults_early() {
         let seed = Seed64(8080);
         let mut chaos = quiet_chaos();
+        chaos.tick_interval_ms = 50;
         chaos.scheduler = SchedulerMode::Pctcp {
             depth: 2,
-            window_ms: 100,
+            window_ms: 45,
         };
         let mut c = SimCluster::new(
             seed,
