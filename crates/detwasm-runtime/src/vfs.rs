@@ -358,6 +358,69 @@ pub enum PersistenceOp {
     },
 }
 
+#[inline]
+fn hash_str(h: &mut blake3::Hasher, s: &str) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+impl PersistenceOp {
+    fn hash_into(&self, h: &mut blake3::Hasher) {
+        match self {
+            PersistenceOp::Write { path, offset, len } => {
+                h.update(&[1]);
+                hash_str(h, path);
+                h.update(&offset.to_le_bytes());
+                h.update(&(*len as u64).to_le_bytes());
+            }
+            PersistenceOp::SetSize { path, new_size } => {
+                h.update(&[2]);
+                hash_str(h, path);
+                h.update(&new_size.to_le_bytes());
+            }
+            PersistenceOp::SyncFile { path } => {
+                h.update(&[3]);
+                hash_str(h, path);
+            }
+            PersistenceOp::SyncDir { path } => {
+                h.update(&[4]);
+                hash_str(h, path);
+            }
+            PersistenceOp::Rename { from, to } => {
+                h.update(&[5]);
+                hash_str(h, from);
+                hash_str(h, to);
+            }
+            PersistenceOp::Unlink { path } => {
+                h.update(&[6]);
+                hash_str(h, path);
+            }
+            PersistenceOp::Mkdir { path } => {
+                h.update(&[7]);
+                hash_str(h, path);
+            }
+            PersistenceOp::Rmdir { path } => {
+                h.update(&[8]);
+                hash_str(h, path);
+            }
+            PersistenceOp::Create { path } => {
+                h.update(&[9]);
+                hash_str(h, path);
+            }
+            PersistenceOp::Link { existing, new_path } => {
+                h.update(&[10]);
+                hash_str(h, existing);
+                hash_str(h, new_path);
+            }
+            PersistenceOp::Symlink { target, link_path } => {
+                h.update(&[11]);
+                hash_str(h, target);
+                hash_str(h, link_path);
+            }
+        }
+    }
+}
+
 /// Single deduplicated post-crash filesystem image produced by [`DetVfs::enumerate_crash_images`].
 #[derive(Debug, Clone)]
 pub struct CrashCutImage {
@@ -441,6 +504,8 @@ pub struct DetVfsSnapshot {
     persistence_discarded_ops: BTreeSet<usize>,
     #[serde(default)]
     durable_times: BTreeMap<String, VfsTimes>,
+    #[serde(default)]
+    inode_errseq: BTreeMap<u64, u64>,
 }
 
 /// Two-tier crash-consistent virtual filesystem (`durable_disk` + `page_cache`).
@@ -499,6 +564,8 @@ pub struct DetVfs {
     persistence_discarded_ops: BTreeSet<usize>,
     /// Durable file/directory timestamps persisted by `fsync`/`sync_dir` (not `fdatasync`).
     durable_times: BTreeMap<String, VfsTimes>,
+    /// Linux `errseq_t`-style monotonic writeback error sequence per inode for per-fd EIO reporting.
+    inode_errseq: BTreeMap<u64, u64>,
 }
 
 impl Default for DetVfs {
@@ -554,6 +621,7 @@ impl DetVfs {
             persistence_op_inodes: BTreeMap::new(),
             persistence_discarded_ops: BTreeSet::new(),
             durable_times: BTreeMap::new(),
+            inode_errseq: BTreeMap::new(),
         }
     }
 
@@ -588,6 +656,23 @@ impl DetVfs {
     /// Total number of Antithesis Amnesia `fsyncgate` EIOs injected on this VFS.
     pub fn fsyncgate_eios(&self) -> u64 {
         self.fsyncgate_eios
+    }
+
+    /// Returns the current Linux `errseq_t`-style writeback error sequence for `ino` (`0` if none).
+    pub fn current_errseq(&self, ino: u64) -> u64 {
+        self.inode_errseq.get(&ino).copied().unwrap_or(0)
+    }
+
+    /// Checks whether a new writeback EIO occurred on `ino` since an open fd's `since` cursor,
+    /// advancing `*since` to the latest sequence and returning `true` exactly once per error.
+    pub fn check_and_advance_errseq(&self, ino: u64, since: &mut u64) -> bool {
+        let cur = self.current_errseq(ino);
+        if cur > *since {
+            *since = cur;
+            true
+        } else {
+            false
+        }
     }
 
     /// Number of currently observable bitrotted 512-byte sectors tracked on this VFS.
@@ -849,6 +934,7 @@ impl DetVfs {
             persistence_op_inodes: self.persistence_op_inodes.clone(),
             persistence_discarded_ops: self.persistence_discarded_ops.clone(),
             durable_times: self.durable_times.clone(),
+            inode_errseq: self.inode_errseq.clone(),
         }
     }
 
@@ -901,6 +987,7 @@ impl DetVfs {
         self.persistence_op_inodes = snap.persistence_op_inodes.clone();
         self.persistence_discarded_ops = snap.persistence_discarded_ops.clone();
         self.durable_times = snap.durable_times.clone();
+        self.inode_errseq = snap.inode_errseq.clone();
     }
 
     /// Increments the open descriptor reference count for `ino` so POSIX unlink-while-open
@@ -1383,9 +1470,7 @@ impl DetVfs {
         h.update(&[u8::from(self.persistence_log_enabled)]);
         h.update(&(self.persistence_log.len() as u64).to_le_bytes());
         for op in &self.persistence_log {
-            let repr = format!("{op:?}");
-            h.update(&(repr.len() as u64).to_le_bytes());
-            h.update(repr.as_bytes());
+            op.hash_into(&mut h);
         }
         h.update(&(self.persistence_write_bytes.len() as u64).to_le_bytes());
         for (&idx, bytes) in &self.persistence_write_bytes {
@@ -1404,11 +1489,15 @@ impl DetVfs {
         }
         h.update(&(self.durable_times.len() as u64).to_le_bytes());
         for (p, t) in &self.durable_times {
-            h.update(&(p.len() as u64).to_le_bytes());
-            h.update(p.as_bytes());
+            hash_str(&mut h, p);
             h.update(&t.atime_ns.to_le_bytes());
             h.update(&t.mtime_ns.to_le_bytes());
             h.update(&t.ctime_ns.to_le_bytes());
+        }
+        h.update(&(self.inode_errseq.len() as u64).to_le_bytes());
+        for (&ino, &seq) in &self.inode_errseq {
+            h.update(&ino.to_le_bytes());
+            h.update(&seq.to_le_bytes());
         }
         PageHash(*h.finalize().as_bytes())
     }
@@ -2663,6 +2752,10 @@ impl DetVfs {
                 }
             }
             let ino_opt = self.inodes.get(&p).copied();
+            if let Some(ino) = ino_opt {
+                let entry = self.inode_errseq.entry(ino).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
             self.mark_persistence_writes_discarded(&p, ino_opt);
             return Err(VfsError::Io);
         }
@@ -2846,6 +2939,36 @@ impl DetVfs {
             self.fail_next_sync_eio = false;
             self.fsyncgate_eios = self.fsyncgate_eios.saturating_add(1);
             return Err(VfsError::Io);
+        }
+
+        let has_pending_dir_work = self
+            .pending_dirs
+            .iter()
+            .any(|d| d == &dir || Self::parent_dir(d) == dir)
+            || self
+                .pending_rmdirs
+                .iter()
+                .any(|d| Self::parent_dir(d) == dir)
+            || self
+                .pending_symlinks
+                .keys()
+                .any(|p| Self::parent_dir(p) == dir)
+            || self
+                .pending_unlink_symlinks
+                .iter()
+                .any(|p| Self::parent_dir(p) == dir)
+            || self.cache_files.iter().any(|(p, cf)| {
+                Self::parent_dir(p) == dir
+                    && (!cf.dir_entry_synced || cf.unlinked_unfsynced || cf.created_unfsynced)
+            });
+        let prob_phantom = has_pending_dir_work
+            && self.disk_faults.phantom_write_prob_ppm > 0
+            && self
+                .fault_rng
+                .chance_ppm(self.disk_faults.phantom_write_prob_ppm);
+        if prob_phantom {
+            self.phantom_syncs = self.phantom_syncs.saturating_add(1);
+            return Ok(());
         }
 
         let to_add: Vec<String> = self
@@ -3156,6 +3279,7 @@ impl DetVfs {
             PersistenceProfile::XfsReorder if cfg.torn_write_prob_ppm == 0 => 500_000,
             _ => cfg.torn_write_prob_ppm,
         };
+        let mut inode_size_dirty_persist: BTreeMap<u64, bool> = BTreeMap::new();
 
         for path in &live_paths {
             let cf = &self.cache_files[path];
@@ -3235,14 +3359,27 @@ impl DetVfs {
                 let durable = self.durable_files.entry(path.clone()).or_default();
                 durable.resize(cf.data.len(), 0u8);
             }
-            // Model un-fsynced `size_dirty` metadata updates: Ext4Ordered forbids zero-extending
-            // size before data blocks are written; other profiles may torn-persist size changes.
-            if cf.size_dirty
+            // Model un-fsynced `size_dirty` metadata updates keyed by inode so hard-link peers
+            // never diverge in file size on crash.
+            let size_ino = self.inodes.get(path).copied().unwrap_or(0);
+            let should_persist_size = if cf.size_dirty
                 && effective_torn_ppm > 0
-                && let Some(durable) = self.durable_files.get_mut(path)
-                && cf.data.len() != durable.len()
-                && disk_rng.chance_ppm(effective_torn_ppm)
+                && self
+                    .durable_files
+                    .get(path)
+                    .is_some_and(|d| cf.data.len() != d.len())
             {
+                if size_ino != 0 {
+                    *inode_size_dirty_persist
+                        .entry(size_ino)
+                        .or_insert_with(|| disk_rng.chance_ppm(effective_torn_ppm))
+                } else {
+                    disk_rng.chance_ppm(effective_torn_ppm)
+                }
+            } else {
+                false
+            };
+            if should_persist_size && let Some(durable) = self.durable_files.get_mut(path) {
                 if cf.data.len() < durable.len() {
                     durable.truncate(cf.data.len());
                 } else if cf.dirty_sectors.is_empty()
@@ -3514,10 +3651,21 @@ impl DetVfs {
                 .unwrap_or_else(|| VfsTimes::at(0));
             self.times.insert(p, dt);
         }
+        // Reconcile surviving hard links sharing an inode to a single canonical durable image.
         self.durable_inodes.clear();
         for (p, bytes) in &self.durable_files {
             if let Some(&ino) = self.inodes.get(p) {
-                self.durable_inodes.insert(ino, bytes.clone());
+                self.durable_inodes
+                    .entry(ino)
+                    .or_insert_with(|| bytes.clone());
+            }
+        }
+        for (p, bytes) in &mut self.durable_files {
+            if let Some(&ino) = self.inodes.get(p)
+                && let Some(canonical) = self.durable_inodes.get(&ino)
+                && bytes != canonical
+            {
+                *bytes = canonical.clone();
             }
         }
         self.orphan_inodes.clear();
@@ -3553,6 +3701,7 @@ impl DetVfs {
         self.times
             .insert("/".to_string(), VfsTimes::at(DET_VFS_EPOCH_NS));
         self.durable_times.clear();
+        self.inode_errseq.clear();
         self.durable_times
             .insert("/".to_string(), VfsTimes::at(DET_VFS_EPOCH_NS));
         self.fail_next_sync_eio = false;
@@ -5761,5 +5910,62 @@ mod tests {
             2_000,
             "durable_times must migrate across directory rename so fdatasync rolls back mtime"
         );
+    }
+
+    #[test]
+    fn hard_links_never_diverge_in_size_or_bytes_under_size_dirty_power_loss() {
+        let mut base = DetVfs::new();
+        base.open_file("/a.bin", true, false, true).unwrap();
+        base.write_at("/a.bin", 0, &[0xAAu8; 1024]).unwrap();
+        base.sync_file("/a.bin").unwrap();
+        base.link_at("/a.bin", "/b.bin", false).unwrap();
+        base.sync_dir("/").unwrap();
+        // Unsynced truncate sets size_dirty on both hard-link paths.
+        base.set_size("/a.bin", 256).unwrap();
+
+        for seed in 1..=64u64 {
+            let mut v = base.clone();
+            let mut rng = Seed64(seed).derive_disk_rng(NodeId(0));
+            v.crash_power_loss(
+                &mut rng,
+                &DiskFaultConfig {
+                    torn_write_prob_ppm: 500_000,
+                    ..Default::default()
+                },
+            );
+            let a = v.read_at("/a.bin", 0, 2048).unwrap();
+            let b = v.read_at("/b.bin", 0, 2048).unwrap();
+            assert_eq!(a, b, "hard links /a.bin and /b.bin diverged on seed {seed}");
+        }
+    }
+
+    #[test]
+    fn errseq_cursor_reports_fsyncgate_once_per_fd_and_sync_dir_supports_phantom_writes() {
+        let mut vfs = DetVfs::new();
+        vfs.open_file("/eio.bin", true, false, true).unwrap();
+        vfs.write_at("/eio.bin", 0, b"data").unwrap();
+        let ino = vfs.stat("/eio.bin").unwrap().ino;
+        let mut fd1_cursor = vfs.current_errseq(ino);
+        let mut fd2_cursor = vfs.current_errseq(ino);
+        assert_eq!(fd1_cursor, 0);
+
+        vfs.inject_next_sync_eio();
+        assert_eq!(vfs.sync_file("/eio.bin"), Err(VfsError::Io));
+        assert!(vfs.check_and_advance_errseq(ino, &mut fd1_cursor));
+        assert!(!vfs.check_and_advance_errseq(ino, &mut fd1_cursor));
+        assert!(vfs.check_and_advance_errseq(ino, &mut fd2_cursor));
+
+        // sync_dir phantom_write_prob_ppm = 1_000_000 returns Ok(()) while dropping pending mkdir on crash.
+        let mut pvfs = DetVfs::new();
+        pvfs.set_disk_faults(DiskFaultConfig {
+            phantom_write_prob_ppm: 1_000_000,
+            ..Default::default()
+        });
+        pvfs.mkdir("/ghost_dir").unwrap();
+        assert_eq!(pvfs.sync_dir("/"), Ok(()));
+        assert_eq!(pvfs.phantom_syncs(), 1);
+        let mut rng = Seed64(1).derive_disk_rng(NodeId(0));
+        pvfs.crash_power_loss(&mut rng, &DiskFaultConfig::default());
+        assert!(pvfs.stat("/ghost_dir").is_err());
     }
 }
