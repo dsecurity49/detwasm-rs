@@ -1086,7 +1086,6 @@ impl<T> Default for RepTable<T> {
     }
 }
 
-#[allow(dead_code)]
 impl<T> RepTable<T> {
     pub(crate) fn new() -> Self {
         Self {

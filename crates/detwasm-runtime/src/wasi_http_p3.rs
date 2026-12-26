@@ -22,7 +22,9 @@ use wasmtime::component::{
 };
 use wasmtime::{Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder};
 
-use crate::wasi_core::{DET_WALL_EPOCH_SECS, YieldOnce, build_wasi_component_engine, noop_waker};
+use crate::wasi_core::{
+    DET_WALL_EPOCH_SECS, RepTable, YieldOnce, build_wasi_component_engine, noop_waker,
+};
 
 /// Hard cap (16 MiB) on buffered in-memory HTTP body/stdio bytes per stream.
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -821,14 +823,19 @@ pub struct DetWasiHttpP3Host {
     stderr: Arc<Mutex<Vec<u8>>>,
     next_rep: u32,
     fields: BTreeMap<u32, HttpFieldsBacking>,
-    options: BTreeMap<u32, HttpRequestOptionsBacking>,
+    options: RepTable<HttpRequestOptionsBacking>,
     requests: BTreeMap<u32, HttpRequestBacking>,
     responses: BTreeMap<u32, HttpResponseBacking>,
     limits: StoreLimits,
 }
 
 impl DetWasiHttpP3Host {
-    fn new(router: Arc<Mutex<DetHttpRouter>>, seed: Seed64, max_memory_bytes: usize) -> Self {
+    fn new(
+        router: Arc<Mutex<DetHttpRouter>>,
+        seed: Seed64,
+        max_memory_bytes: usize,
+        stdin: Vec<u8>,
+    ) -> Self {
         let mut insecure_rng = seed.derive_node_rng(NodeId(2), IncarnationId(0));
         let insecure_seed = (insecure_rng.next_u64(), insecure_rng.next_u64());
         Self {
@@ -836,12 +843,12 @@ impl DetWasiHttpP3Host {
             rng: seed.derive_node_rng(NodeId(1), IncarnationId(0)),
             insecure_rng,
             insecure_seed,
-            stdin: Vec::new(),
+            stdin,
             stdout: Arc::new(Mutex::new(Vec::new())),
             stderr: Arc::new(Mutex::new(Vec::new())),
             next_rep: 1,
             fields: BTreeMap::new(),
-            options: BTreeMap::new(),
+            options: RepTable::new(),
             requests: BTreeMap::new(),
             responses: BTreeMap::new(),
             limits: StoreLimitsBuilder::new()
@@ -954,7 +961,7 @@ async fn route_guest_request(
             .unwrap_or_default();
         let first_byte_timeout = req
             .options_rep
-            .and_then(|opt_rep| host.options.remove(&opt_rep))
+            .and_then(|opt_rep| host.options.remove(opt_rep))
             .and_then(|o| o.first_byte_timeout);
         Ok((req, headers, first_byte_timeout))
     });
@@ -1449,9 +1456,7 @@ impl http::types::HostFields for DetWasiHttpP3Host {
 
 impl http::types::HostRequestOptions for DetWasiHttpP3Host {
     fn new(&mut self) -> wasmtime::Result<Resource<ResHttpRequestOptions>> {
-        let rep = self.alloc_rep();
-        self.options
-            .insert(rep, HttpRequestOptionsBacking::default());
+        let rep = self.options.insert(HttpRequestOptionsBacking::default());
         Ok(Resource::new_own(rep))
     }
 
@@ -1461,7 +1466,7 @@ impl http::types::HostRequestOptions for DetWasiHttpP3Host {
     ) -> wasmtime::Result<Option<clocks::types::Duration>> {
         Ok(self
             .options
-            .get(&self_.rep())
+            .get(self_.rep())
             .and_then(|o| o.connect_timeout))
     }
 
@@ -1470,7 +1475,7 @@ impl http::types::HostRequestOptions for DetWasiHttpP3Host {
         self_: Resource<ResHttpRequestOptions>,
         duration: Option<clocks::types::Duration>,
     ) -> wasmtime::Result<Result<(), http::types::RequestOptionsError>> {
-        let Some(o) = self.options.get_mut(&self_.rep()) else {
+        let Some(o) = self.options.get_mut(self_.rep()) else {
             return Ok(Err(http::types::RequestOptionsError::Immutable));
         };
         if o.immutable {
@@ -1489,7 +1494,7 @@ impl http::types::HostRequestOptions for DetWasiHttpP3Host {
     ) -> wasmtime::Result<Option<clocks::types::Duration>> {
         Ok(self
             .options
-            .get(&self_.rep())
+            .get(self_.rep())
             .and_then(|o| o.first_byte_timeout))
     }
 
@@ -1498,7 +1503,7 @@ impl http::types::HostRequestOptions for DetWasiHttpP3Host {
         self_: Resource<ResHttpRequestOptions>,
         duration: Option<clocks::types::Duration>,
     ) -> wasmtime::Result<Result<(), http::types::RequestOptionsError>> {
-        let Some(o) = self.options.get_mut(&self_.rep()) else {
+        let Some(o) = self.options.get_mut(self_.rep()) else {
             return Ok(Err(http::types::RequestOptionsError::Immutable));
         };
         if o.immutable {
@@ -1514,7 +1519,7 @@ impl http::types::HostRequestOptions for DetWasiHttpP3Host {
     ) -> wasmtime::Result<Option<clocks::types::Duration>> {
         Ok(self
             .options
-            .get(&self_.rep())
+            .get(self_.rep())
             .and_then(|o| o.between_bytes_timeout))
     }
 
@@ -1523,7 +1528,7 @@ impl http::types::HostRequestOptions for DetWasiHttpP3Host {
         self_: Resource<ResHttpRequestOptions>,
         duration: Option<clocks::types::Duration>,
     ) -> wasmtime::Result<Result<(), http::types::RequestOptionsError>> {
-        let Some(o) = self.options.get_mut(&self_.rep()) else {
+        let Some(o) = self.options.get_mut(self_.rep()) else {
             return Ok(Err(http::types::RequestOptionsError::Immutable));
         };
         if o.immutable {
@@ -1540,15 +1545,14 @@ impl http::types::HostRequestOptions for DetWasiHttpP3Host {
         &mut self,
         self_: Resource<ResHttpRequestOptions>,
     ) -> wasmtime::Result<Resource<ResHttpRequestOptions>> {
-        let mut cloned = self.options.get(&self_.rep()).cloned().unwrap_or_default();
+        let mut cloned = self.options.get(self_.rep()).cloned().unwrap_or_default();
         cloned.immutable = false;
-        let rep = self.alloc_rep();
-        self.options.insert(rep, cloned);
+        let rep = self.options.insert(cloned);
         Ok(Resource::new_own(rep))
     }
 
     fn drop(&mut self, rep: Resource<ResHttpRequestOptions>) -> wasmtime::Result<()> {
-        self.options.remove(&rep.rep());
+        self.options.remove(rep.rep());
         Ok(())
     }
 }
@@ -1675,10 +1679,9 @@ impl http::types::HostRequest for DetWasiHttpP3Host {
         let Some(opt_rep) = self.requests.get(&self_.rep()).and_then(|r| r.options_rep) else {
             return Ok(None);
         };
-        let mut cloned = self.options.get(&opt_rep).cloned().unwrap_or_default();
+        let mut cloned = self.options.get(opt_rep).cloned().unwrap_or_default();
         cloned.immutable = true;
-        let rep = self.alloc_rep();
-        self.options.insert(rep, cloned);
+        let rep = self.options.insert(cloned);
         Ok(Some(Resource::new_own(rep)))
     }
 
@@ -1700,7 +1703,7 @@ impl http::types::HostRequest for DetWasiHttpP3Host {
         if let Some(req) = self.requests.remove(&rep.rep()) {
             self.fields.remove(&req.headers_rep);
             if let Some(opt_rep) = req.options_rep {
-                self.options.remove(&opt_rep);
+                self.options.remove(opt_rep);
             }
         }
         Ok(())
@@ -1725,7 +1728,7 @@ impl http::types::HostRequestWithStore<DetWasiHttpP3Host> for HttpP3HostData {
                 f.immutable = true;
             }
             let options_rep = options.map(|o| {
-                if let Some(opt) = host.options.get_mut(&o.rep()) {
+                if let Some(opt) = host.options.get_mut(o.rep()) {
                     opt.immutable = true;
                 }
                 o.rep()
@@ -1769,7 +1772,7 @@ impl http::types::HostRequestWithStore<DetWasiHttpP3Host> for HttpP3HostData {
             if let Some(ref r) = req {
                 host.fields.remove(&r.headers_rep);
                 if let Some(opt_rep) = r.options_rep {
-                    host.options.remove(&opt_rep);
+                    host.options.remove(opt_rep);
                 }
             }
             (host.chunk_size(), req)
@@ -2020,6 +2023,7 @@ pub struct DetWasiHttpP3Harness {
     invocation_count: u64,
     fuel_budget: u64,
     max_memory_bytes: usize,
+    stdin: Vec<u8>,
     router: Arc<Mutex<DetHttpRouter>>,
 }
 
@@ -2038,6 +2042,7 @@ impl DetWasiHttpP3Harness {
             invocation_count: 0,
             fuel_budget: 200_000_000,
             max_memory_bytes: 64 * 1024 * 1024,
+            stdin: Vec::new(),
             router: Arc::new(Mutex::new(DetHttpRouter::new(seed, chaos))),
         }
     }
@@ -2045,6 +2050,12 @@ impl DetWasiHttpP3Harness {
     /// Overrides the per-invocation Wasmtime fuel budget.
     pub fn with_fuel(mut self, fuel_budget: u64) -> Self {
         self.fuel_budget = fuel_budget;
+        self
+    }
+
+    /// Configures deterministic `stdin` bytes provided to guest invocations.
+    pub fn with_stdin(mut self, stdin: impl Into<Vec<u8>>) -> Self {
+        self.stdin = stdin.into();
         self
     }
 
@@ -2116,7 +2127,12 @@ impl DetWasiHttpP3Harness {
 
         let inv_seed = Seed64(self.seed.0.wrapping_add(self.invocation_count));
         self.invocation_count = self.invocation_count.saturating_add(1);
-        let host = DetWasiHttpP3Host::new(self.router.clone(), inv_seed, self.max_memory_bytes);
+        let host = DetWasiHttpP3Host::new(
+            self.router.clone(),
+            inv_seed,
+            self.max_memory_bytes,
+            self.stdin.clone(),
+        );
         let stdout_buf = host.stdout.clone();
         let stderr_buf = host.stderr.clone();
         let mut store = Store::new(&self.engine, host);
@@ -2335,7 +2351,7 @@ mod tests {
                 ..Default::default()
             },
         )));
-        let mut host = DetWasiHttpP3Host::new(router, Seed64(1), 4 * 1024 * 1024);
+        let mut host = DetWasiHttpP3Host::new(router, Seed64(1), 4 * 1024 * 1024, Vec::new());
 
         let f = HostFields::new(&mut host).unwrap();
         assert!(
@@ -2417,7 +2433,8 @@ mod tests {
             Seed64(99),
             HttpChaosConfig::default(),
         )));
-        let mut host = DetWasiHttpP3Host::new(router, Seed64(99), 16 * 1024 * 1024);
+        let mut host =
+            DetWasiHttpP3Host::new(router, Seed64(99), 16 * 1024 * 1024, b"hello".to_vec());
         use clocks::monotonic_clock::Host as MonoHost;
         use clocks::system_clock::Host as SysHost;
         use random::insecure_seed::Host as SeedHost;
@@ -2431,5 +2448,11 @@ mod tests {
         let s1 = SeedHost::get_insecure_seed(&mut host).unwrap();
         let s2 = SeedHost::get_insecure_seed(&mut host).unwrap();
         assert_eq!(s1, s2, "get-insecure-seed must be constant per instance");
+        assert_eq!(host.stdin, b"hello");
+
+        let harness = DetWasiHttpP3Harness::new(Seed64(99), HttpChaosConfig::default())
+            .unwrap()
+            .with_stdin(b"req-stdin".to_vec());
+        assert_eq!(harness.stdin, b"req-stdin");
     }
 }
