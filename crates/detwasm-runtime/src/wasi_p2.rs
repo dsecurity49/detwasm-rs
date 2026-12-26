@@ -1311,8 +1311,13 @@ impl clocks::wall_clock::Host for DetWasiP2Host {
 
 impl random::random::Host for DetWasiP2Host {
     fn get_random_bytes(&mut self, len: u64) -> wasmtime::Result<Vec<u8>> {
-        let n = usize::try_from(len).unwrap_or(0).min(1024 * 1024);
-        let mut buf = vec![0u8; n];
+        const MAX_RANDOM_BYTES: u64 = 1024 * 1024;
+        if len > MAX_RANDOM_BYTES {
+            return Err(wasmtime::Error::msg(format!(
+                "wasi:random/random.get-random-bytes length {len} exceeds 1 MiB limit"
+            )));
+        }
+        let mut buf = vec![0u8; len as usize];
         self.rng.fill_bytes(&mut buf);
         Ok(buf)
     }
@@ -1324,8 +1329,13 @@ impl random::random::Host for DetWasiP2Host {
 
 impl random::insecure::Host for DetWasiP2Host {
     fn get_insecure_random_bytes(&mut self, len: u64) -> wasmtime::Result<Vec<u8>> {
-        let n = usize::try_from(len).unwrap_or(0).min(1024 * 1024);
-        let mut buf = vec![0u8; n];
+        const MAX_RANDOM_BYTES: u64 = 1024 * 1024;
+        if len > MAX_RANDOM_BYTES {
+            return Err(wasmtime::Error::msg(format!(
+                "wasi:random/insecure.get-insecure-random-bytes length {len} exceeds 1 MiB limit"
+            )));
+        }
+        let mut buf = vec![0u8; len as usize];
         self.insecure_rng.fill_bytes(&mut buf);
         Ok(buf)
     }
@@ -5521,5 +5531,26 @@ mod tests {
         append_bounded_stdio(&mut buf, b"abcdefgh");
         assert_eq!(buf.len(), MAX_CAPTURED_STDIO_BYTES);
         assert_eq!(&buf[MAX_CAPTURED_STDIO_BYTES - 4..], b"abcd");
+    }
+
+    #[test]
+    fn wasip2_random_bytes_traps_above_1mib_instead_of_truncating() {
+        let mut host = DetWasiP2Host::new(
+            DetWasiConfig::default(),
+            Arc::new(Mutex::new(DetVfs::new())),
+            Arc::new(Mutex::new(ClusterShared::new(
+                SimTimeNs::ZERO,
+                DetSocketHub::new(),
+            ))),
+            Arc::new(NodeWaitHandle::default()),
+        );
+        use random::insecure::Host as InsecureHost;
+        use random::random::Host as RandomHost;
+        assert_eq!(host.get_random_bytes(32).unwrap().len(), 32);
+        assert!(host.get_random_bytes(1024 * 1024 + 1).is_err());
+        assert!(host.get_random_bytes(u64::MAX).is_err());
+        assert_eq!(host.get_insecure_random_bytes(16).unwrap().len(), 16);
+        assert!(host.get_insecure_random_bytes(1024 * 1024 + 1).is_err());
+        assert!(host.get_insecure_random_bytes(u64::MAX).is_err());
     }
 }

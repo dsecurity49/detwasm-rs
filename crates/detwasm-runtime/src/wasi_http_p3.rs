@@ -22,7 +22,7 @@ use wasmtime::component::{
 };
 use wasmtime::{Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder};
 
-use crate::wasi_core::{build_wasi_component_engine, noop_waker};
+use crate::wasi_core::{DET_WALL_EPOCH_SECS, YieldOnce, build_wasi_component_engine, noop_waker};
 
 /// Hard cap (16 MiB) on buffered in-memory HTTP body/stdio bytes per stream.
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -772,10 +772,11 @@ impl Drop for HttpTrailersConsumer {
 
 struct WaitFlagResultProducer<E> {
     flag: Arc<Mutex<WaitFlag>>,
-    _marker: std::marker::PhantomData<E>,
+    overflowed: Option<Arc<std::sync::atomic::AtomicBool>>,
+    overflow_err: Option<E>,
 }
 
-impl<D, E: Unpin + Send + 'static> FutureProducer<D> for WaitFlagResultProducer<E> {
+impl<D, E: Clone + Unpin + Send + 'static> FutureProducer<D> for WaitFlagResultProducer<E> {
     type Item = Result<(), E>;
 
     fn poll_produce(
@@ -786,7 +787,14 @@ impl<D, E: Unpin + Send + 'static> FutureProducer<D> for WaitFlagResultProducer<
     ) -> Poll<wasmtime::Result<Option<Self::Item>>> {
         let mut st = self.flag.lock().unwrap();
         if st.done {
-            Poll::Ready(Ok(Some(Ok(()))))
+            let res = if let (Some(ov), Some(err)) = (&self.overflowed, &self.overflow_err)
+                && ov.load(std::sync::atomic::Ordering::Acquire)
+            {
+                Err(err.clone())
+            } else {
+                Ok(())
+            };
+            Poll::Ready(Ok(Some(res)))
         } else if finish {
             Poll::Ready(Ok(None))
         } else {
@@ -807,6 +815,8 @@ pub struct DetWasiHttpP3Host {
     router: Arc<Mutex<DetHttpRouter>>,
     rng: DetRng,
     insecure_rng: DetRng,
+    insecure_seed: (u64, u64),
+    stdin: Vec<u8>,
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     next_rep: u32,
@@ -819,10 +829,14 @@ pub struct DetWasiHttpP3Host {
 
 impl DetWasiHttpP3Host {
     fn new(router: Arc<Mutex<DetHttpRouter>>, seed: Seed64, max_memory_bytes: usize) -> Self {
+        let mut insecure_rng = seed.derive_node_rng(NodeId(2), IncarnationId(0));
+        let insecure_seed = (insecure_rng.next_u64(), insecure_rng.next_u64());
         Self {
             router,
             rng: seed.derive_node_rng(NodeId(1), IncarnationId(0)),
-            insecure_rng: seed.derive_node_rng(NodeId(2), IncarnationId(0)),
+            insecure_rng,
+            insecure_seed,
+            stdin: Vec::new(),
             stdout: Arc::new(Mutex::new(Vec::new())),
             stderr: Arc::new(Mutex::new(Vec::new())),
             next_rep: 1,
@@ -949,7 +963,9 @@ async fn route_guest_request(
         Err(e) => return Ok(Err(e)),
     };
     let req_completion = req_backing.completion.take();
+    let t_start = accessor.with(|mut store| store.get().router.lock().unwrap().now.0);
 
+    // Note: DetHttpRouter buffers complete request bodies/trailers deterministically before L7 handler dispatch.
     let mut body = req_backing.body_bytes.take().unwrap_or_default();
     if let Some(stream) = req_backing.body_stream.take() {
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -1019,9 +1035,14 @@ async fn route_guest_request(
         let host = store.get();
         let (dispatched, elapsed_ns) = {
             let mut router = host.router.lock().unwrap();
-            let t0 = router.now.0;
+            let pre_elapsed = router.now.0.saturating_sub(t_start);
+            if let Some(timeout_ns) = first_byte_timeout
+                && pre_elapsed > timeout_ns
+            {
+                return Err(http::types::ErrorCode::ConnectionReadTimeout);
+            }
             let res = router.dispatch(&det_req);
-            (res, router.now.0.saturating_sub(t0))
+            (res, router.now.0.saturating_sub(t_start))
         };
         if let Some(timeout_ns) = first_byte_timeout
             && elapsed_ns > timeout_ns
@@ -1072,7 +1093,7 @@ impl clocks::monotonic_clock::Host for DetWasiHttpP3Host {
     }
 
     fn get_resolution(&mut self) -> wasmtime::Result<clocks::types::Duration> {
-        Ok(1)
+        Ok(1_000)
     }
 }
 
@@ -1081,6 +1102,7 @@ impl clocks::monotonic_clock::HostWithStore<DetWasiHttpP3Host> for HttpP3HostDat
         accessor: &Accessor<DetWasiHttpP3Host, Self>,
         when: clocks::monotonic_clock::Mark,
     ) -> wasmtime::Result<()> {
+        YieldOnce::new().await;
         accessor.with(|mut store| {
             let mut r = store.get().router.lock().unwrap();
             if when > r.now.0 {
@@ -1094,6 +1116,7 @@ impl clocks::monotonic_clock::HostWithStore<DetWasiHttpP3Host> for HttpP3HostDat
         accessor: &Accessor<DetWasiHttpP3Host, Self>,
         how_long: clocks::types::Duration,
     ) -> wasmtime::Result<()> {
+        YieldOnce::new().await;
         accessor.with(|mut store| {
             let mut r = store.get().router.lock().unwrap();
             r.now = SimTimeNs(r.now.0.saturating_add(how_long));
@@ -1104,7 +1127,9 @@ impl clocks::monotonic_clock::HostWithStore<DetWasiHttpP3Host> for HttpP3HostDat
 
 impl clocks::system_clock::Host for DetWasiHttpP3Host {
     fn now(&mut self) -> wasmtime::Result<clocks::system_clock::Instant> {
-        let ns = self.router.lock().unwrap().now.0;
+        let ns = DET_WALL_EPOCH_SECS
+            .saturating_mul(1_000_000_000)
+            .saturating_add(self.router.lock().unwrap().now.0);
         Ok(clocks::system_clock::Instant {
             seconds: (ns / 1_000_000_000) as i64,
             nanoseconds: (ns % 1_000_000_000) as u32,
@@ -1112,7 +1137,7 @@ impl clocks::system_clock::Host for DetWasiHttpP3Host {
     }
 
     fn get_resolution(&mut self) -> wasmtime::Result<clocks::types::Duration> {
-        Ok(1)
+        Ok(1_000)
     }
 }
 
@@ -1144,7 +1169,7 @@ impl random::insecure::Host for DetWasiHttpP3Host {
 
 impl random::insecure_seed::Host for DetWasiHttpP3Host {
     fn get_insecure_seed(&mut self) -> wasmtime::Result<(u64, u64)> {
-        Ok((self.insecure_rng.next_u64(), self.insecure_rng.next_u64()))
+        Ok(self.insecure_seed)
     }
 }
 
@@ -1158,10 +1183,11 @@ impl cli::stdin::HostWithStore<DetWasiHttpP3Host> for HttpP3HostData {
         StreamReader<u8>,
         FutureReader<Result<(), cli::types::ErrorCode>>,
     )> {
+        let stdin_bytes = store.get().stdin.clone();
         let stream = StreamReader::new(
             &mut store,
             ChunkedBytesProducer {
-                data: Vec::new(),
+                data: stdin_bytes,
                 pos: 0,
                 chunk_size: 4096,
             },
@@ -1184,11 +1210,12 @@ impl cli::stdout::HostWithStore<DetWasiHttpP3Host> for HttpP3HostData {
     ) -> wasmtime::Result<FutureReader<Result<(), cli::types::ErrorCode>>> {
         let target = store.get().stdout.clone();
         let done = WaitFlag::new();
+        let overflowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         data.pipe(
             &mut store,
             HttpByteConsumer {
                 target,
-                overflowed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                overflowed: overflowed.clone(),
                 done: done.clone(),
             },
         )?;
@@ -1196,7 +1223,8 @@ impl cli::stdout::HostWithStore<DetWasiHttpP3Host> for HttpP3HostData {
             &mut store,
             WaitFlagResultProducer {
                 flag: done,
-                _marker: std::marker::PhantomData,
+                overflowed: Some(overflowed),
+                overflow_err: Some(cli::types::ErrorCode::Io),
             },
         )
     }
@@ -1210,11 +1238,12 @@ impl cli::stderr::HostWithStore<DetWasiHttpP3Host> for HttpP3HostData {
     ) -> wasmtime::Result<FutureReader<Result<(), cli::types::ErrorCode>>> {
         let target = store.get().stderr.clone();
         let done = WaitFlag::new();
+        let overflowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         data.pipe(
             &mut store,
             HttpByteConsumer {
                 target,
-                overflowed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                overflowed: overflowed.clone(),
                 done: done.clone(),
             },
         )?;
@@ -1222,7 +1251,8 @@ impl cli::stderr::HostWithStore<DetWasiHttpP3Host> for HttpP3HostData {
             &mut store,
             WaitFlagResultProducer {
                 flag: done,
-                _marker: std::marker::PhantomData,
+                overflowed: Some(overflowed),
+                overflow_err: Some(cli::types::ErrorCode::Io),
             },
         )
     }
@@ -2379,5 +2409,27 @@ mod tests {
         let mut linker: Linker<DetWasiHttpP3Host> = Linker::new(&engine);
         bindings::DetwasmP3HttpMiddleware::add_to_linker::<_, HttpP3HostData>(&mut linker, |s| s)
             .expect("wasi:http@0.3.0 middleware+service linker registration must succeed");
+    }
+
+    #[test]
+    fn http_p3_host_clocks_resolution_epoch_and_constant_insecure_seed_match_wasi_core() {
+        let router = Arc::new(Mutex::new(DetHttpRouter::new(
+            Seed64(99),
+            HttpChaosConfig::default(),
+        )));
+        let mut host = DetWasiHttpP3Host::new(router, Seed64(99), 16 * 1024 * 1024);
+        use clocks::monotonic_clock::Host as MonoHost;
+        use clocks::system_clock::Host as SysHost;
+        use random::insecure_seed::Host as SeedHost;
+
+        assert_eq!(MonoHost::get_resolution(&mut host).unwrap(), 1_000);
+        assert_eq!(SysHost::get_resolution(&mut host).unwrap(), 1_000);
+        let wall = SysHost::now(&mut host).unwrap();
+        assert_eq!(wall.seconds, DET_WALL_EPOCH_SECS as i64);
+        assert_eq!(wall.nanoseconds, 0);
+
+        let s1 = SeedHost::get_insecure_seed(&mut host).unwrap();
+        let s2 = SeedHost::get_insecure_seed(&mut host).unwrap();
+        assert_eq!(s1, s2, "get-insecure-seed must be constant per instance");
     }
 }

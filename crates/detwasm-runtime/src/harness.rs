@@ -8,11 +8,14 @@ use std::collections::BTreeMap;
 use detwasm_types::{DetError, NodeId, Seed64, SimTimeNs};
 use wasmtime::component::Component;
 
-use crate::sockets::{DetSocketHub, TcpPathologyConfig, UdpPathologyConfig};
+use crate::sockets::{
+    DetSocketHub, GreyFailureConfig, SwizzleClogConfig, TcpPathologyConfig, UdpPathologyConfig,
+};
 use crate::vfs::{DetVfs, DiskFaultConfig, DiskLatencyModel};
 use crate::wasi_core::{
-    DetWasiConfig, WasiClusterFault, WasiClusterReport, WasiVersion, build_wasi_component_engine,
-    sort_cluster_faults, synthesize_fuzz_faults,
+    DetWasiConfig, WasiClusterFault, WasiClusterReport, WasiPoolConfig, WasiVersion,
+    build_wasi_component_engine, build_wasi_component_engine_with_pool_config, sort_cluster_faults,
+    synthesize_fuzz_faults,
 };
 use crate::wasi_p2::DetWasiP2Cluster;
 use crate::wasi_p3::DetWasiP3Cluster;
@@ -24,6 +27,7 @@ struct HarnessNode {
     wasm_bytes: Vec<u8>,
     args: Vec<String>,
     env: Vec<(String, String)>,
+    stdin: Vec<u8>,
     fuel_override: Option<u64>,
     vfs: DetVfs,
     clock_offset_ns: i64,
@@ -44,6 +48,11 @@ pub struct ClusterTestHarness {
     fuzz_window_ms: u64,
     tcp_pathology: TcpPathologyConfig,
     udp_pathology: UdpPathologyConfig,
+    grey_failure: GreyFailureConfig,
+    swizzle_clog: Option<(SwizzleClogConfig, u64)>,
+    isolate_loopback: bool,
+    use_pooling_allocator: bool,
+    pool_config: Option<WasiPoolConfig>,
     disk_latency: Option<DiskLatencyModel>,
     disk_faults: Option<DiskFaultConfig>,
     config_error: Option<String>,
@@ -65,6 +74,11 @@ impl ClusterTestHarness {
             fuzz_window_ms: 120,
             tcp_pathology: TcpPathologyConfig::default(),
             udp_pathology: UdpPathologyConfig::default(),
+            grey_failure: GreyFailureConfig::default(),
+            swizzle_clog: None,
+            isolate_loopback: false,
+            use_pooling_allocator: false,
+            pool_config: None,
             disk_latency: None,
             disk_faults: None,
             config_error: None,
@@ -217,6 +231,7 @@ impl ClusterTestHarness {
             wasm_bytes: wasm_bytes.into(),
             args,
             env,
+            stdin: Vec::new(),
             fuel_override: None,
             vfs,
             clock_offset_ns: 0,
@@ -251,6 +266,48 @@ impl ClusterTestHarness {
         self
     }
 
+    /// Sets deterministic stdin bytes for the most recently added node.
+    pub fn with_last_node_stdin(mut self, stdin: impl Into<Vec<u8>>) -> Self {
+        if let Some(last) = self.nodes.last_mut() {
+            last.stdin = stdin.into();
+        } else if self.config_error.is_none() {
+            self.config_error =
+                Some("with_last_node_stdin called before adding any node".to_string());
+        }
+        self
+    }
+
+    /// Configures HotOS '17 grey-failure pathologies (asymmetric drops, Pareto tail, slow-loris, bandwidth).
+    pub fn grey_failure(mut self, cfg: GreyFailureConfig) -> Self {
+        self.grey_failure = cfg;
+        self
+    }
+
+    /// Enables FoundationDB-style rolling SwizzleClog rotations every `interval_ms` virtual ms.
+    pub fn swizzle_clog(mut self, cfg: SwizzleClogConfig, interval_ms: u64) -> Self {
+        self.swizzle_clog = Some((cfg, interval_ms));
+        self
+    }
+
+    /// Enables per-node loopback isolation (`NodeNetNs` + `10.0.<hi>.<lo>` cluster IPs).
+    pub fn isolate_loopback(mut self, enabled: bool) -> Self {
+        self.isolate_loopback = enabled;
+        self
+    }
+
+    /// Enables Wasmtime's pre-allocated pooling allocator for component instantiation.
+    pub fn use_pooling_allocator(mut self, enabled: bool) -> Self {
+        self.use_pooling_allocator = enabled;
+        self
+    }
+
+    /// Configures explicit Wasmtime pooling allocator limits (implies pooling enabled).
+    pub fn pool_config(mut self, cfg: WasiPoolConfig) -> Self {
+        self.use_pooling_allocator = true;
+        self.pool_config = Some(cfg);
+        self
+    }
+
     /// Appends an explicit scheduled [`WasiClusterFault`] to the test run.
     pub fn fault(mut self, fault: WasiClusterFault) -> Self {
         self.faults.push(fault);
@@ -273,7 +330,14 @@ impl ClusterTestHarness {
 
     fn compile_once(&self) -> Result<(wasmtime::Engine, Vec<Component>), DetError> {
         self.validate()?;
-        let engine = build_wasi_component_engine()?;
+        let engine = if self.use_pooling_allocator || self.pool_config.is_some() {
+            build_wasi_component_engine_with_pool_config(
+                true,
+                self.pool_config.unwrap_or_default(),
+            )?
+        } else {
+            build_wasi_component_engine()?
+        };
         let mut compiled: BTreeMap<[u8; 32], Component> = BTreeMap::new();
         let mut components = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
@@ -309,6 +373,8 @@ impl ClusterTestHarness {
         sockets.set_pathology_seed(seed);
         sockets.set_tcp_pathology(self.tcp_pathology.clone());
         sockets.set_udp_pathology(self.udp_pathology.clone());
+        sockets.set_grey_failure(self.grey_failure.clone());
+        sockets.set_loopback_isolated(self.isolate_loopback);
 
         let mut prepared = Vec::with_capacity(self.nodes.len());
         for (node, comp) in self.nodes.iter().zip(components.iter()) {
@@ -329,6 +395,7 @@ impl ClusterTestHarness {
                     node_id: node.id,
                     args: full_args,
                     env: node.env.clone(),
+                    stdin: node.stdin.clone(),
                     fuel_budget: node.fuel_override.unwrap_or(self.default_fuel),
                     clock_offset_ns: node.clock_offset_ns,
                     clock_drift_ppm: node.clock_drift_ppm,
@@ -359,26 +426,44 @@ impl ClusterTestHarness {
         }
         sort_cluster_faults(&mut all_faults);
 
-        let (outcomes, _, final_sockets) = match self.wasi_version {
+        let (outcomes, _, final_sockets, prior_assertions) = match self.wasi_version {
             WasiVersion::P2 => {
                 let mut cluster = DetWasiP2Cluster::new(engine.clone(), SimTimeNs::ZERO, sockets);
+                if let Some((ref sc, interval_ms)) = self.swizzle_clog {
+                    cluster.set_swizzle_clog(*sc, interval_ms);
+                }
                 for (cfg, comp, vfs) in prepared {
                     cluster.add_node(cfg, comp, vfs);
                 }
                 for f in &all_faults {
                     cluster.schedule_fault(f.clone());
                 }
-                cluster.run(self.max_rounds)?
+                let prior_handle = cluster.prior_assertions.clone();
+                let (o, v, s) = cluster.run(self.max_rounds)?;
+                let prior = prior_handle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                (o, v, s, prior)
             }
             WasiVersion::P3 => {
                 let mut cluster = DetWasiP3Cluster::new(engine.clone(), SimTimeNs::ZERO, sockets);
+                if let Some((ref sc, interval_ms)) = self.swizzle_clog {
+                    cluster.set_swizzle_clog(*sc, interval_ms);
+                }
                 for (cfg, comp, vfs) in prepared {
                     cluster.add_node(cfg, comp, vfs);
                 }
                 for f in &all_faults {
                     cluster.schedule_fault(f.clone());
                 }
-                cluster.run(self.max_rounds)?
+                let prior_handle = cluster.prior_assertions.clone();
+                let (o, v, s) = cluster.run(self.max_rounds)?;
+                let prior = prior_handle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                (o, v, s, prior)
             }
         };
         let final_sockets_merkle = final_sockets.merkle_root();
@@ -391,7 +476,7 @@ impl ClusterTestHarness {
             outcomes,
             final_sockets_merkle,
             trace_entries,
-            prior_assertions: detwasm_sim::AssertionMatrix::default(),
+            prior_assertions,
         })
     }
 
@@ -480,5 +565,26 @@ mod tests {
         let h = ClusterTestHarness::new(Seed64(1)).with_last_node_fuel(1_000);
         let err = h.run().expect_err("must report missing node error");
         assert!(err.to_string().contains("with_last_node_fuel"));
+    }
+
+    #[test]
+    fn harness_with_last_node_stdin_without_node_reports_error() {
+        let h = ClusterTestHarness::new(Seed64(1)).with_last_node_stdin(b"hello".to_vec());
+        let err = h.run().unwrap_err();
+        assert!(err.to_string().contains("with_last_node_stdin"));
+    }
+
+    #[test]
+    fn harness_builder_wires_grey_failure_swizzle_isolation_and_pooling() {
+        let h = ClusterTestHarness::new(Seed64(7))
+            .grey_failure(GreyFailureConfig::default())
+            .swizzle_clog(SwizzleClogConfig::default(), 250)
+            .isolate_loopback(true)
+            .use_pooling_allocator(true)
+            .pool_config(WasiPoolConfig::default());
+        assert!(h.isolate_loopback);
+        assert!(h.use_pooling_allocator);
+        assert!(h.pool_config.is_some());
+        assert!(h.swizzle_clog.is_some());
     }
 }

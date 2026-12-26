@@ -867,8 +867,10 @@ impl clocks::monotonic_clock::HostWithStore<DetWasiP3Host> for P3HostData {
     ) -> wasmtime::Result<()> {
         let (global_when, timer_id, deadlines, shared) = accessor.with(|mut store| {
             let host = store.get();
-            host.virtual_sleeps += 1;
             let gw = local_monotonic_to_global_ns(when, host.clock_offset_ns, host.clock_drift_ppm);
+            if gw > host.now_ns() {
+                host.virtual_sleeps += 1;
+            }
             let tid = host.next_timer_id;
             host.next_timer_id = host.next_timer_id.wrapping_add(1).max(1);
             (gw, tid, host.wait_deadlines.clone(), host.shared.clone())
@@ -3398,6 +3400,12 @@ impl sockets::ip_name_lookup::HostWithStore<DetWasiP3Host> for P3HostData {
                     )),
                 })
                 .collect())),
+            Err(SocketErr::InvalidArgument) => {
+                Ok(Err(sockets::ip_name_lookup::ErrorCode::InvalidArgument))
+            }
+            Err(SocketErr::WouldBlock) => Ok(Err(
+                sockets::ip_name_lookup::ErrorCode::TemporaryResolverFailure,
+            )),
             Err(_) => Ok(Err(sockets::ip_name_lookup::ErrorCode::NameUnresolvable)),
         }
     }

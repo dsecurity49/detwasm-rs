@@ -1073,6 +1073,48 @@ pub(crate) fn validate_symlink_target(target: &str) -> Result<(), VfsError> {
     Ok(())
 }
 
+/// Compact deterministic resource table mapping wrapping non-zero `u32` handles to values.
+#[derive(Debug, Clone)]
+pub(crate) struct RepTable<T> {
+    next_rep: u32,
+    entries: std::collections::BTreeMap<u32, T>,
+}
+
+impl<T> Default for RepTable<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
+impl<T> RepTable<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_rep: 1,
+            entries: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, value: T) -> u32 {
+        let rep = self.next_rep;
+        self.next_rep = self.next_rep.wrapping_add(1).max(1);
+        self.entries.insert(rep, value);
+        rep
+    }
+
+    pub(crate) fn get(&self, rep: u32) -> Option<&T> {
+        self.entries.get(&rep)
+    }
+
+    pub(crate) fn get_mut(&mut self, rep: u32) -> Option<&mut T> {
+        self.entries.get_mut(&rep)
+    }
+
+    pub(crate) fn remove(&mut self, rep: u32) -> Option<T> {
+        self.entries.remove(&rep)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
