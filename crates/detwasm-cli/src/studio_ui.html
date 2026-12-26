@@ -108,9 +108,10 @@
       <span>MERKLE <b id="merkle">-</b></span>
       <span>SCRUB <b id="scrubUs">0us</b></span>
       <span>HB <b id="heartbeat">0</b></span>
-      <span id="status" class="ok">CONNECTED</span>
+      <span id="status">CONNECTING...</span>
     </div>
   </header>
+  <div id="violationBanner" style="display:none;padding:10px 18px;background:#3b1720;border-bottom:1px solid #f87171;color:#fecdd3;font-size:12px;"></div>
   <main>
     <section>
       <h2>Cluster Topology &amp; CoW State</h2>
@@ -160,6 +161,14 @@
     $("faults").textContent = `Faults: ${frame.fault_count} | Violations: ${frame.violation_count} | Checkpoints: ${frame.checkpoints_cached}`;
     $("status").textContent = frame.violation_count > 0 ? "VIOLATION" : "OK";
     $("status").className = frame.violation_count > 0 ? "viol" : "ok";
+    const vBanner = $("violationBanner");
+    if (frame.violation_message) {
+      vBanner.textContent = "VIOLATION: " + frame.violation_message;
+      vBanner.style.display = "block";
+    } else {
+      vBanner.textContent = "";
+      vBanner.style.display = "none";
+    }
 
     const diffs = frame.memory_diffs || [];
     $("memDiffs").textContent = diffs.length === 0
@@ -275,8 +284,37 @@
   }, 67);
 
   const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${wsProto}//${location.host}/ws?token=${encodeURIComponent(token)}`);
-  ws.onmessage = (ev) => renderFrame(JSON.parse(ev.data));
+  let wsRetryMs = 500;
+  function connectWs() {
+    const ws = new WebSocket(`${wsProto}//${location.host}/ws?token=${encodeURIComponent(token)}`);
+    ws.onopen = () => {
+      wsRetryMs = 500;
+      if ($("status").textContent === "CONNECTING..." || $("status").textContent === "DISCONNECTED") {
+        $("status").textContent = "CONNECTED";
+        $("status").className = "ok";
+      }
+    };
+    ws.onmessage = (ev) => {
+      try {
+        renderFrame(JSON.parse(ev.data));
+      } catch (err) {
+        $("status").textContent = "PARSE ERROR";
+        $("status").className = "viol";
+      }
+    };
+    ws.onerror = () => {
+      $("status").textContent = "WS ERROR";
+      $("status").className = "viol";
+    };
+    ws.onclose = () => {
+      $("status").textContent = "DISCONNECTED";
+      $("status").className = "viol";
+      const delay = wsRetryMs;
+      wsRetryMs = Math.min(5000, wsRetryMs * 2);
+      setTimeout(connectWs, delay);
+    };
+  }
+  connectWs();
   scrubTo(0);
 </script>
 </body>

@@ -54,6 +54,22 @@ pub(crate) fn build_cluster_from_blueprint(
     )
 }
 
+/// Applies any recorded guided-swarm [`detwasm_verify::BranchStep`] transitions due at or before
+/// `cluster.steps_executed`, advancing `chain_cursor` monotonically.
+fn apply_due_branch_steps<N: detwasm_sim::SimNode>(
+    cluster: &mut SimCluster<N>,
+    branch_chain: &[detwasm_verify::BranchStep],
+    chain_cursor: &mut usize,
+) {
+    while *chain_cursor < branch_chain.len()
+        && branch_chain[*chain_cursor].at_step <= cluster.steps_executed
+    {
+        let st = &branch_chain[*chain_cursor];
+        cluster.apply_branch_replay(st.branch_seed, st.chaos.clone());
+        *chain_cursor += 1;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_cluster_from_blueprint_with_rng_version(
     blueprint: &WasmActorBlueprint,
@@ -333,7 +349,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                         num_nodes: nodes,
                         bug_mode,
                         max_steps: steps,
-                        chaos: first.chaos_used.clone().unwrap_or(chaos),
+                        chaos: first.chaos_used.clone().unwrap_or_else(|| chaos.clone()),
                         original_fault_count: first.recorded_faults.len(),
                         fault_tape: first.recorded_faults.clone(),
                         replay_anchored: false,
@@ -396,6 +412,38 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                             )
                         })
                         .collect();
+                    let trace_tail: Vec<crate::triage::TriageTraceRow> =
+                        match build_cluster_from_blueprint(
+                            &blueprint,
+                            first.seed,
+                            nodes,
+                            bug_mode,
+                            first.chaos_used.clone().unwrap_or_else(|| chaos.clone()),
+                            FaultTapeMode::Replay(first.recorded_faults.clone()),
+                            max_memory_bytes,
+                        ) {
+                            Ok(mut tc) => {
+                                tc.enable_trace_recording(true);
+                                let mut tc_chain_cursor = 0usize;
+                                while tc.steps_executed < steps {
+                                    apply_due_branch_steps(
+                                        &mut tc,
+                                        &first.branch_chain,
+                                        &mut tc_chain_cursor,
+                                    );
+                                    match tc.step_once() {
+                                        Ok(true) if tc.violations.is_empty() => {}
+                                        _ => break,
+                                    }
+                                }
+                                let start = tc.trace_entries.len().saturating_sub(32);
+                                tc.trace_entries[start..]
+                                    .iter()
+                                    .map(crate::triage::TriageTraceRow::from_entry)
+                                    .collect()
+                            }
+                            Err(_) => Vec::new(),
+                        };
                     let bundle = TriageBundle {
                         schema_version: TRIAGE_BUNDLE_SCHEMA_VERSION,
                         tool_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -408,7 +456,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                         violation_message: first.violation.message.clone(),
                         fault_count: first.recorded_faults.len(),
                         fault_summary,
-                        trace_tail: Vec::new(),
+                        trace_tail,
                         symbolized_frames: frames,
                         assertion_matrix: assertions_matrix.entries.values().cloned().collect(),
                         truncated: false,
@@ -536,13 +584,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             } else {
                 let mut chain_cursor = 0usize;
                 while c.steps_executed < art.max_steps {
-                    while chain_cursor < art.branch_chain.len()
-                        && art.branch_chain[chain_cursor].at_step <= c.steps_executed
-                    {
-                        let st = &art.branch_chain[chain_cursor];
-                        c.apply_branch_replay(st.branch_seed, st.chaos.clone());
-                        chain_cursor += 1;
-                    }
+                    apply_due_branch_steps(&mut c, &art.branch_chain, &mut chain_cursor);
                     let prev_trace_len = c.trace_entries.len();
                     if !c.step_once()? {
                         break;
@@ -609,13 +651,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     } else {
                         let mut chain_cursor = 0usize;
                         while ctrl.steps_executed < art.max_steps {
-                            while chain_cursor < art.branch_chain.len()
-                                && art.branch_chain[chain_cursor].at_step <= ctrl.steps_executed
-                            {
-                                let st = &art.branch_chain[chain_cursor];
-                                ctrl.apply_branch_replay(st.branch_seed, st.chaos.clone());
-                                chain_cursor += 1;
-                            }
+                            apply_due_branch_steps(&mut ctrl, &art.branch_chain, &mut chain_cursor);
                             if !ctrl.step_once()? || !ctrl.violations.is_empty() {
                                 break;
                             }
@@ -890,13 +926,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 } else {
                     let mut chain_cursor = 0usize;
                     while c.steps_executed < art.max_steps {
-                        while chain_cursor < art.branch_chain.len()
-                            && art.branch_chain[chain_cursor].at_step <= c.steps_executed
-                        {
-                            let st = &art.branch_chain[chain_cursor];
-                            c.apply_branch_replay(st.branch_seed, st.chaos.clone());
-                            chain_cursor += 1;
-                        }
+                        apply_due_branch_steps(&mut c, &art.branch_chain, &mut chain_cursor);
                         if !c.step_once()? || !c.violations.is_empty() {
                             break;
                         }

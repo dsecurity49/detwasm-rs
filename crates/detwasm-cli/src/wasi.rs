@@ -670,12 +670,11 @@ fn shrink_manifest_faults(
     Ok((out, evals))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn format_cluster_replay_cmd(
-    manifest: &std::path::Path,
+struct ClusterReplayCmdArgs<'a> {
+    manifest: &'a std::path::Path,
     seed: u64,
     mem_limit_mib: Option<u64>,
-    wasi: Option<&str>,
+    wasi: Option<&'a str>,
     fuzz_faults: usize,
     fuzz_window_ms: u64,
     check_isolation: bool,
@@ -684,7 +683,7 @@ fn format_cluster_replay_cmd(
     write_misdirect_ppm: Option<u32>,
     crash_corrupt_ppm: Option<u32>,
     fsync_eio_ppm: Option<u32>,
-    persistence_profile: Option<&str>,
+    persistence_profile: Option<&'a str>,
     phantom_write_ppm: Option<u32>,
     swizzle_clog_ms: Option<u64>,
     grey_pareto_ms: Option<u64>,
@@ -692,12 +691,41 @@ fn format_cluster_replay_cmd(
     grey_pareto_max_ms: Option<u64>,
     grey_bandwidth_bps: Option<u64>,
     grey_burst_bytes: Option<usize>,
-    grey_asymmetric_drop: &[String],
-    grey_slow_loris: &[String],
+    grey_asymmetric_drop: &'a [String],
+    grey_slow_loris: &'a [String],
     isolate_loopback: bool,
     pooling_allocator: bool,
     disk_fail_slow: bool,
-) -> String {
+}
+
+fn format_cluster_replay_cmd(args: &ClusterReplayCmdArgs<'_>) -> String {
+    let ClusterReplayCmdArgs {
+        manifest,
+        seed,
+        mem_limit_mib,
+        wasi,
+        fuzz_faults,
+        fuzz_window_ms,
+        check_isolation,
+        check_liveness,
+        read_bitrot_ppm,
+        write_misdirect_ppm,
+        crash_corrupt_ppm,
+        fsync_eio_ppm,
+        persistence_profile,
+        phantom_write_ppm,
+        swizzle_clog_ms,
+        grey_pareto_ms,
+        grey_pareto_alpha_x100,
+        grey_pareto_max_ms,
+        grey_bandwidth_bps,
+        grey_burst_bytes,
+        grey_asymmetric_drop,
+        grey_slow_loris,
+        isolate_loopback,
+        pooling_allocator,
+        disk_fail_slow,
+    } = *args;
     use std::fmt::Write as _;
     let mut cmd = String::from("detwasm");
     if let Some(mib) = mem_limit_mib {
@@ -1068,11 +1096,11 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             }
 
             let make_replay_cmd = |replay_seed: u64| -> String {
-                format_cluster_replay_cmd(
-                    &manifest,
-                    replay_seed,
+                format_cluster_replay_cmd(&ClusterReplayCmdArgs {
+                    manifest: &manifest,
+                    seed: replay_seed,
                     mem_limit_mib,
-                    wasi.as_deref(),
+                    wasi: wasi.as_deref(),
                     fuzz_faults,
                     fuzz_window_ms,
                     check_isolation,
@@ -1081,7 +1109,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     write_misdirect_ppm,
                     crash_corrupt_ppm,
                     fsync_eio_ppm,
-                    persistence_profile.as_deref(),
+                    persistence_profile: persistence_profile.as_deref(),
                     phantom_write_ppm,
                     swizzle_clog_ms,
                     grey_pareto_ms,
@@ -1089,12 +1117,12 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     grey_pareto_max_ms,
                     grey_bandwidth_bps,
                     grey_burst_bytes,
-                    &grey_asymmetric_drop,
-                    &grey_slow_loris,
+                    grey_asymmetric_drop: &grey_asymmetric_drop,
+                    grey_slow_loris: &grey_slow_loris,
                     isolate_loopback,
                     pooling_allocator,
                     disk_fail_slow,
-                )
+                })
             };
 
             if seeds == 1 {
@@ -1339,7 +1367,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                                         earliest_fail_offset.fetch_min(offset, Ordering::Release);
                                         failures
                                             .lock()
-                                            .unwrap()
+                                            .unwrap_or_else(|e| e.into_inner())
                                             .push((offset, seed_spec, rep, reason));
                                     }
                                 }
@@ -1358,16 +1386,16 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             });
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
-            if let Some(e) = first_err.into_inner().unwrap() {
+            if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
                 return Err(e);
             }
-            let mut nondet_list = nondet_seeds.into_inner().unwrap();
+            let mut nondet_list = nondet_seeds.into_inner().unwrap_or_else(|e| e.into_inner());
             nondet_list.sort_by_key(|(offset, _)| *offset);
             if let Some((_, bad_seed)) = nondet_list.first() {
                 eprintln!("NON-DETERMINISM DETECTED on cluster seed={bad_seed}");
                 return Ok(to_exit_code(EXIT_NONDETERMINISM));
             }
-            let mut fail_list = failures.into_inner().unwrap();
+            let mut fail_list = failures.into_inner().unwrap_or_else(|e| e.into_inner());
             fail_list.sort_by_key(|(offset, _, _, _)| *offset);
             if stop_on_first && fail_list.len() > 1 {
                 fail_list.truncate(1);
@@ -2012,33 +2040,33 @@ mod cli_unit_tests {
 
     #[test]
     fn format_cluster_replay_cmd_preserves_all_active_flags() {
-        let cmd = format_cluster_replay_cmd(
-            std::path::Path::new("cluster.json"),
-            42,
-            Some(32),
-            Some("p3"),
-            5,
-            250,
-            true,
-            true,
-            Some(100),
-            Some(200),
-            Some(300),
-            Some(400),
-            Some("ext4"),
-            Some(500),
-            Some(50),
-            Some(10),
-            Some(180),
-            Some(90),
-            Some(65536),
-            Some(4096),
-            &["0:1".to_string()],
-            &["1:2".to_string()],
-            true,
-            true,
-            true,
-        );
+        let cmd = format_cluster_replay_cmd(&ClusterReplayCmdArgs {
+            manifest: std::path::Path::new("cluster.json"),
+            seed: 42,
+            mem_limit_mib: Some(32),
+            wasi: Some("p3"),
+            fuzz_faults: 5,
+            fuzz_window_ms: 250,
+            check_isolation: true,
+            check_liveness: true,
+            read_bitrot_ppm: Some(100),
+            write_misdirect_ppm: Some(200),
+            crash_corrupt_ppm: Some(300),
+            fsync_eio_ppm: Some(400),
+            persistence_profile: Some("ext4"),
+            phantom_write_ppm: Some(500),
+            swizzle_clog_ms: Some(50),
+            grey_pareto_ms: Some(10),
+            grey_pareto_alpha_x100: Some(180),
+            grey_pareto_max_ms: Some(90),
+            grey_bandwidth_bps: Some(65536),
+            grey_burst_bytes: Some(4096),
+            grey_asymmetric_drop: &["0:1".to_string()],
+            grey_slow_loris: &["1:2".to_string()],
+            isolate_loopback: true,
+            pooling_allocator: true,
+            disk_fail_slow: true,
+        });
         for expected in [
             "--mem-limit-mib 32",
             "cluster cluster.json --seed 42",

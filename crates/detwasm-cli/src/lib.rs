@@ -353,7 +353,7 @@ pub struct ClusterArgs {
     #[arg(long, default_value_t = 120)]
     pub fuzz_window_ms: u64,
     /// Override manifest WASI version (`p2` or `p3`).
-    #[arg(long)]
+    #[arg(long, alias = "wasi-version")]
     pub wasi: Option<String>,
     /// Export parsed cluster client history in `elle-cli` / `adya`-compatible JSON format.
     #[arg(long)]
@@ -651,7 +651,7 @@ pub struct StudioArgs {
     #[arg(long, default_value = "auto")]
     pub mode: String,
     /// Optional WASI version override (`p2` or `p3`) when scrubbing a WASI cluster manifest.
-    #[arg(long)]
+    #[arg(long, alias = "wasi")]
     pub wasi_version: Option<String>,
 }
 

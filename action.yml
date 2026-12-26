@@ -155,20 +155,44 @@ runs:
           fi
         elif [ "${INPUT_COMMAND}" = "cluster" ]; then
           ARGS+=(--seeds "${INPUT_SEEDS}" --jobs "${INPUT_JOBS}")
+          if [ -n "${INPUT_REPRO}" ]; then
+            echo "::warning::repro-output is only supported for command 'swarm' and is ignored for '${INPUT_COMMAND}'"
+          fi
         elif [ "${INPUT_COMMAND}" = "run" ]; then
           ARGS+=(--nodes "${INPUT_NODES}" --steps "${INPUT_STEPS}")
+          if [ -n "${INPUT_REPRO}" ]; then
+            echo "::warning::repro-output is only supported for command 'swarm' and is ignored for '${INPUT_COMMAND}'"
+          fi
+        else
+          if [ -n "${INPUT_REPRO}" ]; then
+            echo "::warning::repro-output is only supported for command 'swarm' and is ignored for '${INPUT_COMMAND}'"
+          fi
         fi
 
-        if [ -n "${INPUT_SARIF}" ] && { [ "${INPUT_COMMAND}" = "swarm" ] || [ "${INPUT_COMMAND}" = "cluster" ]; }; then
-          ARGS+=(--sarif "${INPUT_SARIF}")
+        if [ -n "${INPUT_SARIF}" ]; then
+          if [ "${INPUT_COMMAND}" = "swarm" ] || [ "${INPUT_COMMAND}" = "cluster" ]; then
+            ARGS+=(--sarif "${INPUT_SARIF}")
+          else
+            echo "::warning::sarif-output is only supported for 'swarm' and 'cluster' and is ignored for '${INPUT_COMMAND}'"
+          fi
         fi
-        if [ -n "${INPUT_TRIAGE}" ] && { [ "${INPUT_COMMAND}" = "swarm" ] || [ "${INPUT_COMMAND}" = "cluster" ]; }; then
-          ARGS+=(--triage-bundle "${INPUT_TRIAGE}")
+        if [ -n "${INPUT_TRIAGE}" ]; then
+          if [ "${INPUT_COMMAND}" = "swarm" ] || [ "${INPUT_COMMAND}" = "cluster" ]; then
+            ARGS+=(--triage-bundle "${INPUT_TRIAGE}")
+          else
+            echo "::warning::triage-bundle is only supported for 'swarm' and 'cluster' and is ignored for '${INPUT_COMMAND}'"
+          fi
         fi
         if [ -n "${INPUT_EXTRA_ARGS}" ]; then
-          while IFS= read -r -d '' tok; do
-            [ -n "${tok}" ] && ARGS+=("${tok}")
-          done < <(printf '%s' "${INPUT_EXTRA_ARGS}" | tr '[:space:]' '\0')
+          if command -v python3 >/dev/null 2>&1; then
+            while IFS= read -r -d '' tok; do
+              ARGS+=("${tok}")
+            done < <(python3 -c 'import os, shlex, sys; [sys.stdout.buffer.write(t.encode("utf-8") + b"\0") for t in shlex.split(os.environ["INPUT_EXTRA_ARGS"])]')
+          else
+            while IFS= read -r -d '' tok; do
+              [ -n "${tok}" ] && ARGS+=("${tok}")
+            done < <(printf '%s' "${INPUT_EXTRA_ARGS}" | tr '[:space:]' '\0')
+          fi
         fi
 
         echo "Running: ${DETWASM_BIN} ${ARGS[*]}"
@@ -196,7 +220,7 @@ runs:
 
     - name: Upload simulation artifacts
       if: ${{ inputs.upload-artifacts == 'true' && (steps.run.outputs.repro_path != '' || steps.run.outputs.sarif_path != '' || steps.run.outputs.triage_path != '') }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: ${{ inputs.artifact-name != '' && inputs.artifact-name || format('detwasm-artifacts-{0}-{1}-{2}-{3}', github.run_id, github.run_attempt, github.job, strategy.job-index) }}
         path: |
