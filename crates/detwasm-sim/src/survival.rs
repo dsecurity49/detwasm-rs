@@ -166,8 +166,8 @@ impl RadixTimingWheel {
     /// Pushes a [`ScheduledEvent`] into the wheel.
     ///
     /// Events with `ev.deliver_at.0 < cur_time` (such as deferred candidates pushed back by a
-    /// non-FIFO reordering window) are inserted into a small reverse-sorted `deferred` side-buffer
-    /// in $O(W)$ time without rebuilding the full radix wheel. Because every wheel event satisfies
+    /// non-FIFO reordering window) are pushed into a `BinaryHeap` min-heap side-buffer in
+    /// $O(\log W)$ time without rebuilding the full radix wheel. Because every wheel event satisfies
     /// `deliver_at >= cur_time`, every deferred event is strictly earlier than every wheel event.
     pub fn push(&mut self, ev: ScheduledEvent) {
         let t = ev.deliver_at.0;

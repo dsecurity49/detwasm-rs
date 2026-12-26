@@ -2612,8 +2612,29 @@ impl<N: SimNode> SimCluster<N> {
             chaos: self.chaos.clone(),
             fault_mode: self.fault_mode.clone(),
             trap_policy: self.trap_policy,
-            trace_chunk: if self.record_trace_entries {
-                if self.trace_entries.len() > self.last_chunk_entries_len
+            trace_chunk: if self.record_trace_entries
+                || !self.trace_entries.is_empty()
+                || !self.trace_entries_v2.is_empty()
+            {
+                if self.trace_entries.len() < self.last_chunk_entries_len
+                    || self.trace_entries_v2.len() < self.last_chunk_entries_v2_len
+                {
+                    // External truncate/clear invalidated the cached delta cursor: rebuild root chunk.
+                    let chunk = if self.trace_entries.is_empty() && self.trace_entries_v2.is_empty()
+                    {
+                        None
+                    } else {
+                        Some(Arc::new(TraceChunk {
+                            parent: None,
+                            entries: self.trace_entries.clone(),
+                            entries_v2: self.trace_entries_v2.clone(),
+                        }))
+                    };
+                    self.last_trace_chunk = chunk.clone();
+                    self.last_chunk_entries_len = self.trace_entries.len();
+                    self.last_chunk_entries_v2_len = self.trace_entries_v2.len();
+                    chunk
+                } else if self.trace_entries.len() > self.last_chunk_entries_len
                     || self.trace_entries_v2.len() > self.last_chunk_entries_v2_len
                 {
                     let chunk = Arc::new(TraceChunk {
@@ -2630,6 +2651,9 @@ impl<N: SimNode> SimCluster<N> {
                     self.last_trace_chunk.clone()
                 }
             } else {
+                self.last_trace_chunk = None;
+                self.last_chunk_entries_len = 0;
+                self.last_chunk_entries_v2_len = 0;
                 None
             },
             net_frames_len: self.net_frames.len_bytes(),
@@ -2883,7 +2907,7 @@ impl<N: SimNode> SimCluster<N> {
         self.fault_mode = st.fault_mode.clone();
         self.trap_policy = st.trap_policy;
         self.violations = st.violations.clone();
-        if self.record_trace_entries || st.trace_chunk.is_some() {
+        if st.trace_chunk.is_some() || (st.trace_entries_len == 0 && st.trace_entries_v2_len == 0) {
             if TraceChunk::is_ancestor_or_eq(
                 st.trace_chunk.as_ref(),
                 self.last_trace_chunk.as_ref(),
@@ -2901,8 +2925,12 @@ impl<N: SimNode> SimCluster<N> {
             self.last_chunk_entries_len = self.trace_entries.len();
             self.last_chunk_entries_v2_len = self.trace_entries_v2.len();
         } else {
+            // Deserialized snapshot without in-memory TraceChunk: truncate and reset chunk cursor.
             self.trace_entries.truncate(st.trace_entries_len);
             self.trace_entries_v2.truncate(st.trace_entries_v2_len);
+            self.last_trace_chunk = None;
+            self.last_chunk_entries_len = 0;
+            self.last_chunk_entries_v2_len = 0;
         }
         self.last_step_v2_idx = None;
         self.last_merkle_root = snap.cluster_hash.0;
@@ -5099,5 +5127,44 @@ mod tests {
             d1.entries["shared_pass"].status,
             AssertionStatus::AlwaysPassed
         );
+    }
+
+    #[test]
+    fn b9_trace_chunk_handles_recording_toggle_and_external_clear_across_branches() {
+        let seed = Seed64(909);
+        let nodes = vec![
+            MockNode::new(NodeId(0), seed, 1),
+            MockNode::new(NodeId(1), seed, 2),
+        ];
+        let mut c = SimCluster::new(seed, nodes, quiet_chaos(), 0).unwrap();
+        c.enable_trace_recording(true);
+        for _ in 0..5 {
+            c.step_once().unwrap();
+        }
+        let expected_prefix = c.trace_entries.clone();
+        let (s1, _) = c.snapshot(None).unwrap();
+
+        // Toggle recording off, take s2, toggle back on, run sibling, and restore s2.
+        c.enable_trace_recording(false);
+        let (s2, _) = c.snapshot(Some(s1)).unwrap();
+        c.enable_trace_recording(true);
+        for _ in 0..3 {
+            c.step_once().unwrap();
+        }
+        let (s_branch, _) = c.snapshot(Some(s2)).unwrap();
+        c.restore(s2).unwrap();
+        assert_eq!(c.trace_entries, expected_prefix);
+
+        // External clear followed by new steps + snapshot must rebuild a clean root chunk.
+        c.trace_entries.clear();
+        c.trace_entries_v2.clear();
+        c.step_once().unwrap();
+        let cleared_entries = c.trace_entries.clone();
+        let (s_cleared, _) = c.snapshot(None).unwrap();
+
+        c.restore(s_branch).unwrap();
+        assert!(c.trace_entries.len() > expected_prefix.len());
+        c.restore(s_cleared).unwrap();
+        assert_eq!(c.trace_entries, cleared_entries);
     }
 }
