@@ -3666,11 +3666,15 @@ impl DetVfs {
                 && bytes != canonical
             {
                 *bytes = canonical.clone();
+                if let Some(cf) = self.cache_files.get_mut(p) {
+                    cf.data = canonical.clone();
+                }
             }
         }
         self.orphan_inodes.clear();
         self.orphan_times.clear();
         self.open_inode_refs.clear();
+        self.inode_errseq.clear();
         let live_ino_lens: BTreeMap<u64, usize> = self
             .durable_files
             .iter()
@@ -5954,6 +5958,13 @@ mod tests {
         assert!(vfs.check_and_advance_errseq(ino, &mut fd1_cursor));
         assert!(!vfs.check_and_advance_errseq(ino, &mut fd1_cursor));
         assert!(vfs.check_and_advance_errseq(ino, &mut fd2_cursor));
+        let mut crash_rng = Seed64(2).derive_disk_rng(NodeId(0));
+        vfs.crash_power_loss(&mut crash_rng, &DiskFaultConfig::default());
+        assert_eq!(
+            vfs.current_errseq(ino),
+            0,
+            "volatile errseq_t state must clear on power loss"
+        );
 
         // sync_dir phantom_write_prob_ppm = 1_000_000 returns Ok(()) while dropping pending mkdir on crash.
         let mut pvfs = DetVfs::new();
