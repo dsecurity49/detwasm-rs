@@ -118,6 +118,8 @@ pub enum TcpRfcState {
     Listen,
     /// Outbound SYN sent; awaiting handshake completion.
     SynSent,
+    /// Inbound SYN accepted into listener backlog; awaiting `accept()`.
+    SynReceived,
     /// Full-duplex established TCP connection.
     Established,
     /// Local write side closed (`FIN` sent); awaiting peer `FIN`.
@@ -287,6 +289,10 @@ struct TcpSocketState {
     pending_rst: Option<(SimTimeNs, NodeId)>,
     #[serde(default)]
     connect_ready_at: Option<SimTimeNs>,
+    #[serde(default)]
+    ever_connected: bool,
+    #[serde(default)]
+    in_accept_queue: bool,
     options: TcpSocketOptions,
 }
 
@@ -360,6 +366,9 @@ pub struct UdpPathologyConfig {
     pub loss_ppm: u32,
     /// Probability (`0..=1_000_000`) of duplicating (replaying) a delivered UDP datagram.
     pub duplicate_ppm: u32,
+    /// Maximum random delivery jitter in nanoseconds applied to cross-node UDP datagrams.
+    #[serde(default)]
+    pub max_jitter_ns: u64,
 }
 
 /// Protocol-honest network pathology knobs applied to **TCP** streams.
@@ -568,106 +577,100 @@ impl DetSocketHub {
         self.pathology_rng = DetRng::restore(&snap.pathology_rng);
     }
 
-    /// Computes the canonical BLAKE3 Merkle digest of all sockets, queues, partitions, and DNS state.
-    pub fn merkle_root(&self) -> PageHash {
-        fn hash_addr(h: &mut blake3::Hasher, a: &VirtAddr) {
-            match a.ip {
-                VirtIp::V4(octets) => {
-                    h.update(&[4]);
-                    h.update(&octets);
-                }
-                VirtIp::V6(segs) => {
-                    h.update(&[6]);
-                    for s in segs {
-                        h.update(&s.to_le_bytes());
-                    }
+    fn hash_addr(h: &mut blake3::Hasher, a: &VirtAddr) {
+        match a.ip {
+            VirtIp::V4(octets) => {
+                h.update(&[4]);
+                h.update(&octets);
+            }
+            VirtIp::V6(segs) => {
+                h.update(&[6]);
+                for s in segs {
+                    h.update(&s.to_le_bytes());
                 }
             }
-            h.update(&a.port.to_le_bytes());
         }
-        let mut h = blake3::Hasher::new();
-        h.update(b"detwasm-sockets-v8");
-        h.update(&(self.max_recv_buf_bytes as u64).to_le_bytes());
-        h.update(&self.default_delay_ns.to_le_bytes());
-        h.update(&self.next_id.to_le_bytes());
-        h.update(&self.next_ephemeral_port.to_le_bytes());
+        h.update(&a.port.to_le_bytes());
+    }
 
-        h.update(&(self.sockets.len() as u64).to_le_bytes());
-        for (id, st) in &self.sockets {
-            h.update(&id.0.to_le_bytes());
-            h.update(&st.owner.0.to_le_bytes());
-            h.update(&[st.is_v6 as u8]);
-            match &st.phase {
-                TcpPhase::Unbound => {
-                    h.update(&[0]);
-                }
-                TcpPhase::Binding { local } => {
-                    h.update(&[1]);
-                    hash_addr(&mut h, local);
-                }
-                TcpPhase::Bound { local } => {
-                    h.update(&[2]);
-                    hash_addr(&mut h, local);
-                }
-                TcpPhase::ListenPending { local, backlog } => {
-                    h.update(&[3]);
-                    hash_addr(&mut h, local);
-                    h.update(&(*backlog as u64).to_le_bytes());
-                }
-                TcpPhase::Listening { local, backlog } => {
-                    h.update(&[4]);
-                    hash_addr(&mut h, local);
-                    h.update(&(*backlog as u64).to_le_bytes());
-                }
-                TcpPhase::Connecting { local, remote } => {
-                    h.update(&[5]);
-                    hash_addr(&mut h, local);
-                    hash_addr(&mut h, remote);
-                }
-                TcpPhase::Connected {
-                    local,
-                    remote,
-                    peer,
-                } => {
-                    h.update(&[6]);
-                    hash_addr(&mut h, local);
-                    hash_addr(&mut h, remote);
-                    h.update(&peer.0.to_le_bytes());
-                }
-                TcpPhase::Closed => {
-                    h.update(&[7]);
-                }
+    fn hash_tcp_socket(h: &mut blake3::Hasher, id: SocketId, st: &TcpSocketState) {
+        h.update(&id.0.to_le_bytes());
+        h.update(&st.owner.0.to_le_bytes());
+        h.update(&[st.is_v6 as u8]);
+        match &st.phase {
+            TcpPhase::Unbound => {
+                h.update(&[0]);
             }
-            h.update(&(st.accept_queue.len() as u64).to_le_bytes());
-            for acc in &st.accept_queue {
-                h.update(&acc.0.to_le_bytes());
+            TcpPhase::Binding { local } => {
+                h.update(&[1]);
+                Self::hash_addr(h, local);
             }
-            h.update(&(st.in_flight.len() as u64).to_le_bytes());
-            for (at, seg) in &st.in_flight {
-                h.update(&at.0.to_le_bytes());
-                h.update(&(seg.len() as u64).to_le_bytes());
-                h.update(seg);
+            TcpPhase::Bound { local } => {
+                h.update(&[2]);
+                Self::hash_addr(h, local);
             }
-            h.update(&(st.recv_buf.len() as u64).to_le_bytes());
-            let (a, b) = st.recv_buf.as_slices();
-            h.update(a);
-            h.update(b);
-            h.update(&[
-                u8::from(st.read_shutdown),
-                u8::from(st.write_shutdown),
-                u8::from(st.peer_closed),
-                u8::from(st.peer_reset),
-                u8::from(st.options.keep_alive_enabled),
-                st.options.hop_limit,
-            ]);
-            h.update(&st.options.keep_alive_idle_ns.to_le_bytes());
-            h.update(&st.options.keep_alive_interval_ns.to_le_bytes());
-            h.update(&st.options.keep_alive_count.to_le_bytes());
-            h.update(&st.options.recv_buf_size.to_le_bytes());
-            h.update(&st.options.send_buf_size.to_le_bytes());
-            h.update(&st.options.listen_backlog_size.to_le_bytes());
-            h.update(&st.last_activity_ns.to_le_bytes());
-            match st.pending_fin {
+            TcpPhase::ListenPending { local, backlog } => {
+                h.update(&[3]);
+                Self::hash_addr(h, local);
+                h.update(&(*backlog as u64).to_le_bytes());
+            }
+            TcpPhase::Listening { local, backlog } => {
+                h.update(&[4]);
+                Self::hash_addr(h, local);
+                h.update(&(*backlog as u64).to_le_bytes());
+            }
+            TcpPhase::Connecting { local, remote } => {
+                h.update(&[5]);
+                Self::hash_addr(h, local);
+                Self::hash_addr(h, remote);
+            }
+            TcpPhase::Connected {
+                local,
+                remote,
+                peer,
+            } => {
+                h.update(&[6]);
+                Self::hash_addr(h, local);
+                Self::hash_addr(h, remote);
+                h.update(&peer.0.to_le_bytes());
+            }
+            TcpPhase::Closed => {
+                h.update(&[7]);
+            }
+        }
+        h.update(&(st.accept_queue.len() as u64).to_le_bytes());
+        for acc in &st.accept_queue {
+            h.update(&acc.0.to_le_bytes());
+        }
+        h.update(&(st.in_flight.len() as u64).to_le_bytes());
+        for (at, seg) in &st.in_flight {
+            h.update(&at.0.to_le_bytes());
+            h.update(&(seg.len() as u64).to_le_bytes());
+            h.update(seg);
+        }
+        h.update(&(st.recv_buf.len() as u64).to_le_bytes());
+        let (a, b) = st.recv_buf.as_slices();
+        h.update(a);
+        h.update(b);
+        h.update(&[
+            u8::from(st.read_shutdown),
+            u8::from(st.write_shutdown),
+            u8::from(st.peer_closed),
+            u8::from(st.peer_reset),
+            u8::from(st.ever_connected),
+            u8::from(st.in_accept_queue),
+            u8::from(st.options.keep_alive_enabled),
+            st.options.hop_limit,
+        ]);
+        h.update(&st.options.keep_alive_idle_ns.to_le_bytes());
+        h.update(&st.options.keep_alive_interval_ns.to_le_bytes());
+        h.update(&st.options.keep_alive_count.to_le_bytes());
+        h.update(&st.options.recv_buf_size.to_le_bytes());
+        h.update(&st.options.send_buf_size.to_le_bytes());
+        h.update(&st.options.listen_backlog_size.to_le_bytes());
+        h.update(&st.last_activity_ns.to_le_bytes());
+        for opt in [st.pending_fin, st.pending_rst] {
+            match opt {
                 Some((at, src_owner)) => {
                     h.update(&[1]);
                     h.update(&at.0.to_le_bytes());
@@ -677,111 +680,70 @@ impl DetSocketHub {
                     h.update(&[0]);
                 }
             }
-            match st.pending_rst {
-                Some((at, src_owner)) => {
-                    h.update(&[1]);
-                    h.update(&at.0.to_le_bytes());
-                    h.update(&src_owner.0.to_le_bytes());
-                }
-                None => {
-                    h.update(&[0]);
-                }
+        }
+        match st.connect_ready_at {
+            Some(at) => {
+                h.update(&[1]);
+                h.update(&at.0.to_le_bytes());
             }
-            match st.connect_ready_at {
-                Some(at) => {
-                    h.update(&[1]);
-                    h.update(&at.0.to_le_bytes());
-                }
-                None => {
-                    h.update(&[0]);
-                }
+            None => {
+                h.update(&[0]);
             }
         }
+    }
 
-        h.update(&(self.listeners.len() as u64).to_le_bytes());
-        for ((node, addr), sid) in &self.listeners {
-            h.update(&node.0.to_le_bytes());
-            hash_addr(&mut h, addr);
-            h.update(&sid.0.to_le_bytes());
-        }
-        h.update(&(self.bound_addrs.len() as u64).to_le_bytes());
-        for ((node, addr), sid) in &self.bound_addrs {
-            h.update(&node.0.to_le_bytes());
-            hash_addr(&mut h, addr);
-            h.update(&sid.0.to_le_bytes());
-        }
-
-        h.update(&(self.udp_sockets.len() as u64).to_le_bytes());
-        for (id, st) in &self.udp_sockets {
-            h.update(&id.0.to_le_bytes());
-            h.update(&st.owner.0.to_le_bytes());
-            h.update(&[st.is_v6 as u8]);
-            match &st.phase {
-                UdpPhase::Unbound => {
-                    h.update(&[0]);
-                }
-                UdpPhase::Binding { local } => {
-                    h.update(&[1]);
-                    hash_addr(&mut h, local);
-                }
-                UdpPhase::Bound { local, remote } => {
-                    h.update(&[2]);
-                    hash_addr(&mut h, local);
-                    match remote {
-                        None => {
-                            h.update(&[0]);
-                        }
-                        Some(r) => {
-                            h.update(&[1]);
-                            hash_addr(&mut h, r);
-                        }
+    fn hash_udp_socket(h: &mut blake3::Hasher, id: SocketId, st: &UdpSocketState) {
+        h.update(&id.0.to_le_bytes());
+        h.update(&st.owner.0.to_le_bytes());
+        h.update(&[st.is_v6 as u8]);
+        match &st.phase {
+            UdpPhase::Unbound => {
+                h.update(&[0]);
+            }
+            UdpPhase::Binding { local } => {
+                h.update(&[1]);
+                Self::hash_addr(h, local);
+            }
+            UdpPhase::Bound { local, remote } => {
+                h.update(&[2]);
+                Self::hash_addr(h, local);
+                match remote {
+                    None => {
+                        h.update(&[0]);
+                    }
+                    Some(r) => {
+                        h.update(&[1]);
+                        Self::hash_addr(h, r);
                     }
                 }
-                UdpPhase::Closed => {
-                    h.update(&[3]);
-                }
             }
-            h.update(&(st.recv_queue.len() as u64).to_le_bytes());
-            for d in &st.recv_queue {
-                hash_addr(&mut h, &d.remote);
-                h.update(&(d.data.len() as u64).to_le_bytes());
-                h.update(&d.data);
-            }
-            h.update(&[st.options.unicast_hop_limit]);
-            h.update(&st.options.recv_buf_size.to_le_bytes());
-            h.update(&st.options.send_buf_size.to_le_bytes());
-            h.update(&(st.in_flight.len() as u64).to_le_bytes());
-            for (at, d, src_owner) in &st.in_flight {
-                h.update(&at.0.to_le_bytes());
-                h.update(&src_owner.0.to_le_bytes());
-                hash_addr(&mut h, &d.remote);
-                h.update(&(d.data.len() as u64).to_le_bytes());
-                h.update(&d.data);
+            UdpPhase::Closed => {
+                h.update(&[3]);
             }
         }
-        h.update(&(self.udp_bound.len() as u64).to_le_bytes());
-        for ((node, addr), sid) in &self.udp_bound {
-            h.update(&node.0.to_le_bytes());
-            hash_addr(&mut h, addr);
-            h.update(&sid.0.to_le_bytes());
+        h.update(&(st.recv_queue.len() as u64).to_le_bytes());
+        for d in &st.recv_queue {
+            Self::hash_addr(h, &d.remote);
+            h.update(&(d.data.len() as u64).to_le_bytes());
+            h.update(&d.data);
         }
-        h.update(&self.last_now_ns.to_le_bytes());
+        h.update(&[st.options.unicast_hop_limit]);
+        h.update(&st.options.recv_buf_size.to_le_bytes());
+        h.update(&st.options.send_buf_size.to_le_bytes());
+        h.update(&(st.in_flight.len() as u64).to_le_bytes());
+        for (at, d, src_owner) in &st.in_flight {
+            h.update(&at.0.to_le_bytes());
+            h.update(&src_owner.0.to_le_bytes());
+            Self::hash_addr(h, &d.remote);
+            h.update(&(d.data.len() as u64).to_le_bytes());
+            h.update(&d.data);
+        }
+    }
 
-        h.update(&(self.isolated_nodes.len() as u64).to_le_bytes());
-        for n in &self.isolated_nodes {
-            h.update(&n.0.to_le_bytes());
-        }
-        h.update(&(self.dns_hosts.len() as u64).to_le_bytes());
-        for (name, ips) in &self.dns_hosts {
-            h.update(&(name.len() as u64).to_le_bytes());
-            h.update(name.as_bytes());
-            h.update(&(ips.len() as u64).to_le_bytes());
-            for ip in ips {
-                hash_addr(&mut h, &VirtAddr { ip: *ip, port: 0 });
-            }
-        }
+    fn hash_pathology_and_links(&self, h: &mut blake3::Hasher) {
         h.update(&self.udp_pathology.loss_ppm.to_le_bytes());
         h.update(&self.udp_pathology.duplicate_ppm.to_le_bytes());
+        h.update(&self.udp_pathology.max_jitter_ns.to_le_bytes());
         h.update(&self.tcp_pathology.max_jitter_ns.to_le_bytes());
         h.update(&self.tcp_pathology.clog_prob_ppm.to_le_bytes());
         h.update(&self.tcp_pathology.clog_duration_ns.to_le_bytes());
@@ -834,6 +796,54 @@ impl DetSocketHub {
             detwasm_types::RngVersion::V2LemireUnbiased => 2,
         };
         h.update(&[rng_ver]);
+    }
+
+    /// Computes the canonical BLAKE3 Merkle digest of all sockets, queues, partitions, and DNS state.
+    pub fn merkle_root(&self) -> PageHash {
+        let mut h = blake3::Hasher::new();
+        h.update(b"detwasm-sockets-v8");
+        h.update(&(self.max_recv_buf_bytes as u64).to_le_bytes());
+        h.update(&self.default_delay_ns.to_le_bytes());
+        h.update(&self.next_id.to_le_bytes());
+        h.update(&self.next_ephemeral_port.to_le_bytes());
+
+        h.update(&(self.sockets.len() as u64).to_le_bytes());
+        for (&id, st) in &self.sockets {
+            Self::hash_tcp_socket(&mut h, id, st);
+        }
+        for map in [&self.listeners, &self.bound_addrs] {
+            h.update(&(map.len() as u64).to_le_bytes());
+            for ((node, addr), sid) in map {
+                h.update(&node.0.to_le_bytes());
+                Self::hash_addr(&mut h, addr);
+                h.update(&sid.0.to_le_bytes());
+            }
+        }
+        h.update(&(self.udp_sockets.len() as u64).to_le_bytes());
+        for (&id, st) in &self.udp_sockets {
+            Self::hash_udp_socket(&mut h, id, st);
+        }
+        h.update(&(self.udp_bound.len() as u64).to_le_bytes());
+        for ((node, addr), sid) in &self.udp_bound {
+            h.update(&node.0.to_le_bytes());
+            Self::hash_addr(&mut h, addr);
+            h.update(&sid.0.to_le_bytes());
+        }
+        h.update(&self.last_now_ns.to_le_bytes());
+        h.update(&(self.isolated_nodes.len() as u64).to_le_bytes());
+        for n in &self.isolated_nodes {
+            h.update(&n.0.to_le_bytes());
+        }
+        h.update(&(self.dns_hosts.len() as u64).to_le_bytes());
+        for (name, ips) in &self.dns_hosts {
+            h.update(&(name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+            h.update(&(ips.len() as u64).to_le_bytes());
+            for ip in ips {
+                Self::hash_addr(&mut h, &VirtAddr { ip: *ip, port: 0 });
+            }
+        }
+        self.hash_pathology_and_links(&mut h);
         PageHash(*h.finalize().as_bytes())
     }
 
@@ -842,11 +852,13 @@ impl DetSocketHub {
         self.loopback_isolated = isolated;
     }
 
-    /// Registers a node's deterministic [`NodeNetNs`] (`10.0.<hi>.<lo>` cluster IP + `node-{id}` DNS).
+    /// Registers a node's deterministic [`NodeNetNs`] (`10.0.<hi>.<lo>` / `fd00::` cluster IPs + `node-{id}` DNS).
     pub fn register_node_netns(&mut self, node: NodeId) -> NodeNetNs {
         let ns = NodeNetNs::for_node(node);
-        self.dns_hosts
-            .insert(format!("node-{}", node.0), vec![ns.cluster_ip]);
+        self.dns_hosts.insert(
+            format!("node-{}", node.0),
+            vec![ns.cluster_ip, VirtIp::node_cluster_ipv6(node)],
+        );
         ns
     }
 
@@ -909,6 +921,9 @@ impl DetSocketHub {
             TcpPhase::ListenPending { .. } | TcpPhase::Listening { .. } => TcpRfcState::Listen,
             TcpPhase::Connecting { .. } => TcpRfcState::SynSent,
             TcpPhase::Connected { peer, .. } => {
+                if st.in_accept_queue {
+                    return Some(TcpRfcState::SynReceived);
+                }
                 // Outbound segments/FIN are queued on the peer socket's inbound queues.
                 let outbound_in_flight = self
                     .sockets
@@ -925,7 +940,7 @@ impl DetSocketHub {
                     }
                     (false, true) => TcpRfcState::CloseWait,
                     (true, true) => {
-                        if outbound_in_flight || !st.recv_buf.is_empty() {
+                        if outbound_in_flight {
                             TcpRfcState::Closing
                         } else {
                             TcpRfcState::LastAck
@@ -933,7 +948,13 @@ impl DetSocketHub {
                     }
                 }
             }
-            TcpPhase::Closed => TcpRfcState::TimeWait,
+            TcpPhase::Closed => {
+                if st.ever_connected && !st.peer_reset {
+                    TcpRfcState::TimeWait
+                } else {
+                    TcpRfcState::Closed
+                }
+            }
         })
     }
 
@@ -1143,10 +1164,15 @@ impl DetSocketHub {
                 continue;
             }
             let data_blocked_or_clogged = peer_opt
-                .and_then(|pid| self.sockets.get(&pid).map(|p| p.owner))
-                .is_some_and(|src_owner| {
+                .and_then(|pid| {
+                    self.sockets
+                        .get(&pid)
+                        .map(|p| (p.owner, p.options.hop_limit))
+                })
+                .is_some_and(|(src_owner, hop_limit)| {
                     self.is_link_blocked(src_owner, dst_owner)
                         || self.is_link_clogged(src_owner, dst_owner, now)
+                        || (src_owner != dst_owner && hop_limit <= 1)
                 });
             let deliverable_rst_at = self
                 .sockets
@@ -1262,9 +1288,10 @@ impl DetSocketHub {
                     for (_, _, dgram) in ready {
                         if remote.is_none() || remote == Some(dgram.remote) {
                             let queued: usize = st.recv_queue.iter().map(|d| d.data.len()).sum();
-                            if queued.saturating_add(dgram.data.len())
-                                <= st.options.recv_buf_size as usize
-                            {
+                            let recv_cap = (st.options.recv_buf_size as usize)
+                                .min(self.max_recv_buf_bytes)
+                                .max(1);
+                            if queued.saturating_add(dgram.data.len()) <= recv_cap {
                                 st.recv_queue.push_back(dgram);
                                 delivered_any = true;
                             }
@@ -1647,6 +1674,8 @@ impl DetSocketHub {
                 pending_fin: None,
                 pending_rst: None,
                 connect_ready_at: None,
+                ever_connected: false,
+                in_accept_queue: false,
                 options: TcpSocketOptions::default(),
             },
         );
@@ -1766,8 +1795,12 @@ impl DetSocketHub {
         };
         let local = match phase {
             TcpPhase::Unbound => {
-                let src_ip = if self.loopback_isolated && !remote.ip.is_loopback() && !is_v6 {
-                    VirtIp::node_cluster_ipv4(owner)
+                let src_ip = if self.loopback_isolated && !remote.ip.is_loopback() {
+                    if is_v6 {
+                        VirtIp::node_cluster_ipv6(owner)
+                    } else {
+                        VirtIp::node_cluster_ipv4(owner)
+                    }
                 } else {
                     VirtIp::loopback(is_v6)
                 };
@@ -1820,12 +1853,16 @@ impl DetSocketHub {
         now: SimTimeNs,
     ) -> Result<(VirtAddr, VirtAddr), SocketErr> {
         self.last_now_ns = self.last_now_ns.max(now.0);
-        let (client_owner, local, remote, ready_at) = {
+        let (client_owner, client_hop_limit, local, remote, ready_at) = {
             let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
             match st.phase {
-                TcpPhase::Connecting { local, remote } => {
-                    (st.owner, local, remote, st.connect_ready_at)
-                }
+                TcpPhase::Connecting { local, remote } => (
+                    st.owner,
+                    st.options.hop_limit,
+                    local,
+                    remote,
+                    st.connect_ready_at,
+                ),
                 _ => return Err(SocketErr::InvalidState),
             }
         };
@@ -1837,19 +1874,19 @@ impl DetSocketHub {
             }
             return Err(SocketErr::ConnectionRefused);
         };
-        let listener_owner = self
-            .sockets
-            .get(&listener_id)
-            .ok_or(SocketErr::ConnectionRefused)?
-            .owner;
+        let (listener_owner, listener_hop_limit) = {
+            let lst = self
+                .sockets
+                .get(&listener_id)
+                .ok_or(SocketErr::ConnectionRefused)?;
+            (lst.owner, lst.options.hop_limit)
+        };
         if self.is_link_blocked(client_owner, listener_owner)
             || self.is_link_blocked(listener_owner, client_owner)
+            || (client_owner != listener_owner
+                && (client_hop_limit <= 1 || listener_hop_limit <= 1))
         {
-            if let Some(st) = self.sockets.get_mut(&id) {
-                st.phase = TcpPhase::Bound { local };
-                st.connect_ready_at = None;
-            }
-            return Err(SocketErr::ConnectionRefused);
+            return Err(SocketErr::WouldBlock);
         }
         if self.is_link_clogged(client_owner, listener_owner, now)
             || self.is_link_clogged(listener_owner, client_owner, now)
@@ -1883,6 +1920,8 @@ impl DetSocketHub {
                 peer: id,
             };
             srv.last_activity_ns = now.0;
+            srv.ever_connected = true;
+            srv.in_accept_queue = true;
             srv.options = listener_opts;
         }
         if let Some(cli) = self.sockets.get_mut(&id) {
@@ -1893,6 +1932,7 @@ impl DetSocketHub {
             };
             cli.connect_ready_at = None;
             cli.last_activity_ns = now.0;
+            cli.ever_connected = true;
         }
         if let Some(lst) = self.sockets.get_mut(&listener_id) {
             lst.accept_queue.push_back(server_sock);
@@ -1902,14 +1942,20 @@ impl DetSocketHub {
 
     /// Accepts the next queued incoming connection, inheriting listener socket options.
     pub fn accept(&mut self, listener_id: SocketId) -> Result<SocketId, SocketErr> {
-        let st = self
-            .sockets
-            .get_mut(&listener_id)
-            .ok_or(SocketErr::NotFound)?;
-        if !matches!(st.phase, TcpPhase::Listening { .. }) {
-            return Err(SocketErr::InvalidState);
+        let accepted = {
+            let st = self
+                .sockets
+                .get_mut(&listener_id)
+                .ok_or(SocketErr::NotFound)?;
+            if !matches!(st.phase, TcpPhase::Listening { .. }) {
+                return Err(SocketErr::InvalidState);
+            }
+            st.accept_queue.pop_front().ok_or(SocketErr::WouldBlock)?
+        };
+        if let Some(srv) = self.sockets.get_mut(&accepted) {
+            srv.in_accept_queue = false;
         }
-        st.accept_queue.pop_front().ok_or(SocketErr::WouldBlock)
+        Ok(accepted)
     }
 
     /// Returns remaining writable byte capacity on connected TCP socket `id`
@@ -1937,11 +1983,9 @@ impl DetSocketHub {
         if peer_st.read_shutdown || peer_st.phase == TcpPhase::Closed {
             return Err(SocketErr::ConnectionReset);
         }
-        if self.is_link_blocked(st.owner, peer_st.owner) {
-            return Ok(0);
-        }
         let inflight_bytes: usize = peer_st.in_flight.iter().map(|(_, b)| b.len()).sum();
         let cap = (peer_st.options.recv_buf_size as usize)
+            .min(st.options.send_buf_size as usize)
             .min(self.max_recv_buf_bytes)
             .max(1);
         let mut avail = cap.saturating_sub(peer_st.recv_buf.len() + inflight_bytes);
@@ -1980,12 +2024,17 @@ impl DetSocketHub {
         now: SimTimeNs,
     ) -> Result<usize, SocketErr> {
         self.last_now_ns = self.last_now_ns.max(now.0);
-        let (src_owner, peer, write_shutdown, peer_reset) = {
+        let (src_owner, peer, write_shutdown, peer_reset, send_buf_size, src_hop_limit) = {
             let st = self.sockets.get(&id).ok_or(SocketErr::NotFound)?;
             match st.phase {
-                TcpPhase::Connected { peer, .. } => {
-                    (st.owner, peer, st.write_shutdown, st.peer_reset)
-                }
+                TcpPhase::Connected { peer, .. } => (
+                    st.owner,
+                    peer,
+                    st.write_shutdown,
+                    st.peer_reset,
+                    st.options.send_buf_size,
+                    st.options.hop_limit,
+                ),
                 _ => return Err(SocketErr::InvalidState),
             }
         };
@@ -2005,18 +2054,19 @@ impl DetSocketHub {
             }
             let inflight_bytes: usize = peer_st.in_flight.iter().map(|(_, b)| b.len()).sum();
             let cap = (peer_st.options.recv_buf_size as usize)
+                .min(send_buf_size as usize)
                 .min(self.max_recv_buf_bytes)
                 .max(1);
             let avail = cap.saturating_sub(peer_st.recv_buf.len() + inflight_bytes);
             (peer_st.owner, avail)
         };
-        if self.is_link_blocked(src_owner, dst_owner) {
-            return Err(SocketErr::WouldBlock);
-        }
         if avail == 0 {
             return Err(SocketErr::WouldBlock);
         }
-        if src_owner != dst_owner
+        let delivery_held = self.is_link_blocked(src_owner, dst_owner)
+            || (src_owner != dst_owner && src_hop_limit <= 1);
+        if !delivery_held
+            && src_owner != dst_owner
             && self.tcp_pathology.rst_prob_ppm > 0
             && self
                 .pathology_rng
@@ -2102,7 +2152,7 @@ impl DetSocketHub {
         {
             deliver_at = *last_at;
         }
-        if deliver_at <= now && peer_st.in_flight.is_empty() {
+        if !delivery_held && deliver_at <= now && peer_st.in_flight.is_empty() {
             peer_st.recv_buf.extend(&data[..to_write]);
             peer_st.last_activity_ns = peer_st.last_activity_ns.max(now.0);
         } else {
@@ -2573,13 +2623,23 @@ impl DetSocketHub {
         now: SimTimeNs,
     ) -> Result<(), SocketErr> {
         self.last_now_ns = self.last_now_ns.max(now.0);
-        let (src_owner, is_v6, local, default_remote) = {
+        let (src_owner, is_v6, local, default_remote, send_buf_size, unicast_hop_limit) = {
             let st = self.udp_sockets.get(&id).ok_or(SocketErr::NotFound)?;
             match st.phase {
-                UdpPhase::Bound { local, remote } => (st.owner, st.is_v6, local, remote),
+                UdpPhase::Bound { local, remote } => (
+                    st.owner,
+                    st.is_v6,
+                    local,
+                    remote,
+                    st.options.send_buf_size,
+                    st.options.unicast_hop_limit,
+                ),
                 _ => return Err(SocketErr::InvalidState),
             }
         };
+        if data.len() > (send_buf_size as usize).max(1) {
+            return Err(SocketErr::InvalidArgument);
+        }
         if let (Some(r), Some(d)) = (default_remote, dest_override)
             && d != r
         {
@@ -2601,8 +2661,10 @@ impl DetSocketHub {
             .get(&dst_id)
             .ok_or(SocketErr::NotFound)?
             .owner;
-        if self.is_link_blocked(src_owner, dst_owner) {
-            // Partitioned UDP datagrams are deterministically dropped.
+        if self.is_link_blocked(src_owner, dst_owner)
+            || (src_owner != dst_owner && unicast_hop_limit <= 1)
+        {
+            // Partitioned or TTL-expired cross-node UDP datagrams are deterministically dropped.
             return Ok(());
         }
         let mut duplicate = false;
@@ -2620,10 +2682,10 @@ impl DetSocketHub {
             {
                 duplicate = true;
             }
-            if self.tcp_pathology.max_jitter_ns > 0 {
+            if self.udp_pathology.max_jitter_ns > 0 {
                 let jitter = self
                     .pathology_rng
-                    .gen_range_u64(0, self.tcp_pathology.max_jitter_ns);
+                    .gen_range_u64(0, self.udp_pathology.max_jitter_ns);
                 delay_ns = delay_ns.saturating_add(jitter);
             }
             if self.grey_failure.pareto_scale_ns > 0 && self.grey_failure.pareto_max_ns > 0 {
@@ -2693,9 +2755,10 @@ impl DetSocketHub {
                 };
                 if deliver_at <= now {
                     let queued: usize = dst_st.recv_queue.iter().map(|d| d.data.len()).sum();
-                    if queued.saturating_add(dgram.data.len())
-                        <= dst_st.options.recv_buf_size as usize
-                    {
+                    let recv_cap = (dst_st.options.recv_buf_size as usize)
+                        .min(self.max_recv_buf_bytes)
+                        .max(1);
+                    if queued.saturating_add(dgram.data.len()) <= recv_cap {
                         dst_st.recv_queue.push_back(dgram);
                     }
                 } else {
@@ -3147,10 +3210,12 @@ mod tests {
             hub.merkle_root(),
             "isolation state must change socket merkle root"
         );
-        assert_eq!(hub.send(cli, b"blocked"), Err(SocketErr::WouldBlock));
+        assert_eq!(hub.send(cli, b"blocked").unwrap(), 7);
+        assert_eq!(hub.recv(accepted, 64), Err(SocketErr::WouldBlock));
         hub.set_node_isolated(NodeId(1), false);
         assert_eq!(hub.send(cli, b"healed").unwrap(), 6);
-        assert_eq!(hub.recv(accepted, 64).unwrap(), b"healed");
+        assert!(hub.deliver_ready(SimTimeNs(1)));
+        assert_eq!(hub.recv(accepted, 64).unwrap(), b"blockedhealed");
     }
 
     #[test]
@@ -3454,10 +3519,13 @@ mod tests {
         let acc = hub.accept(srv).unwrap();
 
         // Block 1 -> 0 only; 0 -> 1 must still succeed.
+        // Per RFC 9293 (no instant partition oracle), cli.send() buffers into in_flight
+        // without delivering across the blocked link until healed.
         hub.set_link_partition(NodeId(1), NodeId(0), true);
         assert!(hub.is_link_blocked(NodeId(1), NodeId(0)));
         assert!(!hub.is_link_blocked(NodeId(0), NodeId(1)));
-        assert_eq!(hub.send(cli, b"blocked"), Err(SocketErr::WouldBlock));
+        assert_eq!(hub.send(cli, b"blocked").unwrap(), 7);
+        assert_eq!(hub.recv(acc, 32), Err(SocketErr::WouldBlock));
         assert_eq!(hub.send(acc, b"allowed").unwrap(), 7);
         assert_eq!(hub.recv(cli, 32).unwrap(), b"allowed");
     }
@@ -3613,6 +3681,7 @@ mod tests {
         hub.set_udp_pathology(UdpPathologyConfig {
             loss_ppm: 300_000,
             duplicate_ppm: 500_000,
+            max_jitter_ns: 0,
         });
         let rx = hub.create_udp(NodeId(0));
         let rx_addr = VirtAddr::v4([10, 0, 0, 5], 5000);
@@ -3715,7 +3784,10 @@ mod tests {
         let ns1 = hub.register_node_netns(NodeId(1));
         assert_eq!(ns0.cluster_ip, VirtIp::V4([10, 0, 0, 1]));
         assert_eq!(ns1.cluster_ip, VirtIp::V4([10, 0, 0, 2]));
-        assert_eq!(hub.resolve_dns("node-0").unwrap(), vec![ns0.cluster_ip]);
+        assert_eq!(
+            hub.resolve_dns("node-0").unwrap(),
+            vec![ns0.cluster_ip, VirtIp::node_cluster_ipv6(NodeId(0))]
+        );
 
         // Both nodes can simultaneously bind 127.0.0.1:8080 without AddressInUse!
         let lo = VirtAddr::v4([127, 0, 0, 1], 8080);
@@ -4429,5 +4501,214 @@ mod tests {
         }
         assert_eq!(chunks, payload.len());
         assert_eq!(received, payload);
+    }
+
+    #[test]
+    fn c3_blocked_link_connect_and_send_avoid_instant_partition_oracle() {
+        let mut hub = DetSocketHub::new();
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([10, 0, 0, 1], 9501);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        // Partitioned connect must stay in SynSent (WouldBlock), not fail with ConnectionRefused.
+        hub.set_link_partition(NodeId(1), NodeId(0), true);
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect(cli, addr).unwrap();
+        assert_eq!(
+            hub.finish_connect_at(cli, SimTimeNs(10)),
+            Err(SocketErr::WouldBlock)
+        );
+        assert_eq!(hub.tcp_rfc_state(cli), Some(TcpRfcState::SynSent));
+
+        // Healing the partition lets the in-progress handshake complete cleanly.
+        hub.set_link_partition(NodeId(1), NodeId(0), false);
+        hub.finish_connect_at(cli, SimTimeNs(20)).unwrap();
+        let acc = hub.accept(srv).unwrap();
+
+        // Partitioned send buffers up to send window without delivering until healed.
+        hub.set_link_partition(NodeId(1), NodeId(0), true);
+        assert!(hub.tcp_send_avail(cli).unwrap() > 0);
+        assert_eq!(hub.send_at(cli, b"queued", SimTimeNs(30)).unwrap(), 6);
+        assert_eq!(hub.recv(acc, 16), Err(SocketErr::WouldBlock));
+
+        hub.set_link_partition(NodeId(1), NodeId(0), false);
+        assert!(hub.deliver_ready(SimTimeNs(40)));
+        assert_eq!(hub.recv(acc, 16).unwrap(), b"queued");
+    }
+
+    #[test]
+    fn c4_udp_jitter_is_decoupled_from_tcp_pathology() {
+        let mut hub = DetSocketHub::new();
+        hub.set_pathology_seed(Seed64(7));
+        hub.set_tcp_pathology(TcpPathologyConfig {
+            max_jitter_ns: 50_000_000,
+            ..Default::default()
+        });
+        let rx = hub.create_udp(NodeId(0));
+        let rx_addr = VirtAddr::v4([10, 0, 0, 1], 9502);
+        hub.udp_start_bind(rx, rx_addr).unwrap();
+        hub.udp_finish_bind(rx).unwrap();
+
+        let tx = hub.create_udp(NodeId(1));
+        hub.udp_start_bind(tx, VirtAddr::v4([10, 0, 0, 2], 9503))
+            .unwrap();
+        hub.udp_finish_bind(tx).unwrap();
+        hub.udp_stream(tx, Some(rx_addr)).unwrap();
+
+        // With UDP max_jitter_ns == 0, TCP jitter must NOT delay UDP datagrams.
+        hub.udp_send_at(tx, b"fast".to_vec(), None, SimTimeNs(0))
+            .unwrap();
+        let got = hub.udp_recv(rx, 4).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].data, b"fast");
+
+        // Setting UDP max_jitter_ns delays cross-node UDP datagrams and changes merkle_root.
+        let r0 = hub.merkle_root();
+        hub.set_udp_pathology(UdpPathologyConfig {
+            loss_ppm: 0,
+            duplicate_ppm: 0,
+            max_jitter_ns: 10_000_000,
+        });
+        assert_ne!(r0, hub.merkle_root());
+        let mut delayed = false;
+        for i in 0..8u64 {
+            hub.udp_send_at(tx, b"jit".to_vec(), None, SimTimeNs(i))
+                .unwrap();
+            if hub.udp_recv(rx, 4).unwrap().is_empty() {
+                delayed = true;
+                break;
+            }
+        }
+        assert!(
+            delayed,
+            "udp_pathology.max_jitter_ns must delay UDP datagrams"
+        );
+    }
+
+    #[test]
+    fn c6_socket_buffer_limits_and_hop_limits_are_enforced() {
+        let mut hub = DetSocketHub::new();
+        hub.set_max_recv_buf_bytes(16);
+
+        // TCP send_buf_size caps send window; hop_limit == 1 expires across nodes.
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([10, 0, 0, 1], 9504);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.set_tcp_send_buf_size(cli, 4).unwrap();
+        hub.set_tcp_hop_limit(cli, 1).unwrap();
+        hub.start_connect(cli, addr).unwrap();
+        assert_eq!(hub.finish_connect(cli), Err(SocketErr::WouldBlock));
+
+        hub.set_tcp_hop_limit(cli, 2).unwrap();
+        hub.finish_connect(cli).unwrap();
+        let acc = hub.accept(srv).unwrap();
+        assert_eq!(hub.tcp_send_avail(cli).unwrap(), 4);
+        assert_eq!(hub.send(cli, b"abcdefgh").unwrap(), 4);
+        assert_eq!(hub.recv(acc, 16).unwrap(), b"abcd");
+
+        // UDP send_buf_size rejects oversized datagrams; recv_buf_size is clamped by max_recv_buf_bytes;
+        // unicast_hop_limit == 1 drops cross-node datagrams.
+        let urx = hub.create_udp(NodeId(0));
+        let uaddr = VirtAddr::v4([10, 0, 0, 1], 9505);
+        hub.udp_start_bind(urx, uaddr).unwrap();
+        hub.udp_finish_bind(urx).unwrap();
+        hub.set_udp_recv_buf_size(urx, 1024 * 1024).unwrap();
+
+        let utx = hub.create_udp(NodeId(1));
+        hub.udp_start_bind(utx, VirtAddr::v4([10, 0, 0, 2], 9506))
+            .unwrap();
+        hub.udp_finish_bind(utx).unwrap();
+        hub.udp_stream(utx, Some(uaddr)).unwrap();
+        hub.set_udp_send_buf_size(utx, 8).unwrap();
+        assert_eq!(
+            hub.udp_send(utx, vec![0u8; 9], None),
+            Err(SocketErr::InvalidArgument)
+        );
+
+        // Cross-node hop_limit == 1 drops datagram.
+        hub.set_udp_unicast_hop_limit(utx, 1).unwrap();
+        hub.udp_send(utx, vec![1u8; 8], None).unwrap();
+        assert!(hub.udp_recv(urx, 4).unwrap().is_empty());
+
+        // With hop_limit == 2, max_recv_buf_bytes (16) clamps UDP recv_queue even though SO_RCVBUF is 1 MiB.
+        hub.set_udp_unicast_hop_limit(utx, 2).unwrap();
+        hub.udp_send(utx, vec![2u8; 8], None).unwrap();
+        hub.udp_send(utx, vec![3u8; 8], None).unwrap();
+        hub.udp_send(utx, vec![4u8; 8], None).unwrap();
+        assert_eq!(hub.udp_recv(urx, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn c7_ipv6_loopback_isolation_uses_cluster_ipv6_and_dns() {
+        let mut hub = DetSocketHub::new();
+        hub.set_loopback_isolated(true);
+        hub.register_node_netns(NodeId(0));
+        hub.register_node_netns(NodeId(1));
+        let resolved = hub.resolve_dns("node-0").unwrap();
+        assert!(resolved.contains(&VirtIp::node_cluster_ipv4(NodeId(0))));
+        assert!(resolved.contains(&VirtIp::node_cluster_ipv6(NodeId(0))));
+
+        let srv = hub.create_tcp_with_family(NodeId(0), true);
+        let srv_addr = VirtAddr {
+            ip: VirtIp::node_cluster_ipv6(NodeId(0)),
+            port: 9507,
+        };
+        hub.start_bind(srv, srv_addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp_with_family(NodeId(1), true);
+        hub.start_connect(cli, srv_addr).unwrap();
+        let (local, _) = hub.finish_connect(cli).unwrap();
+        assert_eq!(local.ip, VirtIp::node_cluster_ipv6(NodeId(1)));
+    }
+
+    #[test]
+    fn c8_tcp_rfc_state_distinguishes_syn_received_closing_last_ack_and_closed() {
+        let mut hub = DetSocketHub::new();
+        // Closing an unconnected socket must yield Closed (not TimeWait).
+        let unconnected = hub.create_tcp(NodeId(0));
+        hub.close(unconnected);
+        assert_eq!(hub.tcp_rfc_state(unconnected), Some(TcpRfcState::Closed));
+
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([10, 0, 0, 1], 9508);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect(cli, addr).unwrap();
+        hub.finish_connect(cli).unwrap();
+        // Server socket sitting in accept_queue before accept() must report SynReceived.
+        let queued_srv = *hub.sockets.get(&srv).unwrap().accept_queue.front().unwrap();
+        assert_eq!(
+            hub.tcp_rfc_state(queued_srv),
+            Some(TcpRfcState::SynReceived)
+        );
+        let acc = hub.accept(srv).unwrap();
+        assert_eq!(acc, queued_srv);
+        assert_eq!(hub.tcp_rfc_state(acc), Some(TcpRfcState::Established));
+
+        // Unread bytes in recv_buf must NOT force Closing when peer FIN arrived and outbound FIN was ACKed.
+        hub.send(cli, b"hello").unwrap();
+        hub.shutdown(cli, false, true).unwrap();
+        assert_eq!(hub.tcp_rfc_state(acc), Some(TcpRfcState::CloseWait));
+        hub.shutdown(acc, false, true).unwrap();
+        assert_eq!(hub.tcp_rfc_state(acc), Some(TcpRfcState::LastAck));
+
+        // Closing a connected socket normally enters TimeWait.
+        hub.close(cli);
+        assert_eq!(hub.tcp_rfc_state(cli), Some(TcpRfcState::TimeWait));
     }
 }
