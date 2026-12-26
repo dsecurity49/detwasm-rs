@@ -291,6 +291,7 @@ pub(crate) struct PctcpState {
 }
 
 impl PctcpState {
+    #[cfg(test)]
     pub(crate) fn new(seed: Seed64, num_nodes: usize, depth: usize, horizon_steps: u64) -> Self {
         Self::new_at_step(seed, num_nodes, depth, 0, horizon_steps)
     }
@@ -929,6 +930,38 @@ impl QlState {
         // Fixed-point TD update (alpha = 0.25, gamma = 0.9):
         // Q(s, a) <- Q(s, a) + (r + gamma * max_a' Q(s', a') - Q(s, a)) / 4
         *entry = entry.saturating_add(target.saturating_sub(*entry) / 4);
+    }
+}
+
+/// Active scheduler state enum replacing 5 unconditional per-policy fields on `SimCluster`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum SchedulerState {
+    #[default]
+    Fifo,
+    Pctcp(PctcpState),
+    Urw(UrwState),
+    Pos(PosState),
+    SleepSet(SleepSetState),
+    Ql(QlState),
+}
+
+impl SchedulerState {
+    pub(crate) fn for_mode(
+        mode: SchedulerMode,
+        seed: Seed64,
+        num_nodes: usize,
+        base_step: u64,
+    ) -> Self {
+        match mode {
+            SchedulerMode::Fifo => Self::Fifo,
+            SchedulerMode::Pctcp { depth, .. } => Self::Pctcp(PctcpState::new_at_step(
+                seed, num_nodes, depth, base_step, 600,
+            )),
+            SchedulerMode::Urw { .. } => Self::Urw(UrwState::new(seed, num_nodes, 200)),
+            SchedulerMode::Pos { .. } => Self::Pos(PosState::new(seed)),
+            SchedulerMode::Dpor { .. } => Self::SleepSet(SleepSetState::new(seed)),
+            SchedulerMode::Ql { .. } => Self::Ql(QlState::new(seed)),
+        }
     }
 }
 

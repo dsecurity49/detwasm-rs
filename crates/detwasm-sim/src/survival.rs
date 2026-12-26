@@ -14,6 +14,8 @@
 //! - [`NodeClockConfig`] / [`NodeClockState`]: Exact `i128` fixed-point affine per-node clocks.
 //! - [`NetFrameArena`]: Contiguous arena supporting up to 64 KiB binary network frames.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Write};
@@ -69,10 +71,9 @@ pub struct RadixTimingWheel {
     free_head: u32,
     occ: [u64; WHEEL_LEVELS],
     buckets: Vec<Vec<EventId>>, // flat WHEEL_LEVELS * WHEEL_BUCKETS
-    /// Side-buffer for window-requeued events with `deliver_at < cur_time`, sorted descending
-    /// by `(deliver_at, seq_id)` so `deferred.last()` is always the strictly minimum event.
-    /// Avoids O(N log N) full-wheel rebuilds under non-FIFO window schedulers.
-    deferred: Vec<ScheduledEvent>,
+    /// Min-heap side-buffer for window-requeued events with `deliver_at < cur_time`.
+    /// O(log W) push/pop without rebuilding the full radix wheel under non-FIFO window schedulers.
+    deferred: BinaryHeap<Reverse<ScheduledEvent>>,
     /// Reusable scratch buffer for cascading buckets without dropping/reallocating bucket capacity.
     cascade_scratch: Vec<EventId>,
 }
@@ -95,7 +96,7 @@ impl RadixTimingWheel {
             buckets: (0..WHEEL_LEVELS * WHEEL_BUCKETS)
                 .map(|_| Vec::new())
                 .collect(),
-            deferred: Vec::with_capacity(64),
+            deferred: BinaryHeap::with_capacity(64),
             cascade_scratch: Vec::with_capacity(64),
         }
     }
@@ -107,7 +108,7 @@ impl RadixTimingWheel {
                 f(ev.seq_id.0);
             }
         }
-        for ev in &self.deferred {
+        for Reverse(ev) in &self.deferred {
             f(ev.seq_id.0);
         }
     }
@@ -171,9 +172,7 @@ impl RadixTimingWheel {
     pub fn push(&mut self, ev: ScheduledEvent) {
         let t = ev.deliver_at.0;
         if t < self.cur_time {
-            // Insert into `deferred` sorted descending by `(deliver_at, seq_id)` so `last()` is min.
-            let pos = self.deferred.partition_point(|existing| existing > &ev);
-            self.deferred.insert(pos, ev);
+            self.deferred.push(Reverse(ev));
             self.len += 1;
             return;
         }
@@ -208,19 +207,31 @@ impl RadixTimingWheel {
         self.cascade_scratch.clear();
     }
 
-    /// Peeks the minimum `(deliver_at, seq_id)` timestamp without popping.
-    pub fn peek_min_time(&mut self) -> Option<SimTimeNs> {
+    /// Peeks the minimum `(deliver_at, seq_id)` timestamp without popping or mutating `cur_time`.
+    pub fn peek_min_time(&self) -> Option<SimTimeNs> {
         if self.len == 0 {
             return None;
         }
-        if let Some(ev) = self.deferred.last() {
+        if let Some(Reverse(ev)) = self.deferred.peek() {
             return Some(ev.deliver_at);
         }
-        self.ensure_level0_populated();
-        let b0 = self.occ[0].trailing_zeros() as usize;
-        let ids = &self.buckets[Self::bucket_idx(0, b0)];
-        let id = ids[0];
-        Some(self.pool[id.0 as usize].event.as_ref().unwrap().deliver_at)
+        let mut lvl = 0usize;
+        while lvl < WHEEL_LEVELS && self.occ[lvl] == 0 {
+            lvl += 1;
+        }
+        if lvl >= WHEEL_LEVELS {
+            return None;
+        }
+        let bkt = self.occ[lvl].trailing_zeros() as usize;
+        let ids = &self.buckets[Self::bucket_idx(lvl, bkt)];
+        ids.iter()
+            .filter_map(|&id| {
+                self.pool[id.0 as usize]
+                    .event
+                    .as_ref()
+                    .map(|e| e.deliver_at)
+            })
+            .min()
     }
 
     /// Pops the event with strictly minimum `(deliver_at, seq_id)`.
@@ -228,7 +239,7 @@ impl RadixTimingWheel {
         if self.len == 0 {
             return None;
         }
-        if let Some(ev) = self.deferred.pop() {
+        if let Some(Reverse(ev)) = self.deferred.pop() {
             self.len -= 1;
             return Some(ev);
         }
@@ -314,7 +325,7 @@ impl RadixTimingWheel {
                 out.push(ev.clone());
             }
         }
-        out.extend(self.deferred.iter().cloned());
+        out.extend(self.deferred.iter().map(|Reverse(ev)| ev.clone()));
         out.sort();
         out
     }

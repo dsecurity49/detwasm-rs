@@ -661,8 +661,14 @@ pub enum ExploreAction {
     CrashRestart(u32),
     /// Switch scheduler to ASPLOS '25 Selectively Uniform Random Walk (`URW`).
     UrwSchedule,
-    /// Switch scheduler to randomized `PCT-CP` (`depth=3`).
+    /// Switch scheduler to randomized node-level PCT (`depth=3`).
     PctcpSchedule,
+    /// Switch scheduler to OOPSLA '18 Partial Order Sampling (`POS`).
+    PosSchedule,
+    /// Switch scheduler to single-pass conflict-aware sleep-set heuristic (`DPOR`).
+    DporSchedule,
+    /// Switch scheduler to Coyote-style Tabular Q-Learning (`QL`).
+    QlSchedule,
 }
 
 impl ExploreAction {
@@ -675,6 +681,9 @@ impl ExploreAction {
             Self::CrashRestart(n) => format!("crash_restart({n})"),
             Self::UrwSchedule => "scheduler(urw)".into(),
             Self::PctcpSchedule => "scheduler(pctcp:d=3)".into(),
+            Self::PosSchedule => "scheduler(pos)".into(),
+            Self::DporSchedule => "scheduler(dpor)".into(),
+            Self::QlSchedule => "scheduler(ql)".into(),
         }
     }
 }
@@ -747,6 +756,9 @@ fn build_full_semantic_actions(num_nodes: u32) -> Vec<ExploreAction> {
         ExploreAction::HealPartitions,
         ExploreAction::UrwSchedule,
         ExploreAction::PctcpSchedule,
+        ExploreAction::PosSchedule,
+        ExploreAction::DporSchedule,
+        ExploreAction::QlSchedule,
     ]);
     actions
 }
@@ -927,6 +939,15 @@ where
                                 depth: 3,
                                 window_ms: 50,
                             };
+                        }
+                        ExploreAction::PosSchedule => {
+                            edge_chaos.scheduler = SchedulerMode::Pos { window_ms: 50 };
+                        }
+                        ExploreAction::DporSchedule => {
+                            edge_chaos.scheduler = SchedulerMode::Dpor { window_ms: 50 };
+                        }
+                        ExploreAction::QlSchedule => {
+                            edge_chaos.scheduler = SchedulerMode::Ql { window_ms: 50 };
                         }
                     }
                     cluster.fork_branch(Seed64(branch_seed_val), edge_chaos);
@@ -1163,6 +1184,15 @@ where
                         depth: 3,
                         window_ms: 50,
                     };
+                }
+                ExploreAction::PosSchedule => {
+                    edge_chaos.scheduler = SchedulerMode::Pos { window_ms: 50 };
+                }
+                ExploreAction::DporSchedule => {
+                    edge_chaos.scheduler = SchedulerMode::Dpor { window_ms: 50 };
+                }
+                ExploreAction::QlSchedule => {
+                    edge_chaos.scheduler = SchedulerMode::Ql { window_ms: 50 };
                 }
             }
             cluster.fork_branch(Seed64(branch_seed_val), edge_chaos);
