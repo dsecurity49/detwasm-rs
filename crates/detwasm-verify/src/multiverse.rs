@@ -628,8 +628,16 @@ pub fn export_blame_html_report(report: &BlameReport) -> String {
 /// Default hard cap on concurrently live frontier snapshots held by [`run_snapshot_tree_explorer`].
 pub const DEFAULT_MAX_LIVE_SNAPSHOTS: usize = 2_048;
 
+/// Default hard cap on exact `PageHash` entries retained in the `visited` set before falling back
+/// to the bounded `SpinBitstate` filter.
+pub const DEFAULT_MAX_VISITED_STATES: usize = 250_000;
+
 fn default_max_live_snapshots() -> usize {
     DEFAULT_MAX_LIVE_SNAPSHOTS
+}
+
+fn default_max_visited_states() -> usize {
+    DEFAULT_MAX_VISITED_STATES
 }
 
 /// Traversal strategy for [`run_snapshot_tree_explorer`].
@@ -710,6 +718,9 @@ pub struct ExploreConfig {
     /// Hard cap on concurrently live frontier snapshots (`default: 2,048`).
     #[serde(default = "default_max_live_snapshots")]
     pub max_live_snapshots: usize,
+    /// Hard cap on exact `PageHash` entries retained in `visited` (`default: 250,000`).
+    #[serde(default = "default_max_visited_states")]
+    pub max_visited_states: usize,
     /// Base chaos configuration.
     pub chaos: ChaosConfig,
 }
@@ -853,12 +864,36 @@ where
         &mut live_snapshots,
         &mut peak_live_snapshots,
     )?;
-    let root_hash = cluster
-        .protocol_state_hash(root_id)
-        .unwrap_or(PageHash([0u8; 32]));
+    let root_hash = cluster.protocol_state_hash(root_id).ok_or_else(|| {
+        DetError::Simulation(format!(
+            "missing root snapshot {:?} when computing protocol_state_hash",
+            root_id
+        ))
+    })?;
 
+    let max_visited = cfg.max_visited_states.max(1);
     let mut visited: BTreeSet<PageHash> = BTreeSet::new();
     visited.insert(root_hash);
+    let mut unique_states = 1usize;
+    let check_and_record_visited = |visited: &mut BTreeSet<PageHash>,
+                                    unique_states: &mut usize,
+                                    hash: PageHash,
+                                    novel_bit: bool|
+     -> bool {
+        if visited.contains(&hash) {
+            return false;
+        }
+        if visited.len() < max_visited {
+            visited.insert(hash);
+            *unique_states += 1;
+            true
+        } else if novel_bit {
+            *unique_states += 1;
+            true
+        } else {
+            false
+        }
+    };
 
     let root_128 = u128::from_le_bytes(root_hash.0[0..16].try_into().unwrap());
     let _ = bitstate.insert_and_check(root_128);
@@ -886,6 +921,7 @@ where
             depth: usize,
             path: Vec<u64>,
             actions: Vec<String>,
+            cov_edges: Vec<u32>,
         }
         // Strictly enforce `live_snapshots <= max_live_snaps` at every instant:
         // while expanding each parent, `candidate_cap = max_live_snaps - (active_parents + 1)`
@@ -993,7 +1029,7 @@ where
                             ExploreReport {
                                 strategy: cfg.strategy,
                                 states_explored,
-                                unique_states: visited.len(),
+                                unique_states,
                                 states_pruned,
                                 max_depth_reached,
                                 total_cow_restores,
@@ -1027,20 +1063,28 @@ where
                         &mut live_snapshots,
                         &mut peak_live_snapshots,
                     )?;
-                    let child_hash = cluster
-                        .protocol_state_hash(child_id)
-                        .unwrap_or(PageHash([0u8; 32]));
+                    let child_hash = cluster.protocol_state_hash(child_id).ok_or_else(|| {
+                        DetError::Simulation(format!(
+                            "missing child snapshot {:?} when computing protocol_state_hash",
+                            child_id
+                        ))
+                    })?;
                     let child_128 = u128::from_le_bytes(child_hash.0[0..16].try_into().unwrap());
                     let novel_bit = bitstate.insert_and_check(child_128);
-                    if visited.insert(child_hash) {
+                    if check_and_record_visited(
+                        &mut visited,
+                        &mut unique_states,
+                        child_hash,
+                        novel_bit,
+                    ) {
                         if next_depth < cfg.max_depth && candidate_cap > 0 {
-                            // Deterministic beam score: novel coverage edges + SPIN bitstate novelty + HB novelty.
-                            let mut new_edges = 0u64;
-                            for &e in &cluster.cov_edges {
-                                if seen_cov_edges.insert(e) {
-                                    new_edges += 1;
-                                }
-                            }
+                            // Deterministic beam score: read-only check against `seen_cov_edges`
+                            // so rejected/evicted candidates never pollute coverage novelty.
+                            let new_edges = cluster
+                                .cov_edges
+                                .iter()
+                                .filter(|e| !seen_cov_edges.contains(e))
+                                .count() as u64;
                             let score = new_edges
                                 .saturating_mul(100)
                                 .saturating_add(u64::from(novel_bit) * 10)
@@ -1053,6 +1097,7 @@ where
                                 depth: next_depth,
                                 path: next_path,
                                 actions: next_actions,
+                                cov_edges: cluster.cov_edges.iter().copied().collect(),
                             };
                             if next_candidates.len() < candidate_cap {
                                 next_candidates.push(cand);
@@ -1110,6 +1155,7 @@ where
             next_candidates
                 .sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.hash.0.cmp(&b.hash.0)));
             for cand in next_candidates {
+                seen_cov_edges.extend(cand.cov_edges);
                 current_level.push_back((cand.snap_id, cand.depth, cand.path, cand.actions));
             }
         }
@@ -1121,7 +1167,7 @@ where
             ExploreReport {
                 strategy: cfg.strategy,
                 states_explored,
-                unique_states: visited.len(),
+                unique_states,
                 states_pruned,
                 max_depth_reached,
                 total_cow_restores,
@@ -1234,7 +1280,7 @@ where
                     ExploreReport {
                         strategy: cfg.strategy,
                         states_explored,
-                        unique_states: visited.len(),
+                        unique_states,
                         states_pruned,
                         max_depth_reached,
                         total_cow_restores,
@@ -1260,14 +1306,18 @@ where
                 &mut live_snapshots,
                 &mut peak_live_snapshots,
             )?;
-            let child_hash = cluster
-                .protocol_state_hash(child_id)
-                .unwrap_or(PageHash([0u8; 32]));
+            let child_hash = cluster.protocol_state_hash(child_id).ok_or_else(|| {
+                DetError::Simulation(format!(
+                    "missing child snapshot {:?} when computing protocol_state_hash",
+                    child_id
+                ))
+            })?;
             let child_128 = u128::from_le_bytes(child_hash.0[0..16].try_into().unwrap());
-            // Record in SpinBitstate for telemetry, but gate exact BFS/DFS strictly on
-            // the lossless `visited` set so bloom collisions never drop unseen states.
-            let _ = bitstate.insert_and_check(child_128);
-            if visited.insert(child_hash) {
+            // Below `max_visited_states`, exact `visited` deduplication guarantees lossless
+            // completeness even if `SpinBitstate` is saturated; once `visited` reaches its cap,
+            // fall back cleanly to `SpinBitstate` so memory stays strictly bounded.
+            let novel_bit = bitstate.insert_and_check(child_128);
+            if check_and_record_visited(&mut visited, &mut unique_states, child_hash, novel_bit) {
                 // Account for `snap_id` + `child_id` currently held alongside `frontier`.
                 let max_frontier_len = max_live_snaps.saturating_sub(2);
                 if next_depth < cfg.max_depth && frontier.len() < max_frontier_len {
@@ -1294,7 +1344,7 @@ where
         ExploreReport {
             strategy: cfg.strategy,
             states_explored,
-            unique_states: visited.len(),
+            unique_states,
             states_pruned,
             max_depth_reached,
             total_cow_restores,
@@ -1470,6 +1520,7 @@ mod tests {
             stride_steps: 4,
             max_states: 40,
             max_live_snapshots: DEFAULT_MAX_LIVE_SNAPSHOTS,
+            max_visited_states: DEFAULT_MAX_VISITED_STATES,
             chaos,
         };
         let report = run_snapshot_tree_explorer(&cfg, |s, n| {
@@ -1511,6 +1562,7 @@ mod tests {
             stride_steps: 5,
             max_states: 50,
             max_live_snapshots: DEFAULT_MAX_LIVE_SNAPSHOTS,
+            max_visited_states: DEFAULT_MAX_VISITED_STATES,
             chaos,
         };
         let report = run_snapshot_tree_explorer(&cfg, |s, n| {
@@ -1604,6 +1656,7 @@ mod tests {
             stride_steps: 2,
             max_states: 64,
             max_live_snapshots: 4,
+            max_visited_states: DEFAULT_MAX_VISITED_STATES,
             chaos,
         };
         let report = run_snapshot_tree_explorer(&cfg, |s, n| {
@@ -1680,6 +1733,7 @@ mod tests {
             stride_steps: 2,
             max_states: 80,
             max_live_snapshots: 5,
+            max_visited_states: DEFAULT_MAX_VISITED_STATES,
             chaos,
         };
         let report = run_snapshot_tree_explorer(&cfg, |s, n| {
@@ -1719,6 +1773,7 @@ mod tests {
                 stride_steps: 2,
                 max_states: 64,
                 max_live_snapshots: max_live,
+                max_visited_states: DEFAULT_MAX_VISITED_STATES,
                 chaos: chaos.clone(),
             };
             let (_rep, peak_live) = run_snapshot_tree_explorer_inner(
@@ -1764,6 +1819,7 @@ mod tests {
                 stride_steps: 2,
                 max_states: 40,
                 max_live_snapshots: 32,
+                max_visited_states: DEFAULT_MAX_VISITED_STATES,
                 chaos: chaos.clone(),
             };
             let (full_rep, _) = run_snapshot_tree_explorer_inner(

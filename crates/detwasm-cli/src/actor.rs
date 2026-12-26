@@ -225,6 +225,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     champions_per_assertion,
                     stop_on_first,
                     required_sometimes: cfg.required_sometimes.clone(),
+                    bitstate_bytes: detwasm_verify::DEFAULT_SWARM_BITSTATE_BYTES,
                 };
                 let grep = run_guided_swarm(&gcfg, &chaos, |seed, chaos_override| {
                     build_cluster_from_blueprint(
@@ -1077,6 +1078,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 stride_steps,
                 max_states,
                 max_live_snapshots: detwasm_verify::DEFAULT_MAX_LIVE_SNAPSHOTS,
+                max_visited_states: detwasm_verify::DEFAULT_MAX_VISITED_STATES,
                 chaos,
             };
             let report = run_snapshot_tree_explorer(&cfg, |s, n| {

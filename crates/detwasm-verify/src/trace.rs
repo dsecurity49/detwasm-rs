@@ -342,6 +342,7 @@ pub fn diff_traces_v2(a: &[TraceEntryV2], b: &[TraceEntryV2]) -> Option<TraceDiv
 #[derive(Serialize)]
 struct JsonTraceRow<'a> {
     index: usize,
+    sim_time_ns: u64,
     sim_time_ms: u64,
     seq_id: u64,
     node_id: u16,
@@ -352,6 +353,7 @@ struct JsonTraceRow<'a> {
 #[derive(Serialize)]
 struct JsonTraceV2Row<'a> {
     index: usize,
+    sim_time_ns: u64,
     sim_time_ms: u64,
     seq_id: u64,
     parent_seq_id: u64,
@@ -377,6 +379,7 @@ pub fn export_trace_json(path: &Path, entries: &[TraceEntry]) -> Result<(), DetE
             }
             JsonTraceRow {
                 index,
+                sim_time_ns: e.sim_time_ns,
                 sim_time_ms: e.sim_time_ns / 1_000_000,
                 seq_id: e.seq_id,
                 node_id: e.node_id,
@@ -405,6 +408,7 @@ pub fn export_trace_v2_json(path: &Path, entries: &[TraceEntryV2]) -> Result<(),
             }
             JsonTraceV2Row {
                 index,
+                sim_time_ns: e.sim_time_ns(),
                 sim_time_ms: e.sim_time_ns() / 1_000_000,
                 seq_id: e.seq_id(),
                 parent_seq_id: e.parent_seq_id(),
@@ -907,5 +911,46 @@ mod tests {
             !p2.exists(),
             "rejected write_dettrace_v2 must not create output file"
         );
+    }
+
+    #[test]
+    fn e11_json_export_preserves_exact_sim_time_ns() {
+        let dir = std::env::temp_dir().join("detwasm_e11_json_ns");
+        let _ = std::fs::create_dir_all(&dir);
+        let v1_path = dir.join("v1.json");
+        let v2_path = dir.join("v2.json");
+
+        let e1 = TraceEntry {
+            sim_time_ns: 1_234_567,
+            seq_id: 1,
+            node_id: 0,
+            event_kind: trace_kind::TICK,
+            flags: 0,
+            state_merkle_root: [0u8; 32],
+            payload_hash: [0u8; 16],
+            payload_ref: 0,
+        };
+        export_trace_json(&v1_path, &[e1]).unwrap();
+        let v1_json = std::fs::read_to_string(&v1_path).unwrap();
+        assert!(v1_json.contains(r#""sim_time_ns": 1234567"#));
+        assert!(v1_json.contains(r#""sim_time_ms": 1"#));
+
+        let e2 = TraceEntryV2::new(
+            2,
+            1,
+            9_876_543,
+            0,
+            42,
+            100,
+            trace_kind::TICK,
+            0,
+            0,
+            [0u8; 16],
+        );
+        export_trace_v2_json(&v2_path, &[e2]).unwrap();
+        let v2_json = std::fs::read_to_string(&v2_path).unwrap();
+        assert!(v2_json.contains(r#""sim_time_ns": 9876543"#));
+        assert!(v2_json.contains(r#""sim_time_ms": 9"#));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

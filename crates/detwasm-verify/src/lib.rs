@@ -35,15 +35,15 @@ use detwasm_types::{DetError, PageHash, Seed64};
 use serde::{Deserialize, Serialize};
 
 pub use detwasm_sim::{AssertionEntry, AssertionMatrix, AssertionStatus};
-pub use multiverse::DEFAULT_MAX_LIVE_SNAPSHOTS;
+pub use multiverse::{DEFAULT_MAX_LIVE_SNAPSHOTS, DEFAULT_MAX_VISITED_STATES};
 pub use shrink::{
     FailureSignature, ShrinkAlgorithm, ShrinkConfig, ShrinkResult, compute_adaptive_probdd_priors,
     extract_causal_cone, shrink_fault_tape, shrink_fault_tape_with_algorithm,
     shrink_fault_tape_with_branches, shrink_fault_tape_with_causal_cone,
 };
 pub use swarm::{
-    ChampionRecipe, EntropicCorpus, GuidedSwarmConfig, GuidedSwarmReport, SwarmConfig,
-    SwarmFailure, SwarmReport, run_guided_swarm, run_swarm,
+    ChampionRecipe, DEFAULT_SWARM_BITSTATE_BYTES, EntropicCorpus, GuidedSwarmConfig,
+    GuidedSwarmReport, SwarmConfig, SwarmFailure, SwarmReport, run_guided_swarm, run_swarm,
 };
 
 /// Single deterministic trace-prefix branch step (`fork_branch`) recorded during guided swarm exploration.

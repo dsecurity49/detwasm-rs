@@ -818,6 +818,10 @@ pub struct SimCluster<N: SimNode> {
     pub trace_entries: Vec<TraceEntry>,
     /// Captured 64-byte cache-line-aligned [`TraceEntryV2`] records with `parent_seq_id` causality.
     pub trace_entries_v2: Vec<TraceEntryV2>,
+    /// Maps recorded fault `trace_seq_id` -> exact index in the active replay fault tape (for collision-free causal-cone slicing).
+    pub replayed_fault_seqs: BTreeMap<u64, usize>,
+    /// Pending event `seq_id` -> replay fault tape index (cleared on snapshot restore).
+    pending_replay_fault_ids: BTreeMap<u64, usize>,
     /// Whether to buffer full [`TraceEntry`] and [`TraceEntryV2`] records in memory.
     pub record_trace_entries: bool,
     last_merkle_root: [u8; 32],
@@ -959,6 +963,8 @@ impl<N: SimNode> SimCluster<N> {
             trace_hasher: blake3::Hasher::new(),
             trace_entries: Vec::new(),
             trace_entries_v2: Vec::new(),
+            replayed_fault_seqs: BTreeMap::new(),
+            pending_replay_fault_ids: BTreeMap::new(),
             record_trace_entries: false,
             last_merkle_root: [0u8; 32],
             fault_mode,
@@ -1681,7 +1687,7 @@ impl<N: SimNode> SimCluster<N> {
                 while self.replay_cursor < tape.len()
                     && tape[self.replay_cursor].trigger_step <= current_step
                 {
-                    to_enqueue.push(tape[self.replay_cursor].clone());
+                    to_enqueue.push((self.replay_cursor, tape[self.replay_cursor].clone()));
                     self.replay_cursor += 1;
                 }
             }
@@ -1689,12 +1695,12 @@ impl<N: SimNode> SimCluster<N> {
                 while self.replay_cursor < tape.len()
                     && tape[self.replay_cursor].deliver_at <= self.now
                 {
-                    to_enqueue.push(tape[self.replay_cursor].clone());
+                    to_enqueue.push((self.replay_cursor, tape[self.replay_cursor].clone()));
                     self.replay_cursor += 1;
                 }
             }
         }
-        for sf in to_enqueue {
+        for (tape_idx, sf) in to_enqueue {
             let idx = sf.target.0 as usize;
             if idx >= self.nodes.len() {
                 return Err(DetError::Simulation(format!(
@@ -1704,15 +1710,13 @@ impl<N: SimNode> SimCluster<N> {
                 )));
             }
             let deliver_at = sf.deliver_at.max(self.now);
-            match sf.op {
-                FaultOp::PartitionNode { isolated } => {
-                    self.push_event(
-                        deliver_at,
-                        sf.target,
-                        None,
-                        EventKind::PartitionNode { isolated },
-                    );
-                }
+            let ev_seq = match sf.op {
+                FaultOp::PartitionNode { isolated } => self.push_event(
+                    deliver_at,
+                    sf.target,
+                    None,
+                    EventKind::PartitionNode { isolated },
+                ),
                 FaultOp::CrashNode { restart_delay_ms } => {
                     let inc = self.nodes[idx].incarnation();
                     self.push_event(
@@ -1723,8 +1727,11 @@ impl<N: SimNode> SimCluster<N> {
                             restart_delay_ms,
                             reason: CrashReason::InjectedPowerLoss,
                         },
-                    );
+                    )
                 }
+            };
+            if self.record_trace_entries {
+                self.pending_replay_fault_ids.insert(ev_seq.0, tape_idx);
             }
         }
         Ok(())
@@ -1742,11 +1749,11 @@ impl<N: SimNode> SimCluster<N> {
                 if !due {
                     break;
                 }
-                to_enqueue.push(tape[self.replay_cursor].clone());
+                to_enqueue.push((self.replay_cursor, tape[self.replay_cursor].clone()));
                 self.replay_cursor += 1;
             }
         }
-        for sf in to_enqueue {
+        for (tape_idx, sf) in to_enqueue {
             let idx = sf.target.0 as usize;
             if idx >= self.nodes.len() {
                 return Err(DetError::Simulation(format!(
@@ -1756,15 +1763,13 @@ impl<N: SimNode> SimCluster<N> {
                 )));
             }
             let deliver_at = sf.deliver_at.max(self.now);
-            match sf.op {
-                FaultOp::PartitionNode { isolated } => {
-                    self.push_event(
-                        deliver_at,
-                        sf.target,
-                        None,
-                        EventKind::PartitionNode { isolated },
-                    );
-                }
+            let ev_seq = match sf.op {
+                FaultOp::PartitionNode { isolated } => self.push_event(
+                    deliver_at,
+                    sf.target,
+                    None,
+                    EventKind::PartitionNode { isolated },
+                ),
                 FaultOp::CrashNode { restart_delay_ms } => {
                     let inc = self.nodes[idx].incarnation();
                     self.push_event(
@@ -1775,8 +1780,11 @@ impl<N: SimNode> SimCluster<N> {
                             restart_delay_ms,
                             reason: CrashReason::InjectedPowerLoss,
                         },
-                    );
+                    )
                 }
+            };
+            if self.record_trace_entries {
+                self.pending_replay_fault_ids.insert(ev_seq.0, tape_idx);
             }
         }
         Ok(())
@@ -2231,7 +2239,7 @@ impl<N: SimNode> SimCluster<N> {
                 if isolated {
                     self.sometimes.hit("partition_injected");
                 }
-                self.record_trace_full(
+                let fault_trace_seq = self.record_trace_full(
                     ev.target,
                     if isolated {
                         trace_kind::PARTITION_ON
@@ -2243,6 +2251,9 @@ impl<N: SimNode> SimCluster<N> {
                     None,
                     &[u8::from(isolated)],
                 );
+                if let Some(tape_idx) = self.pending_replay_fault_ids.remove(&ev.seq_id.0) {
+                    self.replayed_fault_seqs.insert(fault_trace_seq.0, tape_idx);
+                }
                 self.matrix.set_isolated(ev.target, isolated);
             }
             EventKind::CrashNode {
@@ -2265,7 +2276,7 @@ impl<N: SimNode> SimCluster<N> {
                 let mut payload = [0u8; 9];
                 payload[0..8].copy_from_slice(&restart_delay_ms.to_le_bytes());
                 payload[8] = reason_tag;
-                self.record_trace_full(
+                let fault_trace_seq = self.record_trace_full(
                     ev.target,
                     trace_kind::NODE_CRASH,
                     trace_flags::FAULT_INJECTED,
@@ -2273,6 +2284,9 @@ impl<N: SimNode> SimCluster<N> {
                     None,
                     &payload,
                 );
+                if let Some(tape_idx) = self.pending_replay_fault_ids.remove(&ev.seq_id.0) {
+                    self.replayed_fault_seqs.insert(fault_trace_seq.0, tape_idx);
+                }
                 self.lifecycle[idx] = NodeLifecycle::Crashed;
                 self.push_event(
                     self.now
@@ -2864,6 +2878,8 @@ impl<N: SimNode> SimCluster<N> {
         self.next_client_val = st.next_client_val;
         self.total_fuel = st.total_fuel;
         self.recorded_faults = st.recorded_faults.clone();
+        self.pending_replay_fault_ids.clear();
+        self.replayed_fault_seqs.clear();
         self.replay_cursor = st.replay_cursor;
         self.sometimes = st.sometimes.clone();
         self.assertions = st.assertions.clone();

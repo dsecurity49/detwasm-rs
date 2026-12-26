@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use detwasm_sim::{AssertionMatrix, AssertionStatus, GuidanceSummary};
-use detwasm_types::{DetError, TraceEntry, trace_kind};
+use detwasm_types::{DetError, TraceEntry, TraceEntryV2, node_sentinel, trace_kind};
 
 /// High-level pass/fail/vacuous classification for an audit report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,12 +64,23 @@ fn escape_html(s: &str) -> String {
     out
 }
 
-fn hex_prefix8(bytes: &[u8; 32]) -> String {
-    let mut s = String::with_capacity(16);
-    for b in &bytes[..8] {
+fn hex_prefix8(bytes: &[u8]) -> String {
+    let n = bytes.len().min(8);
+    let mut s = String::with_capacity(n * 2);
+    for b in &bytes[..n] {
         let _ = write!(s, "{b:02x}");
     }
     s
+}
+
+struct ReportEvent {
+    sim_time_ns: u64,
+    seq_id: u64,
+    node_id: u32,
+    is_cluster: bool,
+    event_kind: u16,
+    flags: u32,
+    detail_hex: String,
 }
 
 fn event_color(kind: u16) -> &'static str {
@@ -86,8 +97,46 @@ fn event_color(kind: u16) -> &'static str {
     }
 }
 
-/// Renders a deterministic, self-contained HTML + SVG audit report string.
+/// Renders a deterministic, self-contained HTML + SVG audit report string from v1 [`TraceEntry`] records.
 pub fn render_html_report(input: &HtmlReportInput) -> String {
+    let events: Vec<ReportEvent> = input
+        .entries
+        .iter()
+        .map(|e| ReportEvent {
+            sim_time_ns: e.sim_time_ns,
+            seq_id: e.seq_id,
+            node_id: u32::from(e.node_id),
+            is_cluster: e.node_id == u16::MAX,
+            event_kind: e.event_kind,
+            flags: e.flags,
+            detail_hex: hex_prefix8(&e.state_merkle_root),
+        })
+        .collect();
+    render_html_report_inner(input, &events)
+}
+
+/// Renders a deterministic, self-contained HTML + SVG audit report string from v2 [`TraceEntryV2`] records,
+/// preserving full 32-bit node IDs and causal metadata.
+pub fn render_html_report_v2(input: &HtmlReportInput, entries_v2: &[TraceEntryV2]) -> String {
+    let events: Vec<ReportEvent> = entries_v2
+        .iter()
+        .map(|e| {
+            let nid = e.node_id();
+            ReportEvent {
+                sim_time_ns: e.sim_time_ns(),
+                seq_id: e.seq_id(),
+                node_id: nid,
+                is_cluster: nid == node_sentinel::CLUSTER || nid == u32::from(u16::MAX),
+                event_kind: e.kind(),
+                flags: u32::from(e.flags()),
+                detail_hex: hex_prefix8(&e.payload_or_hash),
+            }
+        })
+        .collect();
+    render_html_report_inner(input, &events)
+}
+
+fn render_html_report_inner(input: &HtmlReportInput, events: &[ReportEvent]) -> String {
     let mut html = String::with_capacity(16 * 1024);
 
     let (badge_cls, badge_text, detail_banner) = match &input.status {
@@ -104,12 +153,13 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
     };
 
     // Collect sorted node IDs and time range for SVG swimlane.
-    let mut nodes: BTreeSet<u16> = BTreeSet::new();
+    let mut nodes: BTreeSet<u32> = BTreeSet::new();
     let mut max_t: u64 = 1;
     let mut violation_count = 0usize;
     let mut fault_count = 0usize;
-    for e in &input.entries {
-        nodes.insert(e.node_id);
+    for e in events {
+        let lane_key = if e.is_cluster { u32::MAX } else { e.node_id };
+        nodes.insert(lane_key);
         if e.sim_time_ns > max_t {
             max_t = e.sim_time_ns;
         }
@@ -129,7 +179,7 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
     if nodes.is_empty() {
         nodes.insert(0);
     }
-    let node_list: Vec<u16> = nodes.into_iter().collect();
+    let node_list: Vec<u32> = nodes.into_iter().collect();
     let lane_h: usize = 46;
     let top_pad: usize = 36;
     let left_pad: usize = 88;
@@ -199,7 +249,7 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
         badge_text = badge_text,
         seed = input.seed,
         nodes_n = node_list.len(),
-        events_n = input.entries.len(),
+        events_n = events.len(),
         fault_count = fault_count,
         violation_count = violation_count,
         merkle_short = escape_html(&input.merkle_root.chars().take(16).collect::<String>()),
@@ -226,6 +276,23 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
         );
     }
 
+    // Pre-compute plotted event indices so downsampling is explicitly disclosed in the report.
+    let step = (events.len() / 600).max(1);
+    let mut plotted_indices: Vec<(usize, bool)> = Vec::new();
+    for (idx, e) in events.iter().enumerate() {
+        let must_keep = matches!(
+            e.event_kind,
+            trace_kind::VIOLATION
+                | trace_kind::NODE_CRASH
+                | trace_kind::NODE_RESTART
+                | trace_kind::PARTITION_ON
+                | trace_kind::PARTITION_OFF
+        );
+        if must_keep || idx % step == 0 {
+            plotted_indices.push((idx, must_keep));
+        }
+    }
+
     // SVG Swimlane Timeline
     let _ = writeln!(
         html,
@@ -239,8 +306,19 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
       <span><i class="dot" style="background:#ef4444"></i>NodeCrash</span>
       <span><i class="dot" style="background:#22d3ee"></i>NodeRestart</span>
       <span><i class="dot" style="background:#f43f5e"></i>Violation</span>
-    </div>
-    <svg width="{svg_w}" height="{svg_h}" viewBox="0 0 {svg_w} {svg_h}" xmlns="http://www.w3.org/2000/svg">"#
+    </div>"#
+    );
+    if plotted_indices.len() < events.len() {
+        let _ = writeln!(
+            html,
+            r#"    <div class="banner warn">SVG timeline downsampled: showing {} of {} events (1-in-{step} sampling; all faults and violations preserved).</div>"#,
+            plotted_indices.len(),
+            events.len()
+        );
+    }
+    let _ = writeln!(
+        html,
+        r#"    <svg width="{svg_w}" height="{svg_h}" viewBox="0 0 {svg_w} {svg_h}" xmlns="http://www.w3.org/2000/svg">"#
     );
 
     // Time ticks
@@ -256,11 +334,11 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
     }
 
     // Node lanes
-    let mut lane_y: BTreeMap<u16, usize> = BTreeMap::new();
+    let mut lane_y: BTreeMap<u32, usize> = BTreeMap::new();
     for (idx, &nid) in node_list.iter().enumerate() {
         let y = top_pad + idx * lane_h + lane_h / 2;
         lane_y.insert(nid, y);
-        let lane_label = if nid == u16::MAX {
+        let lane_label = if nid == u32::MAX {
             "Cluster".to_string()
         } else {
             format!("Node {nid}")
@@ -274,23 +352,12 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
         );
     }
 
-    // Plot events (cap SVG primitives at 600 evenly sampled or first 600 for crisp rendering)
-    let step = (input.entries.len() / 600).max(1);
-    for (idx, e) in input.entries.iter().enumerate() {
-        let must_keep = matches!(
-            e.event_kind,
-            trace_kind::VIOLATION
-                | trace_kind::NODE_CRASH
-                | trace_kind::NODE_RESTART
-                | trace_kind::PARTITION_ON
-                | trace_kind::PARTITION_OFF
-        );
-        if !must_keep && idx % step != 0 {
-            continue;
-        }
+    for (idx, must_keep) in plotted_indices {
+        let e = &events[idx];
         let x = left_pad + ((e.sim_time_ns as u128 * plot_w as u128) / (max_t as u128)) as usize;
+        let lane_key = if e.is_cluster { u32::MAX } else { e.node_id };
         let y = lane_y
-            .get(&e.node_id)
+            .get(&lane_key)
             .copied()
             .unwrap_or(top_pad + lane_h / 2);
         let color = event_color(e.event_kind);
@@ -302,7 +369,7 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
             e.node_id,
             kname,
             e.flags,
-            hex_prefix8(&e.state_merkle_root)
+            e.detail_hex
         );
         let r = if e.event_kind == trace_kind::VIOLATION {
             7
@@ -407,8 +474,7 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
     <table id="ev-table"><thead><tr><th>Seq</th><th>Time (ms)</th><th>Node</th><th>Event</th><th>Flags</th><th>State Merkle</th></tr></thead><tbody>
 "#,
     );
-    let mut ledger_indices: Vec<usize> = input
-        .entries
+    let mut ledger_indices: Vec<usize> = events
         .iter()
         .enumerate()
         .filter(|(_, e)| {
@@ -425,7 +491,7 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
         .collect();
     if ledger_indices.len() < 300 {
         let priority_set: BTreeSet<usize> = ledger_indices.iter().copied().collect();
-        for idx in 0..input.entries.len() {
+        for idx in 0..events.len() {
             if ledger_indices.len() >= 300 {
                 break;
             }
@@ -436,7 +502,7 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
     }
     ledger_indices.sort_unstable();
     for idx in ledger_indices {
-        let e = &input.entries[idx];
+        let e = &events[idx];
         let kname = trace_kind::name(e.event_kind);
         let _ = writeln!(
             html,
@@ -446,7 +512,7 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
             e.node_id,
             event_color(e.event_kind),
             e.flags,
-            hex_prefix8(&e.state_merkle_root)
+            e.detail_hex
         );
     }
     html.push_str(
@@ -470,6 +536,17 @@ function filterRows(kind){
 /// Writes a self-contained HTML + SVG audit report to `path`, returning bytes written.
 pub fn export_html_report(path: &Path, input: &HtmlReportInput) -> Result<usize, DetError> {
     let html = render_html_report(input);
+    std::fs::write(path, html.as_bytes())?;
+    Ok(html.len())
+}
+
+/// Writes a self-contained HTML + SVG audit report from v2 [`TraceEntryV2`] records to `path`.
+pub fn export_html_report_v2(
+    path: &Path,
+    input: &HtmlReportInput,
+    entries_v2: &[TraceEntryV2],
+) -> Result<usize, DetError> {
+    let html = render_html_report_v2(input, entries_v2);
     std::fs::write(path, html.as_bytes())?;
     Ok(html.len())
 }
@@ -555,5 +632,45 @@ mod tests {
         ] {
             assert!(html.contains(badge), "missing badge {badge}");
         }
+    }
+
+    #[test]
+    fn e11_html_report_v2_and_downsampling_notice() {
+        let mut entries_v2 = Vec::new();
+        for i in 0..1300u64 {
+            entries_v2.push(TraceEntryV2::new(
+                i + 1,
+                i,
+                i * 1_000_000,
+                0,
+                70_000,
+                10,
+                trace_kind::TICK,
+                0,
+                0,
+                [0u8; 16],
+            ));
+        }
+        let input = HtmlReportInput {
+            title: "V2 Downsample Test".into(),
+            seed: 9,
+            status: ReportStatus::Passed,
+            merkle_root: "0000".into(),
+            replay_cmd: None,
+            entries: Vec::new(),
+            sometimes_counts: BTreeMap::new(),
+            missing_sometimes: Vec::new(),
+            guidance: None,
+            assertion_matrix: None,
+        };
+        let html = render_html_report_v2(&input, &entries_v2);
+        assert!(
+            html.contains("Node 70000"),
+            "must render 32-bit v2 node IDs"
+        );
+        assert!(
+            html.contains("SVG timeline downsampled:"),
+            "must disclose SVG downsampling when events exceed 600 cap"
+        );
     }
 }
