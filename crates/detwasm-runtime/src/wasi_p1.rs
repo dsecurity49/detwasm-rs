@@ -161,14 +161,22 @@ pub struct DetWasiP1Host {
 
 impl Drop for DetWasiP1Host {
     fn drop(&mut self) {
-        let open_inodes: Vec<u64> = self.fds.values().filter_map(|fd| fd.ino).collect();
-        for ino in open_inodes {
-            self.vfs.release_open_inode(ino);
-        }
+        self.release_all_open_inodes();
     }
 }
 
 impl DetWasiP1Host {
+    fn release_all_open_inodes(&mut self) {
+        let open_inodes: Vec<u64> = self
+            .fds
+            .values_mut()
+            .filter_map(|fd| fd.ino.take())
+            .collect();
+        for ino in open_inodes {
+            self.vfs.release_open_inode(ino);
+        }
+    }
+
     fn new(cfg: DetWasiConfig, vfs: DetVfs) -> Self {
         let rng = cfg
             .seed
@@ -2544,6 +2552,7 @@ fn run_wasip1_bytes_inner(
 
     let remaining_fuel = store.get_fuel().unwrap_or(0);
     let data = store.data_mut();
+    data.release_all_open_inodes();
     *vfs = data.vfs.clone();
     let vfs_merkle_root = vfs.merkle_root();
     let mut trace_entries = std::mem::take(&mut data.trace_events);
@@ -3555,5 +3564,55 @@ mod tests {
         let out = run_wasip1_bytes(&wasm, cfg, &mut vfs).unwrap();
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout, vec![ERRNO_INVAL as u8, 7]);
+    }
+
+    #[test]
+    fn wasip1_exit_with_unclosed_unlinked_fd_releases_open_inodes_before_vfs_export() {
+        let make_wat = |close_fd: bool| {
+            let close_op = if close_fd {
+                "(drop (call $fd_close (local.get $fd)))"
+            } else {
+                ""
+            };
+            format!(
+                r#"(module
+                (import "wasi_snapshot_preview1" "path_open"
+                    (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "path_unlink_file"
+                    (func $path_unlink_file (param i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "fd_write"
+                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "fd_close"
+                    (func $fd_close (param i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 100) "leak.bin")
+                (data (i32.const 120) "payload")
+                (func (export "_start")
+                    (local $fd i32)
+                    (drop (call $path_open (i32.const 3) (i32.const 1) (i32.const 100) (i32.const 8)
+                        (i32.const 1) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 200)))
+                    (local.set $fd (i32.load (i32.const 200)))
+                    (drop (call $path_unlink_file (i32.const 3) (i32.const 100) (i32.const 8)))
+                    (i32.store (i32.const 220) (i32.const 120))
+                    (i32.store (i32.const 224) (i32.const 7))
+                    (drop (call $fd_write (local.get $fd) (i32.const 220) (i32.const 1) (i32.const 228)))
+                    {close_op}
+                )
+            )"#
+            )
+        };
+        let wasm_closed = wat::parse_str(make_wat(true)).unwrap();
+        let wasm_unclosed = wat::parse_str(make_wat(false)).unwrap();
+        let mut vfs_closed = DetVfs::new();
+        let mut vfs_unclosed = DetVfs::new();
+        let out_closed =
+            run_wasip1_bytes(&wasm_closed, DetWasiConfig::default(), &mut vfs_closed).unwrap();
+        let out_unclosed =
+            run_wasip1_bytes(&wasm_unclosed, DetWasiConfig::default(), &mut vfs_unclosed).unwrap();
+        assert_eq!(
+            out_unclosed.vfs_merkle_root, out_closed.vfs_merkle_root,
+            "exiting without fd_close must release open inodes before cloning VFS and hashing merkle root"
+        );
+        assert_eq!(vfs_unclosed.merkle_root(), vfs_closed.merkle_root());
     }
 }

@@ -984,8 +984,6 @@ fn is_within_base_dir(base_dir: &str, resolved: &str) -> bool {
     }
 }
 
-/// Resolves guest path `rel` strictly within capability directory `base_dir`.
-/// Rejects leading `/`, `..` escaping above `base_dir`, and symlinks resolving outside `base_dir`.
 /// Hard per-node ceiling on captured WASI stdout/stderr bytes so guest output cannot bypass `StoreLimits`.
 pub(crate) const MAX_CAPTURED_STDIO_BYTES: usize = 16 * 1024 * 1024;
 
@@ -1011,6 +1009,8 @@ pub(crate) fn validate_contained_symlink_target(
     Ok(())
 }
 
+/// Resolves guest path `rel` strictly within capability directory `base_dir`.
+/// Rejects leading `/`, `..` escaping above `base_dir`, and symlinks resolving outside `base_dir`.
 pub(crate) fn resolve_contained_path(
     vfs: &DetVfs,
     base_dir: &str,
