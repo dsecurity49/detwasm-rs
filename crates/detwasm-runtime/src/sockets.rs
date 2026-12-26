@@ -1137,19 +1137,25 @@ impl DetSocketHub {
             let (dst_owner, peer_opt, connecting_info) = match self.sockets.get(&id) {
                 Some(st) => match st.phase {
                     TcpPhase::Connected { peer, .. } => (st.owner, Some(peer), None),
-                    TcpPhase::Connecting { remote, .. } => {
-                        (st.owner, None, Some((remote, st.connect_ready_at)))
-                    }
+                    TcpPhase::Connecting { remote, .. } => (
+                        st.owner,
+                        None,
+                        Some((remote, st.connect_ready_at, st.options.hop_limit)),
+                    ),
                     _ => (st.owner, None, None),
                 },
                 None => continue,
             };
-            if let Some((remote, ready_opt)) = connecting_info {
+            if let Some((remote, ready_opt, c_hop_limit)) = connecting_info {
                 if let Some(ready_at) = ready_opt
                     && let Some(lid) = self.lookup_bound(&self.listeners, dst_owner, remote)
-                    && let Some(l_owner) = self.sockets.get(&lid).map(|l| l.owner)
+                    && let Some((l_owner, l_hop_limit)) = self
+                        .sockets
+                        .get(&lid)
+                        .map(|l| (l.owner, l.options.hop_limit))
                     && !self.is_link_blocked(dst_owner, l_owner)
                     && !self.is_link_blocked(l_owner, dst_owner)
+                    && !(dst_owner != l_owner && (c_hop_limit <= 1 || l_hop_limit <= 1))
                 {
                     let was_ready = prev_now >= ready_at
                         && !self.is_link_clogged(dst_owner, l_owner, prev_now)
@@ -1163,17 +1169,20 @@ impl DetSocketHub {
                 }
                 continue;
             }
-            let data_blocked_or_clogged = peer_opt
+            let peer_hop_expired = peer_opt
                 .and_then(|pid| {
                     self.sockets
                         .get(&pid)
                         .map(|p| (p.owner, p.options.hop_limit))
                 })
-                .is_some_and(|(src_owner, hop_limit)| {
-                    self.is_link_blocked(src_owner, dst_owner)
-                        || self.is_link_clogged(src_owner, dst_owner, now)
-                        || (src_owner != dst_owner && hop_limit <= 1)
-                });
+                .is_some_and(|(src_owner, hop_limit)| src_owner != dst_owner && hop_limit <= 1);
+            let data_blocked_or_clogged = peer_hop_expired
+                || peer_opt
+                    .and_then(|pid| self.sockets.get(&pid).map(|p| p.owner))
+                    .is_some_and(|src_owner| {
+                        self.is_link_blocked(src_owner, dst_owner)
+                            || self.is_link_clogged(src_owner, dst_owner, now)
+                    });
             let deliverable_rst_at = self
                 .sockets
                 .get(&id)
@@ -1210,6 +1219,7 @@ impl DetSocketHub {
                     })
                 });
                 if let Some((_, src_owner)) = pending_fin
+                    && !peer_hop_expired
                     && !self.is_link_blocked(src_owner, dst_owner)
                     && !self.is_link_clogged(src_owner, dst_owner, now)
                     && let Some(st) = self.sockets.get_mut(&id)
@@ -1242,6 +1252,7 @@ impl DetSocketHub {
                 });
                 if let Some((fin_at, src_owner)) = pending_fin
                     && fin_at <= now
+                    && !peer_hop_expired
                     && !self.is_link_blocked(src_owner, dst_owner)
                     && !self.is_link_clogged(src_owner, dst_owner, now)
                     && let Some(st) = self.sockets.get_mut(&id)
@@ -1408,7 +1419,17 @@ impl DetSocketHub {
             .sockets
             .values()
             .filter_map(|st| {
+                let peer_hop_expired = if let TcpPhase::Connected { peer, .. } = st.phase {
+                    self.sockets
+                        .get(&peer)
+                        .is_some_and(|p| p.owner != st.owner && p.options.hop_limit <= 1)
+                } else {
+                    false
+                };
                 let data_at = st.in_flight.front().and_then(|(t, _)| {
+                    if peer_hop_expired {
+                        return None;
+                    }
                     if let TcpPhase::Connected { peer, .. } = st.phase
                         && let Some(src_owner) = self.sockets.get(&peer).map(|p| p.owner)
                     {
@@ -1422,7 +1443,7 @@ impl DetSocketHub {
                     Some(t.0)
                 });
                 let fin_at = st.pending_fin.and_then(|(t, src_owner)| {
-                    if self.is_link_blocked(src_owner, st.owner) {
+                    if peer_hop_expired || self.is_link_blocked(src_owner, st.owner) {
                         return None;
                     }
                     if let Some(&clog_until) = self.clogged_links.get(&(src_owner, st.owner)) {
@@ -1442,9 +1463,13 @@ impl DetSocketHub {
                 let conn_at = if let TcpPhase::Connecting { remote, .. } = st.phase
                     && let Some(ready_at) = st.connect_ready_at
                     && let Some(lid) = self.lookup_bound(&self.listeners, st.owner, remote)
-                    && let Some(l_owner) = self.sockets.get(&lid).map(|l| l.owner)
+                    && let Some((l_owner, l_hop_limit)) = self
+                        .sockets
+                        .get(&lid)
+                        .map(|l| (l.owner, l.options.hop_limit))
                     && !self.is_link_blocked(st.owner, l_owner)
                     && !self.is_link_blocked(l_owner, st.owner)
+                    && !(st.owner != l_owner && (st.options.hop_limit <= 1 || l_hop_limit <= 1))
                 {
                     let mut at = ready_at.0;
                     if let Some(&c) = self.clogged_links.get(&(st.owner, l_owner)) {
@@ -4602,16 +4627,31 @@ mod tests {
         hub.finish_listen(srv).unwrap();
 
         let cli = hub.create_tcp(NodeId(1));
+        hub.set_default_delay_ns(10);
         hub.set_tcp_send_buf_size(cli, 4).unwrap();
         hub.set_tcp_hop_limit(cli, 1).unwrap();
         hub.start_connect(cli, addr).unwrap();
-        assert_eq!(hub.finish_connect(cli), Err(SocketErr::WouldBlock));
+        assert_eq!(hub.next_delivery_ns(), None);
+        assert!(!hub.deliver_ready(SimTimeNs(25)));
+        assert_eq!(
+            hub.finish_connect_at(cli, SimTimeNs(25)),
+            Err(SocketErr::WouldBlock)
+        );
 
         hub.set_tcp_hop_limit(cli, 2).unwrap();
-        hub.finish_connect(cli).unwrap();
+        hub.finish_connect_at(cli, SimTimeNs(25)).unwrap();
         let acc = hub.accept(srv).unwrap();
+        hub.set_default_delay_ns(0);
         assert_eq!(hub.tcp_send_avail(cli).unwrap(), 4);
-        assert_eq!(hub.send(cli, b"abcdefgh").unwrap(), 4);
+        hub.set_tcp_hop_limit(cli, 1).unwrap();
+        assert_eq!(hub.send_at(cli, b"abcdefgh", SimTimeNs(30)).unwrap(), 4);
+        assert_eq!(hub.next_delivery_ns(), None);
+        assert!(!hub.deliver_ready(SimTimeNs(35)));
+        assert_eq!(hub.recv(acc, 16), Err(SocketErr::WouldBlock));
+
+        hub.set_tcp_hop_limit(cli, 2).unwrap();
+        assert_eq!(hub.next_delivery_ns(), Some(30));
+        assert!(hub.deliver_ready(SimTimeNs(40)));
         assert_eq!(hub.recv(acc, 16).unwrap(), b"abcd");
 
         // UDP send_buf_size rejects oversized datagrams; recv_buf_size is clamped by max_recv_buf_bytes;
