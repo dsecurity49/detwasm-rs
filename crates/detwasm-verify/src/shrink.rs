@@ -485,7 +485,7 @@ where
     // If plain `Replay` did not reproduce the violation, retry baseline with `ReplayAnchored`
     // and preserve that mode across every shrink candidate evaluation.
     let mut use_anchored = false;
-    let mut anchored_fail_time = detwasm_types::SimTimeNs::ZERO;
+    let mut anchored_fail_cursor = 0usize;
     let mut anchored_checkpoint_cursors: BTreeMap<u64, usize> = BTreeMap::new();
     if baseline_violation.is_none()
         && let Ok(mut anchored_cluster) =
@@ -504,7 +504,7 @@ where
         anchored_cursors.insert(0, anchored_cluster.replay_cursor);
         let mut anchored_branch_cursor = 0usize;
         let mut anchored_fail_step = max_steps;
-        let mut run_anchored_fail_time = detwasm_types::SimTimeNs::ZERO;
+        let mut run_anchored_fail_cursor = 0usize;
         let mut anchored_viol: Option<InvariantViolation> = None;
         for step in 0..max_steps {
             if cfg.snap_interval > 0 && step > 0 && step % cfg.snap_interval == 0 {
@@ -533,7 +533,7 @@ where
             {
                 anchored_viol = Some(v.clone());
                 anchored_fail_step = step + 1;
-                run_anchored_fail_time = anchored_cluster.now;
+                run_anchored_fail_cursor = anchored_cluster.replay_cursor;
                 break;
             }
         }
@@ -552,7 +552,7 @@ where
             baseline_fault_seqs = anchored_fault_seqs;
             baseline_violation = anchored_viol;
             fail_step = anchored_fail_step;
-            anchored_fail_time = run_anchored_fail_time;
+            anchored_fail_cursor = run_anchored_fail_cursor;
             use_anchored = true;
         }
     }
@@ -573,18 +573,35 @@ where
         FaultTapeMode::Record => full_tape.to_vec(),
     };
 
-    // Phase 1: Prefix truncation (drop faults scheduled after failure step / anchored failure time),
-    // preserving original index mapping.
-    let source_tape: &[ScheduledFault] = if causal_cone_fault_indices.is_some() {
+    // Phase 1: Prefix truncation (drop faults never enqueued before the failure),
+    // preserving original index mapping. Under `ReplayAnchored`, gate on the exact
+    // `anchored_fail_cursor` (or max enqueued `deliver_at` when indexing `full_tape`) so
+    // non-FIFO window scheduling where `cluster.now` lags behind an executed fault's
+    // `deliver_at` can never drop a causal fault.
+    let using_full_tape = causal_cone_fault_indices.is_some();
+    let source_tape: &[ScheduledFault] = if using_full_tape {
         full_tape
     } else {
         &exec_base_tape
+    };
+    let max_enqueued_anchored_time = if use_anchored {
+        exec_base_tape
+            .iter()
+            .take(anchored_fail_cursor)
+            .map(|f| f.deliver_at)
+            .max()
+    } else {
+        None
     };
     let mut kept_orig_indices: Vec<usize> = Vec::new();
     let mut current: Vec<ScheduledFault> = Vec::new();
     for (orig_idx, f) in source_tape.iter().enumerate() {
         let keep = if use_anchored {
-            f.deliver_at <= anchored_fail_time
+            if using_full_tape {
+                max_enqueued_anchored_time.is_some_and(|max_t| f.deliver_at <= max_t)
+            } else {
+                orig_idx < anchored_fail_cursor
+            }
         } else {
             f.trigger_step <= fail_step
         };

@@ -1993,6 +1993,7 @@ impl<N: SimNode> SimCluster<N> {
         {
             self.msg_send_trace_seq.remove(&ev.seq_id.0);
             self.msg_frame_refs.remove(&ev.seq_id.0);
+            self.pending_replay_fault_ids.remove(&ev.seq_id.0);
             self.sometimes.hit("stale_event_dropped");
             self.record_trace_full(
                 ev.target,
