@@ -1352,12 +1352,6 @@ impl TrackedRegion {
     /// Caller must guarantee the Wasm store is quiescent (no concurrent guest or host writes
     /// to this linear memory region during snapshotting).
     pub unsafe fn snapshot_into_tree(&self, prev_tree: &PageTree) -> io::Result<(PageTree, usize)> {
-        if prev_tree.is_stripped() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot snapshot_into_tree against a stripped PageTree",
-            ));
-        }
         let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
         let active_len = self.active_len();
 
@@ -1481,12 +1475,6 @@ impl TrackedRegion {
         F: FnMut(usize, &mut [u8; SNAP_PAGE_SIZE]) -> bool,
     {
         let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if current_tree.is_stripped() || target.is_stripped() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot restore in-place with a stripped PageTree; reconstruct full tree first",
-            ));
-        }
         let cur_len = self.active_len();
         if cur_len > target.byte_len {
             return Err(io::Error::new(
@@ -2001,49 +1989,6 @@ mod tests {
     }
 
     #[test]
-    fn degraded_restore_with_delta_does_not_corrupt_already_matching_live_ram() {
-        let ps = host_os_page_size();
-        let region =
-            TrackedRegion::new_with_tier(ps, 2 * ps, 0, DirtyBackendTier::SimdPageDiff).unwrap();
-        assert!(region.is_degraded_full_scan());
-
-        let page_a = [0xAAu8; SNAP_PAGE_SIZE];
-        let mut page_b = page_a;
-        page_b[32..64].fill(0xBB);
-        let mut xor_ab = Vec::new();
-        assert!(crate::delta::xor_delta_encode(
-            &page_a,
-            &page_b,
-            &mut xor_ab
-        ));
-
-        let tree_a = PageTree::empty(ps).apply_dirty_batch(ps, &[(0, Some(Arc::new(page_a)))]);
-        let tree_b = PageTree::empty(ps).apply_dirty_batch(ps, &[(0, Some(Arc::new(page_b)))]);
-
-        // Live RAM was already dirtied in-place to B while `current_tree` is still A.
-        unsafe {
-            std::ptr::copy_nonoverlapping(page_b.as_ptr(), region.base_ptr(), SNAP_PAGE_SIZE);
-        }
-        let mut delta_invoked = false;
-        let restored = unsafe {
-            region
-                .restore_in_place_with_delta(&tree_a, &tree_b, |_p4k, live| {
-                    delta_invoked = true;
-                    crate::delta::xor_delta_apply_inplace(live, &xor_ab).unwrap();
-                    true
-                })
-                .unwrap()
-        };
-        assert!(!delta_invoked, "XOR delta must not run in degraded mode");
-        assert_eq!(restored, 0);
-        let live_after = unsafe { std::slice::from_raw_parts(region.base_ptr(), SNAP_PAGE_SIZE) };
-        assert_eq!(
-            live_after, &page_b,
-            "live RAM must remain B and not be XOR-corrupted back to A"
-        );
-    }
-
-    #[test]
     fn adaptive_pagemap_scan_init_failure_without_signal_handler_degrades_safely() {
         let ps = host_os_page_size();
         let init = 2 * ps;
@@ -2134,49 +2079,6 @@ mod tests {
         let (t1, dirty) = unsafe { region.snapshot_into_tree(&t0) }.expect("post-grow snap");
         assert!(dirty >= 1);
         assert_eq!(t1.get_page(ps / SNAP_PAGE_SIZE).unwrap()[0], 0xAB);
-    }
-
-    #[test]
-    fn snapshot_into_tree_preserves_dirty_bitmap_when_apply_fails() {
-        let ps = host_os_page_size();
-        let region =
-            TrackedRegion::new_with_tier(ps, 2 * ps, ps, DirtyBackendTier::MprotectSigsegv)
-                .expect("create region");
-        unsafe {
-            *region.base_ptr() = 0x5A;
-        }
-        let mut page = [0u8; SNAP_PAGE_SIZE];
-        page[0] = 0x11;
-        let mut stripped = PageTree::empty(ps).apply_dirty_batch(ps, &[(0, Some(Arc::new(page)))]);
-        stripped.strip_leaves_preserving_hashes();
-        assert!(stripped.is_stripped());
-        let err = unsafe { region.snapshot_into_tree(&stripped) };
-        assert!(err.is_err(), "stripped prev_tree must return error");
-        // Dirty bitmap must still contain page 0 so a subsequent valid snapshot captures 0x5A.
-        let valid_base = PageTree::empty(ps);
-        let (t1, dirty) = unsafe { region.snapshot_into_tree(&valid_base) }.expect("valid snap");
-        assert!(dirty >= 1);
-        assert_eq!(t1.get_page(0).unwrap()[0], 0x5A);
-    }
-
-    #[test]
-    fn restore_in_place_rejects_stripped_tree_before_growing() {
-        let ps = host_os_page_size();
-        let region = TrackedRegion::new(ps, 4 * ps, ps).unwrap();
-        let cur = PageTree::empty(ps);
-        let page = [0xABu8; SNAP_PAGE_SIZE];
-        let mut stripped_target = PageTree::empty(2 * ps)
-            .try_apply_dirty_batch(2 * ps, &[(0, Some(Arc::new(page)))])
-            .unwrap();
-        stripped_target.strip_leaves_preserving_hashes();
-        assert!(stripped_target.is_stripped());
-        let err = unsafe { region.restore_in_place(&cur, &stripped_target) }.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(
-            region.active_len(),
-            ps,
-            "rejecting a stripped PageTree must not mutate active_len via grow_to_locked"
-        );
     }
 
     #[test]

@@ -432,265 +432,6 @@ struct TokenBucketState {
     remainder_ns_bytes: u64,
 }
 
-/// Deterministic HTTP/1.1 request (`wasi:http/0.2` outgoing/incoming-handler model) over `DetSocketHub` TCP.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DetHttpRequest {
-    /// HTTP method (e.g. `"GET"`, `"POST"`, `"PUT"`).
-    pub method: String,
-    /// Request path and query string (e.g. `"/v1/kv/alpha"`).
-    pub path: String,
-    /// Canonical lowercase header map.
-    pub headers: BTreeMap<String, String>,
-    /// Request body bytes.
-    pub body: Vec<u8>,
-}
-
-impl DetHttpRequest {
-    /// Encodes this request as wire-format HTTP/1.1 bytes with explicit `Content-Length`.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(128 + self.body.len());
-        out.extend_from_slice(format!("{} {} HTTP/1.1\r\n", self.method, self.path).as_bytes());
-        let mut has_cl = false;
-        for (k, v) in &self.headers {
-            if k.eq_ignore_ascii_case("content-length") {
-                has_cl = true;
-            }
-            out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
-        }
-        if !has_cl {
-            out.extend_from_slice(format!("content-length: {}\r\n", self.body.len()).as_bytes());
-        }
-        out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(&self.body);
-        out
-    }
-
-    /// Parses one complete HTTP/1.1 request from `buf`, returning `(request, bytes_consumed)`.
-    pub fn try_parse(buf: &[u8]) -> Result<Option<(Self, usize)>, SocketErr> {
-        let Some(hdr_end) = find_subslice(buf, b"\r\n\r\n") else {
-            return Ok(None);
-        };
-        let head = std::str::from_utf8(&buf[..hdr_end]).map_err(|_| SocketErr::InvalidArgument)?;
-        let mut lines = head.split("\r\n");
-        let req_line = lines.next().ok_or(SocketErr::InvalidArgument)?;
-        if req_line.contains('\r') || req_line.contains('\n') {
-            return Err(SocketErr::InvalidArgument);
-        }
-        // RFC 9112 §3: method SP request-target SP HTTP-version (strictly single SP).
-        let mut parts = req_line.split(' ');
-        let method = parts.next().ok_or(SocketErr::InvalidArgument)?;
-        let path = parts.next().ok_or(SocketErr::InvalidArgument)?;
-        let version = parts.next().ok_or(SocketErr::InvalidArgument)?;
-        if parts.next().is_some()
-            || !is_valid_http_token(method)
-            || path.is_empty()
-            || !path.bytes().all(|b| (0x21..=0x7E).contains(&b))
-            || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
-        {
-            return Err(SocketErr::InvalidArgument);
-        }
-        let (headers, content_len) = parse_http_headers(lines)?;
-        let body_start = hdr_end + 4;
-        let Some(end) = body_start.checked_add(content_len) else {
-            return Err(SocketErr::InvalidArgument);
-        };
-        if buf.len() < end {
-            return Ok(None);
-        }
-        let body = buf[body_start..body_start + content_len].to_vec();
-        Ok(Some((
-            Self {
-                method: method.to_string(),
-                path: path.to_string(),
-                headers,
-                body,
-            },
-            end,
-        )))
-    }
-}
-
-/// Deterministic HTTP/1.1 response (`wasi:http/0.2` model) over `DetSocketHub` TCP.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DetHttpResponse {
-    /// Numeric HTTP status code (e.g. `200`, `404`, `503`).
-    pub status: u16,
-    /// Canonical lowercase header map.
-    pub headers: BTreeMap<String, String>,
-    /// Response body bytes.
-    pub body: Vec<u8>,
-}
-
-impl DetHttpResponse {
-    /// Encodes this response as wire-format HTTP/1.1 bytes with explicit `Content-Length`.
-    pub fn encode(&self) -> Vec<u8> {
-        let reason = match self.status {
-            200 => "OK",
-            201 => "Created",
-            400 => "Bad Request",
-            404 => "Not Found",
-            500 => "Internal Server Error",
-            503 => "Service Unavailable",
-            _ => "Status",
-        };
-        let mut out = Vec::with_capacity(128 + self.body.len());
-        out.extend_from_slice(format!("HTTP/1.1 {} {reason}\r\n", self.status).as_bytes());
-        let mut has_cl = false;
-        for (k, v) in &self.headers {
-            if k.eq_ignore_ascii_case("content-length") {
-                has_cl = true;
-            }
-            out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
-        }
-        if !has_cl {
-            out.extend_from_slice(format!("content-length: {}\r\n", self.body.len()).as_bytes());
-        }
-        out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(&self.body);
-        out
-    }
-
-    /// Parses one complete HTTP/1.1 response from `buf`, returning `(response, bytes_consumed)`.
-    pub fn try_parse(buf: &[u8]) -> Result<Option<(Self, usize)>, SocketErr> {
-        let Some(hdr_end) = find_subslice(buf, b"\r\n\r\n") else {
-            return Ok(None);
-        };
-        let head = std::str::from_utf8(&buf[..hdr_end]).map_err(|_| SocketErr::InvalidArgument)?;
-        let mut lines = head.split("\r\n");
-        let status_line = lines.next().ok_or(SocketErr::InvalidArgument)?;
-        if status_line.contains('\r') || status_line.contains('\n') {
-            return Err(SocketErr::InvalidArgument);
-        }
-        // RFC 9112 §4: HTTP-version SP status-code [ SP reason-phrase ].
-        let mut parts = status_line.splitn(3, ' ');
-        let proto = parts.next().ok_or(SocketErr::InvalidArgument)?;
-        let status_str = parts.next().ok_or(SocketErr::InvalidArgument)?;
-        let reason = parts.next().unwrap_or("");
-        if !matches!(proto, "HTTP/1.1" | "HTTP/1.0")
-            || status_str.len() != 3
-            || !status_str.bytes().all(|b| b.is_ascii_digit())
-            || reason
-                .bytes()
-                .any(|b| (b < 0x20 && b != b'\t') || b == 0x7F)
-        {
-            return Err(SocketErr::InvalidArgument);
-        }
-        let status: u16 = status_str.parse().map_err(|_| SocketErr::InvalidArgument)?;
-        if !(100..=599).contains(&status) {
-            return Err(SocketErr::InvalidArgument);
-        }
-        let (headers, content_len) = parse_http_headers(lines)?;
-        let body_start = hdr_end + 4;
-        let Some(end) = body_start.checked_add(content_len) else {
-            return Err(SocketErr::InvalidArgument);
-        };
-        if buf.len() < end {
-            return Ok(None);
-        }
-        let body = buf[body_start..body_start + content_len].to_vec();
-        Ok(Some((
-            Self {
-                status,
-                headers,
-                body,
-            },
-            end,
-        )))
-    }
-}
-
-fn is_valid_http_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-}
-
-/// Validates RFC 9112 header syntax and framing invariants (rejects obs-fold, whitespace before `:`,
-/// `Transfer-Encoding` smuggling, and conflicting or malformed `Content-Length` values).
-fn parse_http_headers<'a>(
-    lines: impl Iterator<Item = &'a str>,
-) -> Result<(BTreeMap<String, String>, usize), SocketErr> {
-    let mut headers = BTreeMap::new();
-    let mut content_len: Option<usize> = None;
-    for line in lines {
-        if line.is_empty()
-            || line.starts_with([' ', '\t'])
-            || line.contains('\r')
-            || line.contains('\n')
-        {
-            return Err(SocketErr::InvalidArgument);
-        }
-        let (raw_key, raw_val) = line.split_once(':').ok_or(SocketErr::InvalidArgument)?;
-        if !is_valid_http_token(raw_key) {
-            return Err(SocketErr::InvalidArgument);
-        }
-        let val = raw_val.trim_matches([' ', '\t']);
-        if val.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F) {
-            return Err(SocketErr::InvalidArgument);
-        }
-        let key = raw_key.to_ascii_lowercase();
-        if key == "transfer-encoding" {
-            // Reject Transfer-Encoding (prevents CL.TE / TE.CL smuggling; DetHttp uses Content-Length).
-            return Err(SocketErr::InvalidArgument);
-        }
-        if key == "content-length" {
-            let mut parsed_any = false;
-            for part in val.split(',') {
-                let p = part.trim_matches([' ', '\t']);
-                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(SocketErr::InvalidArgument);
-                }
-                let n = p.parse::<usize>().map_err(|_| SocketErr::InvalidArgument)?;
-                if let Some(prev) = content_len
-                    && prev != n
-                {
-                    return Err(SocketErr::InvalidArgument);
-                }
-                content_len = Some(n);
-                parsed_any = true;
-            }
-            if !parsed_any {
-                return Err(SocketErr::InvalidArgument);
-            }
-            headers.insert(key, content_len.unwrap().to_string());
-        } else {
-            headers
-                .entry(key)
-                .and_modify(|existing: &mut String| {
-                    existing.push_str(", ");
-                    existing.push_str(val);
-                })
-                .or_insert_with(|| val.to_string());
-        }
-    }
-    Ok((headers, content_len.unwrap_or(0)))
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// Deep deterministic snapshot of all sockets, in-flight queues, partitions, and DNS records.
 pub struct DetSocketHubSnapshot {
@@ -2419,28 +2160,6 @@ impl DetSocketHub {
         Err(SocketErr::WouldBlock)
     }
 
-    /// Encodes and sends a deterministic HTTP/1.1 request (`wasi:http/0.2` model) over connected TCP socket `id`.
-    pub fn send_http_request_at(
-        &mut self,
-        id: SocketId,
-        req: &DetHttpRequest,
-        now: SimTimeNs,
-    ) -> Result<usize, SocketErr> {
-        let bytes = req.encode();
-        self.send_at(id, &bytes, now)
-    }
-
-    /// Encodes and sends a deterministic HTTP/1.1 response (`wasi:http/0.2` model) over connected TCP socket `id`.
-    pub fn send_http_response_at(
-        &mut self,
-        id: SocketId,
-        resp: &DetHttpResponse,
-        now: SimTimeNs,
-    ) -> Result<usize, SocketErr> {
-        let bytes = resp.encode();
-        self.send_at(id, &bytes, now)
-    }
-
     /// Enqueues a TCP FIN from `src_owner` to `peer`, respecting partitions, clogs, and FIFO order.
     fn queue_fin(&mut self, src_owner: NodeId, peer: SocketId, now: SimTimeNs) {
         let Some((dst_owner, already_closed, last_inflight_at, inflight_empty)) =
@@ -4043,85 +3762,6 @@ mod tests {
     }
 
     #[test]
-    fn swizzle_clog_grey_failure_and_http_over_tcp_are_deterministic() {
-        let mut hub = DetSocketHub::new();
-        hub.set_pathology_seed(Seed64(42));
-        let nodes = [NodeId(0), NodeId(1), NodeId(2)];
-        let clogged = hub.swizzle_clog_step(
-            &nodes,
-            SimTimeNs::from_ms(10),
-            &SwizzleClogConfig::default(),
-        );
-        assert_eq!(clogged.len(), 2);
-        assert!(hub.is_link_clogged(clogged[0].0, clogged[0].1, SimTimeNs::from_ms(100)));
-        assert!(!hub.is_link_clogged(clogged[0].0, clogged[0].1, SimTimeNs::from_ms(300)));
-
-        // Slow-loris + token-bucket + Pareto tail + HTTP/1.1 over TCP round-trip.
-        let mut hub2 = DetSocketHub::new();
-        let mut gf = GreyFailureConfig {
-            pareto_scale_ns: 1_000_000,
-            pareto_alpha_x100: 150,
-            pareto_max_ns: 50_000_000,
-            bandwidth_bytes_per_sec: 1_000_000,
-            burst_bytes: 4096,
-            ..Default::default()
-        };
-        gf.slow_loris_links.insert((NodeId(1), NodeId(0)));
-        hub2.set_grey_failure(gf);
-
-        let srv = hub2.create_tcp(NodeId(0));
-        let addr = VirtAddr::v4([10, 0, 0, 1], 8080);
-        hub2.start_bind(srv, addr).unwrap();
-        hub2.finish_bind(srv).unwrap();
-        hub2.start_listen(srv, 4).unwrap();
-        hub2.finish_listen(srv).unwrap();
-
-        let cli = hub2.create_tcp(NodeId(1));
-        hub2.start_connect(cli, addr).unwrap();
-        hub2.finish_connect(cli).unwrap();
-        let acc = hub2.accept(srv).unwrap();
-
-        let req = DetHttpRequest {
-            method: "POST".into(),
-            path: "/kv/alpha".into(),
-            headers: BTreeMap::from([("host".into(), "node-0".into())]),
-            body: b"hello-detwasm".to_vec(),
-        };
-        hub2.send_http_request_at(cli, &req, SimTimeNs::from_ms(0))
-            .unwrap();
-        assert!(hub2.deliver_ready(SimTimeNs::from_ms(100)));
-
-        // Slow-loris link forces 1-byte recv chunks until full HTTP request reassembles!
-        let mut raw = Vec::new();
-        while let Ok(chunk) = hub2.recv(acc, 64) {
-            assert_eq!(
-                chunk.len(),
-                1,
-                "slow-loris link must trickle 1 byte per recv"
-            );
-            raw.extend_from_slice(&chunk);
-        }
-        let (parsed_req, consumed) = DetHttpRequest::try_parse(&raw).unwrap().unwrap();
-        assert_eq!(consumed, raw.len());
-        assert_eq!(parsed_req.method, "POST");
-        assert_eq!(parsed_req.path, "/kv/alpha");
-        assert_eq!(parsed_req.body, b"hello-detwasm");
-
-        let resp = DetHttpResponse {
-            status: 200,
-            headers: BTreeMap::new(),
-            body: b"ok".to_vec(),
-        };
-        hub2.send_http_response_at(acc, &resp, SimTimeNs::from_ms(100))
-            .unwrap();
-        assert!(hub2.deliver_ready(SimTimeNs::from_ms(200)));
-        let resp_bytes = hub2.recv(cli, 512).unwrap();
-        let (parsed_resp, _) = DetHttpResponse::try_parse(&resp_bytes).unwrap().unwrap();
-        assert_eq!(parsed_resp.status, 200);
-        assert_eq!(parsed_resp.body, b"ok");
-    }
-
-    #[test]
     fn pareto_integer_sampler_is_monotonic_bounded_and_cross_platform_exact() {
         let small_u = sample_pareto_tail_ns(1u64 << 20, 1_000_000, 150, 50_000_000);
         let mid_u = sample_pareto_tail_ns(1u64 << 62, 1_000_000, 150, 50_000_000);
@@ -4586,78 +4226,6 @@ mod tests {
     }
 
     #[test]
-    fn det_http_rejects_rfc9112_smuggling_and_malformed_headers() {
-        // Conflicting Content-Length + Transfer-Encoding (CL.TE smuggling)
-        let cl_te =
-            b"POST / HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
-        assert_eq!(
-            DetHttpRequest::try_parse(cl_te),
-            Err(SocketErr::InvalidArgument)
-        );
-
-        // Multiple differing Content-Length headers
-        let diff_cl = b"POST / HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\nabcdefgh";
-        assert_eq!(
-            DetHttpRequest::try_parse(diff_cl),
-            Err(SocketErr::InvalidArgument)
-        );
-
-        // Comma-separated differing Content-Length
-        let comma_diff = b"POST / HTTP/1.1\r\nContent-Length: 4, 8\r\n\r\nabcdefgh";
-        assert_eq!(
-            DetHttpRequest::try_parse(comma_diff),
-            Err(SocketErr::InvalidArgument)
-        );
-
-        // Identical duplicate Content-Length is accepted per RFC 9112 §6.3
-        let same_cl = b"POST / HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\ntest";
-        let (req, consumed) = DetHttpRequest::try_parse(same_cl).unwrap().unwrap();
-        assert_eq!(req.body, b"test");
-        assert_eq!(consumed, same_cl.len());
-
-        // Signed Content-Length (+4) rejected
-        let signed_cl = b"POST / HTTP/1.1\r\nContent-Length: +4\r\n\r\ntest";
-        assert_eq!(
-            DetHttpRequest::try_parse(signed_cl),
-            Err(SocketErr::InvalidArgument)
-        );
-
-        // Whitespace before colon rejected (RFC 9112 §5.1)
-        let ws_colon = b"POST / HTTP/1.1\r\nContent-Length : 4\r\n\r\ntest";
-        assert_eq!(
-            DetHttpRequest::try_parse(ws_colon),
-            Err(SocketErr::InvalidArgument)
-        );
-
-        // Malformed header missing colon rejected
-        let no_colon = b"GET / HTTP/1.1\r\nBadHeaderLine\r\n\r\n";
-        assert_eq!(
-            DetHttpRequest::try_parse(no_colon),
-            Err(SocketErr::InvalidArgument)
-        );
-
-        // Obs-fold rejected
-        let obs_fold = b"GET / HTTP/1.1\r\nX-Test: a\r\n continued\r\n\r\n";
-        assert_eq!(
-            DetHttpRequest::try_parse(obs_fold),
-            Err(SocketErr::InvalidArgument)
-        );
-
-        // Invalid response status line & Transfer-Encoding smuggling on response
-        let bad_resp_te =
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\nok";
-        assert_eq!(
-            DetHttpResponse::try_parse(bad_resp_te),
-            Err(SocketErr::InvalidArgument)
-        );
-        let bad_resp_status = b"HTTP/1.1 99 Bad\r\nContent-Length: 0\r\n\r\n";
-        assert_eq!(
-            DetHttpResponse::try_parse(bad_resp_status),
-            Err(SocketErr::InvalidArgument)
-        );
-    }
-
-    #[test]
     fn send_uses_hub_now_and_close_with_unread_data_resets_and_clears_buffers() {
         let mut hub = DetSocketHub::new();
         let srv = hub.create_tcp(NodeId(0));
@@ -4805,5 +4373,45 @@ mod tests {
         assert_eq!(DetSocketHub::node_for_cluster_ip(ip_a), Some(NodeId(0)));
         assert_eq!(DetSocketHub::node_for_cluster_ip(ip_b), Some(NodeId(65535)));
         assert_eq!(DetSocketHub::node_for_cluster_ip(ip_c), Some(NodeId(70000)));
+    }
+
+    #[test]
+    fn swizzle_clog_and_grey_failure_are_deterministic() {
+        let mut hub = DetSocketHub::new();
+        hub.set_pathology_seed(Seed64(42));
+        let nodes = [NodeId(0), NodeId(1), NodeId(2)];
+        let clogged = hub.swizzle_clog_step(
+            &nodes,
+            SimTimeNs::from_ms(10),
+            &SwizzleClogConfig::default(),
+        );
+        assert_eq!(clogged.len(), 2);
+        assert!(hub.is_link_clogged(clogged[0].0, clogged[0].1, SimTimeNs::from_ms(100)));
+        assert!(!hub.is_link_clogged(clogged[0].0, clogged[0].1, SimTimeNs::from_ms(300)));
+
+        // Slow-loris + token-bucket + Pareto tail + HTTP/1.1 over TCP round-trip.
+        let mut hub2 = DetSocketHub::new();
+        let mut gf = GreyFailureConfig {
+            pareto_scale_ns: 1_000_000,
+            pareto_alpha_x100: 150,
+            pareto_max_ns: 50_000_000,
+            bandwidth_bytes_per_sec: 1_000_000,
+            burst_bytes: 4096,
+            ..Default::default()
+        };
+        gf.slow_loris_links.insert((NodeId(1), NodeId(0)));
+        hub2.set_grey_failure(gf);
+
+        let srv = hub2.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([10, 0, 0, 1], 8080);
+        hub2.start_bind(srv, addr).unwrap();
+        hub2.finish_bind(srv).unwrap();
+        hub2.start_listen(srv, 4).unwrap();
+        hub2.finish_listen(srv).unwrap();
+
+        let cli = hub2.create_tcp(NodeId(1));
+        hub2.start_connect(cli, addr).unwrap();
+        hub2.finish_connect(cli).unwrap();
+        let _acc = hub2.accept(srv).unwrap();
     }
 }

@@ -556,7 +556,7 @@ pub(crate) fn validate_contained_symlink_target(
     _link_full_path: &str,
     target: &str,
 ) -> Result<(), VfsError> {
-    if target.starts_with('/') || target.contains(' ') {
+    if target.starts_with('/') || target.contains('\0') {
         return Err(VfsError::NotPermitted);
     }
     Ok(())

@@ -2770,22 +2770,8 @@ impl<N: SimNode> SimCluster<N> {
             .clone();
 
         let mut patched_pages = 0usize;
-        for (node_idx, (node, ns)) in self.nodes.iter_mut().zip(snap.nodes.iter()).enumerate() {
-            if ns.memory.is_stripped() {
-                let full_mem = self
-                    .snapshots
-                    .reconstruct_node_page_tree(target_id, node_idx)
-                    .ok_or_else(|| {
-                        DetError::Snapshot(format!(
-                            "failed to reconstruct slab PageTree for {target_id:?} / node {node_idx}"
-                        ))
-                    })?;
-                let mut full_ns = ns.clone();
-                full_ns.memory = full_mem;
-                patched_pages += node.restore_snapshot(&full_ns)?;
-            } else {
-                patched_pages += node.restore_snapshot(ns)?;
-            }
+        for (node, ns) in self.nodes.iter_mut().zip(snap.nodes.iter()) {
+            patched_pages += node.restore_snapshot(ns)?;
         }
 
         let st = snap.sim_state.as_ref();
@@ -4873,126 +4859,6 @@ mod tests {
         assert_eq!(tier2, SurvivalTier::Tier3Red);
         assert!(c.is_parachute_deployed());
         assert!(c.last_emergency_repro_json().is_some());
-    }
-
-    #[test]
-    fn restore_reconstructs_slab_stripped_page_trees() {
-        use detwasm_snap::SNAP_PAGE_SIZE;
-
-        struct MemNode {
-            id: NodeId,
-            inc: IncarnationId,
-            rng: DetRng,
-            page0: [u8; SNAP_PAGE_SIZE],
-        }
-        impl SimNode for MemNode {
-            fn node_id(&self) -> NodeId {
-                self.id
-            }
-            fn incarnation(&self) -> IncarnationId {
-                self.inc
-            }
-            fn is_quiescent(&self) -> bool {
-                true
-            }
-            fn call_init(&mut self, _: u32, _: i32) -> Result<StepOutcome, DetError> {
-                Ok(StepOutcome::Completed { consumed_fuel: 1 })
-            }
-            fn call_tick(
-                &mut self,
-                _: SimTimeNs,
-                _: u64,
-            ) -> Result<(StepOutcome, HostOutbox), DetError> {
-                Ok((
-                    StepOutcome::Completed { consumed_fuel: 1 },
-                    HostOutbox::default(),
-                ))
-            }
-            fn call_msg(
-                &mut self,
-                _: SimTimeNs,
-                _: &NetMessage,
-                _: u64,
-            ) -> Result<(StepOutcome, HostOutbox), DetError> {
-                Ok((
-                    StepOutcome::Completed { consumed_fuel: 1 },
-                    HostOutbox::default(),
-                ))
-            }
-            fn call_client_write(
-                &mut self,
-                _: SimTimeNs,
-                _: i32,
-                _: i32,
-                _: u64,
-            ) -> Result<(StepOutcome, HostOutbox), DetError> {
-                Ok((
-                    StepOutcome::Completed { consumed_fuel: 1 },
-                    HostOutbox::default(),
-                ))
-            }
-            fn simulate_crash_and_restart(
-                &mut self,
-                new_inc: IncarnationId,
-                new_rng: DetRng,
-            ) -> Result<(), DetError> {
-                self.inc = new_inc;
-                self.rng = new_rng;
-                Ok(())
-            }
-            fn capture_snapshot(&mut self) -> Result<(NodeSnapshot, usize), DetError> {
-                let mem = PageTree::empty(SNAP_PAGE_SIZE)
-                    .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(self.page0)))]);
-                let globals = Arc::new(BTreeMap::new());
-                let tables = Arc::new(BTreeMap::new());
-                let rng = self.rng.snapshot();
-                let hash =
-                    NodeSnapshot::compute_hash(self.id, self.inc, &mem, &globals, &tables, &rng);
-                Ok((
-                    NodeSnapshot {
-                        node_id: self.id,
-                        incarnation: self.inc,
-                        memory: mem,
-                        globals,
-                        tables,
-                        rng,
-                        fault_rng: None,
-                        state_hash: hash,
-                    },
-                    1,
-                ))
-            }
-            fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError> {
-                assert!(
-                    !snap.memory.is_stripped(),
-                    "SimCluster::restore must reconstruct slab-stripped PageTree leaves before restore_snapshot"
-                );
-                let restored = snap.memory.get_page(0).expect("page 0 must be present");
-                self.page0.copy_from_slice(restored);
-                self.inc = snap.incarnation;
-                self.rng = DetRng::restore(&snap.rng);
-                Ok(1)
-            }
-        }
-
-        let seed = Seed64(8181);
-        let node = MemNode {
-            id: NodeId(0),
-            inc: IncarnationId(0),
-            rng: seed.derive_node_rng(NodeId(0), IncarnationId(0)),
-            page0: [0xAB; SNAP_PAGE_SIZE],
-        };
-        let mut c = SimCluster::new(seed, vec![node], quiet_chaos(), 0).unwrap();
-        c.snapshots = SnapshotStore::with_slab_arena();
-
-        let (s0, _) = c.snapshot(None).unwrap();
-        assert!(
-            c.snapshots.get(s0).unwrap().nodes[0].memory.is_stripped(),
-            "slab-enabled store must strip PageTree leaves"
-        );
-        c.nodes[0].page0.fill(0x00);
-        c.restore(s0).unwrap();
-        assert_eq!(c.nodes[0].page0, [0xAB; SNAP_PAGE_SIZE]);
     }
 
     #[test]

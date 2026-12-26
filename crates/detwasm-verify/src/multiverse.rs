@@ -128,7 +128,6 @@ fn eval_checkpoint_prob<N: SimNode>(
     snap_id: SnapshotId,
     ckpt_step: u64,
     remaining_horizon: u64,
-    salt: u64,
     total_cow_restores: &mut usize,
 ) -> Result<(usize, f64), DetError> {
     let branches = cfg.branches_per_checkpoint.max(1);
@@ -142,14 +141,12 @@ fn eval_checkpoint_prob<N: SimNode>(
             continue;
         }
         // Paired Common Random Numbers (CRN): branch `b` uses the same future chaos seed across
-        // all checkpoints (independent of `ckpt_step` and `salt`), dramatically reducing estimator
-        // variance on ΔP(bug) between adjacent steps.
+        // all checkpoints (independent of `ckpt_step`), reducing estimator variance on ΔP(bug).
         let branch_seed = Seed64(
             cfg.failing_seed
                 .0
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add((b as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-                .wrapping_add(salt.wrapping_mul(0)),
+                .wrapping_add((b as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
         );
         cluster.fork_branch(branch_seed, cfg.chaos.clone());
         let steps_left = remaining_horizon.saturating_sub(ckpt_step);
@@ -320,14 +317,13 @@ where
     let mut total_cow_restores = 0usize;
     let remaining_horizon = cfg.max_steps;
 
-    for (idx, &(ckpt_step, snap_id, merkle_root, _)) in captured.iter().enumerate() {
+    for &(ckpt_step, snap_id, merkle_root, _) in &captured {
         let (failures, failure_prob_pct) = eval_checkpoint_prob(
             &mut cluster,
             cfg,
             snap_id,
             ckpt_step,
             remaining_horizon,
-            idx as u64,
             &mut total_cow_restores,
         )?;
         checkpoints.push(BlameCheckpoint {
@@ -404,7 +400,6 @@ where
             mid_snap,
             cur,
             remaining_horizon,
-            1000 + refine_iter,
             &mut total_cow_restores,
         )?;
         checkpoints.push(BlameCheckpoint {

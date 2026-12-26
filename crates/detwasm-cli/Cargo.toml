@@ -11,6 +11,7 @@ description = "CLI for deterministic WebAssembly cluster simulation, replay, shr
 
 [features]
 default = []
+# Opt-in to keep default CI/headless binaries free of the local HTTP/WS server and embedded UI.
 studio = []
 
 [lib]

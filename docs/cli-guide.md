@@ -18,7 +18,7 @@ For low-level architecture, snapshot internals, and exit codes, see [`SPEC.md`](
 | `detwasm run <wasm>` | Core Actor | Executes one seeded simulation run |
 | `detwasm swarm <wasm>` | Core Actor | Multi-core coverage-guided swarm fuzzing across seeds |
 | `detwasm shrink <repro>` | Core Actor | Minimizes a failing `.detrepro` fault tape (`ProbDD` or `ddmin`) |
-| `detwasm replay <repro>` | Core Actor | Replays a `.detrepro` with probes, Perfetto, HTML, SARIF, `--verbose-sink`, or `--export-rr` |
+| `detwasm replay <repro>` | Core Actor | Replays a `.detrepro` with probes, Perfetto, HTML, SARIF, or `--verbose-sink` |
 | `detwasm explore --wasm <wasm>` | Core Actor | State-tree search (`bfs`, `dfs`, `beam:<width>`) from checkpoints |
 | `detwasm blame` | Core Actor | Pinpoints the step window where a failure probability spikes |
 | `detwasm bisect` | Core Actor | Pinpoints the first divergent step between a good and bad `.wasm` build |
@@ -81,12 +81,11 @@ detwasm shrink fail.detrepro -o min.detrepro
 # Inspect schema metadata and resolved DWARF / Wasm symbols
 detwasm inspect min.detrepro --json
 
-# Replay with HTML report, Perfetto trace, retroactive verbose NDJSON, and Wasmtime RR bundle
+# Replay with HTML report, Perfetto trace, and retroactive verbose NDJSON
 detwasm replay min.detrepro \
   --html-report audit.html \
   --perfetto trace.pftrace \
-  --verbose-sink verbose.ndjson \
-  --export-rr trace.rr.json
+  --verbose-sink verbose.ndjson
 
 # Explore alternative schedules from checkpoints using bounded beam search
 detwasm explore --wasm guests/kv_raft.wasm --strategy beam:16 --max-depth 5
@@ -95,7 +94,6 @@ detwasm explore --wasm guests/kv_raft.wasm --strategy beam:16 --max-depth 5
 ### Retroactive Replay Flags
 
 - **`--verbose-sink <PATH>`**: Re-executes a `.detrepro` with full per-step NDJSON logging enabled and fails if the resulting `trace_hash` differs from the recorded artifact (proving zero observer perturbation). Legacy artifacts without a recorded `trace_hash` are compared against a fresh silent control replay instead.
-- **`--export-rr <PATH>`**: Compiles the guest under Wasmtime's `RRConfig::Recording` determinism mode, verifies bit-identical `cluster_merkle_root` and `trace_hash` against the normal replay, and writes a `detwasm-rr-v1` JSON trace bundle.
 - **`--probe <seq_id|start..=end>`** & **`--probe-mem <node:offset:len>`**: Reads host-side state and linear-memory slices at specific sequence IDs without perturbing guest fuel or RNG.
 
 ## 4. Fault Injection & Assertions

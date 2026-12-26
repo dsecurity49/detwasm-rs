@@ -1,7 +1,7 @@
 # Technical Specification
 
 **Version:** `0.5.0`  
-**Wasm Engine:** `wasmtime 51.0.2` (Cranelift backend, NaN canonicalization enabled, optional pooling allocator and `RRConfig` record/replay mode; threads and relaxed SIMD disabled)  
+**Wasm Engine:** `wasmtime 51.0.2` (Cranelift backend, NaN canonicalization enabled, optional pooling allocator; threads and relaxed SIMD disabled)  
 **Platforms:** Linux (`x86_64`, `aarch64`), macOS (Apple Silicon and Intel), Windows (`x86_64`)
 
 This document describes how `detwasm-rs` is structured and how it guarantees deterministic execution, memory snapshots, virtual I/O, verification checks, and CLI reporting.
@@ -76,7 +76,7 @@ Given the same seed, `.wasm` binary, workload, and fault config, every run produ
   - **Liveness:** Evaluates per-node health and recovery over fault-free healing tails, including pre-fault unexpected node exits.
 - **Artifacts, Triage & Studio:**
   - `.detrepro` (v1/v2), `.dettrace` / `.dettrace.zst` (v1/v2), Perfetto `.pftrace`, and standalone HTML/SVG audit reports.
-  - Monotonic 5-state `AssertionMatrix` (`AlwaysPassed`, `AlwaysFailed`, `SometimesReached`, `SometimesUnreached`, `UnreachableHit`) and retroactive `replay --verbose-sink` / `--export-rr` (`detwasm-rr-v1`).
+  - Monotonic 5-state `AssertionMatrix` (`AlwaysPassed`, `AlwaysFailed`, `SometimesReached`, `SometimesUnreached`, `UnreachableHit`) and retroactive `replay --verbose-sink`.
   - SARIF 2.1.0 (`DETWASM001`–`DETWASM008`), strict `<= 32 KiB` `TriageBundle` JSON, and a reusable composite GitHub Action (`action.yml`).
   - Opt-in `detwasm studio` (`--features studio`) supporting Core Actor CoW scrubbing and event-level WASI P1/P2/P3 scrubbing over localhost HTTP/WebSocket with `?token=` auth and `--workspace-root` path confinement.
 
