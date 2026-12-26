@@ -4389,7 +4389,7 @@ mod tests {
         assert!(hub.is_link_clogged(clogged[0].0, clogged[0].1, SimTimeNs::from_ms(100)));
         assert!(!hub.is_link_clogged(clogged[0].0, clogged[0].1, SimTimeNs::from_ms(300)));
 
-        // Slow-loris + token-bucket + Pareto tail + HTTP/1.1 over TCP round-trip.
+        // Slow-loris 1-byte trickle + token-bucket + Pareto tail over TCP round-trip.
         let mut hub2 = DetSocketHub::new();
         let mut gf = GreyFailureConfig {
             pareto_scale_ns: 1_000_000,
@@ -4412,6 +4412,22 @@ mod tests {
         let cli = hub2.create_tcp(NodeId(1));
         hub2.start_connect(cli, addr).unwrap();
         hub2.finish_connect(cli).unwrap();
-        let _acc = hub2.accept(srv).unwrap();
+        let acc = hub2.accept(srv).unwrap();
+
+        let payload = b"slow-loris-tcp-payload";
+        let sent = hub2.send_at(cli, payload, SimTimeNs::from_ms(0)).unwrap();
+        assert_eq!(sent, payload.len());
+        hub2.deliver_ready(SimTimeNs::from_ms(100));
+        // Slow-loris delivers 1 byte per recv call until the stream drains.
+        let mut received = Vec::new();
+        let mut chunks = 0usize;
+        while received.len() < payload.len() {
+            let chunk = hub2.recv(acc, 64).unwrap();
+            assert_eq!(chunk.len(), 1, "slow-loris must trickle 1 byte per recv");
+            received.extend_from_slice(&chunk);
+            chunks += 1;
+        }
+        assert_eq!(chunks, payload.len());
+        assert_eq!(received, payload);
     }
 }

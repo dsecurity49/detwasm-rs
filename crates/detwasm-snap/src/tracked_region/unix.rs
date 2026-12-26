@@ -1456,7 +1456,7 @@ impl TrackedRegion {
         unsafe { self.restore_in_place_with_delta(current_tree, target, |_, _| false) }
     }
 
-    /// Restores live memory in-place with an optional Depth-1 `XorDelta4K` fast path.
+    /// Restores live memory in-place with an optional caller-supplied delta fast path.
     ///
     /// For each differing 4 KiB page whose live RAM contents still match `current_tree`
     /// (i.e. NOT dirtied since `current_tree` was captured and target is non-zero), invokes
@@ -2104,5 +2104,47 @@ mod tests {
         // SAFETY: `[0, 3*ps)` is active and readable after grow_to.
         let full = unsafe { std::slice::from_raw_parts(base, 3 * ps) };
         assert!(full.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn degraded_restore_with_delta_does_not_corrupt_already_matching_live_ram() {
+        let ps = host_os_page_size();
+        let region =
+            TrackedRegion::new_with_tier(ps, 2 * ps, 0, DirtyBackendTier::SimdPageDiff).unwrap();
+        assert!(region.is_degraded_full_scan());
+
+        let page_a = [0xAAu8; SNAP_PAGE_SIZE];
+        let mut page_b = page_a;
+        page_b[32..64].fill(0xBB);
+
+        let tree_a = PageTree::empty(ps).apply_dirty_batch(ps, &[(0, Some(Arc::new(page_a)))]);
+        let tree_b = PageTree::empty(ps).apply_dirty_batch(ps, &[(0, Some(Arc::new(page_b)))]);
+
+        // Live RAM was already dirtied in-place to B while `current_tree` is still A.
+        unsafe {
+            std::ptr::copy_nonoverlapping(page_b.as_ptr(), region.base_ptr(), SNAP_PAGE_SIZE);
+        }
+        let mut delta_invoked = false;
+        let restored = unsafe {
+            region
+                .restore_in_place_with_delta(&tree_a, &tree_b, |_p4k, live| {
+                    delta_invoked = true;
+                    for b in &mut live[32..64] {
+                        *b ^= 0xAA ^ 0xBB;
+                    }
+                    true
+                })
+                .unwrap()
+        };
+        assert!(
+            !delta_invoked,
+            "delta callback must not run in degraded mode"
+        );
+        assert_eq!(restored, 0);
+        let live_after = unsafe { std::slice::from_raw_parts(region.base_ptr(), SNAP_PAGE_SIZE) };
+        assert_eq!(
+            live_after, &page_b,
+            "live RAM must remain B and not be corrupted back to A"
+        );
     }
 }

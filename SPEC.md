@@ -47,7 +47,7 @@ Given the same seed, `.wasm` binary, workload, and fault config, every run produ
 - **Canonical 4 KiB page tree:** Regardless of host page size (4 KiB on Linux/Windows, 16 KiB on Apple Silicon), linear memory maps into canonical 4 KiB (`SNAP_PAGE_SIZE = 4096`) BLAKE3 `PageTree` leaves with incremental 128-bit Zobrist hashes.
 - **3-tier dirty tracking & delta storage:**
   - Linux uses `mprotect` + `SIGSEGV` (or `PAGEMAP_SCAN` when supported), macOS uses `mprotect` + `SIGBUS`, and Windows uses portable SIMD 4 KiB chunk diffing without signal handlers.
-  - Modified pages are XOR-delta compressed (with opt-in `CasSlabArena` via `SnapshotStore::with_slab_arena()`), evicted with reference-counted GC (`PurgeTag` / cache tiers), and scheduled via `Revolve` checkpoints for fast timeline scrubbing.
+  - Modified pages are structurally shared in `PageTree`, evicted with reference-counted GC (`PurgeTag` / cache tiers), and scheduled via `Revolve` / Braid checkpoints for fast timeline scrubbing.
 - **Load-time coverage & symbolization:** Optional branch-edge probes and a bounded CmpLog ring run with automatic fuel headroom/refunds so guest fuel limits stay unchanged. Bytecode offsets are remapped back to the uninstrumented binary so DWARF (`gimli`) and Wasm `name` stack traces resolve accurately.
 
 ---

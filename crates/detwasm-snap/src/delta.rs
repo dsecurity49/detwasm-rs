@@ -462,7 +462,15 @@ mod tests {
         assert_eq!(revolve_min_sweeps(10_000, 2), 140);
         assert!(revolve_beta(2, 140) >= 10_000);
         assert!(revolve_beta(2, 139) < 10_000);
+        assert_eq!(revolve_binomial_split(10, 3), 4);
+    }
 
-        // Exact DP optimum for total forward advance steps over T states and M slots.
+    #[test]
+    fn braid_recency_keep_steps_retains_origin_cursor_and_exponential_tail() {
+        let keep = braid_recency_keep_steps(1000, 8);
+        assert_eq!(keep.len(), 8);
+        assert_eq!(keep[0], 0);
+        assert_eq!(*keep.last().unwrap(), 1000);
+        assert!(keep.windows(2).all(|w| w[0] < w[1]));
     }
 }
