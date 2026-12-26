@@ -7,6 +7,8 @@
 //! mutable global, table, and `funcref` slot without touching guest code or altering instruction
 //! fuel counts.
 
+use std::collections::BTreeSet;
+
 use detwasm_types::DetError;
 use wasm_encoder::{ExportKind, ExportSection, Module, RawSection};
 use wasmparser::{ExternalKind, Parser, Payload};
@@ -36,9 +38,9 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
     let mut num_defined_funcs: u32 = 0;
     let mut mutable_global_indices: Vec<u32> = Vec::new();
     let mut table_indices: Vec<u32> = Vec::new();
-    let mut already_exported_globals: Vec<u32> = Vec::new();
-    let mut already_exported_tables: Vec<u32> = Vec::new();
-    let mut existing_export_names: Vec<String> = Vec::new();
+    let mut already_exported_globals: BTreeSet<u32> = BTreeSet::new();
+    let mut already_exported_tables: BTreeSet<u32> = BTreeSet::new();
+    let mut existing_export_names: BTreeSet<String> = BTreeSet::new();
     let mut existing_exports: Vec<(String, ExportKind, u32)> = Vec::new();
     let mut raw_sections: Vec<(u8, &[u8])> = Vec::new();
     let mut has_export_section = false;
@@ -105,17 +107,17 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
                     let kind = match exp.kind {
                         ExternalKind::Func => ExportKind::Func,
                         ExternalKind::Table => {
-                            already_exported_tables.push(exp.index);
+                            already_exported_tables.insert(exp.index);
                             ExportKind::Table
                         }
                         ExternalKind::Memory => ExportKind::Memory,
                         ExternalKind::Global => {
-                            already_exported_globals.push(exp.index);
+                            already_exported_globals.insert(exp.index);
                             ExportKind::Global
                         }
                         ExternalKind::Tag => ExportKind::Tag,
                     };
-                    existing_export_names.push(exp.name.to_string());
+                    existing_export_names.insert(exp.name.to_string());
                     existing_exports.push((exp.name.to_string(), kind, exp.index));
                 }
                 raw_sections.push((wasm_encoder::SectionId::Export as u8, &[]));
@@ -918,6 +920,31 @@ fn build_coverage_inst_map(
     }
 }
 
+fn finish_coverage_instrument(
+    orig_wasm: &[u8],
+    final_wasm: Vec<u8>,
+    orig_imported_funcs: u32,
+    orig_code_section_base: u64,
+    reencoder: &CoverageReencoder,
+) -> Result<CoverageInstrumentResult, DetError> {
+    wasmparser::Validator::new()
+        .validate_all(&final_wasm)
+        .map_err(|e| DetError::Instrument(format!("instrumented wasm invalid: {e}")))?;
+    let map = build_coverage_inst_map(
+        orig_wasm,
+        &final_wasm,
+        orig_imported_funcs,
+        orig_code_section_base,
+        &reencoder.emitted_orig_op_indices,
+    );
+    Ok(CoverageInstrumentResult {
+        wasm: final_wasm,
+        total_edges: reencoder.next_edge_id,
+        total_cmp_sites: reencoder.next_cmp_site_id,
+        map,
+    })
+}
+
 /// Zero-source-change load-time Wasm bytecode AFL++ edge-coverage + CmpLog branch-distance
 /// instrumentation pass using [`CoverageInstrumentOptions::default`].
 ///
@@ -1087,42 +1114,22 @@ pub fn instrument_edge_coverage_with_options(
                 rebuilt.section(&RawSection { id: *id, data });
             }
         }
-        let final_wasm = rebuilt.finish();
-        wasmparser::Validator::new()
-            .validate_all(&final_wasm)
-            .map_err(|e| DetError::Instrument(format!("instrumented wasm invalid: {e}")))?;
-        let map = build_coverage_inst_map(
+        return finish_coverage_instrument(
             wasm_bytes,
-            &final_wasm,
+            rebuilt.finish(),
             orig_imported_funcs,
             orig_code_section_base,
-            &reencoder.emitted_orig_op_indices,
+            &reencoder,
         );
-        return Ok(CoverageInstrumentResult {
-            wasm: final_wasm,
-            total_edges: reencoder.next_edge_id,
-            total_cmp_sites: reencoder.next_cmp_site_id,
-            map,
-        });
     }
 
-    let final_wasm = out.finish();
-    wasmparser::Validator::new()
-        .validate_all(&final_wasm)
-        .map_err(|e| DetError::Instrument(format!("instrumented wasm invalid: {e}")))?;
-    let map = build_coverage_inst_map(
+    finish_coverage_instrument(
         wasm_bytes,
-        &final_wasm,
+        out.finish(),
         orig_imported_funcs,
         orig_code_section_base,
-        &reencoder.emitted_orig_op_indices,
-    );
-    Ok(CoverageInstrumentResult {
-        wasm: final_wasm,
-        total_edges: reencoder.next_edge_id,
-        total_cmp_sites: reencoder.next_cmp_site_id,
-        map,
-    })
+        &reencoder,
+    )
 }
 
 #[cfg(test)]

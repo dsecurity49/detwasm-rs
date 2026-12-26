@@ -28,6 +28,7 @@ pub use delta::{
 use detwasm_types::{
     DetRngState, DetVal, IncarnationId, NodeId, PageHash, RngVersion, SimTimeNs, SnapshotId,
 };
+use page_tree::TrieNode;
 pub use page_tree::{MAX_PAGE_TREE_BYTES, PageTree, SNAP_PAGE_SIZE, zobrist_mix128};
 pub use tracked_region::{
     DirtyBackendTier, SMALL_HEAP_THRESHOLD, TrackedRegion, host_os_page_size,
@@ -327,7 +328,10 @@ pub struct SnapshotStore<S> {
     evicted_recipes: BTreeMap<SnapshotId, EliteRecipe>,
     /// Live child counts per snapshot so eviction always prunes DAG leaves before ancestors.
     child_counts: BTreeMap<SnapshotId, usize>,
-    /// Refcounts of unique non-zero 4 KiB `PageTree` leaf `Arc`s (keyed by pointer address).
+    /// Refcounts of unique internal `TrieNode::Branch` `Arc`s so `insert`/`release` prune
+    /// shared subtrees in O(1) instead of walking all live pages.
+    branch_refcounts: BTreeMap<usize, u32>,
+    /// Refcounts of unique non-zero 4 KiB `PageTree` leaf data `Arc`s (keyed by pointer address).
     page_refcounts: BTreeMap<usize, u32>,
     meta_bytes: usize,
     tracked_bytes: usize,
@@ -349,6 +353,7 @@ impl<S> SnapshotStore<S> {
             entries: BTreeMap::new(),
             evicted_recipes: BTreeMap::new(),
             child_counts: BTreeMap::new(),
+            branch_refcounts: BTreeMap::new(),
             page_refcounts: BTreeMap::new(),
             meta_bytes: 0,
             tracked_bytes: 0,
@@ -423,26 +428,73 @@ impl<S> SnapshotStore<S> {
         self.child_counts.get(&id).copied().unwrap_or(0) == 0
     }
 
-    fn retain_page_tree_refs(&mut self, nodes: &[NodeSnapshot]) {
-        for node in nodes {
-            node.memory.for_each_non_zero_page_arc(|_, arc| {
-                let key = Arc::as_ptr(arc) as usize;
+    fn retain_trie_node(&mut self, node: &Arc<TrieNode>) {
+        match node.as_ref() {
+            TrieNode::Zero(_) => {}
+            TrieNode::Leaf(leaf) => {
+                let key = Arc::as_ptr(&leaf.data) as usize;
                 *self.page_refcounts.entry(key).or_insert(0) += 1;
-            });
+            }
+            TrieNode::Branch(br) => {
+                let key = Arc::as_ptr(node) as usize;
+                let rc = self.branch_refcounts.entry(key).or_insert(0);
+                *rc += 1;
+                if *rc == 1 {
+                    for child in br.children.iter() {
+                        if !child.is_zero() {
+                            self.retain_trie_node(child);
+                        }
+                    }
+                }
+            }
         }
     }
 
-    fn release_page_tree_refs(&mut self, nodes: &[NodeSnapshot]) {
-        for node in nodes {
-            node.memory.for_each_non_zero_page_arc(|_, arc| {
-                let key = Arc::as_ptr(arc) as usize;
+    fn release_trie_node(&mut self, node: &Arc<TrieNode>) {
+        match node.as_ref() {
+            TrieNode::Zero(_) => {}
+            TrieNode::Leaf(leaf) => {
+                let key = Arc::as_ptr(&leaf.data) as usize;
                 if let Some(rc) = self.page_refcounts.get_mut(&key) {
                     *rc = rc.saturating_sub(1);
                     if *rc == 0 {
                         self.page_refcounts.remove(&key);
                     }
                 }
-            });
+            }
+            TrieNode::Branch(br) => {
+                let key = Arc::as_ptr(node) as usize;
+                let became_zero = if let Some(rc) = self.branch_refcounts.get_mut(&key) {
+                    *rc = rc.saturating_sub(1);
+                    if *rc == 0 {
+                        self.branch_refcounts.remove(&key);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if became_zero {
+                    for child in br.children.iter() {
+                        if !child.is_zero() {
+                            self.release_trie_node(child);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn retain_page_tree_refs(&mut self, nodes: &[NodeSnapshot]) {
+        for node in nodes {
+            self.retain_trie_node(node.memory.root_node());
+        }
+    }
+
+    fn release_page_tree_refs(&mut self, nodes: &[NodeSnapshot]) {
+        for node in nodes {
+            self.release_trie_node(node.memory.root_node());
         }
     }
 
@@ -1514,5 +1566,56 @@ mod tests {
         let evicted = store.enforce_memory_pressure_with_ratio(Some(0.99), None);
         assert_eq!(evicted, vec![s0]);
         assert!(!store.contains(s0));
+    }
+
+    #[test]
+    fn a4_snapshot_store_incremental_trie_refcounting_exact_under_out_of_order_release() {
+        let mut store = SnapshotStore::<u32>::new();
+        let mut p1 = PageTree::empty(128 * SNAP_PAGE_SIZE);
+        let mut batch = Vec::new();
+        for i in 0..80usize {
+            let mut buf = [0u8; SNAP_PAGE_SIZE];
+            buf[0] = (i + 1) as u8;
+            batch.push((i, Some(Arc::new(buf))));
+        }
+        p1 = p1.apply_dirty_batch(128 * SNAP_PAGE_SIZE, &batch);
+
+        // Child modifies 1 page out of 80; sibling modifies a different page.
+        let mut mod_a = [0u8; SNAP_PAGE_SIZE];
+        mod_a[0] = 0xAA;
+        let p2 = p1.apply_dirty_batch(128 * SNAP_PAGE_SIZE, &[(0, Some(Arc::new(mod_a)))]);
+        let mut mod_b = [0u8; SNAP_PAGE_SIZE];
+        mod_b[0] = 0xBB;
+        let p3 = p1.apply_dirty_batch(128 * SNAP_PAGE_SIZE, &[(79, Some(Arc::new(mod_b)))]);
+
+        let make_node = |mem: PageTree| {
+            let mut n = sample_node(0, 0, 1);
+            n.memory = mem;
+            n
+        };
+
+        let s1 = store.insert(None, SimTimeNs(1), vec![make_node(p1)], 1);
+        assert_eq!(store.page_refcounts.len(), 80);
+
+        let s2 = store.insert(Some(s1), SimTimeNs(2), vec![make_node(p2)], 2);
+        assert_eq!(store.page_refcounts.len(), 81);
+
+        let s3 = store.insert(Some(s1), SimTimeNs(3), vec![make_node(p3)], 3);
+        assert_eq!(store.page_refcounts.len(), 82);
+
+        // Release parent s1 first (out of order): shared pages stay alive; page 0 & 79 from s1
+        // are still referenced by s3 (page 0) and s2 (page 79), so all 82 unique pages remain!
+        assert!(store.release(s1));
+        assert_eq!(store.page_refcounts.len(), 82);
+
+        // Release s2: page 0's mod_a is freed (82 -> 81), and page 79 from s1 is freed (81 -> 80).
+        assert!(store.release(s2));
+        assert_eq!(store.page_refcounts.len(), 80);
+
+        // Release s3: all pages and branch refcounts return to 0.
+        assert!(store.release(s3));
+        assert_eq!(store.page_refcounts.len(), 0);
+        assert_eq!(store.branch_refcounts.len(), 0);
+        assert_eq!(store.tracked_bytes(), 0);
     }
 }

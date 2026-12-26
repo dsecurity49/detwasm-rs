@@ -158,7 +158,7 @@ impl TrieNode {
         }
     }
 
-    fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool {
         matches!(self, TrieNode::Zero(_))
     }
 }
@@ -380,6 +380,12 @@ impl PageTree {
             zobrist_hash,
             non_zero_pages,
         })
+    }
+
+    /// Returns the root [`TrieNode`] for O(D) structural-sharing refcount traversal.
+    #[inline]
+    pub(crate) fn root_node(&self) -> &Arc<TrieNode> {
+        &self.root
     }
 
     /// Returns the number of non-zero leaf pages stored in this tree in O(1) time.

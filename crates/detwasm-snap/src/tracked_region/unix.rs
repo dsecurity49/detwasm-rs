@@ -21,7 +21,7 @@ enum RearmOutcome {
 }
 
 #[cfg(target_os = "linux")]
-mod pagemap_scan {
+pub(super) mod pagemap_scan {
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -96,6 +96,29 @@ mod pagemap_scan {
         uffd: libc::c_int,
         pagemap_fd: libc::c_int,
         initial_armed: AtomicBool,
+    }
+
+    /// Safe startup capability check for Linux >= 6.7 `UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN`.
+    pub(crate) fn probe_supported() -> bool {
+        let page_sz = crate::tracked_region::host_os_page_size();
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page_sz,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return false;
+        }
+        let ok = PagemapScanState::try_init(raw as usize, page_sz).is_some();
+        unsafe {
+            let _ = libc::munmap(raw, page_sz);
+        }
+        ok
     }
 
     impl PagemapScanState {
@@ -981,9 +1004,8 @@ impl TrackedRegion {
             unsafe { write_errno(saved_errno) };
             return false;
         }
-        // Splitting an interior page of a PROT_READ VMA turns 1 VMA into 3 (+2 net).
-        let vmas = self.dirty_vma_count.fetch_add(2, Ordering::Relaxed);
-        let global_vmas = GLOBAL_VMA_SPLITS.fetch_add(2, Ordering::Relaxed);
+        let vmas = self.dirty_vma_count.load(Ordering::Relaxed);
+        let global_vmas = GLOBAL_VMA_SPLITS.load(Ordering::Relaxed);
 
         // Coalesce to 64 KiB Wasm-page granularity if local or process-global VMA count exceeds watermark.
         let (prot_start, prot_len, first_os_page, count_os_pages) = if (vmas >= self.vma_high_water
@@ -1013,11 +1035,8 @@ impl TrackedRegion {
         };
 
         if rc != 0 {
-            // Roll back speculative VMA accounting and attempt coalescing whole-region RW
-            // recovery so VMA exhaustion (`ENOMEM`) degrades deterministically instead of
-            // causing a spurious guest OOB trap.
-            self.dirty_vma_count.fetch_sub(2, Ordering::Relaxed);
-            saturating_sub_global_vma_splits(2);
+            // Attempt coalescing whole-region RW recovery so VMA exhaustion (`ENOMEM`)
+            // degrades deterministically instead of causing a spurious guest OOB trap.
             let recover_rc = unsafe {
                 libc::mprotect(
                     self.base.as_ptr().cast(),
@@ -1034,6 +1053,11 @@ impl TrackedRegion {
             }
             return false;
         }
+
+        // Splitting an interior page of a PROT_READ VMA turns 1 VMA into 3 (+2 net).
+        // Account only after `mprotect` succeeds so failure never races with `swap(0)`.
+        self.dirty_vma_count.fetch_add(2, Ordering::Relaxed);
+        GLOBAL_VMA_SPLITS.fetch_add(2, Ordering::Relaxed);
 
         unsafe { write_errno(saved_errno) };
 
@@ -1602,10 +1626,12 @@ impl TrackedRegion {
                         None => {
                             #[cfg(target_os = "linux")]
                             {
-                                // On Linux with 4 KiB OS pages, MADV_DONTNEED immediately drops
-                                // physical RAM and guarantees fresh zero-fill on next read without
-                                // dirtying physical pages.
-                                if self.os_page_size == SNAP_PAGE_SIZE
+                                // On Linux with 4 KiB OS pages, MADV_DONTNEED drops the PTE
+                                // (including any uffd-wp bit on UFFD_FEATURE_WP_ASYNC mappings).
+                                // Only use it when `pagemap_scan` is inactive so we never discard
+                                // uffd-wp tracking bits on active WP-async regions.
+                                if self.pagemap_scan.is_none()
+                                    && self.os_page_size == SNAP_PAGE_SIZE
                                     && libc::madvise(
                                         dst.cast(),
                                         SNAP_PAGE_SIZE,
