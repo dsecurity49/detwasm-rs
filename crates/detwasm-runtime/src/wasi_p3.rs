@@ -510,7 +510,7 @@ impl<D, E: Send + 'static> StreamConsumer<D> for VecByteConsumer<E> {
         let mut chunk = Vec::with_capacity(cap);
         source.read(&mut store, &mut chunk)?;
         if !chunk.is_empty() {
-            crate::wasi_p2::append_bounded_stdio(&mut self.target.lock().unwrap(), &chunk);
+            crate::wasi_core::append_bounded_stdio(&mut self.target.lock().unwrap(), &chunk);
         }
         Poll::Ready(Ok(StreamResult::Completed))
     }
@@ -1721,7 +1721,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 return Err(filesystem::types::ErrorCode::NotPermitted);
             }
             let mut vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &path, false)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &path, false)
                 .map_err(map_vfs_err)?;
             vfs.mkdir(&full).map_err(map_vfs_err)
         }))
@@ -1766,7 +1766,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             }
             let follow = path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
             let vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &path, follow)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &path, follow)
                 .map_err(map_vfs_err)?;
             vfs.stat_with_follow(&full, follow)
                 .map(|st| vfs_stat_to_p3(st, host.now_ns()))
@@ -1798,7 +1798,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             let atime = resolve_p3_new_ts(data_access_timestamp, wall_ns);
             let mtime = resolve_p3_new_ts(data_modification_timestamp, wall_ns);
             let mut vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &path, follow)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &path, follow)
                 .map_err(map_vfs_err)?;
             vfs.set_clock_ns(wall_ns);
             vfs.set_times(&full, atime, mtime, follow)
@@ -1832,10 +1832,10 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             let wall_ns = host.wall_clock_ns();
             let mut vfs = host.vfs.lock().unwrap();
             let old_full =
-                crate::wasi_p2::resolve_contained_path(&vfs, &old_d.path, &old_path, follow)
+                crate::wasi_core::resolve_contained_path(&vfs, &old_d.path, &old_path, follow)
                     .map_err(map_vfs_err)?;
             let new_full =
-                crate::wasi_p2::resolve_contained_path(&vfs, &new_d.path, &new_path, false)
+                crate::wasi_core::resolve_contained_path(&vfs, &new_d.path, &new_path, false)
                     .map_err(map_vfs_err)?;
             vfs.set_clock_ns(wall_ns);
             vfs.link_at(&old_full, &new_full, follow).map_err(|e| {
@@ -1886,7 +1886,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             let (resolved, is_dir, ino) = {
                 let mut vfs = host.vfs.lock().unwrap();
                 let full =
-                    crate::wasi_p2::resolve_contained_path(&vfs, &parent.path, &path, follow)
+                    crate::wasi_core::resolve_contained_path(&vfs, &parent.path, &path, follow)
                         .map_err(map_vfs_err)?;
                 vfs.set_clock_ns(wall_ns);
                 if directory {
@@ -1961,10 +1961,10 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 return Err(filesystem::types::ErrorCode::NotDirectory);
             }
             let vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &path, false)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &path, false)
                 .map_err(map_vfs_err)?;
             let target = vfs.readlink(&full).map_err(map_vfs_err)?;
-            crate::wasi_p2::validate_contained_symlink_target(&d.path, &full, &target)
+            crate::wasi_core::validate_contained_symlink_target(&d.path, &full, &target)
                 .map_err(map_vfs_err)?;
             Ok(target)
         }))
@@ -1987,7 +1987,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 return Err(filesystem::types::ErrorCode::NotPermitted);
             }
             let mut vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &path, false)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &path, false)
                 .map_err(map_vfs_err)?;
             vfs.rmdir(&full).map_err(map_vfs_err)
         }))
@@ -2015,10 +2015,12 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 return Err(filesystem::types::ErrorCode::NotPermitted);
             }
             let mut vfs = host.vfs.lock().unwrap();
-            let src = crate::wasi_p2::resolve_contained_path(&vfs, &old_dir.path, &old_path, false)
-                .map_err(map_vfs_err)?;
-            let dst = crate::wasi_p2::resolve_contained_path(&vfs, &new_dir.path, &new_path, false)
-                .map_err(map_vfs_err)?;
+            let src =
+                crate::wasi_core::resolve_contained_path(&vfs, &old_dir.path, &old_path, false)
+                    .map_err(map_vfs_err)?;
+            let dst =
+                crate::wasi_core::resolve_contained_path(&vfs, &new_dir.path, &new_path, false)
+                    .map_err(map_vfs_err)?;
             vfs.rename(&src, &dst).map_err(map_vfs_err)
         }))
     }
@@ -2040,10 +2042,10 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             if !d.mutate_directory {
                 return Err(filesystem::types::ErrorCode::NotPermitted);
             }
-            crate::wasi_p2::validate_symlink_target(&old_path).map_err(map_vfs_err)?;
+            crate::wasi_core::validate_symlink_target(&old_path).map_err(map_vfs_err)?;
             let wall_ns = host.wall_clock_ns();
             let mut vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &new_path, false)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &new_path, false)
                 .map_err(map_vfs_err)?;
             vfs.set_clock_ns(wall_ns);
             vfs.symlink(&old_path, &full).map_err(map_vfs_err)
@@ -2067,7 +2069,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 return Err(filesystem::types::ErrorCode::NotPermitted);
             }
             let mut vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &path, false)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &path, false)
                 .map_err(map_vfs_err)?;
             vfs.unlink(&full).map_err(map_vfs_err)
         }))
@@ -2139,7 +2141,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             }
             let follow = path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
             let vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &path, follow)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &path, follow)
                 .map_err(map_vfs_err)?;
             let st = vfs.stat_with_follow(&full, follow).map_err(map_vfs_err)?;
             Ok(filesystem::types::MetadataHashValue {
@@ -4672,23 +4674,23 @@ mod tests {
         vfs.open_file("/box/ok.txt", true, false, true).unwrap();
         vfs.symlink("../secret.txt", "/box/esc").unwrap();
         assert_eq!(
-            crate::wasi_p2::resolve_contained_path(&vfs, "/box", "/secret.txt", false),
+            crate::wasi_core::resolve_contained_path(&vfs, "/box", "/secret.txt", false),
             Err(VfsError::NotPermitted)
         );
         assert_eq!(
-            crate::wasi_p2::resolve_contained_path(&vfs, "/box", "../secret.txt", false),
+            crate::wasi_core::resolve_contained_path(&vfs, "/box", "../secret.txt", false),
             Err(VfsError::NotPermitted)
         );
         assert_eq!(
-            crate::wasi_p2::resolve_contained_path(&vfs, "/box", "esc", true),
+            crate::wasi_core::resolve_contained_path(&vfs, "/box", "esc", true),
             Err(VfsError::NotPermitted)
         );
         assert_eq!(
-            crate::wasi_p2::validate_symlink_target("/secret.txt"),
+            crate::wasi_core::validate_symlink_target("/secret.txt"),
             Err(VfsError::NotPermitted)
         );
         assert_eq!(
-            crate::wasi_p2::resolve_contained_path(&vfs, "/box", "ok.txt", false),
+            crate::wasi_core::resolve_contained_path(&vfs, "/box", "ok.txt", false),
             Ok("/box/ok.txt".to_string())
         );
 

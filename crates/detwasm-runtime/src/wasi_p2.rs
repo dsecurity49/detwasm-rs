@@ -21,6 +21,8 @@ use wasmtime::{Engine, Store, StoreLimits, StoreLimitsBuilder};
 use crate::sockets::{DetSocketHub, SocketErr, SocketId, SwizzleClogConfig, VirtAddr, VirtIp};
 use crate::vfs::{CrashDiskReport, DetVfs, VfsDirEntry, VfsError, VfsFileType};
 
+#[cfg(test)]
+use crate::wasi_core::MAX_CAPTURED_STDIO_BYTES;
 /// Fixed deterministic wall-clock epoch (2023-11-14T22:13:20Z) used as virtual time 0.
 pub use crate::wasi_core::{
     ClusterShared, DET_WALL_EPOCH_SECS, DetWasiConfig, DetWasiExit, DetWasiP2Config,
@@ -29,7 +31,10 @@ pub use crate::wasi_core::{
     build_wasi_component_engine, build_wasi_component_engine_with_options,
     build_wasi_component_engine_with_pool_config, local_monotonic_to_global_ns,
 };
-use crate::wasi_core::{YieldOnce, noop_waker};
+use crate::wasi_core::{
+    YieldOnce, append_bounded_stdio, noop_waker, resolve_contained_path,
+    validate_contained_symlink_target, validate_symlink_target,
+};
 
 /// Sentinel value indicating a node is waiting with no timer deadline.
 const NO_DEADLINE: u64 = u64::MAX;
@@ -521,107 +526,6 @@ impl DetWasiP2Host {
             }
         }
     }
-}
-
-/// Checks whether canonical `resolved` stays within capability root `base_dir`.
-fn is_within_base_dir(base_dir: &str, resolved: &str) -> bool {
-    if base_dir == "/" {
-        resolved.starts_with('/')
-    } else {
-        resolved == base_dir
-            || resolved
-                .strip_prefix(base_dir)
-                .is_some_and(|rest| rest.starts_with('/'))
-    }
-}
-
-/// Resolves guest path `rel` strictly within capability directory `base_dir`.
-/// Rejects leading `/`, `..` escaping above `base_dir`, and symlinks resolving outside `base_dir`.
-/// Hard per-node ceiling on captured WASI stdout/stderr bytes so guest output cannot bypass `StoreLimits`.
-pub(crate) const MAX_CAPTURED_STDIO_BYTES: usize = 16 * 1024 * 1024;
-
-/// Appends `chunk` into a host-captured stdio buffer up to [`MAX_CAPTURED_STDIO_BYTES`].
-pub(crate) fn append_bounded_stdio(buf: &mut Vec<u8>, chunk: &[u8]) {
-    let rem = MAX_CAPTURED_STDIO_BYTES.saturating_sub(buf.len());
-    if rem > 0 {
-        buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
-    }
-}
-
-/// Validates that a raw symlink target returned by `readlink_at` is non-absolute.
-/// Relative targets (including multi-hop `s/../../keep`) are preserved verbatim; sandbox
-/// containment is enforced on actual symlink traversal in [`resolve_contained_path`].
-pub(crate) fn validate_contained_symlink_target(
-    _base_dir: &str,
-    _link_full_path: &str,
-    target: &str,
-) -> Result<(), VfsError> {
-    if target.starts_with('/') || target.contains('\0') {
-        return Err(VfsError::NotPermitted);
-    }
-    Ok(())
-}
-
-pub(crate) fn resolve_contained_path(
-    vfs: &DetVfs,
-    base_dir: &str,
-    rel: &str,
-    follow_final: bool,
-) -> Result<String, VfsError> {
-    if rel.contains('\0') {
-        return Err(VfsError::InvalidPath);
-    }
-    if rel.is_empty() {
-        return Err(VfsError::NotFound);
-    }
-    if rel.starts_with('/') {
-        return Err(VfsError::NotPermitted);
-    }
-    let has_trailing_slash = rel.ends_with('/');
-    let mut rel_parts: Vec<&str> = Vec::new();
-    for seg in rel.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                if rel_parts.pop().is_none() {
-                    return Err(VfsError::NotPermitted);
-                }
-            }
-            s => rel_parts.push(s),
-        }
-    }
-    let mut parts: Vec<&str> = base_dir
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    parts.extend(rel_parts);
-    let mut lexical = if parts.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", parts.join("/"))
-    };
-    if has_trailing_slash && lexical != "/" {
-        lexical.push('/');
-    }
-    let resolved = vfs.resolve_path_following(&lexical, follow_final)?;
-    if !is_within_base_dir(base_dir, &resolved) {
-        return Err(VfsError::NotPermitted);
-    }
-    Ok(resolved)
-}
-
-/// Validates a WASI `symlink_at` target: rejects absolute paths, empty targets, and NUL bytes.
-pub(crate) fn validate_symlink_target(target: &str) -> Result<(), VfsError> {
-    if target.contains('\0') {
-        return Err(VfsError::InvalidPath);
-    }
-    if target.is_empty() {
-        return Err(VfsError::NotFound);
-    }
-    if target.starts_with('/') {
-        return Err(VfsError::NotPermitted);
-    }
-    Ok(())
 }
 
 fn map_vfs_err(e: VfsError) -> filesystem::types::ErrorCode {
