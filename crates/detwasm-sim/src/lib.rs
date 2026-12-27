@@ -1594,7 +1594,7 @@ impl<N: SimNode> SimCluster<N> {
                         ),
                         wasm_backtrace: outbox.trap_frames.clone(),
                     });
-                } else if term == hi_term && val != hi_val {
+                } else if term == hi_term && src != hi_node && val != hi_val {
                     let vseq =
                         self.record_trace_full(src, trace_kind::VIOLATION, 0, None, None, &p);
                     self.violations.push(InvariantViolation {
