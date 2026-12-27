@@ -134,7 +134,10 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
     // Reject reserved `__detwasm_g<N>`/`__detwasm_t<N>` export collisions instead of silently skipping snapshotting.
     for (name, kind, idx) in &existing_exports {
         if let Some(rest) = name.strip_prefix(DETWASM_GLOBAL_EXPORT_PREFIX)
-            && !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && (rest.len() == 1 || !rest.starts_with('0')) && let Ok(parsed) = rest.parse::<u32>()
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && (rest.len() == 1 || !rest.starts_with('0'))
+            && let Ok(parsed) = rest.parse::<u32>()
             && (*kind != ExportKind::Global || *idx != parsed)
         {
             return Err(DetError::Instrument(format!(
@@ -142,7 +145,10 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
             )));
         }
         if let Some(rest) = name.strip_prefix(DETWASM_TABLE_EXPORT_PREFIX)
-            && !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && (rest.len() == 1 || !rest.starts_with('0')) && let Ok(parsed) = rest.parse::<u32>()
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && (rest.len() == 1 || !rest.starts_with('0'))
+            && let Ok(parsed) = rest.parse::<u32>()
             && (*kind != ExportKind::Table || *idx != parsed)
         {
             return Err(DetError::Instrument(format!(
@@ -151,7 +157,10 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
         }
         if has_any_tables
             && let Some(rest) = name.strip_prefix(DETWASM_FUNC_EXPORT_PREFIX)
-            && !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && (rest.len() == 1 || !rest.starts_with('0')) && let Ok(parsed) = rest.parse::<u32>()
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && (rest.len() == 1 || !rest.starts_with('0'))
+            && let Ok(parsed) = rest.parse::<u32>()
             && (*kind != ExportKind::Func || *idx != parsed)
         {
             return Err(DetError::Instrument(format!(

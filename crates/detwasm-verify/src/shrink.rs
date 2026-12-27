@@ -28,7 +28,10 @@ impl FailureSignature {
             .message
             .split_whitespace()
             .find(|tok| tok.starts_with("key="))
-            .map(|tok| tok.trim_end_matches(|c: char| !c.is_ascii_alphanumeric()).to_string());
+            .map(|tok| {
+                tok.trim_end_matches(|c: char| !c.is_ascii_alphanumeric())
+                    .to_string()
+            });
         Self {
             kind: v.kind.clone(),
             key_clause,

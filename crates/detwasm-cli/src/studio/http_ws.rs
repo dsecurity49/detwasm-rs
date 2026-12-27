@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -17,23 +17,11 @@ use super::{
 
 /// Generates a 128-bit lowercase hex session token from OS CSPRNG entropy.
 pub fn generate_session_token() -> String {
-    static FALLBACK_NONCE: AtomicU64 = AtomicU64::new(1);
     let mut raw = [0u8; 16];
-    if !fill_os_random(&mut raw) {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"detwasm-studio-token-fallback:");
-        hasher.update(&std::process::id().to_le_bytes());
-        hasher.update(&FALLBACK_NONCE.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-        let ptr_addr = (&raw as *const [u8; 16] as usize).to_le_bytes();
-        hasher.update(&ptr_addr);
-        #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        hasher.update(&now.as_nanos().to_le_bytes());
-        let digest = hasher.finalize();
-        raw.copy_from_slice(&digest.as_bytes()[..16]);
-    }
+    assert!(
+        fill_os_random(&mut raw),
+        "OS CSPRNG unavailable; cannot generate secure detwasm studio session token"
+    );
     crate::bytes_to_hex(&raw)
 }
 
@@ -409,15 +397,42 @@ pub(super) fn is_loopback_host(host: &str) -> bool {
     matches!(host_only, "127.0.0.1" | "localhost")
 }
 
+pub(super) fn is_loopback_host_for_port(host: &str, expected_port: u16) -> bool {
+    if !is_loopback_host(host) {
+        return false;
+    }
+    if expected_port == 0 {
+        return true;
+    }
+    let h = host.trim().to_ascii_lowercase();
+    let port = if let Some(rest) = h.strip_prefix('[') {
+        let Some((_, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if after.is_empty() {
+            80u16
+        } else if let Some(p) = after.strip_prefix(':').and_then(|s| s.parse::<u16>().ok()) {
+            p
+        } else {
+            return false;
+        }
+    } else if let Some((_, port_str)) = h.split_once(':') {
+        let Ok(p) = port_str.parse::<u16>() else {
+            return false;
+        };
+        p
+    } else {
+        80u16
+    };
+    port == expected_port
+}
+
 pub(super) fn is_loopback_origin(origin: &str, expected_port: u16) -> bool {
     let o = origin.trim().to_ascii_lowercase();
-    let (default_port, rest) = if let Some(r) = o.strip_prefix("http://") {
-        (80u16, r)
-    } else if let Some(r) = o.strip_prefix("https://") {
-        (443u16, r)
-    } else {
+    let Some(rest) = o.strip_prefix("http://") else {
         return false;
     };
+    let default_port = 80u16;
     if rest.is_empty() || rest.contains('/') {
         return false;
     }
@@ -459,7 +474,7 @@ pub(super) fn write_http_response(
     let mut header = String::with_capacity(160);
     let _ = write!(
         header,
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let mut frame = Vec::with_capacity(header.len() + body.len());
@@ -688,8 +703,9 @@ pub(super) fn handle_client_with_timeout(
         drain_unread_nonblocking(&mut stream);
         return;
     }
+    let local_port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
     if let Some(host) = headers.get("host")
-        && !is_loopback_host(host)
+        && !is_loopback_host_for_port(host, local_port)
     {
         let _ = write_http_response(
             &mut stream,
@@ -710,7 +726,6 @@ pub(super) fn handle_client_with_timeout(
         drain_unread_nonblocking(&mut stream);
         return;
     }
-    let local_port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
     if let Some(origin) = headers.get("origin")
         && !is_loopback_origin(origin, local_port)
     {

@@ -4807,7 +4807,10 @@ mod tests {
         let cli = hub.create_tcp(NodeId(1));
         hub.start_connect_at(cli, addr, SimTimeNs(0)).unwrap();
         hub.deliver_ready(SimTimeNs(50));
-        assert_eq!(hub.finish_connect_at(cli, SimTimeNs(50)), Err(SocketErr::WouldBlock));
+        assert_eq!(
+            hub.finish_connect_at(cli, SimTimeNs(50)),
+            Err(SocketErr::WouldBlock)
+        );
         hub.set_link_partition(NodeId(1), NodeId(0), false);
         assert_eq!(hub.next_delivery_ns(), Some(50));
     }

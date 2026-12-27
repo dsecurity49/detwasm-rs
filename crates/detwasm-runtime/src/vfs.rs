@@ -1064,8 +1064,7 @@ impl DetVfs {
                             h.update(&orphan.data[sec_start..sec_end]);
                             let digest = h.finalize();
                             let b = digest.as_bytes();
-                            let byte_in_sec =
-                                (u16::from_le_bytes([b[0], b[1]]) as usize) % sec_len;
+                            let byte_in_sec = (u16::from_le_bytes([b[0], b[1]]) as usize) % sec_len;
                             let bit_mask = 1u8 << (b[2] & 7);
                             to_corrupt.push((key, (byte_in_sec, bit_mask)));
                         }
@@ -6047,7 +6046,10 @@ mod tests {
         vfs.sync_file_data("/fdatasync_only.log").unwrap();
         vfs.crash_power_loss(&mut rng, &DiskFaultConfig::default());
         assert_eq!(vfs.read_at("/fdatasync_only.log", 0, 64).unwrap(), b"first");
-        assert_eq!(vfs.stat("/fdatasync_only.log").unwrap().mtime_ns, DET_VFS_EPOCH_NS);
+        assert_eq!(
+            vfs.stat("/fdatasync_only.log").unwrap().mtime_ns,
+            DET_VFS_EPOCH_NS
+        );
     }
 
     #[test]
@@ -6128,7 +6130,10 @@ mod tests {
         assert_ne!(corrupted, vec![0x55u8; 64]);
         vfs.set_clock_ns(DET_VFS_EPOCH_NS + 42_000);
         vfs.write_at_inode(ino, 0, &[0xAAu8; 64]).unwrap();
-        assert_eq!(vfs.stat_inode(ino).unwrap().mtime_ns, DET_VFS_EPOCH_NS + 42_000);
+        assert_eq!(
+            vfs.stat_inode(ino).unwrap().mtime_ns,
+            DET_VFS_EPOCH_NS + 42_000
+        );
         vfs.release_open_inode(ino);
     }
 

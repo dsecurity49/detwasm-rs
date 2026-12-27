@@ -146,7 +146,9 @@
     if (frame.frame_type === "heartbeat") {
       return;
     }
-    const prevStep = currentStep;
+    if (frame.frame_type === "delta" && frame.step < currentStep) {
+      return;
+    }
     currentStep = frame.step;
     if (typeof frame.max_steps === "number" && frame.max_steps > 0) {
       maxSteps = frame.max_steps;
@@ -202,7 +204,6 @@
     svg.innerHTML = html;
 
     if (frame.frame_type === "delta") {
-      if (frame.step < prevStep) return;
       const seen = new Set(eventRows.map((ev) => ev.seq_id));
       for (const ev of (frame.delta_events || [])) {
         if (!seen.has(ev.seq_id)) {
@@ -280,7 +281,14 @@
   });
 
   setInterval(() => {
-    if (playing && !scrubBusy && currentStep < maxSteps) scrubTo(currentStep + 1);
+    if (playing && !scrubBusy) {
+      if (currentStep < maxSteps) {
+        scrubTo(currentStep + 1);
+      } else {
+        playing = false;
+        $("playBtn").textContent = "Play";
+      }
+    }
   }, 67);
 
   const wsProto = location.protocol === "https:" ? "wss:" : "ws:";

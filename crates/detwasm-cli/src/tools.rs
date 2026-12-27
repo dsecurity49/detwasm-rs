@@ -434,6 +434,8 @@ fn run_init(dir: &Path, force: bool) -> Result<ExitCode, DetError> {
 name = "detwasm-starter"
 version = "0.1.0"
 edition = "2024"
+
+[workspace]
 "#,
         ),
         (

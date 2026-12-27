@@ -320,23 +320,25 @@ impl StudioTimelineEngine {
                 }
             };
         }
-        // Enforce workspace confinement on every node binary and UpgradeNode binary in the manifest.
-        for node in &spec.nodes {
+        // Enforce workspace confinement and bind canonicalized paths on every node and UpgradeNode binary.
+        for node in &mut spec.nodes {
             let candidate = if Path::new(&node.component).is_absolute() {
                 PathBuf::from(&node.component)
             } else {
                 base_dir.join(&node.component)
             };
-            let _ = validate_workspace_path(workspace_root, &candidate)?;
+            let safe_comp = validate_workspace_path(workspace_root, &candidate)?;
+            node.component = safe_comp.to_string_lossy().into_owned();
         }
-        for fault in &spec.faults {
+        for fault in &mut spec.faults {
             if let WasiClusterFault::UpgradeNode { new_wasm, .. } = fault {
-                let candidate = if Path::new(new_wasm).is_absolute() {
-                    PathBuf::from(new_wasm)
+                let candidate = if Path::new(new_wasm.as_str()).is_absolute() {
+                    PathBuf::from(new_wasm.as_str())
                 } else {
-                    base_dir.join(new_wasm)
+                    base_dir.join(new_wasm.as_str())
                 };
-                let _ = validate_workspace_path(workspace_root, &candidate)?;
+                let safe_upgrade = validate_workspace_path(workspace_root, &candidate)?;
+                *new_wasm = safe_upgrade.to_string_lossy().into_owned();
             }
         }
         let num_nodes = u32::try_from(spec.nodes.len()).unwrap_or(1).max(1);

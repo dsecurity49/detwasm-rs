@@ -1088,7 +1088,13 @@ where
                         ))
                     })?;
                     let child_128 = u128::from_le_bytes(child_hash.0[0..16].try_into().unwrap());
-                    if check_and_record_visited(&mut visited, &mut bitstate, &mut unique_states, child_hash, child_128) {
+                    if check_and_record_visited(
+                        &mut visited,
+                        &mut bitstate,
+                        &mut unique_states,
+                        child_hash,
+                        child_128,
+                    ) {
                         if next_depth < cfg.max_depth && candidate_cap > 0 {
                             // Deterministic beam score: read-only check against `seen_cov_edges`
                             // so rejected/evicted candidates never pollute coverage novelty.
@@ -1328,7 +1334,13 @@ where
             // Below `max_visited_states`, exact `visited` deduplication guarantees lossless
             // completeness even if `SpinBitstate` is saturated; once `visited` reaches its cap,
             // fall back cleanly to `SpinBitstate` so memory stays strictly bounded.
-            if check_and_record_visited(&mut visited, &mut bitstate, &mut unique_states, child_hash, child_128) {
+            if check_and_record_visited(
+                &mut visited,
+                &mut bitstate,
+                &mut unique_states,
+                child_hash,
+                child_128,
+            ) {
                 // Account for `snap_id` + `child_id` currently held alongside `frontier`.
                 let max_frontier_len = max_live_snaps.saturating_sub(2);
                 if next_depth < cfg.max_depth && frontier.len() < max_frontier_len {

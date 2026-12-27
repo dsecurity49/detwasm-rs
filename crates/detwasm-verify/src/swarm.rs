@@ -838,7 +838,11 @@ where
                         score: (cov_delta as i128).saturating_add(novel_features as i128),
                         base_seed: o.root_seed,
                         prefix_profile: o.root_profile.clone(),
-                        prefix_step: (o.total_steps / 2).max(1).max(o.branch_chain.last().map_or(1, |b| b.at_step.saturating_add(1))),
+                        prefix_step: (o.total_steps / 2).max(1).max(
+                            o.branch_chain
+                                .last()
+                                .map_or(1, |b| b.at_step.saturating_add(1)),
+                        ),
                         branch_chain: o.branch_chain.clone(),
                         features: run_features.clone(),
                         times_fuzzed: 0,

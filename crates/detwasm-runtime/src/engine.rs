@@ -98,9 +98,7 @@ pub fn build_deterministic_engine(opts: &DetEngineOptions) -> Result<Engine, Det
         pool.max_memories_per_module(1);
         pool.max_tables_per_module(4);
         pool.table_elements(4096);
-        pool.max_memory_size(
-            usize::try_from(opts.memory_reservation_bytes).unwrap_or(usize::MAX),
-        );
+        pool.max_memory_size(usize::try_from(opts.memory_reservation_bytes).unwrap_or(usize::MAX));
         pool.linear_memory_keep_resident(0);
         pool.table_keep_resident(0);
         cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));

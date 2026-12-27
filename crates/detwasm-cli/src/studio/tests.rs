@@ -136,19 +136,27 @@ fn studio_timeline_scrub_and_http_token_gate_work_end_to_end() {
         resp
     };
 
-    let unauth = send_req("GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let unauth = send_req(&format!(
+        "GET /api/state HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+        addr.port()
+    ));
     assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"));
 
-    let wrong = send_req("GET /api/state?token=deadbeef HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let wrong = send_req(&format!(
+        "GET /api/state?token=deadbeef HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+        addr.port()
+    ));
     assert!(wrong.starts_with("HTTP/1.1 401 Unauthorized"));
 
     let method_err = send_req(&format!(
-        "GET /api/scrub?step=50&token={token} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        "GET /api/scrub?step=50&token={token} HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+        addr.port()
     ));
     assert!(method_err.starts_with("HTTP/1.1 405 Method Not Allowed"));
 
     let ok = send_req(&format!(
-        "POST /api/scrub?step=50&token={token} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        "POST /api/scrub?step=50&token={token} HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+        addr.port()
     ));
     assert!(ok.starts_with("HTTP/1.1 200 OK"));
     assert!(ok.contains("\"step\":50"));
@@ -396,7 +404,8 @@ fn loopback_host_handles_ipv6_brackets_and_rejects_missing_or_duplicate_host() {
 
     // IPv6 loopback Host with port -> 200
     let r_ipv6 = send_req(format!(
-        "GET /api/state?token={token} HTTP/1.1\r\nHost: [::1]:7878\r\n\r\n"
+        "GET /api/state?token={token} HTTP/1.1\r\nHost: [::1]:{}\r\n\r\n",
+        addr.port()
     ));
     assert!(r_ipv6.starts_with("HTTP/1.1 200 OK"), "got: {r_ipv6}");
 
@@ -427,7 +436,8 @@ fn websocket_responds_to_ping_and_closes_cleanly_releasing_client_slot() {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let upgrade_req = format!(
-        "GET /ws?token={token} HTTP/1.1\r\n             Host: [::1]:7878\r\n             Upgrade: websocket\r\n             Connection: Upgrade\r\n             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n             Sec-WebSocket-Version: 13\r\n\r\n"
+        "GET /ws?token={token} HTTP/1.1\r\n             Host: [::1]:{}\r\n             Upgrade: websocket\r\n             Connection: Upgrade\r\n             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n             Sec-WebSocket-Version: 13\r\n\r\n",
+        addr.port()
     );
     s.write_all(upgrade_req.as_bytes()).unwrap();
 
@@ -507,7 +517,10 @@ fn scrub_endpoint_returns_504_json_on_timeout() {
     });
 
     let mut s = TcpStream::connect(addr).unwrap();
-    let req = format!("POST /api/scrub?step=5&token={token} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let req = format!(
+        "POST /api/scrub?step=5&token={token} HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+        addr.port()
+    );
     s.write_all(req.as_bytes()).unwrap();
     let mut resp = String::new();
     let _ = s.read_to_string(&mut resp);

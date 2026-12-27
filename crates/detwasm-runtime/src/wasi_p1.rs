@@ -1069,8 +1069,8 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                             return ERRNO_ISDIR as u32;
                         }
                         if !entry.writable {
-                    return ERRNO_NOTCAPABLE as u32;
-                }
+                            return ERRNO_NOTCAPABLE as u32;
+                        }
                         Some(entry)
                     }
                 };
@@ -1300,8 +1300,8 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         return ERRNO_ISDIR as u32;
                     }
                     if !entry.readable {
-                    return ERRNO_NOTCAPABLE as u32;
-                }
+                        return ERRNO_NOTCAPABLE as u32;
+                    }
                     Some(entry)
                 };
                 if let Err(e) = check_mem_range(&mem, caller.as_context(), nread_ptr, 4) {
