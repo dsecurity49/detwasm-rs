@@ -393,8 +393,8 @@ impl DetHost for WasmHost {
             ffi::det_guide_bool(
                 id.as_ptr() as i32,
                 id.len() as i32,
-                true_count as i32,
-                total_count as i32,
+                true_count.min(i32::MAX as u32) as i32,
+                total_count.min(i32::MAX as u32) as i32,
             );
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -417,8 +417,8 @@ impl DetHost for WasmHost {
                 id.as_ptr() as i32,
                 id.len() as i32,
                 i32::from(maximize_true),
-                true_count as i32,
-                total_count as i32,
+                true_count.min(i32::MAX as u32) as i32,
+                total_count.min(i32::MAX as u32) as i32,
             );
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -651,15 +651,13 @@ impl<T: Default> StateCell<T> {
         use core::sync::atomic::Ordering;
         #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
         {
-            let cur = self.state.load(Ordering::Acquire);
-            if cur != Self::IDLE && cur != Self::POISONED {
-                let _ = self.state.compare_exchange(
-                    cur,
-                    Self::POISONED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-            }
+            let tid = current_thread_tag();
+            let _ = self.state.compare_exchange(
+                tid,
+                Self::POISONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
         #[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
         {

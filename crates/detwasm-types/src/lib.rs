@@ -223,7 +223,7 @@ impl OrthogonalPrf {
             );
         }
         let span = (max - min) + 1;
-        let threshold = span.wrapping_neg() % span;
+        let mut threshold: Option<u64> = None;
         let mut attempt = 0u16;
         loop {
             let x = self.draw_u64_attempt(
@@ -236,7 +236,11 @@ impl OrthogonalPrf {
             );
             let m = u128::from(x) * u128::from(span);
             let lo = m as u64;
-            if lo >= threshold || attempt == u16::MAX {
+            if lo >= span || attempt == u16::MAX {
+                return min + ((m >> 64) as u64);
+            }
+            let t = *threshold.get_or_insert_with(|| span.wrapping_neg() % span);
+            if lo >= t {
                 return min + ((m >> 64) as u64);
             }
             attempt = attempt.wrapping_add(1);
@@ -360,7 +364,11 @@ impl PageHash {
 
 impl std::fmt::Debug for PageHash {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "PageHash({}..)", &self.to_hex()[..12])
+        write!(
+            f,
+            "PageHash({:02x}{:02x}{:02x}{:02x}{:02x}{:02x}..)",
+            self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5]
+        )
     }
 }
 

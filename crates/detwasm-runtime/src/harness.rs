@@ -511,6 +511,7 @@ impl ClusterTestHarness {
         if !same_nodes
             || r1.final_sockets_merkle != r2.final_sockets_merkle
             || r1.trace_entries != r2.trace_entries
+            || r1.prior_assertions != r2.prior_assertions
         {
             return Err(DetError::Simulation(format!(
                 "cluster non-determinism detected on seed={}",
