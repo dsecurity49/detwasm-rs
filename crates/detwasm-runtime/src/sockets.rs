@@ -855,10 +855,13 @@ impl DetSocketHub {
     /// Registers a node's deterministic [`NodeNetNs`] (`10.0.<hi>.<lo>` / `fd00::` cluster IPs + `node-{id}` DNS).
     pub fn register_node_netns(&mut self, node: NodeId) -> NodeNetNs {
         let ns = NodeNetNs::for_node(node);
-        self.dns_hosts.insert(
-            format!("node-{}", node.0),
-            vec![ns.cluster_ip, VirtIp::node_cluster_ipv6(node)],
-        );
+        let mut addrs = vec![ns.cluster_ip];
+        // `node_cluster_ipv6` represents IDs `0..=65534` uniquely (`fd00::1..=fd00::ffff`);
+        // omit IPv6 for `>= 65535` to avoid advertising a truncated alias to NodeId(65534).
+        if node.0 <= 65_534 {
+            addrs.push(VirtIp::node_cluster_ipv6(node));
+        }
+        self.dns_hosts.insert(format!("node-{}", node.0), addrs);
         ns
     }
 
@@ -1080,6 +1083,7 @@ impl DetSocketHub {
                 Some(p)
                     if matches!(p.phase, TcpPhase::Connected { .. })
                         && !p.peer_reset
+                        && !(owner != p.owner && (opts.hop_limit <= 1 || p.options.hop_limit <= 1))
                         && !self.is_link_blocked(owner, p.owner)
                         && !self.is_link_blocked(p.owner, owner)
                         && !self.is_link_clogged(owner, p.owner, now)
@@ -1402,6 +1406,8 @@ impl DetSocketHub {
                     Some(p)
                         if matches!(p.phase, TcpPhase::Connected { .. })
                             && !p.peer_reset
+                            && !(st.owner != p.owner
+                                && (st.options.hop_limit <= 1 || p.options.hop_limit <= 1))
                             && !self.is_link_blocked(st.owner, p.owner)
                             && !self.is_link_blocked(p.owner, st.owner)
                             && !self.is_link_clogged(st.owner, p.owner, at)
@@ -2432,13 +2438,18 @@ impl DetSocketHub {
                     let Some(lid) = self.lookup_bound(&self.listeners, st.owner, remote) else {
                         return true;
                     };
-                    let Some(l_owner) = self.sockets.get(&lid).map(|l| l.owner) else {
+                    let Some((l_owner, l_hop)) = self
+                        .sockets
+                        .get(&lid)
+                        .map(|l| (l.owner, l.options.hop_limit))
+                    else {
                         return true;
                     };
                     if self.is_link_blocked(st.owner, l_owner)
                         || self.is_link_blocked(l_owner, st.owner)
+                        || (st.owner != l_owner && (st.options.hop_limit <= 1 || l_hop <= 1))
                     {
-                        return true;
+                        return false;
                     }
                     st.connect_ready_at.is_none_or(|ready| now >= ready)
                         && !self.is_link_clogged(st.owner, l_owner, now)

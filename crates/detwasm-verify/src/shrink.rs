@@ -820,7 +820,7 @@ where
 
                         if let Some(v) = eval_candidate(
                             &cand,
-                            full_tape,
+                            &exec_base_tape,
                             branch_chain,
                             &target_sig,
                             &mut cluster,

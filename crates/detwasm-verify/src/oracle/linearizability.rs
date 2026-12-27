@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use detwasm_types::SimTimeNs;
 use serde::{Deserialize, Serialize};
@@ -395,7 +395,8 @@ impl LinearizabilityOracle {
         }
 
         let mut linearized = PackedBitMask::new(n);
-        let mut visited: BTreeMap<u128, Vec<(PackedBitMask, M::State)>> = BTreeMap::new();
+        let mut visited: BTreeMap<u128, BTreeMap<PackedBitMask, BTreeSet<M::State>>> =
+            BTreeMap::new();
         let mut visited_count = 0usize;
         let mut order = Vec::with_capacity(n);
         let mut best_prefix: Vec<usize> = Vec::new();
@@ -473,7 +474,7 @@ impl LinearizabilityOracle {
         completed_indices: &[usize],
         init_state: M::State,
         linearized: &mut PackedBitMask,
-        visited: &mut BTreeMap<u128, Vec<(PackedBitMask, M::State)>>,
+        visited: &mut BTreeMap<u128, BTreeMap<PackedBitMask, BTreeSet<M::State>>>,
         visited_count: &mut usize,
         order: &mut Vec<usize>,
         best_prefix: &mut Vec<usize>,
@@ -555,12 +556,12 @@ impl LinearizabilityOracle {
             return false;
         }
         let root_digest = linearized.digest128();
-        let root_bucket = visited.entry(root_digest).or_default();
-        if !root_bucket
-            .iter()
-            .any(|(m, s)| m == linearized && s == &init_state)
-        {
-            root_bucket.push((linearized.clone(), init_state.clone()));
+        let root_states = visited
+            .entry(root_digest)
+            .or_default()
+            .entry(linearized.clone())
+            .or_default();
+        if root_states.insert(init_state.clone()) {
             *visited_count += 1;
             *memo_bytes = memo_bytes.saturating_add(root_entry_bytes);
         }
@@ -596,11 +597,11 @@ impl LinearizabilityOracle {
                 }
 
                 let digest = linearized.digest128();
-                if visited.get(&digest).is_some_and(|bucket| {
-                    bucket
-                        .iter()
-                        .any(|(m, s)| m == linearized && s == &next_state)
-                }) {
+                if visited
+                    .get(&digest)
+                    .and_then(|by_mask| by_mask.get(linearized))
+                    .is_some_and(|states| states.contains(&next_state))
+                {
                     order.pop();
                     if is_completed(idx) {
                         remaining_completed += 1;
@@ -622,7 +623,9 @@ impl LinearizabilityOracle {
                 visited
                     .entry(digest)
                     .or_default()
-                    .push((linearized.clone(), next_state.clone()));
+                    .entry(linearized.clone())
+                    .or_default()
+                    .insert(next_state.clone());
                 *visited_count += 1;
                 *memo_bytes = memo_bytes.saturating_add(entry_bytes);
 

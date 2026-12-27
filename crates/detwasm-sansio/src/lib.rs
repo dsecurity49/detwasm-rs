@@ -533,7 +533,7 @@ impl<T: Default> StateCell<T> {
         }
 
         #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
-        {
+        let was_poisoned = {
             let me = current_thread_tag();
             loop {
                 let cur = self.state.load(Ordering::Acquire);
@@ -545,7 +545,7 @@ impl<T: Default> StateCell<T> {
                         .compare_exchange_weak(cur, me, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
-                        break;
+                        break cur == Self::POISONED || cur == Self::STALE_BORROWED;
                     }
                     continue;
                 }
@@ -557,10 +557,10 @@ impl<T: Default> StateCell<T> {
                 }
                 std::thread::yield_now();
             }
-        }
+        };
 
         #[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
-        {
+        let was_poisoned = {
             loop {
                 let cur = self.state.load(Ordering::Acquire);
                 // Never steal `BORROWED` even on `reset == true`: stealing a live borrow aliases `&mut T`.
@@ -575,7 +575,7 @@ impl<T: Default> StateCell<T> {
                         )
                         .is_ok()
                     {
-                        break;
+                        break cur == Self::POISONED;
                     }
                     continue;
                 }
@@ -584,11 +584,11 @@ impl<T: Default> StateCell<T> {
                 }
                 return Err(StateError::Reentrant);
             }
-        }
+        };
 
         let mut guard = StateGuard {
             state: &self.state,
-            armed: false,
+            armed: was_poisoned,
         };
         // SAFETY: Atomic ownership transition guarantees exclusive mutable access until `guard` drops.
         let slot = unsafe { &mut *self.value.get() };

@@ -185,9 +185,16 @@ runs:
         fi
         if [ -n "${INPUT_EXTRA_ARGS}" ]; then
           if command -v python3 >/dev/null 2>&1; then
+            EXTRA_TMP="$(mktemp)"
+            if ! python3 -c 'import os, shlex, sys; [sys.stdout.buffer.write(t.encode("utf-8") + b"\0") for t in shlex.split(os.environ["INPUT_EXTRA_ARGS"])]' > "${EXTRA_TMP}"; then
+              rm -f "${EXTRA_TMP}"
+              echo "::error::Failed to parse extra-args (check for unclosed quotes)"
+              exit 2
+            fi
             while IFS= read -r -d '' tok; do
               ARGS+=("${tok}")
-            done < <(python3 -c 'import os, shlex, sys; [sys.stdout.buffer.write(t.encode("utf-8") + b"\0") for t in shlex.split(os.environ["INPUT_EXTRA_ARGS"])]')
+            done < "${EXTRA_TMP}"
+            rm -f "${EXTRA_TMP}"
           else
             while IFS= read -r -d '' tok; do
               [ -n "${tok}" ] && ARGS+=("${tok}")

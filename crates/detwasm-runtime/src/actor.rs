@@ -1111,16 +1111,15 @@ impl WasmActorNode {
                     // POSIX `si_code` values for invalid permissions on mapped memory
                     // (not exported uniformly across all `libc` target versions).
                     const POSIX_SEGV_ACCERR: libc::c_int = 2;
-                    #[cfg(target_os = "macos")]
-                    const POSIX_BUS_ADRERR: libc::c_int = 2;
-
                     #[cfg(target_os = "linux")]
                     let is_write_sig =
                         signum == libc::SIGSEGV && (*siginfo).si_code == POSIX_SEGV_ACCERR;
+                    // On macOS, Wasmtime's Mach exception handler synthesizes `siginfo_t` with
+                    // `si_code == 0` when translating `EXC_BAD_ACCESS` to `SIGBUS`/`SIGSEGV`, so
+                    // rely on `TrackedRegion::handle_write_fault`'s strict `[base, base+active_len)`
+                    // range check rather than filtering on `si_code`.
                     #[cfg(target_os = "macos")]
-                    let is_write_sig = (signum == libc::SIGBUS
-                        && (*siginfo).si_code == POSIX_BUS_ADRERR)
-                        || (signum == libc::SIGSEGV && (*siginfo).si_code == POSIX_SEGV_ACCERR);
+                    let is_write_sig = signum == libc::SIGBUS || signum == libc::SIGSEGV;
 
                     if !is_write_sig {
                         return false;
@@ -1386,6 +1385,7 @@ impl WasmActorNode {
         F: FnOnce(&mut Store<ActorHostState>, &Instance) -> wasmtime::Result<()>,
     {
         if fuel == 0 {
+            self.store.data_mut().step_fuel_refund_capped = false;
             return Ok((
                 StepOutcome::FuelExhausted { consumed_fuel: 0 },
                 HostOutbox::default(),

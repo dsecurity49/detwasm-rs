@@ -915,7 +915,7 @@ mod tests {
 
     #[test]
     fn e11_json_export_preserves_exact_sim_time_ns() {
-        let dir = std::env::temp_dir().join("detwasm_e11_json_ns");
+        let dir = std::env::temp_dir().join(format!("detwasm_e11_json_ns_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let v1_path = dir.join("v1.json");
         let v2_path = dir.join("v2.json");
@@ -931,9 +931,10 @@ mod tests {
             payload_ref: 0,
         };
         export_trace_json(&v1_path, &[e1]).unwrap();
-        let v1_json = std::fs::read_to_string(&v1_path).unwrap();
-        assert!(v1_json.contains(r#""sim_time_ns": 1234567"#));
-        assert!(v1_json.contains(r#""sim_time_ms": 1"#));
+        let v1_rows: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&v1_path).unwrap()).unwrap();
+        assert_eq!(v1_rows[0]["sim_time_ns"].as_u64(), Some(1_234_567));
+        assert_eq!(v1_rows[0]["sim_time_ms"].as_u64(), Some(1));
 
         let e2 = TraceEntryV2::new(
             2,
@@ -948,9 +949,10 @@ mod tests {
             [0u8; 16],
         );
         export_trace_v2_json(&v2_path, &[e2]).unwrap();
-        let v2_json = std::fs::read_to_string(&v2_path).unwrap();
-        assert!(v2_json.contains(r#""sim_time_ns": 9876543"#));
-        assert!(v2_json.contains(r#""sim_time_ms": 9"#));
+        let v2_rows: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&v2_path).unwrap()).unwrap();
+        assert_eq!(v2_rows[0]["sim_time_ns"].as_u64(), Some(9_876_543));
+        assert_eq!(v2_rows[0]["sim_time_ms"].as_u64(), Some(9));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

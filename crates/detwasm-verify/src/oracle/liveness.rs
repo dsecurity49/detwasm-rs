@@ -156,6 +156,7 @@ pub struct FairRecoveryLivenessOracle {
     last_true_in_tail: Option<SimTimeNs>,
     last_observed: Option<SimTimeNs>,
     last_condition: bool,
+    first_violation: Option<LivenessViolation>,
 }
 
 impl FairRecoveryLivenessOracle {
@@ -179,6 +180,7 @@ impl FairRecoveryLivenessOracle {
             last_true_in_tail: None,
             last_observed: None,
             last_condition: false,
+            first_violation: None,
         }
     }
 
@@ -191,9 +193,9 @@ impl FairRecoveryLivenessOracle {
     ) -> Option<LivenessViolation> {
         self.last_observed = Some(now);
         self.last_condition = condition_met;
-        let paused = fault_active && self.config.pause_during_active_faults;
         let mut early_viol = None;
-        if paused {
+        if fault_active {
+            // A fault-free healing tail requires no active faults regardless of `pause_during_active_faults`.
             self.healthy_tail_start = None;
             self.last_false_in_tail = None;
             self.last_true_in_tail = None;
@@ -219,13 +221,22 @@ impl FairRecoveryLivenessOracle {
             }
         }
         let inner_viol = self.inner.observe(now, condition_met, fault_active);
-        early_viol.or(inner_viol)
+        let viol = early_viol.or(inner_viol);
+        if self.first_violation.is_none()
+            && let Some(ref v) = viol
+        {
+            self.first_violation = Some(v.clone());
+        }
+        viol
     }
 
     /// Finalizes verification with a 3-state [`LivenessVerdict`] distinguishing a proven pass
     /// (`Satisfied`), a concrete violation (`Violated`), and an insufficient fault-free tail
     /// (`Inconclusive`).
     pub fn finalize_verdict(&self, end_time: SimTimeNs) -> LivenessVerdict {
+        if let Some(ref v) = self.first_violation {
+            return LivenessVerdict::Violated(v.clone());
+        }
         let Some(tail_start) = self.healthy_tail_start else {
             return LivenessVerdict::Inconclusive {
                 healthy_observed_ns: 0,

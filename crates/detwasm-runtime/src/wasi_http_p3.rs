@@ -1190,7 +1190,7 @@ impl cli::stdin::HostWithStore<DetWasiHttpP3Host> for HttpP3HostData {
         StreamReader<u8>,
         FutureReader<Result<(), cli::types::ErrorCode>>,
     )> {
-        let stdin_bytes = store.get().stdin.clone();
+        let stdin_bytes = std::mem::take(&mut store.get().stdin);
         let stream = StreamReader::new(
             &mut store,
             ChunkedBytesProducer {

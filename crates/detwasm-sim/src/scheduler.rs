@@ -339,7 +339,7 @@ impl PctcpState {
 
     pub(crate) fn on_step(&mut self, step: u64, active_node: NodeId) {
         if self.next_drop_idx < self.change_points.len()
-            && step >= self.change_points[self.next_drop_idx]
+            && step.saturating_add(1) >= self.change_points[self.next_drop_idx]
         {
             // Under highest-priority-wins (`key > best_key`), each chronological priority-drop
             // point assigns a strictly decreasing priority below all initial priorities (`d..d+n`):

@@ -330,7 +330,7 @@ impl ClusterTestHarness {
 
     fn compile_once(&self) -> Result<(wasmtime::Engine, Vec<Component>), DetError> {
         self.validate()?;
-        let engine = if self.use_pooling_allocator || self.pool_config.is_some() {
+        let engine = if self.use_pooling_allocator {
             build_wasi_component_engine_with_pool_config(
                 true,
                 self.pool_config.unwrap_or_default(),
@@ -375,6 +375,11 @@ impl ClusterTestHarness {
         sockets.set_udp_pathology(self.udp_pathology.clone());
         sockets.set_grey_failure(self.grey_failure.clone());
         sockets.set_loopback_isolated(self.isolate_loopback);
+        if self.isolate_loopback {
+            for node in &self.nodes {
+                sockets.register_node_netns(node.id);
+            }
+        }
 
         let mut prepared = Vec::with_capacity(self.nodes.len());
         for (node, comp) in self.nodes.iter().zip(components.iter()) {

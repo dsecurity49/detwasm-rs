@@ -823,6 +823,7 @@ pub(crate) fn render_completions_script(shell: &str) -> Result<String, DetError>
             let _ = writeln!(out, "    subcmd=\"\"");
             let _ = writeln!(out, "    for ((i=1; i<COMP_CWORD; i++)); do");
             let _ = writeln!(out, "        case \"${{COMP_WORDS[i]}}\" in");
+            let _ = writeln!(out, "            --mem-limit-mib) ((i++)) ;;");
             let _ = writeln!(out, "            -*) ;;");
             let _ = writeln!(
                 out,
@@ -887,7 +888,7 @@ pub(crate) fn render_completions_script(shell: &str) -> Result<String, DetError>
                 let _ = writeln!(out, "            else");
                 let _ = writeln!(
                     out,
-                    "                COMPREPLY=( $(compgen -f -- \"$cur\") )"
+                    "                local IFS=$'\\n'; COMPREPLY=( $(compgen -f -- \"$cur\") )"
                 );
                 let _ = writeln!(out, "            fi ;;");
             }
@@ -1028,10 +1029,16 @@ pub(crate) fn render_completions_script(shell: &str) -> Result<String, DetError>
                 "    param($wordToComplete, $commandAst, $cursorPosition)"
             );
             let _ = writeln!(out, "    $elements = $commandAst.CommandElements");
+            let _ = writeln!(out, "    $sub = ''");
+            let _ = writeln!(out, "    for ($i = 1; $i -lt $elements.Count; $i++) {{");
+            let _ = writeln!(out, "        $tok = $elements[$i].Extent.Text");
             let _ = writeln!(
                 out,
-                "    $sub = if ($elements.Count -ge 2) {{ $elements[1].Extent.Text }} else {{ '' }}"
+                "        if ($tok -eq '--mem-limit-mib') {{ $i++; continue }}"
             );
+            let _ = writeln!(out, "        if ($tok -like '-*') {{ continue }}");
+            let _ = writeln!(out, "        $sub = $tok; break");
+            let _ = writeln!(out, "    }}");
             let sub_quoted = sub_names
                 .iter()
                 .map(|s| format!("'{s}'"))

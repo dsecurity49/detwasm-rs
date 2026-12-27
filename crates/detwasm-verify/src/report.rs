@@ -112,7 +112,7 @@ pub fn render_html_report(input: &HtmlReportInput) -> String {
             detail_hex: hex_prefix8(&e.state_merkle_root),
         })
         .collect();
-    render_html_report_inner(input, &events)
+    render_html_report_inner(input, &events, false)
 }
 
 /// Renders a deterministic, self-contained HTML + SVG audit report string from v2 [`TraceEntryV2`] records,
@@ -126,17 +126,21 @@ pub fn render_html_report_v2(input: &HtmlReportInput, entries_v2: &[TraceEntryV2
                 sim_time_ns: e.sim_time_ns(),
                 seq_id: e.seq_id(),
                 node_id: nid,
-                is_cluster: nid == node_sentinel::CLUSTER || nid == u32::from(u16::MAX),
+                is_cluster: nid == node_sentinel::CLUSTER,
                 event_kind: e.kind(),
                 flags: u32::from(e.flags()),
                 detail_hex: hex_prefix8(&e.payload_or_hash),
             }
         })
         .collect();
-    render_html_report_inner(input, &events)
+    render_html_report_inner(input, &events, true)
 }
 
-fn render_html_report_inner(input: &HtmlReportInput, events: &[ReportEvent]) -> String {
+fn render_html_report_inner(
+    input: &HtmlReportInput,
+    events: &[ReportEvent],
+    is_v2: bool,
+) -> String {
     let mut html = String::with_capacity(16 * 1024);
 
     let (badge_cls, badge_text, detail_banner) = match &input.status {
@@ -363,12 +367,13 @@ fn render_html_report_inner(input: &HtmlReportInput, events: &[ReportEvent]) -> 
         let color = event_color(e.event_kind);
         let kname = trace_kind::name(e.event_kind);
         let tip = format!(
-            "seq={} t={}ms node={} kind={} flags={} merkle={}",
+            "seq={} t={}ms node={} kind={} flags={} {}={}",
             e.seq_id,
             e.sim_time_ns / 1_000_000,
             e.node_id,
             kname,
             e.flags,
+            if is_v2 { "payload" } else { "merkle" },
             e.detail_hex
         );
         let r = if e.event_kind == trace_kind::VIOLATION {
@@ -467,11 +472,17 @@ fn render_html_report_inner(input: &HtmlReportInput, events: &[ReportEvent]) -> 
     }
 
     // Event log table (filterable, capped at 300 rows)
-    html.push_str(
+    let detail_col = if is_v2 {
+        "Payload Hash"
+    } else {
+        "State Merkle"
+    };
+    let _ = write!(
+        html,
         r#"  <h2>Trace Event Ledger</h2>
   <div class="card">
     <div class="filter">Filter kind: <select id="kind-filter" onchange="filterRows(this.value)"><option value="ALL">All</option><option value="Violation">Violation</option><option value="NodeCrash">NodeCrash</option><option value="NodeRestart">NodeRestart</option><option value="PartitionOn">PartitionOn</option><option value="PartitionOff">PartitionOff</option><option value="Commit">Commit</option><option value="DeliverMsg">DeliverMsg</option></select></div>
-    <table id="ev-table"><thead><tr><th>Seq</th><th>Time (ms)</th><th>Node</th><th>Event</th><th>Flags</th><th>State Merkle</th></tr></thead><tbody>
+    <table id="ev-table"><thead><tr><th>Seq</th><th>Time (ms)</th><th>Node</th><th>Event</th><th>Flags</th><th>{detail_col}</th></tr></thead><tbody>
 "#,
     );
     let mut ledger_indices: Vec<usize> = events
