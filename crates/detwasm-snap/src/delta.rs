@@ -215,7 +215,7 @@ unsafe fn page_is_zero_4k_neon(page: &[u8; SNAP_PAGE_SIZE]) -> bool {
 /// Fixed-size zero-allocation bitstate duplicate filter (Holzmann SPIN Supertrace, 1987).
 ///
 /// Uses 2 independent 64-bit bit probes derived from a 128-bit Zobrist cluster state hash.
-/// At the default 16 MiB (`134,217,728` bits), false-positive rate is `~0.0079%` at 1M states
+/// At the default 16 MiB (`134,217,728` bits), false-positive rate is `~0.022%` at 1M states
 /// with zero heap allocations on the hot path.
 pub struct SpinBitstate {
     words: Box<[u64]>,

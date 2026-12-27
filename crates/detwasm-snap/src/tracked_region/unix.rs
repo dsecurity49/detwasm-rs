@@ -993,6 +993,13 @@ impl TrackedRegion {
         if fault_addr < base || fault_addr >= base.saturating_add(active) {
             return false;
         }
+        if self.degraded_full_scan.load(Ordering::Acquire) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if self.pagemap_scan.is_some() {
+            return false;
+        }
 
         // Save host errno (async-signal-safe).
         let saved_errno = unsafe { read_errno() };
@@ -1524,14 +1531,24 @@ impl TrackedRegion {
             // dirty bits; diff live RAM directly against `target` and skip `current_tree` XORs.
             for p4k in 0..target_4k_pages {
                 let off = p4k * SNAP_PAGE_SIZE;
-                if off + SNAP_PAGE_SIZE > target.byte_len {
+                let valid = target.byte_len.saturating_sub(off).min(SNAP_PAGE_SIZE);
+                if valid == 0 {
                     break;
                 }
-                let live_slice: &[u8; SNAP_PAGE_SIZE] =
-                    unsafe { &*(self.base.as_ptr().add(off) as *const [u8; SNAP_PAGE_SIZE]) };
-                let matches_target = match target.get_page(p4k) {
-                    Some(t) => Self::pages_equal_4k(live_slice, t),
-                    None => simd_page_is_zero_4k(live_slice),
+                let matches_target = if valid == SNAP_PAGE_SIZE {
+                    let live_slice: &[u8; SNAP_PAGE_SIZE] =
+                        unsafe { &*(self.base.as_ptr().add(off) as *const [u8; SNAP_PAGE_SIZE]) };
+                    match target.get_page(p4k) {
+                        Some(t) => Self::pages_equal_4k(live_slice, t),
+                        None => simd_page_is_zero_4k(live_slice),
+                    }
+                } else {
+                    let live_part =
+                        unsafe { std::slice::from_raw_parts(self.base.as_ptr().add(off), valid) };
+                    match target.get_page(p4k) {
+                        Some(t) => live_part == &t[..valid],
+                        None => live_part.iter().all(|&b| b == 0),
+                    }
                 };
                 if !matches_target {
                     diff_pages.push((p4k, target.get_page_arc(p4k)));

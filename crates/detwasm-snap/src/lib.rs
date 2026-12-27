@@ -433,12 +433,13 @@ impl<S> SnapshotStore<S> {
             TrieNode::Zero(_) => {}
             TrieNode::Leaf(leaf) => {
                 let key = Arc::as_ptr(&leaf.data) as usize;
-                *self.page_refcounts.entry(key).or_insert(0) += 1;
+                let prc = self.page_refcounts.entry(key).or_insert(0);
+                *prc = prc.saturating_add(1);
             }
             TrieNode::Branch(br) => {
                 let key = Arc::as_ptr(node) as usize;
                 let rc = self.branch_refcounts.entry(key).or_insert(0);
-                *rc += 1;
+                *rc = rc.saturating_add(1);
                 if *rc == 1 {
                     for child in br.children.iter() {
                         if !child.is_zero() {
@@ -687,24 +688,31 @@ impl<S> SnapshotStore<S> {
         exclude_id: Option<SnapshotId>,
     ) -> Vec<SnapshotId> {
         let mut evicted = Vec::new();
-        loop {
-            let victim = self
-                .entries
-                .iter()
-                .find(|(id, e)| {
-                    e.tag == PurgeTag::Cache
-                        && e.refcount <= 1
-                        && exclude_id != Some(**id)
-                        && self.is_leaf(**id)
-                })
-                .map(|(id, _)| *id);
-            let Some(id) = victim else {
-                break;
-            };
+        let mut ready: std::collections::BTreeSet<SnapshotId> = self
+            .entries
+            .iter()
+            .filter(|(id, e)| {
+                e.tag == PurgeTag::Cache
+                    && e.refcount <= 1
+                    && exclude_id != Some(**id)
+                    && self.is_leaf(**id)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        while let Some(id) = ready.pop_first() {
+            let parent = self.entries.get(&id).and_then(|e| e.snapshot.parent);
             if self.evict_entry(id) {
                 evicted.push(id);
-            } else {
-                break;
+                if let Some(pid) = parent
+                    && exclude_id != Some(pid)
+                    && self.is_leaf(pid)
+                    && self
+                        .entries
+                        .get(&pid)
+                        .is_some_and(|e| e.tag == PurgeTag::Cache && e.refcount <= 1)
+                {
+                    ready.insert(pid);
+                }
             }
         }
         evicted
@@ -729,26 +737,37 @@ impl<S> SnapshotStore<S> {
     ) -> Vec<SnapshotId> {
         let mut evicted = Vec::new();
         for tier in [PurgeTag::Cache, PurgeTag::Frontier] {
+            if self.tracked_bytes <= target_bytes {
+                break;
+            }
+            let mut ready: std::collections::BTreeSet<SnapshotId> = self
+                .entries
+                .iter()
+                .filter(|(id, e)| {
+                    e.tag == tier
+                        && e.refcount <= 1
+                        && exclude_id != Some(**id)
+                        && self.is_leaf(**id)
+                })
+                .map(|(id, _)| *id)
+                .collect();
             while self.tracked_bytes > target_bytes {
-                // Evict DAG leaves first so active ancestors (and EliteRecipe::ancestor_id targets)
-                // are never pruned while descendants still live.
-                let victim = self
-                    .entries
-                    .iter()
-                    .find(|(id, e)| {
-                        e.tag == tier
-                            && e.refcount <= 1
-                            && exclude_id != Some(**id)
-                            && self.is_leaf(**id)
-                    })
-                    .map(|(id, _)| *id);
-                let Some(id) = victim else {
+                let Some(id) = ready.pop_first() else {
                     break;
                 };
+                let parent = self.entries.get(&id).and_then(|e| e.snapshot.parent);
                 if self.evict_entry(id) {
                     evicted.push(id);
-                } else {
-                    break;
+                    if let Some(pid) = parent
+                        && exclude_id != Some(pid)
+                        && self.is_leaf(pid)
+                        && self
+                            .entries
+                            .get(&pid)
+                            .is_some_and(|e| e.tag == tier && e.refcount <= 1)
+                    {
+                        ready.insert(pid);
+                    }
                 }
             }
         }
