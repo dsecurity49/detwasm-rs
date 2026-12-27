@@ -335,8 +335,22 @@ impl DetWasiP2Host {
     }
 
     fn alloc_rep(&mut self) -> u32 {
-        let r = self.next_rep;
-        self.next_rep = self.next_rep.wrapping_add(1).max(1);
+        let mut r = self.next_rep.max(1);
+        while self.in_streams.contains_key(&r)
+            || self.out_streams.contains_key(&r)
+            || self.pollables.contains_key(&r)
+            || self.descriptors.contains_key(&r)
+            || self.dir_streams.contains_key(&r)
+            || self.errors.contains_key(&r)
+            || self.tcp_sockets.contains_key(&r)
+            || self.udp_sockets.contains_key(&r)
+            || self.udp_in_streams.contains_key(&r)
+            || self.udp_out_streams.contains_key(&r)
+            || self.resolve_streams.contains_key(&r)
+        {
+            r = r.wrapping_add(1).max(1);
+        }
+        self.next_rep = r.wrapping_add(1).max(1);
         r
     }
 
@@ -1049,8 +1063,11 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
                         Ok(Err(io::streams::StreamError::Closed))
                     }
                     Err(e) => {
-                        if e != SocketErr::WouldBlock {
-                            self.out_streams.remove(&self_.rep());
+                        if e != SocketErr::WouldBlock
+                            && let Some(OutputStreamBacking::Socket { sock }) =
+                                self.out_streams.remove(&self_.rep())
+                        {
+                            self.release_tcp(sock);
                         }
                         let err = self.push_net_error(
                             e,
@@ -1101,7 +1118,11 @@ impl io::streams::HostOutputStream for DetWasiP2Host {
                         return Ok(Err(io::streams::StreamError::Closed));
                     }
                     Err(e) => {
-                        self.out_streams.remove(&self_.rep());
+                        if let Some(OutputStreamBacking::Socket { sock }) =
+                            self.out_streams.remove(&self_.rep())
+                        {
+                            self.release_tcp(sock);
+                        }
                         let err = self.push_net_error(e, format!("socket send error: {e:?}"));
                         return Ok(Err(io::streams::StreamError::LastOperationFailed(err)));
                     }
@@ -3234,6 +3255,9 @@ impl sockets::udp::HostOutgoingDatagramStream for DetWasiP2Host {
                 r
             };
             if let Err(e) = res {
+                if sent > 0 {
+                    return Ok(Ok(sent));
+                }
                 return Ok(Err(map_sock_err(e)));
             }
             sent += 1;
@@ -3407,6 +3431,9 @@ impl DetWasiP2Cluster {
             store
                 .set_fuel(fuel_budget)
                 .map_err(|e| DetError::Runtime(format!("set_fuel: {e}")))?;
+            store
+                .fuel_async_yield_interval(Some(10_000))
+                .map_err(|e| DetError::Runtime(format!("fuel_async_yield_interval: {e}")))?;
 
             let command = bindings::Command::instantiate_async(&mut store, &component, &linker)
                 .await
@@ -3903,10 +3930,27 @@ impl DetWasiP2Cluster {
                         ..
                     } => {
                         if let Some(pos) = node_cfgs.iter().position(|c| c.node_id == node) {
-                            let new_comp = upgrade_cache
-                                .get(&new_wasm)
-                                .expect("UpgradeNode component precompiled before loop")
-                                .clone();
+                            let Some(new_comp) = upgrade_cache.get(&new_wasm).cloned() else {
+                                drop(futures);
+                                let vfs_vec = final_vfs
+                                    .into_iter()
+                                    .zip(node_vfs)
+                                    .map(|(f, arc)| {
+                                        f.unwrap_or_else(|| {
+                                            std::mem::take(&mut *arc.lock().unwrap())
+                                        })
+                                    })
+                                    .collect();
+                                let sockets =
+                                    std::mem::take(&mut self.shared.lock().unwrap().sockets);
+                                return (
+                                    Err(DetError::Runtime(format!(
+                                        "UpgradeNode component missing from precompile cache: {new_wasm}"
+                                    ))),
+                                    vfs_vec,
+                                    sockets,
+                                );
+                            };
                             {
                                 let mut sh = self.shared.lock().unwrap();
                                 sh.sockets.crash_node(node);
