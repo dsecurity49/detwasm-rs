@@ -4785,7 +4785,7 @@ mod tests {
         let vfs_arc = host.vfs.clone();
         let mut store = Store::new(&engine, host);
 
-        let mut fut = Box::pin(store.run_concurrent(async |accessor| {
+        let mut fut = std::pin::pin!(store.run_concurrent(async |accessor| {
             let p3_acc = accessor.with_getter::<P3HostData>(|h| h);
             let root_rep = p3_acc.with(|mut s| {
                 use bindings::wasi::filesystem::preopens::Host as HostPreopens;

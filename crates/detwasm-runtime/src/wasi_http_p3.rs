@@ -2252,7 +2252,7 @@ impl DetWasiHttpP3Harness {
             Ok::<_, DetError>(handled)
         };
 
-        let mut pinned = Box::pin(fut);
+        let mut pinned = std::pin::pin!(fut);
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         let response = {

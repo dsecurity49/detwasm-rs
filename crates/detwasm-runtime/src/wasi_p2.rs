@@ -5476,7 +5476,7 @@ mod tests {
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
         let mut poll_read = |len: u64, off: u64| -> (Vec<u8>, bool) {
-            let mut fut = Box::pin(host.read(Resource::new_borrow(fd.rep()), len, off));
+            let mut fut = std::pin::pin!(host.read(Resource::new_borrow(fd.rep()), len, off));
             match fut.as_mut().poll(&mut cx) {
                 Poll::Ready(Ok(Ok(pair))) => pair,
                 other => panic!("unexpected poll result: {other:?}"),
