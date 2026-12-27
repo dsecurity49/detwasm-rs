@@ -781,12 +781,21 @@ impl WasmActorNode {
                 move |mut caller: Caller<'_, ActorHostState>, ptr: i32, len: i32, cond: i32| {
                     let id = read_guest_str(&mut caller, ptr, len);
                     if cond == 0 {
-                        let bt = WasmBacktrace::force_capture(&caller);
-                        let frames =
-                            extract_backtrace_frames(&bt, caller.data().inst_map.as_deref());
+                        let need_bt = caller.data().outbox.trap_frames.is_empty();
+                        let frames = if need_bt {
+                            let bt = WasmBacktrace::force_capture(&caller);
+                            Some(extract_backtrace_frames(
+                                &bt,
+                                caller.data().inst_map.as_deref(),
+                            ))
+                        } else {
+                            None
+                        };
                         let outbox = &mut caller.data_mut().outbox;
                         outbox.always_violations.push(id);
-                        if outbox.trap_frames.is_empty() {
+                        if let Some(frames) = frames
+                            && outbox.trap_frames.is_empty()
+                        {
                             outbox.trap_frames = frames;
                         }
                     } else {
@@ -817,11 +826,21 @@ impl WasmActorNode {
                 "det_unreachable",
                 move |mut caller: Caller<'_, ActorHostState>, ptr: i32, len: i32| {
                     let id = read_guest_str(&mut caller, ptr, len);
-                    let bt = WasmBacktrace::force_capture(&caller);
-                    let frames = extract_backtrace_frames(&bt, caller.data().inst_map.as_deref());
+                    let need_bt = caller.data().outbox.trap_frames.is_empty();
+                    let frames = if need_bt {
+                        let bt = WasmBacktrace::force_capture(&caller);
+                        Some(extract_backtrace_frames(
+                            &bt,
+                            caller.data().inst_map.as_deref(),
+                        ))
+                    } else {
+                        None
+                    };
                     let outbox = &mut caller.data_mut().outbox;
                     outbox.unreachable_hits.push(id);
-                    if outbox.trap_frames.is_empty() {
+                    if let Some(frames) = frames
+                        && outbox.trap_frames.is_empty()
+                    {
                         outbox.trap_frames = frames;
                     }
                 },
@@ -992,8 +1011,8 @@ impl WasmActorNode {
                         .guidance_hits
                         .push(detwasm_sim::GuidanceHit::Bool {
                             id,
-                            true_count: true_count as u32,
-                            total_count: total_count as u32,
+                            true_count: true_count.max(0) as u32,
+                            total_count: total_count.max(0) as u32,
                             maximize_true: true,
                         });
                 },
@@ -1017,8 +1036,8 @@ impl WasmActorNode {
                         .guidance_hits
                         .push(detwasm_sim::GuidanceHit::Bool {
                             id,
-                            true_count: true_count as u32,
-                            total_count: total_count as u32,
+                            true_count: true_count.max(0) as u32,
+                            total_count: total_count.max(0) as u32,
                             maximize_true: maximize_true != 0,
                         });
                 },
@@ -1529,6 +1548,13 @@ impl WasmActorNode {
             let Some(ts) = saved.get(name) else {
                 continue;
             };
+            if ts.slots.len() != ts.size as usize {
+                return Err(DetError::Snapshot(format!(
+                    "table `{name}` snapshot length mismatch: slots={} size={}",
+                    ts.slots.len(),
+                    ts.size
+                )));
+            }
             let cur_size = tbl.size(&self.store) as u32;
             if cur_size < ts.size {
                 let delta = u64::from(ts.size - cur_size);
@@ -1765,6 +1791,12 @@ impl SimNode for WasmActorNode {
     }
 
     fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError> {
+        if snap.node_id != self.node_id {
+            return Err(DetError::Snapshot(format!(
+                "snapshot node_id mismatch: expected {:?}, got {:?}",
+                self.node_id, snap.node_id
+            )));
+        }
         if !self.quiescent {
             return Err(DetError::Snapshot(
                 "cannot restore non-quiescent node".into(),
