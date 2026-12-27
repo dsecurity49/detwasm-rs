@@ -885,12 +885,18 @@ impl DetSocketHub {
     ) -> Vec<(NodeId, NodeId)> {
         // Expire completed clogs first so waves cleanly rotate across links.
         self.clogged_links.retain(|_, until| *until > now);
-        if nodes.len() < 2 || cfg.max_clogged_links == 0 || cfg.clog_duration_ns == 0 {
+        let unique_nodes: Vec<NodeId> = nodes
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique_nodes.len() < 2 || cfg.max_clogged_links == 0 || cfg.clog_duration_ns == 0 {
             return Vec::new();
         }
         let mut pairs: Vec<(NodeId, NodeId)> = Vec::new();
-        for &a in nodes {
-            for &b in nodes {
+        for &a in &unique_nodes {
+            for &b in &unique_nodes {
                 if a != b {
                     pairs.push((a, b));
                 }
@@ -1484,11 +1490,7 @@ impl DetSocketHub {
                     if let Some(&c) = self.clogged_links.get(&(l_owner, st.owner)) {
                         at = at.max(c.0);
                     }
-                    if at > self.last_now_ns {
-                        Some(at)
-                    } else {
-                        None
-                    }
+                    Some(at.max(self.last_now_ns))
                 } else {
                     None
                 };
@@ -1780,9 +1782,11 @@ impl DetSocketHub {
             TcpPhase::Bound { local } => local,
             _ => return Err(SocketErr::InvalidState),
         };
+        let capped_backlog = backlog.clamp(1, 4096);
+        st.options.listen_backlog_size = capped_backlog as u64;
         st.phase = TcpPhase::ListenPending {
             local,
-            backlog: backlog.max(1),
+            backlog: capped_backlog,
         };
         Ok(())
     }
@@ -2113,7 +2117,7 @@ impl DetSocketHub {
         }
         let mut delay_ns = self.default_delay_ns;
         let mut to_write = data.len().min(avail);
-        if src_owner != dst_owner {
+        if !delivery_held && src_owner != dst_owner {
             if self.tcp_pathology.max_jitter_ns > 0 {
                 let jitter = self
                     .pathology_rng
@@ -2151,7 +2155,7 @@ impl DetSocketHub {
                 if bucket.tokens == 0 {
                     return Err(SocketErr::WouldBlock);
                 }
-                let allowed = (bucket.tokens as usize).min(to_write).max(1);
+                let allowed = (bucket.tokens as usize).min(to_write);
                 bucket.tokens = bucket.tokens.saturating_sub(allowed as u64);
                 to_write = allowed;
             }
@@ -2212,6 +2216,9 @@ impl DetSocketHub {
             }
         };
         let st = self.sockets.get_mut(&id).ok_or(SocketErr::NotFound)?;
+        if matches!(st.phase, TcpPhase::Closed) {
+            return Err(SocketErr::Closed);
+        }
         if !matches!(st.phase, TcpPhase::Connected { .. }) {
             return Err(SocketErr::InvalidState);
         }
@@ -2224,12 +2231,7 @@ impl DetSocketHub {
         }
         if !st.recv_buf.is_empty() {
             let take = capped_max.min(st.recv_buf.len());
-            let mut out = Vec::with_capacity(take);
-            for _ in 0..take {
-                if let Some(b) = st.recv_buf.pop_front() {
-                    out.push(b);
-                }
-            }
+            let out: Vec<u8> = st.recv_buf.drain(..take).collect();
             return Ok(out);
         }
         if st.peer_reset {
@@ -2673,7 +2675,10 @@ impl DetSocketHub {
                 _ => return Err(SocketErr::InvalidState),
             }
         };
-        if data.len() > (send_buf_size as usize).max(1) {
+        const MAX_IPV4_UDP_PAYLOAD: usize = 65_507;
+        if (!is_v6 && data.len() > MAX_IPV4_UDP_PAYLOAD)
+            || data.len() > (send_buf_size as usize).max(1)
+        {
             return Err(SocketErr::InvalidArgument);
         }
         if let (Some(r), Some(d)) = (default_remote, dest_override)
@@ -2784,12 +2789,17 @@ impl DetSocketHub {
             && (remote.is_none() || remote == Some(sender_addr))
         {
             let copies = if duplicate { 2 } else { 1 };
-            for _ in 0..copies {
+            for copy_idx in 0..copies {
                 let dgram = UdpDatagram {
                     data: data.clone(),
                     remote: sender_addr,
                 };
-                if deliver_at <= now {
+                let copy_at = if copy_idx == 0 {
+                    deliver_at
+                } else {
+                    deliver_at.saturating_add(1)
+                };
+                if copy_at <= now {
                     let queued: usize = dst_st.recv_queue.iter().map(|d| d.data.len()).sum();
                     let recv_cap = (dst_st.options.recv_buf_size as usize)
                         .min(self.max_recv_buf_bytes)
@@ -2798,7 +2808,7 @@ impl DetSocketHub {
                         dst_st.recv_queue.push_back(dgram);
                     }
                 } else {
-                    dst_st.in_flight.push((deliver_at, dgram, src_owner));
+                    dst_st.in_flight.push((copy_at, dgram, src_owner));
                 }
             }
         }
@@ -2860,15 +2870,25 @@ impl DetSocketHub {
         for id in doomed_tcp {
             if let Some(mut st) = self.sockets.remove(&id) {
                 // Drain queued server-side sockets so connected clients receive RST immediately.
+                let now_ns = SimTimeNs(self.last_now_ns);
                 while let Some(queued_srv_id) = st.accept_queue.pop_front() {
                     if let Some(srv_st) = self.sockets.remove(&queued_srv_id)
                         && let TcpPhase::Connected { peer, .. } = srv_st.phase
-                        && let Some(client_st) = self.sockets.get_mut(&peer)
+                        && let Some(peer_owner) = self.sockets.get(&peer).map(|s| s.owner)
                     {
-                        client_st.peer_reset = true;
-                        client_st.pending_rst = None;
-                        client_st.pending_fin = None;
-                        client_st.in_flight.clear();
+                        let blocked = self.is_link_blocked(node, peer_owner)
+                            || self.is_link_clogged(node, peer_owner, now_ns);
+                        if let Some(client_st) = self.sockets.get_mut(&peer) {
+                            client_st.pending_fin = None;
+                            if blocked {
+                                let rst_at = now_ns.saturating_add(self.default_delay_ns.max(1));
+                                client_st.pending_rst = Some((rst_at, node));
+                            } else {
+                                client_st.peer_reset = true;
+                                client_st.pending_rst = None;
+                                client_st.in_flight.clear();
+                            }
+                        }
                     }
                 }
                 match st.phase {
@@ -2891,11 +2911,21 @@ impl DetSocketHub {
                         if self.bound_addrs.get(&(node, local)) == Some(&id) {
                             self.bound_addrs.remove(&(node, local));
                         }
-                        if let Some(peer_st) = self.sockets.get_mut(&peer) {
-                            peer_st.peer_reset = true;
-                            peer_st.pending_rst = None;
-                            peer_st.pending_fin = None;
-                            peer_st.in_flight.clear();
+                        if let Some(peer_owner) = self.sockets.get(&peer).map(|s| s.owner) {
+                            let blocked = self.is_link_blocked(node, peer_owner)
+                                || self.is_link_clogged(node, peer_owner, now_ns);
+                            if let Some(peer_st) = self.sockets.get_mut(&peer) {
+                                peer_st.pending_fin = None;
+                                if blocked {
+                                    let rst_at =
+                                        now_ns.saturating_add(self.default_delay_ns.max(1));
+                                    peer_st.pending_rst = Some((rst_at, node));
+                                } else {
+                                    peer_st.peer_reset = true;
+                                    peer_st.pending_rst = None;
+                                    peer_st.in_flight.clear();
+                                }
+                            }
                         }
                     }
                     TcpPhase::Unbound | TcpPhase::Binding { .. } | TcpPhase::Closed => {}
@@ -4761,5 +4791,46 @@ mod tests {
         // Closing a connected socket normally enters TimeWait.
         hub.close(cli);
         assert_eq!(hub.tcp_rfc_state(cli), Some(TcpRfcState::TimeWait));
+    }
+    #[test]
+    fn next_delivery_ns_wakes_connecting_socket_after_partition_heal() {
+        let mut hub = DetSocketHub::new();
+        hub.set_default_delay_ns(10);
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([127, 0, 0, 1], 9100);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        hub.set_link_partition(NodeId(1), NodeId(0), true);
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect_at(cli, addr, SimTimeNs(0)).unwrap();
+        hub.deliver_ready(SimTimeNs(50));
+        assert_eq!(hub.finish_connect_at(cli, SimTimeNs(50)), Err(SocketErr::WouldBlock));
+        hub.set_link_partition(NodeId(1), NodeId(0), false);
+        assert_eq!(hub.next_delivery_ns(), Some(50));
+    }
+
+    #[test]
+    fn crash_node_does_not_instant_reset_partitioned_peer() {
+        let mut hub = DetSocketHub::new();
+        hub.set_default_delay_ns(100);
+        let srv = hub.create_tcp(NodeId(0));
+        let addr = VirtAddr::v4([127, 0, 0, 1], 9101);
+        hub.start_bind(srv, addr).unwrap();
+        hub.finish_bind(srv).unwrap();
+        hub.start_listen(srv, 4).unwrap();
+        hub.finish_listen(srv).unwrap();
+
+        let cli = hub.create_tcp(NodeId(1));
+        hub.start_connect_at(cli, addr, SimTimeNs(0)).unwrap();
+        hub.deliver_ready(SimTimeNs(200));
+        hub.finish_connect_at(cli, SimTimeNs(200)).unwrap();
+        let _acc = hub.accept(srv).unwrap();
+
+        hub.set_link_partition(NodeId(0), NodeId(1), true);
+        hub.crash_node(NodeId(0));
+        assert_eq!(hub.recv(cli, 16), Err(SocketErr::WouldBlock));
     }
 }
