@@ -86,13 +86,14 @@ struct ReportEvent {
 fn event_color(kind: u16) -> &'static str {
     match kind {
         trace_kind::VIOLATION => "#f43f5e",
-        trace_kind::NODE_CRASH => "#ef4444",
+        trace_kind::NODE_CRASH | trace_kind::GUEST_TRAP | trace_kind::FUEL_EXHAUSTED => "#ef4444",
+        trace_kind::BAILOUT_1202 => "#dc2626",
         trace_kind::NODE_RESTART => "#22d3ee",
-        trace_kind::PARTITION_ON => "#f59e0b",
+        trace_kind::PARTITION_ON | trace_kind::MSG_DROPPED | trace_kind::STALE_DROPPED => "#f59e0b",
         trace_kind::PARTITION_OFF => "#84cc16",
-        trace_kind::COMMIT => "#10b981",
+        trace_kind::COMMIT | trace_kind::SYNC_COMMIT => "#10b981",
         trace_kind::DELIVER_MSG => "#818cf8",
-        trace_kind::CLIENT_WRITE => "#c084fc",
+        trace_kind::CLIENT_WRITE | trace_kind::DISK_WRITE => "#c084fc",
         _ => "#94a3b8",
     }
 }
@@ -126,7 +127,7 @@ pub fn render_html_report_v2(input: &HtmlReportInput, entries_v2: &[TraceEntryV2
                 sim_time_ns: e.sim_time_ns(),
                 seq_id: e.seq_id(),
                 node_id: nid,
-                is_cluster: nid == node_sentinel::CLUSTER,
+                is_cluster: node_sentinel::is_reserved(nid),
                 event_kind: e.kind(),
                 flags: u32::from(e.flags()),
                 detail_hex: hex_prefix8(&e.payload_or_hash),
@@ -291,6 +292,11 @@ fn render_html_report_inner(
                 | trace_kind::NODE_RESTART
                 | trace_kind::PARTITION_ON
                 | trace_kind::PARTITION_OFF
+                | trace_kind::GUEST_TRAP
+                | trace_kind::FUEL_EXHAUSTED
+                | trace_kind::BAILOUT_1202
+                | trace_kind::MSG_DROPPED
+                | trace_kind::STALE_DROPPED
         );
         if must_keep || idx % step == 0 {
             plotted_indices.push((idx, must_keep));
@@ -481,7 +487,7 @@ fn render_html_report_inner(
         html,
         r#"  <h2>Trace Event Ledger</h2>
   <div class="card">
-    <div class="filter">Filter kind: <select id="kind-filter" onchange="filterRows(this.value)"><option value="ALL">All</option><option value="Violation">Violation</option><option value="NodeCrash">NodeCrash</option><option value="NodeRestart">NodeRestart</option><option value="PartitionOn">PartitionOn</option><option value="PartitionOff">PartitionOff</option><option value="Commit">Commit</option><option value="DeliverMsg">DeliverMsg</option></select></div>
+    <div class="filter">Filter kind: <select id="kind-filter" onchange="filterRows(this.value)"><option value="ALL">All</option><option value="Violation">Violation</option><option value="NodeCrash">NodeCrash</option><option value="NodeRestart">NodeRestart</option><option value="PartitionOn">PartitionOn</option><option value="PartitionOff">PartitionOff</option><option value="Commit">Commit</option><option value="DeliverMsg">DeliverMsg</option><option value="GuestTrap">GuestTrap</option><option value="FuelExhausted">FuelExhausted</option><option value="Bailout1202">Bailout1202</option><option value="MsgDropped">MsgDropped</option><option value="StaleDropped">StaleDropped</option></select></div>
     <table id="ev-table"><thead><tr><th>Seq</th><th>Time (ms)</th><th>Node</th><th>Event</th><th>Flags</th><th>{detail_col}</th></tr></thead><tbody>
 "#,
     );
@@ -496,6 +502,11 @@ fn render_html_report_inner(
                     | trace_kind::NODE_RESTART
                     | trace_kind::PARTITION_ON
                     | trace_kind::PARTITION_OFF
+                    | trace_kind::GUEST_TRAP
+                    | trace_kind::FUEL_EXHAUSTED
+                    | trace_kind::BAILOUT_1202
+                    | trace_kind::MSG_DROPPED
+                    | trace_kind::STALE_DROPPED
             )
         })
         .map(|(idx, _)| idx)

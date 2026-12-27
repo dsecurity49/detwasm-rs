@@ -504,6 +504,8 @@ pub fn read_sidecar_zst(path: &Path) -> Result<BTreeMap<u64, Vec<u8>>, DetError>
     let file = File::open(path)?;
     let mut dec = zstd::stream::Decoder::new(BufReader::new(file))
         .map_err(|e| DetError::Simulation(format!("zstd decoder init: {e}")))?;
+    dec.window_log_max(27)
+        .map_err(|e| DetError::Simulation(format!("zstd window_log_max: {e}")))?;
 
     let mut magic = [0u8; 8];
     dec.read_exact(&mut magic)?;
@@ -535,8 +537,9 @@ pub fn read_sidecar_zst(path: &Path) -> Result<BTreeMap<u64, Vec<u8>>, DetError>
                 "sidecar record size {len} exceeds max {MAX_SIDECAR_RECORD_BYTES}"
             )));
         }
+        // Charge 64B per BTreeMap entry so 10M zero-length records cannot bypass the 256 MiB cap.
         total_bytes = total_bytes
-            .checked_add(len)
+            .checked_add(len.saturating_add(64))
             .filter(|&t| t <= MAX_SIDECAR_TOTAL_BYTES)
             .ok_or_else(|| {
                 DetError::Simulation(format!(
@@ -550,6 +553,12 @@ pub fn read_sidecar_zst(path: &Path) -> Result<BTreeMap<u64, Vec<u8>>, DetError>
         }
         map.insert(offset, buf);
         offset = offset.saturating_add(4 + len as u64);
+    }
+    let mut trailing = [0u8; 1];
+    if dec.read(&mut trailing)? != 0 {
+        return Err(DetError::Simulation(
+            "unexpected trailing bytes in zstd sidecar".into(),
+        ));
     }
     Ok(map)
 }

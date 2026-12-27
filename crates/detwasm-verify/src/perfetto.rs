@@ -624,7 +624,7 @@ fn normalize_v2_events(entries: &[TraceEntryV2]) -> Vec<PerfettoEvent<'_>> {
                 parent_seq_id: u64::from_le_bytes(e.parent_seq_id_le),
                 incarnation_id: u64::from_le_bytes(e.incarnation_id_le),
                 node_id: nid,
-                is_cluster: nid == node_sentinel::CLUSTER || nid == u32::from(u16::MAX),
+                is_cluster: node_sentinel::is_reserved(nid),
                 fuel_consumed: u32::from_le_bytes(e.fuel_consumed_le),
                 kind: u16::from_le_bytes(e.kind_le),
                 flags: u32::from(u16::from_le_bytes(e.flags_le)),
