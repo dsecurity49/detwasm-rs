@@ -120,11 +120,12 @@ impl YieldOnce {
 impl Future for YieldOnce {
     type Output = ();
 
-    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         if self.0 {
             Poll::Ready(())
         } else {
             self.0 = true;
+            cx.waker().wake_by_ref();
             Poll::Pending
         }
     }
@@ -1027,33 +1028,33 @@ pub(crate) fn resolve_contained_path(
     if rel.starts_with('/') {
         return Err(VfsError::NotPermitted);
     }
-    let has_trailing_slash = rel.ends_with('/');
-    let mut rel_parts: Vec<&str> = Vec::new();
+    // Walk segments relative to `base_dir`, expanding intermediate symlinks BEFORE resolving `..`
+    // so `symlink/..` resolves relative to the symlink target rather than lexically cancelling it.
+    let base_clean = if base_dir == "/" {
+        String::new()
+    } else {
+        base_dir.trim_end_matches('/').to_string()
+    };
+    let raw_joined = if base_clean.is_empty() {
+        format!("/{rel}")
+    } else {
+        format!("{base_clean}/{rel}")
+    };
+    // Guard against escaping above `base_dir` via leading `..` when there is no symlink to expand.
+    let mut depth: isize = 0;
     for seg in rel.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
-                if rel_parts.pop().is_none() {
+                depth -= 1;
+                if depth < 0 {
                     return Err(VfsError::NotPermitted);
                 }
             }
-            s => rel_parts.push(s),
+            _ => depth += 1,
         }
     }
-    let mut parts: Vec<&str> = base_dir
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    parts.extend(rel_parts);
-    let mut lexical = if parts.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", parts.join("/"))
-    };
-    if has_trailing_slash && lexical != "/" {
-        lexical.push('/');
-    }
-    let resolved = vfs.resolve_path_following(&lexical, follow_final)?;
+    let resolved = vfs.resolve_path_following(&raw_joined, follow_final)?;
     if !is_within_base_dir(base_dir, &resolved) {
         return Err(VfsError::NotPermitted);
     }
@@ -1096,8 +1097,11 @@ impl<T> RepTable<T> {
     }
 
     pub(crate) fn insert(&mut self, value: T) -> u32 {
-        let rep = self.next_rep;
-        self.next_rep = self.next_rep.wrapping_add(1).max(1);
+        let mut rep = self.next_rep.max(1);
+        while self.entries.contains_key(&rep) {
+            rep = rep.wrapping_add(1).max(1);
+        }
+        self.next_rep = rep.wrapping_add(1).max(1);
         self.entries.insert(rep, value);
         rep
     }

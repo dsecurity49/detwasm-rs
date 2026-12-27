@@ -27,7 +27,6 @@ use crate::wasi_core::{
 
 // WASI Preview 1 errno values (standard `wasi_snapshot_preview1` ABI).
 const ERRNO_SUCCESS: u16 = 0;
-const ERRNO_ACCES: u16 = 2;
 const ERRNO_BADF: u16 = 8;
 const ERRNO_EXIST: u16 = 20;
 const ERRNO_FAULT: u16 = 21;
@@ -272,8 +271,11 @@ impl DetWasiP1Host {
     }
 
     fn alloc_fd(&mut self, fd: P1Fd) -> u32 {
-        let id = self.next_fd;
-        self.next_fd += 1;
+        let mut id = self.next_fd.max(PREOPEN_ROOT_FD + 1);
+        while self.fds.contains_key(&id) {
+            id = id.wrapping_add(1).max(PREOPEN_ROOT_FD + 1);
+        }
+        self.next_fd = id.wrapping_add(1).max(PREOPEN_ROOT_FD + 1);
         self.fds.insert(id, fd);
         id
     }
@@ -775,9 +777,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         let Ok(clock_id) = read_u32(&mem, caller.as_context(), base + 16) else {
                             return ERRNO_FAULT as u32;
                         };
-                        if clock_id > 3 {
-                            return ERRNO_INVAL as u32;
-                        }
+
                         let Ok(timeout) = read_u64(&mem, caller.as_context(), base + 24) else {
                             return ERRNO_FAULT as u32;
                         };
@@ -1069,8 +1069,8 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                             return ERRNO_ISDIR as u32;
                         }
                         if !entry.writable {
-                            return ERRNO_ACCES as u32;
-                        }
+                    return ERRNO_NOTCAPABLE as u32;
+                }
                         Some(entry)
                     }
                 };
@@ -1211,7 +1211,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     return ERRNO_ISDIR as u32;
                 }
                 if !entry.writable {
-                    return ERRNO_ACCES as u32;
+                    return ERRNO_NOTCAPABLE as u32;
                 }
                 if (entry.rights_base & RIGHTS_FD_SEEK) == 0 {
                     return ERRNO_NOTCAPABLE as u32;
@@ -1300,8 +1300,8 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         return ERRNO_ISDIR as u32;
                     }
                     if !entry.readable {
-                        return ERRNO_ACCES as u32;
-                    }
+                    return ERRNO_NOTCAPABLE as u32;
+                }
                     Some(entry)
                 };
                 if let Err(e) = check_mem_range(&mem, caller.as_context(), nread_ptr, 4) {
@@ -1419,7 +1419,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     return ERRNO_ISDIR as u32;
                 }
                 if !entry.readable {
-                    return ERRNO_ACCES as u32;
+                    return ERRNO_NOTCAPABLE as u32;
                 }
                 if (entry.rights_base & RIGHTS_FD_SEEK) == 0 {
                     return ERRNO_NOTCAPABLE as u32;
@@ -1520,7 +1520,12 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 if entry.is_dir {
                     return ERRNO_ISDIR as u32;
                 }
-                if (entry.rights_base & RIGHTS_FD_SEEK) == 0 {
+                let required_right = if whence == 1 && delta == 0 {
+                    RIGHTS_FD_SEEK | RIGHTS_FD_TELL
+                } else {
+                    RIGHTS_FD_SEEK
+                };
+                if (entry.rights_base & required_right) == 0 {
                     return ERRNO_NOTCAPABLE as u32;
                 }
                 let base: i128 = match whence {
@@ -1565,7 +1570,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 let Some(entry) = caller.data().fds.get(&fd) else {
                     return ERRNO_BADF as u32;
                 };
-                if (entry.rights_base & RIGHTS_FD_TELL) == 0 {
+                if (entry.rights_base & (RIGHTS_FD_TELL | RIGHTS_FD_SEEK)) == 0 {
                     return ERRNO_NOTCAPABLE as u32;
                 }
                 let off = entry.offset;
@@ -1702,7 +1707,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     return ERRNO_NOTCAPABLE as u32;
                 }
                 if !entry.writable {
-                    return ERRNO_ACCES as u32;
+                    return ERRNO_NOTCAPABLE as u32;
                 }
                 caller.data_mut().sync_vfs_clock();
                 let sz_res = if let Some(ino) = entry.ino {
@@ -1883,6 +1888,9 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 let directory = (oflags & 2) != 0;
                 let excl = (oflags & 4) != 0;
                 let trunc = (oflags & 8) != 0;
+                if (fdflags & !0x1F) != 0 {
+                    return ERRNO_INVAL as u32;
+                }
                 let append = (fdflags & 1) != 0;
                 if directory && (create || trunc) {
                     return ERRNO_ISDIR as u32;
@@ -1927,10 +1935,10 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                         },
                     }
                 };
-                if is_dir && (fs_rights_base & RIGHTS_FD_WRITE) != 0 {
+                let rights_base = fs_rights_base & dir.rights_inheriting;
+                if is_dir && (rights_base & RIGHTS_FD_WRITE) != 0 {
                     return ERRNO_ISDIR as u32;
                 }
-                let rights_base = fs_rights_base & dir.rights_inheriting;
                 let rights_inheriting = fs_rights_inheriting & dir.rights_inheriting;
                 let readable = (rights_base & RIGHTS_FD_READ) != 0;
                 let writable = (rights_base & RIGHTS_FD_WRITE) != 0;
@@ -2392,7 +2400,7 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                     return ERRNO_NOTCAPABLE as u32;
                 }
                 if !entry.writable {
-                    return ERRNO_ACCES as u32;
+                    return ERRNO_NOTCAPABLE as u32;
                 }
                 let cur = match entry.ino.map_or_else(
                     || caller.data().vfs.stat(&entry.path),
@@ -2977,7 +2985,7 @@ mod tests {
                 (if (i32.ne (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 6) (i32.const 1) (i64.const 2) (i64.const 2) (i32.const 0) (i32.const 64)) (i32.const 0)) (then (unreachable)))
                 (i32.store (i32.const 80) (i32.const 32))
                 (i32.store (i32.const 84) (i32.const 2))
-                (if (i32.ne (call $write (i32.load (i32.const 64)) (i32.const 80) (i32.const 1) (i32.const 96)) (i32.const 2)) (then (unreachable)))
+                (if (i32.ne (call $write (i32.load (i32.const 64)) (i32.const 80) (i32.const 1) (i32.const 96)) (i32.const 76)) (then (unreachable)))
             )
         )"#;
         let wasm = wat::parse_str(wat).unwrap();
@@ -3009,8 +3017,8 @@ mod tests {
                 (local.set $fd (i32.load (i32.const 64)))
                 (i32.store (i32.const 80) (i32.const 128))
                 (i32.store (i32.const 84) (i32.const 4))
-                (if (i32.ne (call $read (local.get $fd) (i32.const 80) (i32.const 1) (i32.const 96)) (i32.const 2)) (then (unreachable)))
-                (if (i32.ne (call $write (local.get $fd) (i32.const 80) (i32.const 1) (i32.const 96)) (i32.const 2)) (then (unreachable)))
+                (if (i32.ne (call $read (local.get $fd) (i32.const 80) (i32.const 1) (i32.const 96)) (i32.const 76)) (then (unreachable)))
+                (if (i32.ne (call $write (local.get $fd) (i32.const 80) (i32.const 1) (i32.const 96)) (i32.const 76)) (then (unreachable)))
             )
         )"#;
         let wasm = wat::parse_str(wat).unwrap();
@@ -3211,7 +3219,7 @@ mod tests {
                 (i32.store (i32.const 84) (i32.const 4))
                 ;; fd_read succeeds, fd_write fails with EACCES (2).
                 (if (i32.ne (call $read (local.get $ffd) (i32.const 80) (i32.const 1) (i32.const 96)) (i32.const 0)) (then (unreachable)))
-                (if (i32.ne (call $write (local.get $ffd) (i32.const 80) (i32.const 1) (i32.const 96)) (i32.const 2)) (then (unreachable)))
+                (if (i32.ne (call $write (local.get $ffd) (i32.const 80) (i32.const 1) (i32.const 96)) (i32.const 76)) (then (unreachable)))
 
                 ;; Open "sub" with rights_base = 0: path_open on it must return ENOTCAPABLE (76).
                 (if (i32.ne (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 3) (i32.const 2) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 72)) (i32.const 0)) (then (unreachable)))
@@ -3318,7 +3326,7 @@ mod tests {
                 (if (i32.ne (call $setrights (local.get $fd) (i64.const 2) (i64.const 0)) (i32.const 0))
                   (then (call $exit (i32.const 24))))
                 ;; After dropping RIGHTS_FD_WRITE, fd_write must fail with EACCES (2).
-                (if (i32.ne (call $write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 128)) (i32.const 2))
+                (if (i32.ne (call $write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 128)) (i32.const 76))
                   (then (call $exit (i32.const 25))))
               )
             )
