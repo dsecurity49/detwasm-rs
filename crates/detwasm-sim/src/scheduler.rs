@@ -404,7 +404,7 @@ impl PosState {
             return 0;
         }
         let mut rng = DetRng::restore(&self.rng_state);
-        // Ensure every candidate in the active window has a persistent priority.
+        // Ensure every candidate in the active window has a persistent non-zero priority.
         for c in candidates {
             self.priorities
                 .entry(c.seq_id.0)
@@ -660,6 +660,8 @@ pub(crate) struct QlState {
     /// Monotonic update timestamp per Q-table entry for LRU eviction (retaining active low-Q entries).
     #[serde(default)]
     last_touched: BTreeMap<(u64, u64), u64>,
+    #[serde(skip)]
+    lru_order: std::collections::BTreeSet<(u64, (u64, u64))>,
     /// Monotonic clock incremented on each Q-table write.
     #[serde(default)]
     access_clock: u64,
@@ -692,6 +694,7 @@ impl QlState {
         Self {
             q_table: BTreeMap::new(),
             last_touched: BTreeMap::new(),
+            lru_order: std::collections::BTreeSet::new(),
             access_clock: 0,
             steps_taken: 0,
             last_state_action: None,
@@ -911,21 +914,25 @@ impl QlState {
             .unwrap_or(0);
         let discounted_next = (max_next_q.saturating_mul(QL_GAMMA_NUM)) / QL_GAMMA_DEN;
         let target = reward_milli.saturating_add(discounted_next);
+        if self.lru_order.is_empty() && !self.last_touched.is_empty() {
+            for (&k, &clk) in &self.last_touched {
+                self.lru_order.insert((clk, k));
+            }
+        }
         if self.q_table.len() >= MAX_QL_ENTRIES && !self.q_table.contains_key(&sa) {
-            // Evict the least-recently-updated entry (LRU) after computing the Bellman backup so
-            // active low-Q entries (which guide the policy away from dead ends) are preserved.
-            if let Some(victim) = self
-                .q_table
-                .keys()
-                .min_by_key(|&&k| (self.last_touched.get(&k).copied().unwrap_or(0), k))
-                .copied()
-            {
-                self.q_table.remove(&victim);
-                self.last_touched.remove(&victim);
+            // O(log N) LRU eviction via sorted (access_clock, key) index.
+            while let Some((_, victim)) = self.lru_order.pop_first() {
+                if self.q_table.remove(&victim).is_some() {
+                    self.last_touched.remove(&victim);
+                    break;
+                }
             }
         }
         self.access_clock = self.access_clock.saturating_add(1);
-        self.last_touched.insert(sa, self.access_clock);
+        if let Some(old_clk) = self.last_touched.insert(sa, self.access_clock) {
+            self.lru_order.remove(&(old_clk, sa));
+        }
+        self.lru_order.insert((self.access_clock, sa));
         let entry = self.q_table.entry(sa).or_insert(0);
         // Fixed-point TD update (alpha = 0.25, gamma = 0.9):
         // Q(s, a) <- Q(s, a) + (r + gamma * max_a' Q(s', a') - Q(s, a)) / 4

@@ -139,7 +139,7 @@ impl RadixTimingWheel {
             slot.next_free = FREE_NONE;
             EventId(idx)
         } else {
-            let idx = self.pool.len() as u32;
+            let idx = u32::try_from(self.pool.len()).expect("RadixTimingWheel pool exceeded u32::MAX");
             self.pool.push(PoolSlot {
                 event: Some(ev),
                 next_free: FREE_NONE,

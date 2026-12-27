@@ -411,7 +411,7 @@ impl AssertionMatrix {
                 fail_count: 0,
             });
         entry.fail_count = entry.fail_count.saturating_add(1);
-        entry.status = AssertionStatus::UnreachableHit;
+        entry.status = entry.status.join(AssertionStatus::UnreachableHit);
     }
 
     /// Ensures every required `sometimes!` property is present, marking unseen ones as [`AssertionStatus::SometimesUnreached`].
@@ -1594,7 +1594,7 @@ impl<N: SimNode> SimCluster<N> {
                         ),
                         wasm_backtrace: outbox.trap_frames.clone(),
                     });
-                } else if term == hi_term && val != hi_val && src != hi_node {
+                } else if term == hi_term && val != hi_val {
                     let vseq =
                         self.record_trace_full(src, trace_kind::VIOLATION, 0, None, None, &p);
                     self.violations.push(InvariantViolation {
@@ -2086,6 +2086,7 @@ impl<N: SimNode> SimCluster<N> {
                     let inc = self.nodes[idx].incarnation();
                     let next_tick = self
                         .now
+                        .max(ev.deliver_at)
                         .saturating_add(self.chaos.tick_interval_ms.saturating_mul(1_000_000));
                     self.push_event(next_tick, ev.target, Some(inc), EventKind::Tick);
 
@@ -2831,10 +2832,13 @@ impl<N: SimNode> SimCluster<N> {
             h.update(&key.to_le_bytes());
             h.update(&val.to_le_bytes());
         }
-        h.update(&(st.violations.len() as u64).to_le_bytes());
-        for v in &st.violations {
-            h.update(&(v.kind.len() as u32).to_le_bytes());
-            h.update(v.kind.as_bytes());
+        let mut sorted_violations: Vec<&str> =
+            st.violations.iter().map(|v| v.kind.as_str()).collect();
+        sorted_violations.sort_unstable();
+        h.update(&(sorted_violations.len() as u64).to_le_bytes());
+        for kind in sorted_violations {
+            h.update(&(kind.len() as u32).to_le_bytes());
+            h.update(kind.as_bytes());
         }
         let mut pending_semantic: Vec<(u8, u32, u64, i32, i32, i32, i32)> = st
             .events
