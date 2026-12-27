@@ -290,6 +290,8 @@ struct TcpSocketState {
     #[serde(default)]
     connect_ready_at: Option<SimTimeNs>,
     #[serde(default)]
+    connect_ready_notified: bool,
+    #[serde(default)]
     ever_connected: bool,
     #[serde(default)]
     in_accept_queue: bool,
@@ -690,6 +692,7 @@ impl DetSocketHub {
                 h.update(&[0]);
             }
         }
+        h.update(&[u8::from(st.connect_ready_notified)]);
     }
 
     fn hash_udp_socket(h: &mut blake3::Hasher, id: SocketId, st: &UdpSocketState) {
@@ -1167,13 +1170,15 @@ impl DetSocketHub {
                     && !self.is_link_blocked(l_owner, dst_owner)
                     && !(dst_owner != l_owner && (c_hop_limit <= 1 || l_hop_limit <= 1))
                 {
-                    let was_ready = prev_now >= ready_at
-                        && !self.is_link_clogged(dst_owner, l_owner, prev_now)
-                        && !self.is_link_clogged(l_owner, dst_owner, prev_now);
+                    let _ = prev_now;
                     let now_ready = now >= ready_at
                         && !self.is_link_clogged(dst_owner, l_owner, now)
                         && !self.is_link_clogged(l_owner, dst_owner, now);
-                    if !was_ready && now_ready {
+                    if now_ready
+                        && let Some(st) = self.sockets.get_mut(&id)
+                        && !st.connect_ready_notified
+                    {
+                        st.connect_ready_notified = true;
                         delivered_any = true;
                     }
                 }
@@ -1473,6 +1478,7 @@ impl DetSocketHub {
                     Some(t.0)
                 });
                 let conn_at = if let TcpPhase::Connecting { remote, .. } = st.phase
+                    && !st.connect_ready_notified
                     && let Some(ready_at) = st.connect_ready_at
                     && let Some(lid) = self.lookup_bound(&self.listeners, st.owner, remote)
                     && let Some((l_owner, l_hop_limit)) = self
@@ -1707,6 +1713,7 @@ impl DetSocketHub {
                 pending_fin: None,
                 pending_rst: None,
                 connect_ready_at: None,
+                connect_ready_notified: false,
                 ever_connected: false,
                 in_accept_queue: false,
                 options: TcpSocketOptions::default(),
@@ -1870,6 +1877,7 @@ impl DetSocketHub {
         if let Some(st) = self.sockets.get_mut(&id) {
             st.phase = TcpPhase::Connecting { local, remote };
             st.connect_ready_at = Some(ready_at);
+            st.connect_ready_notified = false;
         }
         Ok(())
     }
@@ -1906,6 +1914,7 @@ impl DetSocketHub {
             if let Some(st) = self.sockets.get_mut(&id) {
                 st.phase = TcpPhase::Bound { local };
                 st.connect_ready_at = None;
+                st.connect_ready_notified = false;
             }
             return Err(SocketErr::ConnectionRefused);
         };
@@ -1966,6 +1975,7 @@ impl DetSocketHub {
                 peer: server_sock,
             };
             cli.connect_ready_at = None;
+            cli.connect_ready_notified = false;
             cli.last_activity_ns = now.0;
             cli.ever_connected = true;
         }
