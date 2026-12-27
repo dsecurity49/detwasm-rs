@@ -2442,12 +2442,17 @@ impl StreamConsumer<DetWasiP3Host> for TcpSendConsumer {
 
 impl Drop for TcpSendConsumer {
     fn drop(&mut self) {
-        if let Ok(mut sh) = self.shared.lock() {
-            let _ = sh.sockets.shutdown(self.sock_id, false, true);
-            sh.io_progress = true;
-            sh.wake_all_p3();
-        }
-        CompletionState::finish(&self.completion, None);
+        let err = if self.pending.is_empty() {
+            if let Ok(mut sh) = self.shared.lock() {
+                let _ = sh.sockets.shutdown(self.sock_id, false, true);
+                sh.io_progress = true;
+                sh.wake_all_p3();
+            }
+            None
+        } else {
+            Some(sockets::types::ErrorCode::ConnectionReset)
+        };
+        CompletionState::finish(&self.completion, err);
     }
 }
 

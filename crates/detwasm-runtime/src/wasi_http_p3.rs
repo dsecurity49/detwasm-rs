@@ -504,6 +504,20 @@ impl HttpFieldsBacking {
     }
 }
 
+fn is_forbidden_header_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "transfer-encoding"
+            | "upgrade"
+            | "host"
+    )
+}
+
 fn validate_field_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|b| {
@@ -723,10 +737,12 @@ impl<D> StreamConsumer<D> for HttpByteConsumer {
             if chunk.len() > avail {
                 self.overflowed
                     .store(true, std::sync::atomic::Ordering::Release);
+                drop(dst);
+                WaitFlag::finish(&self.done);
+                return Poll::Ready(Ok(StreamResult::Dropped));
             }
             if avail > 0 {
-                let take = chunk.len().min(avail);
-                dst.extend_from_slice(&chunk[..take]);
+                dst.extend_from_slice(&chunk);
             }
         }
         Poll::Ready(Ok(StreamResult::Completed))
@@ -815,6 +831,7 @@ impl HasData for HttpP3HostData {
 /// Host state for a single deterministic `wasi:http@0.3.0` service or middleware component Store.
 pub struct DetWasiHttpP3Host {
     router: Arc<Mutex<DetHttpRouter>>,
+    local_clock_advance_ns: u64,
     rng: DetRng,
     insecure_rng: DetRng,
     insecure_seed: (u64, u64),
@@ -840,6 +857,7 @@ impl DetWasiHttpP3Host {
         let insecure_seed = (insecure_rng.next_u64(), insecure_rng.next_u64());
         Self {
             router,
+            local_clock_advance_ns: 0,
             rng: seed.derive_node_rng(NodeId(1), IncarnationId(0)),
             insecure_rng,
             insecure_seed,
@@ -1096,7 +1114,13 @@ impl clocks::types::Host for DetWasiHttpP3Host {}
 
 impl clocks::monotonic_clock::Host for DetWasiHttpP3Host {
     fn now(&mut self) -> wasmtime::Result<clocks::monotonic_clock::Mark> {
-        Ok(self.router.lock().unwrap().now.0)
+        Ok(self
+            .router
+            .lock()
+            .unwrap()
+            .now
+            .0
+            .saturating_add(self.local_clock_advance_ns))
     }
 
     fn get_resolution(&mut self) -> wasmtime::Result<clocks::types::Duration> {
@@ -1111,9 +1135,11 @@ impl clocks::monotonic_clock::HostWithStore<DetWasiHttpP3Host> for HttpP3HostDat
     ) -> wasmtime::Result<()> {
         YieldOnce::new().await;
         accessor.with(|mut store| {
-            let mut r = store.get().router.lock().unwrap();
-            if when > r.now.0 {
-                r.now = SimTimeNs(when);
+            let host = store.get();
+            let base = host.router.lock().unwrap().now.0;
+            let cur = base.saturating_add(host.local_clock_advance_ns);
+            if when > cur {
+                host.local_clock_advance_ns = when.saturating_sub(base);
             }
         });
         Ok(())
@@ -1125,8 +1151,8 @@ impl clocks::monotonic_clock::HostWithStore<DetWasiHttpP3Host> for HttpP3HostDat
     ) -> wasmtime::Result<()> {
         YieldOnce::new().await;
         accessor.with(|mut store| {
-            let mut r = store.get().router.lock().unwrap();
-            r.now = SimTimeNs(r.now.0.saturating_add(how_long));
+            let host = store.get();
+            host.local_clock_advance_ns = host.local_clock_advance_ns.saturating_add(how_long);
         });
         Ok(())
     }
@@ -1283,6 +1309,9 @@ impl http::types::HostFields for DetWasiHttpP3Host {
             if !validate_field_name(k) || !validate_field_value(v) {
                 return Ok(Err(http::types::HeaderError::InvalidSyntax));
             }
+            if is_forbidden_header_name(k) {
+                return Ok(Err(http::types::HeaderError::Forbidden));
+            }
             total = total.saturating_add(k.len()).saturating_add(v.len());
             if total > max_bytes {
                 return Ok(Err(http::types::HeaderError::SizeExceeded));
@@ -1328,6 +1357,9 @@ impl http::types::HostFields for DetWasiHttpP3Host {
     ) -> wasmtime::Result<Result<(), http::types::HeaderError>> {
         if !validate_field_name(&name) || !value.iter().all(|v| validate_field_value(v)) {
             return Ok(Err(http::types::HeaderError::InvalidSyntax));
+        }
+        if is_forbidden_header_name(&name) {
+            return Ok(Err(http::types::HeaderError::Forbidden));
         }
         let max_bytes = self.max_header_bytes();
         let Some(f) = self.fields.get_mut(&self_.rep()) else {
@@ -1405,6 +1437,9 @@ impl http::types::HostFields for DetWasiHttpP3Host {
     ) -> wasmtime::Result<Result<(), http::types::HeaderError>> {
         if !validate_field_name(&name) || !validate_field_value(&value) {
             return Ok(Err(http::types::HeaderError::InvalidSyntax));
+        }
+        if is_forbidden_header_name(&name) {
+            return Ok(Err(http::types::HeaderError::Forbidden));
         }
         let max_bytes = self.max_header_bytes();
         let Some(f) = self.fields.get_mut(&self_.rep()) else {
