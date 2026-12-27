@@ -44,49 +44,58 @@ pub(crate) fn parse_kv_history_from_outcomes(
     for out in outcomes {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
-            if let Some(json_str) = line.strip_prefix("DETWASM_EVENT ")
-                && let Ok(ev) = serde_json::from_str::<serde_json::Value>(json_str.trim())
-                && ev.get("kind").and_then(|v| v.as_str()) == Some("kv_op")
-            {
-                let client = ev
-                    .get("client")
-                    .and_then(|v| v.as_u64())
-                    .map(|c| c as u32)
-                    .unwrap_or(out.node_id.0);
-                let inv = ev.get("invoke_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                let ret = ev.get("return_ms").and_then(|v| v.as_u64());
-                let op = ev.get("op").and_then(|v| v.as_str()).unwrap_or("");
-                let key = ev.get("key").and_then(|v| v.as_i64()).map(|k| k as i32);
-                match (op, key) {
-                    ("put", Some(k)) => {
-                        if let Some(val) = ev.get("val").and_then(|v| v.as_i64()) {
+            if let Some(json_str) = line.strip_prefix("DETWASM_EVENT ") {
+                let ev = match serde_json::from_str::<serde_json::Value>(json_str.trim()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!(
+                            "warning: ignoring malformed DETWASM_EVENT JSON on node {}: {e}",
+                            out.node_id.0
+                        );
+                        continue;
+                    }
+                };
+                if ev.get("kind").and_then(|v| v.as_str()) == Some("kv_op") {
+                    let client = ev
+                        .get("client")
+                        .and_then(|v| v.as_u64())
+                        .map(|c| c as u32)
+                        .unwrap_or(out.node_id.0);
+                    let inv = ev.get("invoke_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let ret = ev.get("return_ms").and_then(|v| v.as_u64());
+                    let op = ev.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                    let key = ev.get("key").and_then(|v| v.as_i64()).map(|k| k as i32);
+                    match (op, key) {
+                        ("put", Some(k)) => {
+                            if let Some(val) = ev.get("val").and_then(|v| v.as_i64()) {
+                                history.push(HistoryOp {
+                                    id: op_id,
+                                    client,
+                                    invoke_ns: SimTimeNs::from_ms(inv),
+                                    return_ns: ret.map(SimTimeNs::from_ms),
+                                    input: KvInput::Put {
+                                        key: k,
+                                        val: val as i32,
+                                    },
+                                    output: ret.map(|_| KvOutput::Ack),
+                                });
+                                op_id += 1;
+                            }
+                        }
+                        ("get", Some(k)) => {
+                            let val = ev.get("val").and_then(|v| v.as_i64()).map(|v| v as i32);
                             history.push(HistoryOp {
                                 id: op_id,
                                 client,
                                 invoke_ns: SimTimeNs::from_ms(inv),
                                 return_ns: ret.map(SimTimeNs::from_ms),
-                                input: KvInput::Put {
-                                    key: k,
-                                    val: val as i32,
-                                },
-                                output: ret.map(|_| KvOutput::Ack),
+                                input: KvInput::Get { key: k },
+                                output: ret.map(|_| KvOutput::Value(val)),
                             });
                             op_id += 1;
                         }
+                        _ => {}
                     }
-                    ("get", Some(k)) => {
-                        let val = ev.get("val").and_then(|v| v.as_i64()).map(|v| v as i32);
-                        history.push(HistoryOp {
-                            id: op_id,
-                            client,
-                            invoke_ns: SimTimeNs::from_ms(inv),
-                            return_ns: ret.map(SimTimeNs::from_ms),
-                            input: KvInput::Get { key: k },
-                            output: ret.map(|_| KvOutput::Value(val)),
-                        });
-                        op_id += 1;
-                    }
-                    _ => {}
                 }
                 continue;
             }
@@ -175,7 +184,16 @@ fn parse_elle_txns_from_outcomes(
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
             if let Some(json_str) = line.strip_prefix("DETWASM_EVENT ")
-                && let Ok(ev) = serde_json::from_str::<serde_json::Value>(json_str.trim())
+                && let Some(ev) = match serde_json::from_str::<serde_json::Value>(json_str.trim()) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        eprintln!(
+                            "warning: ignoring malformed DETWASM_EVENT JSON on node {}: {e}",
+                            out.node_id.0
+                        );
+                        None
+                    }
+                }
                 && ev.get("kind").and_then(|v| v.as_str()) == Some("txn")
             {
                 let client = ev
@@ -410,7 +428,16 @@ pub(crate) fn evaluate_manifest_liveness(
         let text = String::from_utf8_lossy(&o.stdout);
         for line in text.lines() {
             if let Some(json_str) = line.strip_prefix("DETWASM_EVENT ")
-                && let Ok(ev) = serde_json::from_str::<serde_json::Value>(json_str.trim())
+                && let Some(ev) = match serde_json::from_str::<serde_json::Value>(json_str.trim()) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        eprintln!(
+                            "warning: ignoring malformed DETWASM_EVENT JSON on node {}: {e}",
+                            o.node_id.0
+                        );
+                        None
+                    }
+                }
                 && ev.get("kind").and_then(|v| v.as_str()) == Some("liveness")
                 && let (Some(t_ms), Some(ok)) = (
                     ev.get("time_ms").and_then(|v| v.as_u64()),
@@ -502,15 +529,16 @@ pub(crate) fn evaluate_manifest_liveness(
             ));
         }
     }
-    oracle.finalize(SimTimeNs(max_end_ns)).map(|v| {
-        format!(
+    match oracle.finalize_verdict(SimTimeNs(max_end_ns)) {
+        detwasm_verify::oracle::LivenessVerdict::Violated(v) => Some(format!(
             "LIVENESS_VIOLATION: {} (healthy_elapsed={}ms > bound={}ms at t={}ms)",
             v.property,
             v.healthy_elapsed_ns / 1_000_000,
             v.bound_ns / 1_000_000,
             v.detected_at.as_ms()
-        )
-    })
+        )),
+        _ => None,
+    }
 }
 
 fn check_manifest_determinism(
@@ -635,7 +663,21 @@ fn format_wasi_trap_summary(msg: &str) -> String {
 }
 
 fn violation_class(msg: &str) -> &str {
-    msg.split(':').next().unwrap_or(msg).trim()
+    let trimmed = msg.trim();
+    if let Some(colon_idx) = trimmed.find(':') {
+        let prefix = trimmed[..colon_idx].trim();
+        if prefix == "ALWAYS_VIOLATION" || prefix == "UNREACHABLE_HIT" {
+            let after_colon = &trimmed[colon_idx + 1..];
+            let trimmed_after = after_colon.trim_start();
+            let id_len = trimmed_after
+                .find(|c: char| c.is_whitespace() || c == ':')
+                .unwrap_or(trimmed_after.len());
+            let end = (trimmed.len() - trimmed_after.len()) + id_len;
+            return trimmed[..end].trim();
+        }
+        return prefix;
+    }
+    trimmed
 }
 
 fn shrink_manifest_faults(
@@ -644,27 +686,66 @@ fn shrink_manifest_faults(
     target_violation: &str,
     check_isolation: bool,
 ) -> Result<(WasiClusterManifest, usize), DetError> {
+    const MAX_SHRINK_EVALS: usize = 256;
     let target_cls = violation_class(target_violation);
     let mut current = manifest.faults.clone();
     let mut evals = 0usize;
-    let mut i = 0usize;
-    while i < current.len() {
-        let mut cand_faults = Vec::with_capacity(current.len() - 1);
-        cand_faults.extend_from_slice(&current[..i]);
-        cand_faults.extend_from_slice(&current[i + 1..]);
+    if current.is_empty() {
+        return Ok((manifest.clone(), 0));
+    }
+
+    // Fast path: check if zero faults already reproduces the same violation class.
+    {
         let mut cand = manifest.clone();
-        cand.faults = cand_faults;
+        cand.faults.clear();
         evals += 1;
         let (_, viol) = check_manifest_violation(base_dir, &cand, check_isolation)?;
         if viol
             .as_deref()
             .is_some_and(|v| violation_class(v) == target_cls)
         {
-            current = cand.faults;
-        } else {
-            i += 1;
+            return Ok((cand, evals));
         }
     }
+
+    // Chunked ddmin bounded by MAX_SHRINK_EVALS.
+    let mut granularity = 2usize;
+    while current.len() >= 2 && evals < MAX_SHRINK_EVALS {
+        let chunks = granularity.min(current.len());
+        let chunk_size = current.len().div_ceil(chunks);
+        let mut reduced = false;
+
+        // Try removing each chunk (complements) first for rapid reduction.
+        let mut idx = 0usize;
+        while idx < current.len() && evals < MAX_SHRINK_EVALS {
+            let end = (idx + chunk_size).min(current.len());
+            let mut cand_faults = Vec::with_capacity(current.len() - (end - idx));
+            cand_faults.extend_from_slice(&current[..idx]);
+            cand_faults.extend_from_slice(&current[end..]);
+            let mut cand = manifest.clone();
+            cand.faults = cand_faults;
+            evals += 1;
+            let (_, viol) = check_manifest_violation(base_dir, &cand, check_isolation)?;
+            if viol
+                .as_deref()
+                .is_some_and(|v| violation_class(v) == target_cls)
+            {
+                current = cand.faults;
+                granularity = (granularity - 1).max(2);
+                reduced = true;
+                break;
+            }
+            idx = end;
+        }
+
+        if !reduced {
+            if granularity >= current.len() {
+                break;
+            }
+            granularity = (granularity.saturating_mul(2)).min(current.len());
+        }
+    }
+
     let mut out = manifest.clone();
     out.faults = current;
     Ok((out, evals))
@@ -1032,9 +1113,14 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 spec.disk_faults.phantom_write_prob_ppm = ppm.min(1_000_000);
             }
             if let Some(clog_ms) = swizzle_clog_ms {
+                let max_clogged_links = spec
+                    .swizzle_clog
+                    .as_ref()
+                    .map(|c| c.max_clogged_links)
+                    .unwrap_or(2);
                 spec.swizzle_clog = Some(SwizzleClogConfig {
                     clog_duration_ns: clog_ms.max(1).saturating_mul(1_000_000),
-                    max_clogged_links: 2,
+                    max_clogged_links,
                 });
             }
             if let Some(pareto_ms) = grey_pareto_ms {

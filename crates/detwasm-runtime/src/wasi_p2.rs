@@ -4069,9 +4069,16 @@ impl DetWasiP2Cluster {
                 break;
             }
 
-            // If any node completed or made socket I/O progress, poll again at the same timestamp.
+            // If any node completed, made socket I/O progress, or yielded cooperatively
+            // via fuel_async_yield_interval (neither waiting on a timer nor on socket I/O),
+            // poll again at the same virtual timestamp.
             let io_prog = self.shared.lock().unwrap().io_progress;
-            if completed_this_round || io_prog {
+            let any_cpu_runnable = (0..n).any(|i| {
+                futures[i].is_some()
+                    && wait_handles[i].deadline_ns.load(Ordering::Acquire) == NO_DEADLINE
+                    && !wait_handles[i].waiting_io.load(Ordering::Acquire)
+            });
+            if completed_this_round || io_prog || any_cpu_runnable {
                 continue;
             }
 

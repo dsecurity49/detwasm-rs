@@ -358,6 +358,8 @@ where
     let mut hi_snap = captured[best_to_idx].1;
     let mut hi_trace_len = captured[best_to_idx].3;
     let mut hi_prob = checkpoints[best_to_idx].failure_prob_pct;
+    let coarse_lo_snap = lo_snap;
+    let coarse_hi_snap = hi_snap;
 
     let mut refine_snaps: Vec<SnapshotId> = Vec::new();
     let max_refine_iters =
@@ -437,12 +439,27 @@ where
         Vec::new()
     };
 
-    // Compute byte-exact Wasm linear memory + global diffs across the refined causal window.
+    // Compute byte-exact Wasm linear memory + global diffs across the refined causal window,
+    // falling back to the enclosing coarse bracket if the refined window only held scheduler events.
     let mut causal_memory_diffs = Vec::new();
     if let (Some(snap_a), Some(snap_b)) = (
         cluster.snapshots.get(lo_snap),
         cluster.snapshots.get(hi_snap),
     ) {
+        for (na, nb) in snap_a.nodes.iter().zip(snap_b.nodes.iter()) {
+            let d = diff_node_snapshots(na, nb, 32);
+            if d.total_differing_pages > 0 || !d.global_diffs.is_empty() {
+                causal_memory_diffs.push(d);
+            }
+        }
+    }
+    if causal_memory_diffs.is_empty()
+        && (coarse_lo_snap != lo_snap || coarse_hi_snap != hi_snap)
+        && let (Some(snap_a), Some(snap_b)) = (
+            cluster.snapshots.get(coarse_lo_snap),
+            cluster.snapshots.get(coarse_hi_snap),
+        )
+    {
         for (na, nb) in snap_a.nodes.iter().zip(snap_b.nodes.iter()) {
             let d = diff_node_snapshots(na, nb, 32);
             if d.total_differing_pages > 0 || !d.global_diffs.is_empty() {

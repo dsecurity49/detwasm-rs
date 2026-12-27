@@ -437,7 +437,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                                         _ => break,
                                     }
                                 }
-                                let start = tc.trace_entries.len().saturating_sub(32);
+                                let start = tc.trace_entries.len().saturating_sub(128);
                                 tc.trace_entries[start..]
                                     .iter()
                                     .map(crate::triage::TriageTraceRow::from_entry)
