@@ -423,6 +423,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                             max_memory_bytes,
                         ) {
                             Ok(mut tc) => {
+                                tc.configure_urw_horizon(steps);
                                 tc.enable_trace_recording(true);
                                 let mut tc_chain_cursor = 0usize;
                                 while tc.steps_executed < steps {
@@ -582,6 +583,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     })?
                 }
             } else {
+                c.configure_urw_horizon(art.max_steps);
                 let mut chain_cursor = 0usize;
                 while c.steps_executed < art.max_steps {
                     apply_due_branch_steps(&mut c, &art.branch_chain, &mut chain_cursor);
@@ -649,6 +651,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     let ctrl_rep = if art.branch_chain.is_empty() {
                         ctrl.run(art.max_steps, true)?
                     } else {
+                        ctrl.configure_urw_horizon(art.max_steps);
                         let mut chain_cursor = 0usize;
                         while ctrl.steps_executed < art.max_steps {
                             apply_due_branch_steps(&mut ctrl, &art.branch_chain, &mut chain_cursor);
@@ -924,6 +927,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 if art.branch_chain.is_empty() {
                     c.run(art.max_steps, true)
                 } else {
+                    c.configure_urw_horizon(art.max_steps);
                     let mut chain_cursor = 0usize;
                     while c.steps_executed < art.max_steps {
                         apply_due_branch_steps(&mut c, &art.branch_chain, &mut chain_cursor);

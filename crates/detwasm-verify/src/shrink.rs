@@ -443,6 +443,7 @@ where
         baseline_trace_v2.append(&mut cluster.trace_entries_v2);
         cluster.trace_entries.clear();
     }
+    cluster.configure_urw_horizon(max_steps);
     let (s0, _) = cluster.snapshot(None)?;
     checkpoints.insert(0, s0);
 
@@ -499,6 +500,7 @@ where
         }
         let mut anchored_ckpts: BTreeMap<u64, SnapshotId> = BTreeMap::new();
         let mut anchored_cursors: BTreeMap<u64, usize> = BTreeMap::new();
+        anchored_cluster.configure_urw_horizon(max_steps);
         let (as0, _) = anchored_cluster.snapshot(None)?;
         anchored_ckpts.insert(0, as0);
         anchored_cursors.insert(0, anchored_cluster.replay_cursor);
@@ -956,6 +958,7 @@ where
     let mut cold_ok = false;
     let mut replay_anchored = false;
     if let Ok(mut cold) = cluster_factory(FaultTapeMode::Replay(current.clone())) {
+        cold.configure_urw_horizon(max_steps);
         let mut hit = None;
         let mut cold_branch_cursor = 0usize;
         while cold.steps_executed < state.step_limit {
@@ -982,6 +985,7 @@ where
     if !cold_ok
         && let Ok(mut anchored) = cluster_factory(FaultTapeMode::ReplayAnchored(current.clone()))
     {
+        anchored.configure_urw_horizon(max_steps);
         let mut hit = None;
         let mut anchored_branch_cursor = 0usize;
         while anchored.steps_executed < state.step_limit {

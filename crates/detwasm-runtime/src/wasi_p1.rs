@@ -151,6 +151,8 @@ pub struct DetWasiP1Host {
     stdin_pos: usize,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
     vfs: DetVfs,
     fds: BTreeMap<u32, P1Fd>,
     next_fd: u32,
@@ -211,6 +213,8 @@ impl DetWasiP1Host {
             stdin_pos: 0,
             stdout: Vec::new(),
             stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
             vfs,
             fds,
             next_fd: PREOPEN_ROOT_FD + 1,
@@ -1107,11 +1111,17 @@ fn link_wasip1(linker: &mut Linker<DetWasiP1Host>) -> Result<(), DetError> {
                 }
                 let written = match fd {
                     1 => {
-                        append_bounded_stdio(&mut caller.data_mut().stdout, &payload);
+                        let data = caller.data_mut();
+                        if append_bounded_stdio(&mut data.stdout, &payload) {
+                            data.stdout_truncated = true;
+                        }
                         payload.len()
                     }
                     2 => {
-                        append_bounded_stdio(&mut caller.data_mut().stderr, &payload);
+                        let data = caller.data_mut();
+                        if append_bounded_stdio(&mut data.stderr, &payload) {
+                            data.stderr_truncated = true;
+                        }
                         payload.len()
                     }
                     _ => {
@@ -2569,7 +2579,9 @@ fn run_wasip1_bytes_inner(
     };
     if trace_enabled {
         let markers = parse_wasi_property_markers(&outcome.stdout, &outcome.stderr);
-        let violation_count = markers.always_violations.len() + markers.unreachable_hits.len();
+        let truncation_violation = usize::from(data.stdout_truncated || data.stderr_truncated);
+        let violation_count =
+            markers.always_violations.len() + markers.unreachable_hits.len() + truncation_violation;
         for _ in 0..violation_count {
             let seq_id = trace_entries.len() as u64;
             trace_entries.push(TraceEntry {

@@ -736,6 +736,8 @@ pub struct SimStateSnapshot {
     node_fuel_budgets: Vec<FuelBudget>,
     #[serde(default)]
     survival_ladder: SurvivalLadder,
+    #[serde(default)]
+    pending_replay_fault_ids: BTreeMap<u64, usize>,
 }
 
 /// Final summary returned by [`SimCluster::run`].
@@ -820,7 +822,7 @@ pub struct SimCluster<N: SimNode> {
     pub trace_entries_v2: Vec<TraceEntryV2>,
     /// Maps recorded fault `trace_seq_id` -> exact index in the active replay fault tape (for collision-free causal-cone slicing).
     pub replayed_fault_seqs: BTreeMap<u64, usize>,
-    /// Pending event `seq_id` -> replay fault tape index (cleared on snapshot restore).
+    /// Pending event `seq_id` -> replay fault tape index (preserved across snapshot/restore).
     pending_replay_fault_ids: BTreeMap<u64, usize>,
     /// Whether to buffer full [`TraceEntry`] and [`TraceEntryV2`] records in memory.
     pub record_trace_entries: bool,
@@ -845,6 +847,8 @@ pub struct SimCluster<N: SimNode> {
     last_trace_chunk: Option<Arc<TraceChunk>>,
     last_chunk_entries_len: usize,
     last_chunk_entries_v2_len: usize,
+    last_chunk_last_seq: Option<u64>,
+    last_chunk_v2_last_seq: Option<u64>,
     last_step_v2_idx: Option<(SeqId, usize)>,
     /// When `true`, network drops and latencies use stateless [`detwasm_types::OrthogonalPrf`] draws keyed by `(src, dst, edge_seq)`.
     pub use_orthogonal_prf: bool,
@@ -979,6 +983,8 @@ impl<N: SimNode> SimCluster<N> {
             last_trace_chunk: None,
             last_chunk_entries_len: 0,
             last_chunk_entries_v2_len: 0,
+            last_chunk_last_seq: None,
+            last_chunk_v2_last_seq: None,
             last_step_v2_idx: None,
             use_orthogonal_prf: false,
             edge_send_counts: BTreeMap::new(),
@@ -1948,6 +1954,17 @@ impl<N: SimNode> SimCluster<N> {
         &self.violations
     }
 
+    /// Configures the URW scheduler horizon when driving [`Self::step_once`] directly
+    /// (for example in replay or shrinker loops) so URW weights match [`Self::run`].
+    pub fn configure_urw_horizon(&mut self, max_steps: u64) {
+        if self.steps_executed == 0
+            && max_steps > 0
+            && let SchedulerState::Urw(u) = &mut self.scheduler
+        {
+            u.configure_horizon(max_steps);
+        }
+    }
+
     /// Pops and executes the next earliest discrete event in the cluster queue.
     ///
     /// Returns `Ok(false)` when the event queue is empty.
@@ -2504,12 +2521,7 @@ impl<N: SimNode> SimCluster<N> {
     where
         F: FnMut(u64, SimTimeNs, &[TraceEntry], &mut [N]),
     {
-        if self.steps_executed == 0
-            && max_steps > 0
-            && let SchedulerState::Urw(u) = &mut self.scheduler
-        {
-            u.configure_horizon(max_steps);
-        }
+        self.configure_urw_horizon(max_steps);
         let mut steps = 0;
         while steps < max_steps {
             let prev_trace_len = self.trace_entries.len();
@@ -2631,10 +2643,23 @@ impl<N: SimNode> SimCluster<N> {
                 || !self.trace_entries.is_empty()
                 || !self.trace_entries_v2.is_empty()
             {
-                if self.trace_entries.len() < self.last_chunk_entries_len
-                    || self.trace_entries_v2.len() < self.last_chunk_entries_v2_len
-                {
-                    // External truncate/clear invalidated the cached delta cursor: rebuild root chunk.
+                let entries_invalidated = self.trace_entries.len() < self.last_chunk_entries_len
+                    || (self.last_chunk_entries_len > 0
+                        && self
+                            .trace_entries
+                            .get(self.last_chunk_entries_len - 1)
+                            .map(|e| e.seq_id)
+                            != self.last_chunk_last_seq);
+                let entries_v2_invalidated = self.trace_entries_v2.len()
+                    < self.last_chunk_entries_v2_len
+                    || (self.last_chunk_entries_v2_len > 0
+                        && self
+                            .trace_entries_v2
+                            .get(self.last_chunk_entries_v2_len - 1)
+                            .map(|e| e.seq_id())
+                            != self.last_chunk_v2_last_seq);
+                if entries_invalidated || entries_v2_invalidated {
+                    // External truncate/clear/refill invalidated the cached delta cursor: rebuild root chunk.
                     let chunk = if self.trace_entries.is_empty() && self.trace_entries_v2.is_empty()
                     {
                         None
@@ -2648,6 +2673,8 @@ impl<N: SimNode> SimCluster<N> {
                     self.last_trace_chunk = chunk.clone();
                     self.last_chunk_entries_len = self.trace_entries.len();
                     self.last_chunk_entries_v2_len = self.trace_entries_v2.len();
+                    self.last_chunk_last_seq = self.trace_entries.last().map(|e| e.seq_id);
+                    self.last_chunk_v2_last_seq = self.trace_entries_v2.last().map(|e| e.seq_id());
                     chunk
                 } else if self.trace_entries.len() > self.last_chunk_entries_len
                     || self.trace_entries_v2.len() > self.last_chunk_entries_v2_len
@@ -2661,6 +2688,8 @@ impl<N: SimNode> SimCluster<N> {
                     self.last_trace_chunk = Some(Arc::clone(&chunk));
                     self.last_chunk_entries_len = self.trace_entries.len();
                     self.last_chunk_entries_v2_len = self.trace_entries_v2.len();
+                    self.last_chunk_last_seq = self.trace_entries.last().map(|e| e.seq_id);
+                    self.last_chunk_v2_last_seq = self.trace_entries_v2.last().map(|e| e.seq_id());
                     Some(chunk)
                 } else {
                     self.last_trace_chunk.clone()
@@ -2669,6 +2698,8 @@ impl<N: SimNode> SimCluster<N> {
                 self.last_trace_chunk = None;
                 self.last_chunk_entries_len = 0;
                 self.last_chunk_entries_v2_len = 0;
+                self.last_chunk_last_seq = None;
+                self.last_chunk_v2_last_seq = None;
                 None
             },
             net_frames_len: self.net_frames.len_bytes(),
@@ -2683,6 +2714,7 @@ impl<N: SimNode> SimCluster<N> {
             rng_version: self.rng_version,
             node_fuel_budgets: self.node_fuel_budgets.clone(),
             survival_ladder: self.survival_ladder.clone(),
+            pending_replay_fault_ids: self.pending_replay_fault_ids.clone(),
         };
 
         let id = self
@@ -2879,7 +2911,7 @@ impl<N: SimNode> SimCluster<N> {
         self.next_client_val = st.next_client_val;
         self.total_fuel = st.total_fuel;
         self.recorded_faults = st.recorded_faults.clone();
-        self.pending_replay_fault_ids.clear();
+        self.pending_replay_fault_ids = st.pending_replay_fault_ids.clone();
         self.replayed_fault_seqs.clear();
         self.replay_cursor = st.replay_cursor;
         self.sometimes = st.sometimes.clone();
@@ -2941,6 +2973,8 @@ impl<N: SimNode> SimCluster<N> {
             self.last_trace_chunk = st.trace_chunk.clone();
             self.last_chunk_entries_len = self.trace_entries.len();
             self.last_chunk_entries_v2_len = self.trace_entries_v2.len();
+            self.last_chunk_last_seq = self.trace_entries.last().map(|e| e.seq_id);
+            self.last_chunk_v2_last_seq = self.trace_entries_v2.last().map(|e| e.seq_id());
         } else {
             // Deserialized snapshot without in-memory TraceChunk: truncate and reset chunk cursor.
             self.trace_entries.truncate(st.trace_entries_len);
@@ -2948,6 +2982,8 @@ impl<N: SimNode> SimCluster<N> {
             self.last_trace_chunk = None;
             self.last_chunk_entries_len = 0;
             self.last_chunk_entries_v2_len = 0;
+            self.last_chunk_last_seq = None;
+            self.last_chunk_v2_last_seq = None;
         }
         self.last_step_v2_idx = None;
         self.last_merkle_root = snap.cluster_hash.0;

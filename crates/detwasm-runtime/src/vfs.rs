@@ -3351,6 +3351,7 @@ impl DetVfs {
             }
 
             let orig_durable_len = self.durable_files.get(path).map_or(0, Vec::len);
+            let mut durable_mutated = false;
             // Under Ext4Writeback, metadata/size growth can persist before appended data blocks,
             // leaving zero-filled tail extents on crash without fsync.
             if cfg.persistence_profile == PersistenceProfile::Ext4Writeback
@@ -3358,6 +3359,7 @@ impl DetVfs {
             {
                 let durable = self.durable_files.entry(path.clone()).or_default();
                 durable.resize(cf.data.len(), 0u8);
+                durable_mutated = true;
             }
             // Model un-fsynced `size_dirty` metadata updates keyed by inode so hard-link peers
             // never diverge in file size on crash.
@@ -3382,11 +3384,20 @@ impl DetVfs {
             if should_persist_size && let Some(durable) = self.durable_files.get_mut(path) {
                 if cf.data.len() < durable.len() {
                     durable.truncate(cf.data.len());
+                    durable_mutated = true;
                 } else if cf.dirty_sectors.is_empty()
                     && cfg.persistence_profile != PersistenceProfile::Ext4Ordered
                 {
                     durable.resize(cf.data.len(), 0);
+                    durable_mutated = true;
                 }
+            }
+            if durable_mutated
+                && let Some(&ino) = self.inodes.get(path)
+                && let Some(durable) = self.durable_files.get(path)
+            {
+                self.durable_inodes.insert(ino, durable.clone());
+                durable_mutated = false;
             }
             if cf.dirty_sectors.is_empty() {
                 if cfg.persistence_profile == PersistenceProfile::Ext4Writeback
@@ -3446,6 +3457,7 @@ impl DetVfs {
                     ordered_append_stopped = true;
                 }
                 if persist {
+                    durable_mutated = true;
                     let durable = self.durable_files.entry(path.clone()).or_default();
                     let start = sec * SECTOR_SIZE;
                     let end = (start + SECTOR_SIZE).min(cf.data.len());
@@ -3518,6 +3530,7 @@ impl DetVfs {
                                     });
                             if let Some((byte_in_sec, bit_mask)) = flip {
                                 durable[start + (byte_in_sec % sec_len)] ^= bit_mask;
+                                durable_mutated = true;
                                 if first_for_inode {
                                     report.corrupted_sectors += 1;
                                 }
@@ -3528,6 +3541,12 @@ impl DetVfs {
                         report.dirty_sectors_lost += 1;
                     }
                 }
+            }
+            if durable_mutated
+                && let Some(&ino) = self.inodes.get(path)
+                && let Some(durable) = self.durable_files.get(path)
+            {
+                self.durable_inodes.insert(ino, durable.clone());
             }
         }
 
@@ -3651,8 +3670,16 @@ impl DetVfs {
                 .unwrap_or_else(|| VfsTimes::at(0));
             self.times.insert(p, dt);
         }
-        // Reconcile surviving hard links sharing an inode to a single canonical durable image.
-        self.durable_inodes.clear();
+        // Reconcile surviving hard links sharing an inode against the authoritative durable inode
+        // image (preserving synced inode data rather than letting a lexicographically earlier link
+        // overwrite newer synced bytes).
+        let surviving_inos: BTreeSet<u64> = self
+            .durable_files
+            .keys()
+            .filter_map(|p| self.inodes.get(p).copied())
+            .collect();
+        self.durable_inodes
+            .retain(|ino, _| surviving_inos.contains(ino));
         for (p, bytes) in &self.durable_files {
             if let Some(&ino) = self.inodes.get(p) {
                 self.durable_inodes

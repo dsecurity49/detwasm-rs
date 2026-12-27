@@ -988,11 +988,12 @@ fn is_within_base_dir(base_dir: &str, resolved: &str) -> bool {
 pub(crate) const MAX_CAPTURED_STDIO_BYTES: usize = 16 * 1024 * 1024;
 
 /// Appends `chunk` into a host-captured stdio buffer up to [`MAX_CAPTURED_STDIO_BYTES`].
-pub(crate) fn append_bounded_stdio(buf: &mut Vec<u8>, chunk: &[u8]) {
+pub(crate) fn append_bounded_stdio(buf: &mut Vec<u8>, chunk: &[u8]) -> bool {
     let rem = MAX_CAPTURED_STDIO_BYTES.saturating_sub(buf.len());
     if rem > 0 {
         buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
     }
+    chunk.len() > rem
 }
 
 /// Validates that a raw symlink target returned by `readlink_at` is non-absolute.
