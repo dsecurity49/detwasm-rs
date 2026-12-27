@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use std::collections::{BTreeMap, BTreeSet};
 
 use detwasm_types::SimTimeNs;

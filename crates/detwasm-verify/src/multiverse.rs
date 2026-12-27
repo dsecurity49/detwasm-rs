@@ -876,9 +876,10 @@ where
     visited.insert(root_hash);
     let mut unique_states = 1usize;
     let check_and_record_visited = |visited: &mut BTreeSet<PageHash>,
+                                    bitstate: &mut detwasm_snap::SpinBitstate,
                                     unique_states: &mut usize,
                                     hash: PageHash,
-                                    novel_bit: bool|
+                                    h128: u128|
      -> bool {
         if visited.contains(&hash) {
             return false;
@@ -887,7 +888,7 @@ where
             visited.insert(hash);
             *unique_states += 1;
             true
-        } else if novel_bit {
+        } else if bitstate.insert_and_check(h128) {
             *unique_states += 1;
             true
         } else {
@@ -1070,13 +1071,7 @@ where
                         ))
                     })?;
                     let child_128 = u128::from_le_bytes(child_hash.0[0..16].try_into().unwrap());
-                    let novel_bit = bitstate.insert_and_check(child_128);
-                    if check_and_record_visited(
-                        &mut visited,
-                        &mut unique_states,
-                        child_hash,
-                        novel_bit,
-                    ) {
+                    if check_and_record_visited(&mut visited, &mut bitstate, &mut unique_states, child_hash, child_128) {
                         if next_depth < cfg.max_depth && candidate_cap > 0 {
                             // Deterministic beam score: read-only check against `seen_cov_edges`
                             // so rejected/evicted candidates never pollute coverage novelty.
@@ -1087,7 +1082,7 @@ where
                                 .count() as u64;
                             let score = new_edges
                                 .saturating_mul(100)
-                                .saturating_add(u64::from(novel_bit) * 10)
+                                .saturating_add(10)
                                 .saturating_add(cluster.hb_novelty.len() as u64)
                                 .saturating_add(1);
                             let cand = BeamCandidate {
@@ -1316,8 +1311,7 @@ where
             // Below `max_visited_states`, exact `visited` deduplication guarantees lossless
             // completeness even if `SpinBitstate` is saturated; once `visited` reaches its cap,
             // fall back cleanly to `SpinBitstate` so memory stays strictly bounded.
-            let novel_bit = bitstate.insert_and_check(child_128);
-            if check_and_record_visited(&mut visited, &mut unique_states, child_hash, novel_bit) {
+            if check_and_record_visited(&mut visited, &mut bitstate, &mut unique_states, child_hash, child_128) {
                 // Account for `snap_id` + `child_id` currently held alongside `frontier`.
                 let max_frontier_len = max_live_snaps.saturating_sub(2);
                 if next_depth < cfg.max_depth && frontier.len() < max_frontier_len {

@@ -28,7 +28,7 @@ impl FailureSignature {
             .message
             .split_whitespace()
             .find(|tok| tok.starts_with("key="))
-            .map(ToString::to_string);
+            .map(|tok| tok.trim_end_matches(|c: char| !c.is_ascii_alphanumeric()).to_string());
         Self {
             kind: v.kind.clone(),
             key_clause,
@@ -41,7 +41,9 @@ impl FailureSignature {
             return false;
         }
         match &self.key_clause {
-            Some(kc) => v.message.split_whitespace().any(|tok| tok == kc.as_str()),
+            Some(kc) => v.message.split_whitespace().any(|tok| {
+                tok.trim_end_matches(|c: char| !c.is_ascii_alphanumeric()) == kc.as_str()
+            }),
             None => true,
         }
     }
@@ -738,6 +740,11 @@ where
                     }
                     current = cand;
                     probs = next_probs;
+                    for p in &mut probs {
+                        if *p >= 1.0 {
+                            *p = 0.95;
+                        }
+                    }
                     // Clear `proven_essential` whenever `current` shrinks so non-monotone tapes
                     // re-check earlier elements in the final 1-minimal sweep.
                     proven_essential = vec![false; current.len()];
