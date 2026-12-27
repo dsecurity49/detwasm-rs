@@ -46,6 +46,8 @@ cargo run --locked -p detwasm-runtime --example guided_swarm_benchmark
 
 **File:** `crates/detwasm-runtime/examples/v04_oss_targets_showcase.rs`
 
+Runs deterministic self-contained simulations inspired by real-world storage and consensus failure modes.
+
 Demonstrates an OpenRaft-style 3-node cluster under rolling link clogs, slow-loris 1-byte TCP reads, Pareto tail latency, recovery liveness, and linearizability checks; tests a Turso/Limbo-style WAL under `ext4` zero-filled appends and lying `fsync`; and validates the TinyGo WASI 0.2 example (`guests/tinygo_wasip2_kv/`).
 
 ```sh

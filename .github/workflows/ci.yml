@@ -65,3 +65,4 @@ jobs:
           cargo run --locked -p detwasm-runtime --example wal_double_crash_pathfinder
           cargo run --locked -p detwasm-runtime --example guided_swarm_benchmark
           cargo run --locked -p detwasm-runtime --example v04_oss_targets_showcase
+          cargo run --locked -p detwasm-cli -- validate guests/tinygo_wasip2_kv/cluster.json

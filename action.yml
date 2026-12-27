@@ -208,21 +208,30 @@ runs:
         RC=$?
         set -e
 
-        echo "exit_code=${RC}" >> "${GITHUB_OUTPUT}"
+        write_output() {
+          local key="$1"
+          local val="$2"
+          {
+            echo "${key}<<EOF_DETWASM_OUT"
+            printf '%s\n' "${val}"
+            echo "EOF_DETWASM_OUT"
+          } >> "${GITHUB_OUTPUT}"
+        }
+        write_output "exit_code" "${RC}"
         if [ -n "${INPUT_REPRO}" ] && [ -f "${INPUT_REPRO}" ]; then
-          echo "repro_path=${INPUT_REPRO}" >> "${GITHUB_OUTPUT}"
+          write_output "repro_path" "${INPUT_REPRO}"
         else
-          echo "repro_path=" >> "${GITHUB_OUTPUT}"
+          write_output "repro_path" ""
         fi
         if [ -n "${INPUT_SARIF}" ] && [ -f "${INPUT_SARIF}" ]; then
-          echo "sarif_path=${INPUT_SARIF}" >> "${GITHUB_OUTPUT}"
+          write_output "sarif_path" "${INPUT_SARIF}"
         else
-          echo "sarif_path=" >> "${GITHUB_OUTPUT}"
+          write_output "sarif_path" ""
         fi
         if [ -n "${INPUT_TRIAGE}" ] && [ -f "${INPUT_TRIAGE}" ]; then
-          echo "triage_path=${INPUT_TRIAGE}" >> "${GITHUB_OUTPUT}"
+          write_output "triage_path" "${INPUT_TRIAGE}"
         else
-          echo "triage_path=" >> "${GITHUB_OUTPUT}"
+          write_output "triage_path" ""
         fi
 
     - name: Upload simulation artifacts

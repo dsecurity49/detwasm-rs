@@ -123,6 +123,7 @@ detwasm studio guests/kv_raft.wasm --workspace-root . --seed 6
 # WASI Preview 1 module (auto-detected via wasi_snapshot_preview1 import)
 detwasm studio my_guest_p1.wasm --workspace-root . --mode wasip1
 
+# Build the WASI P2 KV guest first (`cargo build --manifest-path guests/wasip2_kv_service/Cargo.toml --target wasm32-wasip2 --release`), then launch Studio:
 # WASI Preview 2 or 3 cluster manifest (O(1) event-level timeline scrubbing)
 detwasm studio guests/wasip2_kv_service/cluster_buggy.json --workspace-root .
 ```
@@ -144,4 +145,4 @@ Use the bundled composite action (`action.yml`) to run deterministic checks and 
     triage-bundle: triage.json
 ```
 
-All inputs (`command`, `target`, `version`, `seeds`, `jobs`, `nodes`, `steps`, `repro-output`, `sarif-output`, `triage-bundle`, `extra-args`, `upload-artifacts`) are documented in [`action.yml`](../action.yml).
+All inputs (`command`, `target`, `version`, `seeds`, `jobs`, `nodes`, `steps`, `repro-output`, `sarif-output`, `triage-bundle`, `extra-args`, `upload-artifacts`, `artifact-name`) are documented in [`action.yml`](../action.yml).

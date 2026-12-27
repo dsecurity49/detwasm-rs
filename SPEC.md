@@ -68,7 +68,7 @@ Given the same seed, `.wasm` binary, workload, and fault config, every run produ
 
 ## 5. Verification, Shrinking & Reporting (`detwasm-verify`, `detwasm-cli`)
 
-- **Schedulers & Search:** Supports `fifo`, `pctcp`, `urw`, `pos`, `dpor`, and `ql` schedulers. Coverage-guided swarm search prioritizes rare coverage/comparison features, and `ExploreStrategy` supports `bfs`, `dfs`, and bounded `beam` frontier search.
+- **Schedulers & Search:** Supports `fifo`, `pctcp`, `urw`, `pos`, `dpor` (bounded sleep-set deferral), and `ql` schedulers. Coverage-guided swarm search prioritizes rare coverage/comparison features, and `ExploreStrategy` supports `bfs`, `dfs`, and bounded `beam` frontier search.
 - **Fault Shrinking:** `ProbDD` traces parent causality across `TraceEntryV2::parent_seq_id` (skipping sub-event self-loops) to prioritize causal faults before pruning noise, falling back cleanly to `ddmin` when requested; `.detrepro` preserves `ReplayAnchored` semantics across replay and shrinking.
 - **Formal Oracles:**
   - **Linearizability (`Porcupine`):** Partitioned by key with an iterative bounded search and counterexample witness on failure.

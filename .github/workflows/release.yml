@@ -65,7 +65,9 @@ jobs:
           cargo run --locked -p detwasm-runtime --example v04_oss_targets_showcase
 
       - name: Verify workspace crate packaging and dependency order
-        run: cargo publish --workspace --dry-run --locked
+        run: |
+          cargo publish --workspace --dry-run --locked
+          cargo check --locked -p detwasm-cli --features studio --all-targets
 
   build:
     name: Build (${{ matrix.label }})
