@@ -821,6 +821,8 @@ fn pick_preferred_kind(mask: u8) -> u8 {
         EDGE_RT
     } else if (mask & EDGE_RW) != 0 {
         EDGE_RW
+    } else if (mask & EDGE_RT_RW_CONT) != 0 {
+        EDGE_RT_RW_CONT
     } else {
         EDGE_RT_RW
     }
@@ -869,7 +871,7 @@ fn find_simple_rt_cycle_dfs_fallback(
         }
     }
     let mut on_path = vec![false; node_limit];
-    let mut dead_stamp = vec![0u32; node_limit * 2];
+    let mut dead_stamp = vec![0u32; node_limit * 4];
     let mut stamp = 0u32;
     let mut total_steps = 0usize;
 
@@ -904,14 +906,15 @@ fn find_simple_rt_cycle_dfs_fallback(
                 continue;
             }
             let first_rt = usize::from((masked & req_rt_mask) != 0);
-            if dead_stamp[first * 2 + first_rt] == stamp {
+            let first_other_real = first < real_node_limit;
+            if dead_stamp[(first * 2 + first_rt) * 2 + usize::from(first_other_real)] == stamp {
                 continue;
             }
             on_path[first] = true;
             let mut stack = vec![Frame {
                 u: first,
                 seen_rt: first_rt,
-                other_real: first < real_node_limit,
+                other_real: first_other_real,
                 edge_idx: 0,
                 hit_conflict: false,
             }];
@@ -924,7 +927,8 @@ fn find_simple_rt_cycle_dfs_fallback(
                     let fin = stack.pop().expect("non-empty DFS stack");
                     on_path[fin.u] = false;
                     if !fin.hit_conflict {
-                        dead_stamp[fin.u * 2 + fin.seen_rt] = stamp;
+                        dead_stamp[(fin.u * 2 + fin.seen_rt) * 2 + usize::from(fin.other_real)] =
+                            stamp;
                     } else if let Some(parent) = stack.last_mut() {
                         parent.hit_conflict = true;
                     }
@@ -961,11 +965,11 @@ fn find_simple_rt_cycle_dfs_fallback(
                     top.hit_conflict = true;
                     continue;
                 }
-                if dead_stamp[v * 2 + next_rt] == stamp {
+                let next_other_real = top.other_real || v < real_node_limit;
+                if dead_stamp[(v * 2 + next_rt) * 2 + usize::from(next_other_real)] == stamp {
                     continue;
                 }
                 total_steps += 1;
-                let next_other_real = top.other_real || v < real_node_limit;
                 on_path[v] = true;
                 stack.push(Frame {
                     u: v,

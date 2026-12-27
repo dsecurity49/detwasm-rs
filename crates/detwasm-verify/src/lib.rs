@@ -106,15 +106,29 @@ pub struct ReproArtifact {
 impl ReproArtifact {
     /// Serializes this `.detrepro` artifact as pretty-printed JSON.
     pub fn save(&self, path: &Path) -> Result<(), DetError> {
-        let f = File::create(path)?;
-        serde_json::to_writer_pretty(f, self)
-            .map_err(|e| DetError::Simulation(format!("save repro: {e}")))
+        let tmp = path.with_extension("detrepro.tmp");
+        {
+            let mut f = File::create(&tmp)?;
+            serde_json::to_writer_pretty(&mut f, self)
+                .map_err(|e| DetError::Simulation(format!("save repro: {e}")))?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
     }
 
-    /// Loads and deserializes a `.detrepro` artifact from disk.
+    /// Loads and deserializes a `.detrepro` artifact from disk, validating `schema_version`.
     pub fn load(path: &Path) -> Result<Self, DetError> {
         let f = File::open(path)?;
-        serde_json::from_reader(f).map_err(|e| DetError::Simulation(format!("load repro: {e}")))
+        let repro: Self = serde_json::from_reader(f)
+            .map_err(|e| DetError::Simulation(format!("load repro: {e}")))?;
+        if repro.schema_version == 0 || repro.schema_version > REPRO_SCHEMA_VERSION {
+            return Err(DetError::Simulation(format!(
+                "unsupported .detrepro schema_version={} (supported: 1..={REPRO_SCHEMA_VERSION})",
+                repro.schema_version
+            )));
+        }
+        Ok(repro)
     }
 
     /// Returns the deterministic [`detwasm_types::RngVersion`] corresponding to this artifact's

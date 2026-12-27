@@ -290,6 +290,7 @@ impl FairRecoveryLivenessOracle {
     /// Returns `Some(LivenessViolation)` only when [`Self::finalize_verdict`] is
     /// [`LivenessVerdict::Violated`]. Use [`Self::finalize_verdict`] to distinguish a proven
     /// pass from an inconclusive short healing tail.
+    #[deprecated(note = "use finalize_verdict() so LivenessVerdict::Inconclusive is not treated as a silent pass")]
     pub fn finalize(&self, end_time: SimTimeNs) -> Option<LivenessViolation> {
         match self.finalize_verdict(end_time) {
             LivenessVerdict::Violated(v) => Some(v),

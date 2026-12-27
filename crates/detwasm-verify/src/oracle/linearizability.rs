@@ -304,7 +304,7 @@ impl LinearizabilityOracle {
             let (res, used_bytes, witness) =
                 Self::check_single_partition(model, &part_ops, part_cfg);
             partitions_checked += 1;
-            total_memo_bytes = total_memo_bytes.saturating_add(used_bytes);
+            total_memo_bytes = total_memo_bytes.max(used_bytes);
             match res {
                 LinearizabilityResult::Linearizable { order } => {
                     // Map op.id -> invoke_ns inside this partition to compute real-time monotonic
@@ -749,7 +749,7 @@ impl LinearizabilityModel for KvRegisterModel {
 
     fn step_inflight(&self, state: &Self::State, input: &KvInput) -> Vec<Self::State> {
         match input {
-            KvInput::Get { .. } => vec![state.clone()],
+            KvInput::Get { .. } => Vec::new(),
             KvInput::Put { key, val } => {
                 let mut next = state.clone();
                 next.insert(*key, *val);
