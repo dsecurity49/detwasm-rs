@@ -58,7 +58,7 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
             Payload::End(_) => {}
             Payload::ImportSection(reader) => {
                 let range = reader.range();
-                for imp in reader {
+                for imp in reader.into_imports() {
                     let imp = imp.map_err(|e| DetError::Instrument(e.to_string()))?;
                     match imp.ty {
                         wasmparser::TypeRef::Global(g) => {
@@ -75,12 +75,18 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
                         _ => {}
                     }
                 }
-                raw_sections.push((wasm_encoder::SectionId::Import as u8, &wasm_bytes[range]));
+                raw_sections.push((
+                    wasm_encoder::SectionId::Import as u8,
+                    &wasm_bytes[range.start as usize..range.end as usize],
+                ));
             }
             Payload::FunctionSection(reader) => {
                 let range = reader.range();
                 num_defined_funcs = reader.count();
-                raw_sections.push((wasm_encoder::SectionId::Function as u8, &wasm_bytes[range]));
+                raw_sections.push((
+                    wasm_encoder::SectionId::Function as u8,
+                    &wasm_bytes[range.start as usize..range.end as usize],
+                ));
             }
             Payload::TableSection(reader) => {
                 let range = reader.range();
@@ -88,7 +94,10 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
                     let _ = tbl.map_err(|e| DetError::Instrument(e.to_string()))?;
                     table_indices.push(num_imported_tables + i as u32);
                 }
-                raw_sections.push((wasm_encoder::SectionId::Table as u8, &wasm_bytes[range]));
+                raw_sections.push((
+                    wasm_encoder::SectionId::Table as u8,
+                    &wasm_bytes[range.start as usize..range.end as usize],
+                ));
             }
             Payload::GlobalSection(reader) => {
                 let range = reader.range();
@@ -98,14 +107,17 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
                         mutable_global_indices.push(num_imported_globals + i as u32);
                     }
                 }
-                raw_sections.push((wasm_encoder::SectionId::Global as u8, &wasm_bytes[range]));
+                raw_sections.push((
+                    wasm_encoder::SectionId::Global as u8,
+                    &wasm_bytes[range.start as usize..range.end as usize],
+                ));
             }
             Payload::ExportSection(reader) => {
                 has_export_section = true;
                 for exp in reader {
                     let exp = exp.map_err(|e| DetError::Instrument(e.to_string()))?;
                     let kind = match exp.kind {
-                        ExternalKind::Func => ExportKind::Func,
+                        ExternalKind::Func | ExternalKind::FuncExact => ExportKind::Func,
                         ExternalKind::Table => {
                             already_exported_tables.insert(exp.index);
                             ExportKind::Table
@@ -124,7 +136,7 @@ pub fn export_mutable_globals(wasm_bytes: &[u8]) -> Result<Vec<u8>, DetError> {
             }
             other => {
                 if let Some((id, range)) = other.as_section() {
-                    raw_sections.push((id, &wasm_bytes[range]));
+                    raw_sections.push((id, &wasm_bytes[range.start as usize..range.end as usize]));
                 }
             }
         }
@@ -259,6 +271,18 @@ pub const DETWASM_COV_HIT_IMPORT: &str = "__detwasm_cov_hit";
 pub const DETWASM_CMP_I32_IMPORT: &str = "__detwasm_cmp_i32";
 /// Name of the synthesized host import used by [`instrument_edge_coverage`] for 64-bit CmpLog probes.
 pub const DETWASM_CMP_I64_IMPORT: &str = "__detwasm_cmp_i64";
+
+/// Synthetic WIT interface name injected into instrumented WASI P2/P3 components.
+///
+/// Using a dedicated versioned package name (instead of `"env"`) avoids colliding with
+/// WASI P3's existing `"env"` core imports (e.g. TLS / stack-pointer helpers).
+pub const DETWASM_COV_HOOKS_INTERFACE: &str = "detwasm:cov/hooks@0.1.0";
+/// WIT function name for edge-coverage hits inside [`DETWASM_COV_HOOKS_INTERFACE`].
+pub const DETWASM_COMPONENT_COV_HIT: &str = "cov-hit";
+/// WIT function name for 32-bit CmpLog probes inside [`DETWASM_COV_HOOKS_INTERFACE`].
+pub const DETWASM_COMPONENT_CMP_I32: &str = "cmp-i32";
+/// WIT function name for 64-bit CmpLog probes inside [`DETWASM_COV_HOOKS_INTERFACE`].
+pub const DETWASM_COMPONENT_CMP_I64: &str = "cmp-i64";
 /// Bit flag OR'd into `cur_loc` by `BrTable` coverage probes so the host refunds all 10 injected instructions.
 pub const COV_BR_TABLE_FLAG: u32 = 0x8000_0000;
 
@@ -379,14 +403,17 @@ fn scan_wasm_layout(wasm_bytes: &[u8]) -> (u32, u64) {
         };
         match payload {
             Payload::ImportSection(reader) => {
-                for imp in reader.into_iter().flatten() {
+                for imp in reader.into_imports().flatten() {
                     if matches!(imp.ty, wasmparser::TypeRef::Func(_)) {
                         imported_funcs = imported_funcs.saturating_add(1);
                     }
                 }
             }
-            Payload::CodeSectionStart { range, .. } => {
-                code_base = range.start as u64;
+            Payload::CodeSectionStart {
+                unchecked_range: range,
+                ..
+            } => {
+                code_base = range.start;
             }
             _ => {}
         }
@@ -446,6 +473,10 @@ pub struct CoverageInstrumentResult {
 }
 
 struct CoverageReencoder {
+    hook_module: &'static str,
+    cov_hit_name: &'static str,
+    cmp_i32_name: &'static str,
+    cmp_i64_name: &'static str,
     orig_imported_funcs: u32,
     cov_func_idx: u32,
     cmp_i32_func_idx: u32,
@@ -454,6 +485,7 @@ struct CoverageReencoder {
     cmp_i32_type_idx: u32,
     cmp_i64_type_idx: u32,
     defined_func_param_counts: Vec<u32>,
+    skip_def_funcs: std::collections::BTreeSet<usize>,
     cur_def_func_idx: usize,
     next_edge_id: u32,
     next_cmp_site_id: u32,
@@ -514,7 +546,7 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
                     for item in indirect.into_iter().flatten() {
                         let func_idx = self.function_index(item.index)?;
                         let mut inner = wasm_encoder::NameMap::new();
-                        for naming in item.names.into_iter().flatten() {
+                        for naming in item.names.flatten() {
                             inner.append(naming.index, naming.name);
                         }
                         out.append(func_idx, &inner);
@@ -526,7 +558,7 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
                     for item in indirect.into_iter().flatten() {
                         let func_idx = self.function_index(item.index)?;
                         let mut inner = wasm_encoder::NameMap::new();
-                        for naming in item.names.into_iter().flatten() {
+                        for naming in item.names.flatten() {
                             inner.append(naming.index, naming.name);
                         }
                         out.append(func_idx, &inner);
@@ -586,14 +618,16 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
                     let mut out = wasm_encoder::IndirectNameMap::new();
                     for item in indirect.into_iter().flatten() {
                         let mut inner = wasm_encoder::NameMap::new();
-                        for naming in item.names.into_iter().flatten() {
+                        for naming in item.names.flatten() {
                             inner.append(naming.index, naming.name);
                         }
                         out.append(item.index, &inner);
                     }
                     names.fields(&out);
                 }
-                wasmparser::Name::Unknown { .. } => {}
+                wasmparser::Name::Parameter(_)
+                | wasmparser::Name::TagParameter(_)
+                | wasmparser::Name::Unknown { .. } => {}
             }
         }
         module.section(&names);
@@ -639,18 +673,18 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
         self.has_import_section = true;
         wasm_encoder::reencode::utils::parse_import_section(self, imports, section)?;
         imports.import(
-            "env",
-            DETWASM_COV_HIT_IMPORT,
+            self.hook_module,
+            self.cov_hit_name,
             wasm_encoder::EntityType::Function(self.cov_type_idx),
         );
         imports.import(
-            "env",
-            DETWASM_CMP_I32_IMPORT,
+            self.hook_module,
+            self.cmp_i32_name,
             wasm_encoder::EntityType::Function(self.cmp_i32_type_idx),
         );
         imports.import(
-            "env",
-            DETWASM_CMP_I64_IMPORT,
+            self.hook_module,
+            self.cmp_i64_name,
             wasm_encoder::EntityType::Function(self.cmp_i64_type_idx),
         );
         Ok(())
@@ -663,6 +697,10 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
     ) -> Result<(), wasm_encoder::reencode::Error<Self::Error>> {
         let def_idx = self.cur_def_func_idx;
         self.cur_def_func_idx += 1;
+        if self.skip_def_funcs.contains(&def_idx) {
+            self.emitted_orig_op_indices.push(Vec::new());
+            return wasm_encoder::reencode::utils::parse_function_body(self, code, func);
+        }
         let num_params = self
             .defined_func_param_counts
             .get(def_idx)
@@ -720,7 +758,7 @@ impl wasm_encoder::reencode::Reencode for CoverageReencoder {
         let ops = func.get_operators_reader()?;
         for item in ops.into_iter_with_offsets() {
             let (op, base_off) = item?;
-            let orig_mod_off = (base_off as u64)
+            let orig_mod_off = base_off
                 .saturating_sub(self.base_code_section_base)
                 .saturating_add(self.orig_code_section_base);
             const CMP_UNSIGNED_FLAG: u32 = 0x8000_0000;
@@ -910,7 +948,7 @@ fn build_coverage_inst_map(
                     if let Ok((_, instr_off)) = item
                         && indices[cursor].0 == op_idx
                     {
-                        pairs.push((instr_off as u64, indices[cursor].1));
+                        pairs.push((instr_off, indices[cursor].1));
                         cursor += 1;
                     }
                 }
@@ -971,8 +1009,37 @@ pub fn instrument_edge_coverage_with_options(
     wasm_bytes: &[u8],
     opts: CoverageInstrumentOptions,
 ) -> Result<CoverageInstrumentResult, DetError> {
+    instrument_core_module_internal(
+        wasm_bytes,
+        opts,
+        true,
+        "env",
+        DETWASM_COV_HIT_IMPORT,
+        DETWASM_CMP_I32_IMPORT,
+        DETWASM_CMP_I64_IMPORT,
+        0,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn instrument_core_module_internal(
+    wasm_bytes: &[u8],
+    opts: CoverageInstrumentOptions,
+    export_globals: bool,
+    hook_module: &'static str,
+    cov_hit_name: &'static str,
+    cmp_i32_name: &'static str,
+    cmp_i64_name: &'static str,
+    initial_edge_id: u32,
+    initial_cmp_site_id: u32,
+) -> Result<CoverageInstrumentResult, DetError> {
     let (_, orig_code_section_base) = scan_wasm_layout(wasm_bytes);
-    let base = export_mutable_globals(wasm_bytes)?;
+    let base = if export_globals {
+        export_mutable_globals(wasm_bytes)?
+    } else {
+        wasm_bytes.to_vec()
+    };
     let (_, base_code_section_base) = scan_wasm_layout(&base);
 
     let mut orig_imported_funcs: u32 = 0;
@@ -997,18 +1064,15 @@ pub fn instrument_edge_coverage_with_options(
                 }
             }
             Payload::ImportSection(reader) => {
-                for imp in reader {
+                for imp in reader.into_imports() {
                     let imp = imp.map_err(|e| DetError::Instrument(e.to_string()))?;
-                    if imp.module == "env"
-                        && matches!(
-                            imp.name,
-                            DETWASM_COV_HIT_IMPORT
-                                | DETWASM_CMP_I32_IMPORT
-                                | DETWASM_CMP_I64_IMPORT
-                        )
+                    if imp.module == hook_module
+                        && (imp.name == cov_hit_name
+                            || imp.name == cmp_i32_name
+                            || imp.name == cmp_i64_name)
                     {
                         return Err(DetError::Instrument(format!(
-                            "module already imports reserved coverage hook `env::{}`",
+                            "module already imports reserved coverage hook `{hook_module}::{}`",
                             imp.name
                         )));
                     }
@@ -1032,7 +1096,71 @@ pub fn instrument_edge_coverage_with_options(
         }
     }
 
+    // In Component Model modules, `cabi_realloc` (and any allocator functions it calls)
+    // runs while the component instance has `may_enter = false`, so calling any `canon lower`
+    // host import inside that call subtree traps with a Component Model re-entrancy error.
+    // Compute the transitive call-graph closure from `cabi_realloc` / `cabi_*` exports and
+    // skip probe insertion in those allocator helpers.
+    let mut skip_def_funcs = std::collections::BTreeSet::new();
+    if !export_globals {
+        let mut roots: Vec<usize> = Vec::new();
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); defined_func_param_counts.len()];
+        let mut cur_body = 0usize;
+        for payload in Parser::new(0).parse_all(&base) {
+            let Ok(payload) = payload else { continue };
+            match payload {
+                Payload::ExportSection(reader) => {
+                    for exp in reader.into_iter().flatten() {
+                        if matches!(
+                            exp.kind,
+                            wasmparser::ExternalKind::Func | wasmparser::ExternalKind::FuncExact
+                        ) && (exp.name == "cabi_realloc"
+                            || exp.name.starts_with("cabi_realloc")
+                            || exp.name == "canonical_abi_realloc")
+                            && exp.index >= orig_imported_funcs
+                        {
+                            roots.push((exp.index - orig_imported_funcs) as usize);
+                        }
+                    }
+                }
+                Payload::CodeSectionEntry(body) => {
+                    let idx = cur_body;
+                    cur_body += 1;
+                    if let Ok(ops) = body.get_operators_reader() {
+                        for op in ops.into_iter().flatten() {
+                            if let wasmparser::Operator::Call { function_index } = op
+                                && function_index >= orig_imported_funcs
+                            {
+                                let callee = (function_index - orig_imported_funcs) as usize;
+                                if idx < adj.len() && callee < adj.len() {
+                                    adj[idx].push(callee);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut stack = roots;
+        while let Some(u) = stack.pop() {
+            if skip_def_funcs.insert(u)
+                && let Some(neighbors) = adj.get(u)
+            {
+                for &v in neighbors {
+                    if !skip_def_funcs.contains(&v) {
+                        stack.push(v);
+                    }
+                }
+            }
+        }
+    }
+
     let mut reencoder = CoverageReencoder {
+        hook_module,
+        cov_hit_name,
+        cmp_i32_name,
+        cmp_i64_name,
         orig_imported_funcs,
         cov_func_idx: orig_imported_funcs,
         cmp_i32_func_idx: orig_imported_funcs + 1,
@@ -1041,9 +1169,10 @@ pub fn instrument_edge_coverage_with_options(
         cmp_i32_type_idx: orig_types + 1,
         cmp_i64_type_idx: orig_types + 2,
         defined_func_param_counts,
+        skip_def_funcs,
         cur_def_func_idx: 0,
-        next_edge_id: 0,
-        next_cmp_site_id: 0,
+        next_edge_id: initial_edge_id,
+        next_cmp_site_id: initial_cmp_site_id,
         enable_cmplog: opts.enable_cmplog,
         max_cmplog_sites: opts.max_cmplog_sites,
         orig_code_section_base,
@@ -1071,7 +1200,10 @@ pub fn instrument_edge_coverage_with_options(
             if let Ok(p) = payload
                 && let Some((id, range)) = p.as_section()
             {
-                raw_sections.push((id, intermediate[range].to_vec()));
+                raw_sections.push((
+                    id,
+                    intermediate[range.start as usize..range.end as usize].to_vec(),
+                ));
             }
         }
         if !reencoder.has_type_section {
@@ -1100,18 +1232,18 @@ pub fn instrument_edge_coverage_with_options(
         if !reencoder.has_import_section {
             let mut is = wasm_encoder::ImportSection::new();
             is.import(
-                "env",
-                DETWASM_COV_HIT_IMPORT,
+                hook_module,
+                cov_hit_name,
                 wasm_encoder::EntityType::Function(reencoder.cov_type_idx),
             );
             is.import(
-                "env",
-                DETWASM_CMP_I32_IMPORT,
+                hook_module,
+                cmp_i32_name,
                 wasm_encoder::EntityType::Function(reencoder.cmp_i32_type_idx),
             );
             is.import(
-                "env",
-                DETWASM_CMP_I64_IMPORT,
+                hook_module,
+                cmp_i64_name,
                 wasm_encoder::EntityType::Function(reencoder.cmp_i64_type_idx),
             );
             rebuilt.section(&is);
@@ -1139,6 +1271,350 @@ pub fn instrument_edge_coverage_with_options(
         orig_code_section_base,
         &reencoder,
     )
+}
+
+/// Result of load-time bytecode edge-coverage + CmpLog instrumentation of a WASI P2/P3 component.
+#[derive(Debug, Clone)]
+pub struct ComponentCoverageResult {
+    /// Validated instrumented WebAssembly Component binary.
+    pub wasm: Vec<u8>,
+    /// Total distinct edge probe IDs inserted across all instrumented user core modules.
+    pub total_edges: u32,
+    /// Total distinct CmpLog comparison sites inserted across all instrumented user core modules.
+    pub total_cmp_sites: u32,
+    /// Number of nested user core modules instrumented (shims, fixups, and adapters are skipped).
+    pub instrumented_modules: usize,
+}
+
+fn should_instrument_component_core_module(module_bytes: &[u8]) -> bool {
+    let mut defined_funcs: u32 = 0;
+    for payload in Parser::new(0).parse_all(module_bytes) {
+        let Ok(payload) = payload else {
+            return false;
+        };
+        match payload {
+            Payload::CustomSection(sec) if sec.name() == "name" => {
+                let reader = wasmparser::NameSectionReader::new(wasmparser::BinaryReader::new(
+                    sec.data(),
+                    sec.data_offset(),
+                ));
+                for sub in reader.into_iter().flatten() {
+                    if let wasmparser::Name::Module { name, .. } = sub
+                        && (name.starts_with("wit-component:")
+                            || name.starts_with("wasi_snapshot_preview1"))
+                    {
+                        return false;
+                    }
+                }
+            }
+            Payload::ImportSection(reader) => {
+                for imp in reader.into_imports().flatten() {
+                    if imp.module == DETWASM_COV_HOOKS_INTERFACE {
+                        return false;
+                    }
+                }
+            }
+            Payload::FunctionSection(reader) => {
+                defined_funcs = defined_funcs.saturating_add(reader.count());
+            }
+            _ => {}
+        }
+    }
+    defined_funcs >= 4
+}
+
+struct ComponentCovReencoder {
+    opts: CoverageInstrumentOptions,
+    depth: u32,
+    next_core_module_idx: u32,
+    instrumented_modules: std::collections::BTreeSet<u32>,
+    next_edge_id: u32,
+    next_cmp_site_id: u32,
+}
+
+impl wasm_encoder::reencode::Reencode for ComponentCovReencoder {
+    type Error = String;
+
+    fn function_index(
+        &mut self,
+        func: u32,
+    ) -> Result<u32, wasm_encoder::reencode::Error<Self::Error>> {
+        if self.depth == 0 {
+            Ok(func + 3)
+        } else {
+            Ok(func)
+        }
+    }
+}
+
+impl wasm_encoder::reencode::ReencodeComponent for ComponentCovReencoder {
+    fn push_depth(&mut self) {
+        self.depth = self.depth.saturating_add(1);
+    }
+
+    fn pop_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn component_type_index(&mut self, ty: u32) -> u32 {
+        if self.depth == 0 { ty + 1 } else { ty }
+    }
+
+    fn component_instance_index(&mut self, ty: u32) -> u32 {
+        if self.depth == 0 { ty + 1 } else { ty }
+    }
+
+    fn component_func_index(&mut self, ty: u32) -> u32 {
+        if self.depth == 0 { ty + 3 } else { ty }
+    }
+
+    fn instance_index(&mut self, ty: u32) -> u32 {
+        if self.depth == 0 { ty + 1 } else { ty }
+    }
+
+    fn outer_component_type_index(&mut self, count: u32, ty: u32) -> u32 {
+        if count == self.depth { ty + 1 } else { ty }
+    }
+
+    fn parse_component_submodule(
+        &mut self,
+        component: &mut wasm_encoder::Component,
+        _parser: Parser,
+        module: &[u8],
+    ) -> Result<(), wasm_encoder::reencode::Error<Self::Error>> {
+        if self.depth == 0 {
+            let idx = self.next_core_module_idx;
+            self.next_core_module_idx = self.next_core_module_idx.saturating_add(1);
+            if should_instrument_component_core_module(module) {
+                let res = instrument_core_module_internal(
+                    module,
+                    self.opts,
+                    false,
+                    DETWASM_COV_HOOKS_INTERFACE,
+                    DETWASM_COMPONENT_COV_HIT,
+                    DETWASM_COMPONENT_CMP_I32,
+                    DETWASM_COMPONENT_CMP_I64,
+                    self.next_edge_id,
+                    self.next_cmp_site_id,
+                )
+                .map_err(|e| wasm_encoder::reencode::Error::UserError(e.to_string()))?;
+                self.next_edge_id = res.total_edges;
+                self.next_cmp_site_id = res.total_cmp_sites;
+                self.instrumented_modules.insert(idx);
+                component.section(&RawSection {
+                    id: wasm_encoder::ComponentSectionId::CoreModule as u8,
+                    data: &res.wasm,
+                });
+                return Ok(());
+            }
+        }
+        component.section(&RawSection {
+            id: wasm_encoder::ComponentSectionId::CoreModule as u8,
+            data: module,
+        });
+        Ok(())
+    }
+
+    fn parse_instance(
+        &mut self,
+        instances: &mut wasm_encoder::InstanceSection,
+        instance: wasmparser::Instance<'_>,
+    ) -> Result<(), wasm_encoder::reencode::Error<Self::Error>> {
+        if self.depth == 0
+            && let wasmparser::Instance::Instantiate {
+                module_index,
+                ref args,
+            } = instance
+            && self.instrumented_modules.contains(&module_index)
+        {
+            let mut new_args: Vec<(&str, wasm_encoder::ModuleArg)> =
+                Vec::with_capacity(args.len() + 1);
+            for arg in args.iter() {
+                match arg.kind {
+                    wasmparser::InstantiationArgKind::Instance => {
+                        new_args.push((
+                            arg.name,
+                            wasm_encoder::ModuleArg::Instance(self.instance_index(arg.index)),
+                        ));
+                    }
+                }
+            }
+            // Core instance 0 is our synthetic `detwasm:cov/hooks@0.1.0` core instance.
+            new_args.push((
+                DETWASM_COV_HOOKS_INTERFACE,
+                wasm_encoder::ModuleArg::Instance(0),
+            ));
+            instances.instantiate(self.module_index(module_index), new_args);
+            return Ok(());
+        }
+        wasm_encoder::reencode::component_utils::parse_instance(self, instances, instance)
+    }
+}
+
+/// Zero-source-change load-time AFL++ edge-coverage + CmpLog instrumentation pass for WASI P2/P3
+/// WebAssembly Components using [`CoverageInstrumentOptions::default`].
+pub fn instrument_wasi_component(
+    component_bytes: &[u8],
+) -> Result<ComponentCoverageResult, DetError> {
+    instrument_wasi_component_with_options(component_bytes, CoverageInstrumentOptions::default())
+}
+
+/// Zero-source-change load-time AFL++ edge-coverage + CmpLog instrumentation pass for WASI P2/P3
+/// WebAssembly Components.
+///
+/// Injects a synthetic `detwasm:cov/hooks@0.1.0` component import (`cov-hit`, `cmp-i32`, `cmp-i64`)
+/// lowered into core instance `0`, instruments every user core module (skipping `wit-component:*`
+/// shims/fixups/adapters), wires `detwasm:cov/hooks@0.1.0` into each instrumented module's
+/// instantiation arguments, and validates the output component with `wasmparser::Validator`.
+pub fn instrument_wasi_component_with_options(
+    component_bytes: &[u8],
+    opts: CoverageInstrumentOptions,
+) -> Result<ComponentCoverageResult, DetError> {
+    if !Parser::is_component(component_bytes) {
+        return Err(DetError::Instrument(
+            "expected a WebAssembly Component binary for WASI component coverage instrumentation"
+                .into(),
+        ));
+    }
+
+    let mut out = wasm_encoder::Component::new();
+
+    // Preamble at index 0 of each component/core index space:
+    // 1. component_type 0 = instance { export cov-hit, cmp-i32, cmp-i64 }
+    let mut inst_ty = wasm_encoder::InstanceType::new();
+    inst_ty
+        .ty()
+        .function()
+        .params([(
+            "edge",
+            wasm_encoder::ComponentValType::Primitive(wasm_encoder::PrimitiveValType::U32),
+        )])
+        .result(None);
+    inst_ty.export(
+        DETWASM_COMPONENT_COV_HIT,
+        wasm_encoder::ComponentTypeRef::Func(0),
+    );
+    inst_ty
+        .ty()
+        .function()
+        .params([
+            (
+                "site",
+                wasm_encoder::ComponentValType::Primitive(wasm_encoder::PrimitiveValType::U32),
+            ),
+            (
+                "lhs",
+                wasm_encoder::ComponentValType::Primitive(wasm_encoder::PrimitiveValType::U32),
+            ),
+            (
+                "rhs",
+                wasm_encoder::ComponentValType::Primitive(wasm_encoder::PrimitiveValType::U32),
+            ),
+        ])
+        .result(None);
+    inst_ty.export(
+        DETWASM_COMPONENT_CMP_I32,
+        wasm_encoder::ComponentTypeRef::Func(1),
+    );
+    inst_ty
+        .ty()
+        .function()
+        .params([
+            (
+                "site",
+                wasm_encoder::ComponentValType::Primitive(wasm_encoder::PrimitiveValType::U32),
+            ),
+            (
+                "lhs",
+                wasm_encoder::ComponentValType::Primitive(wasm_encoder::PrimitiveValType::U64),
+            ),
+            (
+                "rhs",
+                wasm_encoder::ComponentValType::Primitive(wasm_encoder::PrimitiveValType::U64),
+            ),
+        ])
+        .result(None);
+    inst_ty.export(
+        DETWASM_COMPONENT_CMP_I64,
+        wasm_encoder::ComponentTypeRef::Func(2),
+    );
+    let mut c_types = wasm_encoder::ComponentTypeSection::new();
+    c_types.instance(&inst_ty);
+    out.section(&c_types);
+
+    // 2. component_instance 0 = import "detwasm:cov/hooks@0.1.0" : instance 0
+    let mut c_imports = wasm_encoder::ComponentImportSection::new();
+    c_imports.import(
+        DETWASM_COV_HOOKS_INTERFACE,
+        wasm_encoder::ComponentTypeRef::Instance(0),
+    );
+    out.section(&c_imports);
+
+    // 3. component_func 0, 1, 2 = alias exports from component_instance 0
+    let mut c_aliases = wasm_encoder::ComponentAliasSection::new();
+    c_aliases.alias(wasm_encoder::Alias::InstanceExport {
+        instance: 0,
+        kind: wasm_encoder::ComponentExportKind::Func,
+        name: DETWASM_COMPONENT_COV_HIT,
+    });
+    c_aliases.alias(wasm_encoder::Alias::InstanceExport {
+        instance: 0,
+        kind: wasm_encoder::ComponentExportKind::Func,
+        name: DETWASM_COMPONENT_CMP_I32,
+    });
+    c_aliases.alias(wasm_encoder::Alias::InstanceExport {
+        instance: 0,
+        kind: wasm_encoder::ComponentExportKind::Func,
+        name: DETWASM_COMPONENT_CMP_I64,
+    });
+    out.section(&c_aliases);
+
+    // 4. core:func 0, 1, 2 = canon lower component_func 0, 1, 2
+    let mut c_canon = wasm_encoder::CanonicalFunctionSection::new();
+    c_canon.lower(0, []);
+    c_canon.lower(1, []);
+    c_canon.lower(2, []);
+    out.section(&c_canon);
+
+    // 5. core:instance 0 = FromExports { cov-hit, cmp-i32, cmp-i64 }
+    let mut core_insts = wasm_encoder::InstanceSection::new();
+    core_insts.export_items([
+        (DETWASM_COMPONENT_COV_HIT, wasm_encoder::ExportKind::Func, 0),
+        (DETWASM_COMPONENT_CMP_I32, wasm_encoder::ExportKind::Func, 1),
+        (DETWASM_COMPONENT_CMP_I64, wasm_encoder::ExportKind::Func, 2),
+    ]);
+    out.section(&core_insts);
+
+    let mut reencoder = ComponentCovReencoder {
+        opts,
+        depth: 0,
+        next_core_module_idx: 0,
+        instrumented_modules: std::collections::BTreeSet::new(),
+        next_edge_id: 0,
+        next_cmp_site_id: 0,
+    };
+
+    let mut parser = Parser::new(0);
+    parser.set_features(wasmparser::WasmFeatures::all());
+    wasm_encoder::reencode::ReencodeComponent::parse_component(
+        &mut reencoder,
+        &mut out,
+        parser,
+        component_bytes,
+    )
+    .map_err(|e| DetError::Instrument(format!("component coverage reencode failed: {e:?}")))?;
+
+    let final_wasm = out.finish();
+    wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
+        .validate_all(&final_wasm)
+        .map_err(|e| DetError::Instrument(format!("instrumented component invalid: {e}")))?;
+
+    Ok(ComponentCoverageResult {
+        wasm: final_wasm,
+        total_edges: reencoder.next_edge_id,
+        total_cmp_sites: reencoder.next_cmp_site_id,
+        instrumented_modules: reencoder.instrumented_modules.len(),
+    })
 }
 
 #[cfg(test)]
@@ -1479,5 +1955,38 @@ mod tests {
         map.remap_frame(&mut fg);
         assert_eq!(fg.func_index, 2);
         assert_eq!(fg.func_name.as_deref(), Some("guest_fn_0"));
+    }
+
+    #[test]
+    fn instrument_wasi_component_rewrites_and_validates_real_p2_and_p3_components() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+        let candidates = [
+            workspace_root.join("target/guest_builds/wasip2_tokio_cluster/wasm32-wasip2/release/wasip2-tokio-cluster.wasm"),
+            workspace_root.join("target/guest_builds/wasip3_tokio_cluster/wasm32-wasip3/release/wasip2-tokio-cluster.wasm"),
+        ];
+        for path in candidates {
+            if !path.exists() {
+                continue;
+            }
+            let bytes = std::fs::read(&path).expect("read guest component");
+            let res = instrument_wasi_component(&bytes).expect("instrument component");
+            assert!(
+                res.instrumented_modules >= 1,
+                "{}: expected >=1 instrumented user module",
+                path.display()
+            );
+            assert!(
+                res.total_edges > 100,
+                "{}: expected >100 edges, got {}",
+                path.display(),
+                res.total_edges
+            );
+            assert!(
+                res.total_cmp_sites > 0,
+                "{}: expected >0 cmplog sites",
+                path.display()
+            );
+        }
     }
 }

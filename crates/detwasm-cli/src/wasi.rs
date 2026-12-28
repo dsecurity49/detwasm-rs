@@ -1884,6 +1884,8 @@ mod cli_unit_tests {
             stderr: Vec::new(),
             vfs_merkle_root: PageHash([0u8; 32]),
             sockets_merkle_root: PageHash([0u8; 32]),
+            coverage: None,
+            cmplog_sample: Vec::new(),
         };
         let outcomes = vec![
             mk(
@@ -1929,6 +1931,8 @@ mod cli_unit_tests {
             stderr: Vec::new(),
             vfs_merkle_root: detwasm_types::PageHash([0u8; 32]),
             sockets_merkle_root: detwasm_types::PageHash([0u8; 32]),
+            coverage: None,
+            cmplog_sample: Vec::new(),
         };
         let txns = parse_elle_txns_from_outcomes(&[out]);
         assert_eq!(txns.len(), 2);
@@ -1973,6 +1977,8 @@ mod cli_unit_tests {
             stderr: Vec::new(),
             vfs_merkle_root: PageHash([0u8; 32]),
             sockets_merkle_root: PageHash([0u8; 32]),
+            coverage: None,
+            cmplog_sample: Vec::new(),
         };
         let hist = parse_kv_history_from_outcomes(std::slice::from_ref(&out));
         assert_eq!(hist.len(), 2);
@@ -2018,6 +2024,8 @@ mod cli_unit_tests {
                 stderr: Vec::new(),
                 vfs_merkle_root: PageHash::ZERO,
                 sockets_merkle_root: PageHash::ZERO,
+                coverage: None,
+                cmplog_sample: Vec::new(),
             }],
             final_sockets_merkle: PageHash::ZERO,
             trace_entries: Vec::new(),
@@ -2076,6 +2084,8 @@ mod cli_unit_tests {
                     stderr: Vec::new(),
                     vfs_merkle_root: PageHash::ZERO,
                     sockets_merkle_root: PageHash::ZERO,
+            coverage: None,
+            cmplog_sample: Vec::new(),
                 },
                 detwasm_runtime::wasi_p2::WasiP2RunOutcome {
                     node_id: NodeId(1),
@@ -2092,6 +2102,8 @@ mod cli_unit_tests {
                     stderr: Vec::new(),
                     vfs_merkle_root: PageHash::ZERO,
                     sockets_merkle_root: PageHash::ZERO,
+            coverage: None,
+            cmplog_sample: Vec::new(),
                 },
             ],
             final_sockets_merkle: PageHash::ZERO,
@@ -2114,6 +2126,8 @@ mod cli_unit_tests {
                 stderr: Vec::new(),
                 vfs_merkle_root: PageHash::ZERO,
                 sockets_merkle_root: PageHash::ZERO,
+                coverage: None,
+                cmplog_sample: Vec::new(),
             }],
             final_sockets_merkle: PageHash::ZERO,
             trace_entries: Vec::new(),

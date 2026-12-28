@@ -342,14 +342,14 @@ impl WasmSymbolizer {
                 Payload::ModuleSection {
                     unchecked_range, ..
                 } => {
-                    pending_module_base = Some(unchecked_range.start as u64);
+                    pending_module_base = Some(unchecked_range.start);
                 }
                 Payload::Version {
                     encoding, range, ..
                 } => {
                     if encoding == wasmparser::Encoding::Module {
                         let idx = sym.modules.len();
-                        let file_base = pending_module_base.take().unwrap_or(range.start as u64);
+                        let file_base = pending_module_base.take().unwrap_or(range.start);
                         sym.modules.push(ModuleSymInfo {
                             module_file_base: file_base,
                             ..ModuleSymInfo::default()
@@ -365,28 +365,30 @@ impl WasmSymbolizer {
                 Payload::ImportSection(reader) => {
                     if let Some(Some(mod_idx)) = scope_stack.last().copied() {
                         let m = &mut sym.modules[mod_idx];
-                        for imp in reader.into_iter().flatten() {
+                        for imp in reader.into_imports().flatten() {
                             if matches!(imp.ty, wasmparser::TypeRef::Func(_)) {
                                 m.imported_func_count = m.imported_func_count.saturating_add(1);
                             }
                         }
                     }
                 }
-                Payload::CodeSectionStart { range, .. } => {
+                Payload::CodeSectionStart {
+                    unchecked_range: range,
+                    ..
+                } => {
                     if let Some(Some(mod_idx)) = scope_stack.last().copied() {
                         let m = &mut sym.modules[mod_idx];
-                        m.code_section_file_base = range.start as u64;
-                        m.code_section_base =
-                            (range.start as u64).saturating_sub(m.module_file_base);
-                        m.code_section_end = (range.end as u64).saturating_sub(m.module_file_base);
+                        m.code_section_file_base = range.start;
+                        m.code_section_base = (range.start).saturating_sub(m.module_file_base);
+                        m.code_section_end = range.end.saturating_sub(m.module_file_base);
                     }
                 }
                 Payload::CodeSectionEntry(body) => {
                     if let Some(Some(mod_idx)) = scope_stack.last().copied() {
                         let m = &mut sym.modules[mod_idx];
                         let r = body.range();
-                        let rel_start = (r.start as u64).saturating_sub(m.code_section_file_base);
-                        let rel_end = (r.end as u64).saturating_sub(m.code_section_file_base);
+                        let rel_start = r.start.saturating_sub(m.code_section_file_base);
+                        let rel_end = r.end.saturating_sub(m.code_section_file_base);
                         let func_idx = m.imported_func_count.saturating_add(m.defined_idx);
                         m.code_ranges.push((rel_start, rel_end, func_idx));
                         m.defined_idx = m.defined_idx.saturating_add(1);

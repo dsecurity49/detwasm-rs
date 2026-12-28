@@ -244,6 +244,8 @@ pub struct DetWasiP2Host {
     resolve_streams: BTreeMap<u32, ResolveStreamBacking>,
     insecure_seed: (u64, u64),
     limits: StoreLimits,
+    /// Host-side bytecode edge-coverage & CmpLog accumulator (zero `set_fuel` inside hooks).
+    pub cov: crate::wasi_core::ComponentCovState,
 }
 
 impl DetWasiP2Host {
@@ -298,6 +300,7 @@ impl DetWasiP2Host {
             resolve_streams: BTreeMap::new(),
             insecure_seed,
             limits,
+            cov: crate::wasi_core::ComponentCovState::new(cfg.enable_cov_edges, cfg.enable_cmplog),
         }
     }
 
@@ -3424,12 +3427,18 @@ impl DetWasiP2Cluster {
     ) -> NodeFuture {
         let node_id = cfg.node_id;
         let fuel_budget = cfg.fuel_budget;
+        let cov_active = cfg.enable_cov_edges || cfg.enable_cmplog;
         Box::pin(async move {
             let host = DetWasiP2Host::new(cfg, vfs, shared.clone(), wh);
+            let total_fuel = if cov_active {
+                fuel_budget.saturating_add(host.cov.max_fuel_allowance)
+            } else {
+                fuel_budget
+            };
             let mut store = Store::new(&engine, host);
             store.limiter(|h| &mut h.limits);
             store
-                .set_fuel(fuel_budget)
+                .set_fuel(total_fuel)
                 .map_err(|e| DetError::Runtime(format!("set_fuel: {e}")))?;
             store
                 .fuel_async_yield_interval(Some(10_000))
@@ -3441,7 +3450,8 @@ impl DetWasiP2Cluster {
 
             let call_res = command.wasi_cli_run().call_run(&mut store).await;
             let fuel_left = store.get_fuel().unwrap_or(0);
-            let fuel_consumed = fuel_budget.saturating_sub(fuel_left);
+            let raw_consumed = total_fuel.saturating_sub(fuel_left);
+            let fuel_consumed = raw_consumed.saturating_sub(store.data().cov.pending_probe_refund);
 
             let host_data = store.data_mut();
             let exit_code = match call_res {
@@ -3482,6 +3492,8 @@ impl DetWasiP2Cluster {
                 stderr: host_data.stderr_buf.clone(),
                 vfs_merkle_root: host_data.vfs.lock().unwrap().merkle_root(),
                 sockets_merkle_root,
+                coverage: host_data.cov.summary(),
+                cmplog_sample: host_data.cov.cmplog_sample(),
             };
             let vfs_out = host_data.vfs.lock().unwrap().clone();
             Ok(NodeTaskOutput {
@@ -3524,6 +3536,34 @@ impl DetWasiP2Cluster {
                 Err(DetError::Runtime(format!("link wasi p2: {e}"))),
                 vfs_vec,
                 sockets,
+            );
+        }
+        if let Ok(mut cov_inst) = linker.instance(crate::instrument::DETWASM_COV_HOOKS_INTERFACE) {
+            let _ = cov_inst.func_wrap(
+                crate::instrument::DETWASM_COMPONENT_COV_HIT,
+                |mut store: wasmtime::StoreContextMut<'_, DetWasiP2Host>, (edge,): (u32,)| {
+                    store.data_mut().cov.record_edge(edge);
+                    Ok(())
+                },
+            );
+            let _ = cov_inst.func_wrap(
+                crate::instrument::DETWASM_COMPONENT_CMP_I32,
+                |mut store: wasmtime::StoreContextMut<'_, DetWasiP2Host>,
+                 (site, lhs, rhs): (u32, u32, u32)| {
+                    store
+                        .data_mut()
+                        .cov
+                        .record_cmp(site, u64::from(lhs), u64::from(rhs), false);
+                    Ok(())
+                },
+            );
+            let _ = cov_inst.func_wrap(
+                crate::instrument::DETWASM_COMPONENT_CMP_I64,
+                |mut store: wasmtime::StoreContextMut<'_, DetWasiP2Host>,
+                 (site, lhs, rhs): (u32, u64, u64)| {
+                    store.data_mut().cov.record_cmp(site, lhs, rhs, false);
+                    Ok(())
+                },
             );
         }
         let linker = Arc::new(linker);
@@ -3837,6 +3877,8 @@ impl DetWasiP2Cluster {
                                     stderr: Vec::new(),
                                     vfs_merkle_root: vfs_snap.merkle_root(),
                                     sockets_merkle_root,
+                                    coverage: None,
+                                    cmplog_sample: Vec::new(),
                                 });
                                 final_vfs[pos] = Some(vfs_snap);
                                 remaining -= 1;
@@ -3911,6 +3953,8 @@ impl DetWasiP2Cluster {
                                     stderr: Vec::new(),
                                     vfs_merkle_root: vfs_snap.merkle_root(),
                                     sockets_merkle_root,
+                                    coverage: None,
+                                    cmplog_sample: Vec::new(),
                                 });
                                 final_vfs[pos] = Some(vfs_snap);
                                 remaining -= 1;
@@ -4265,6 +4309,8 @@ pub fn run_wasip2_manifest(
                 max_memory_bytes: pool_cfg.max_memory_bytes,
                 clock_offset_ns: node.clock_offset_ns,
                 clock_drift_ppm: node.clock_drift_ppm,
+                enable_cov_edges: false,
+                enable_cmplog: false,
             },
             component,
             {
@@ -4398,6 +4444,8 @@ pub fn run_wasip2_pathfinder_with_mem_limit(
         max_memory_bytes,
         clock_offset_ns: 0,
         clock_drift_ppm: 0,
+        enable_cov_edges: false,
+        enable_cmplog: false,
     };
     let mut socks = DetSocketHub::new();
     let workload_outcome =
@@ -4436,6 +4484,8 @@ pub fn run_wasip2_pathfinder_with_mem_limit(
             max_memory_bytes,
             clock_offset_ns: 0,
             clock_drift_ppm: 0,
+            enable_cov_edges: false,
+            enable_cmplog: false,
         };
         let mut post_rec_vfs = cut.vfs;
         let mut rec_socks = DetSocketHub::new();
@@ -4476,6 +4526,8 @@ pub fn run_wasip2_pathfinder_with_mem_limit(
                     max_memory_bytes,
                     clock_offset_ns: 0,
                     clock_drift_ppm: 0,
+                    enable_cov_edges: false,
+                    enable_cmplog: false,
                 };
                 let mut cut2_vfs = cut2.vfs;
                 let mut rec2_socks = DetSocketHub::new();
@@ -5603,5 +5655,91 @@ mod tests {
         assert_eq!(host.get_insecure_random_bytes(16).unwrap().len(), 16);
         assert!(host.get_insecure_random_bytes(1024 * 1024 + 1).is_err());
         assert!(host.get_insecure_random_bytes(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn wasip2_component_coverage_hooks_collect_edges_cmplog_and_stay_deterministic() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+        let comp_path = workspace_root.join(
+            "target/guest_builds/wasip2_tokio_cluster/wasm32-wasip2/release/wasip2-tokio-cluster.wasm",
+        );
+        if !comp_path.exists() {
+            return;
+        }
+        let raw_bytes = std::fs::read(&comp_path).expect("read p2 component");
+        let inst = crate::instrument::instrument_wasi_component(&raw_bytes)
+            .expect("instrument p2 component");
+        let engine = build_wasi_component_engine().expect("engine");
+        let raw_comp = Component::new(&engine, &raw_bytes).expect("compile raw p2");
+        let inst_comp = Component::new(&engine, &inst.wasm).expect("compile instrumented p2");
+
+        let run_cluster = |comp: &Component, cov: bool| {
+            let mut cluster =
+                DetWasiP2Cluster::new(engine.clone(), SimTimeNs(0), DetSocketHub::new());
+            let server_cfg = DetWasiP2Config {
+                seed: Seed64(77),
+                node_id: NodeId(0),
+                args: vec!["node".into(), "server".into(), "127.0.0.1:8181".into()],
+                fuel_budget: 50_000_000,
+                enable_cov_edges: cov,
+                enable_cmplog: cov,
+                ..DetWasiP2Config::default()
+            };
+            let client_cfg = DetWasiP2Config {
+                seed: Seed64(77),
+                node_id: NodeId(1),
+                args: vec!["node".into(), "client".into(), "127.0.0.1:8181".into()],
+                fuel_budget: 50_000_000,
+                enable_cov_edges: cov,
+                enable_cmplog: cov,
+                ..DetWasiP2Config::default()
+            };
+            cluster.add_node(server_cfg, comp.clone(), DetVfs::new());
+            cluster.add_node(client_cfg, comp.clone(), DetVfs::new());
+            let (outcomes, _, _) = cluster.run(500).expect("run 2-node tokio cluster");
+            outcomes
+        };
+
+        let raw_out = run_cluster(&raw_comp, false);
+        let inst_out1 = run_cluster(&inst_comp, true);
+        let inst_out2 = run_cluster(&inst_comp, true);
+
+        for i in 0..2 {
+            assert_eq!(raw_out[i].exit_code, 0);
+            assert_eq!(inst_out1[i].exit_code, 0);
+            // ON-vs-OFF functional + VFS parity!
+            assert_eq!(
+                inst_out1[i].stdout, raw_out[i].stdout,
+                "node {i} stdout parity"
+            );
+            assert_eq!(
+                inst_out1[i].vfs_merkle_root, raw_out[i].vfs_merkle_root,
+                "node {i} vfs_merkle_root parity"
+            );
+            // Bit-exact reproducibility across instrumented runs!
+            assert_eq!(inst_out1[i].stdout, inst_out2[i].stdout);
+            assert_eq!(inst_out1[i].vfs_merkle_root, inst_out2[i].vfs_merkle_root);
+            let cov1 = inst_out1[i]
+                .coverage
+                .as_ref()
+                .expect("coverage summary present");
+            let cov2 = inst_out2[i]
+                .coverage
+                .as_ref()
+                .expect("coverage summary present");
+            assert!(
+                cov1.unique_edges > 50,
+                "node {i}: expected >50 edges, got {}",
+                cov1.unique_edges
+            );
+            assert!(cov1.total_hits >= cov1.unique_edges);
+            assert!(
+                cov1.cmplog_entries > 0,
+                "node {i}: expected >0 cmplog entries"
+            );
+            assert!(cov1.chao1_estimated_edges >= cov1.unique_edges as f64);
+            assert_eq!(cov1, cov2, "node {i}: coverage summary must be bit-exact");
+        }
     }
 }

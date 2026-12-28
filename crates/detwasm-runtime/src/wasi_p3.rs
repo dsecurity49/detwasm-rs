@@ -132,6 +132,8 @@ pub struct DetWasiP3Host {
     tcp_send_started: std::collections::BTreeSet<SocketId>,
     tcp_recv_started: std::collections::BTreeSet<SocketId>,
     udp_sockets: BTreeMap<u32, SocketId>,
+    /// Host-side bytecode edge-coverage & CmpLog accumulator (zero `set_fuel` inside hooks).
+    pub cov: crate::wasi_core::ComponentCovState,
 }
 
 impl DetWasiP3Host {
@@ -177,6 +179,7 @@ impl DetWasiP3Host {
             tcp_send_started: std::collections::BTreeSet::new(),
             tcp_recv_started: std::collections::BTreeSet::new(),
             udp_sockets: BTreeMap::new(),
+            cov: crate::wasi_core::ComponentCovState::new(cfg.enable_cov_edges, cfg.enable_cmplog),
         }
     }
 
@@ -3483,13 +3486,47 @@ impl DetWasiP3Cluster {
         link_opts.clocks_timezone(true);
         bindings::DetwasmP3Command::add_to_linker::<_, P3HostData>(&mut linker, &link_opts, |s| s)
             .map_err(|e| DetError::Runtime(format!("link wasip3 cluster host: {e}")))?;
+        if let Ok(mut cov_inst) = linker.instance(crate::instrument::DETWASM_COV_HOOKS_INTERFACE) {
+            let _ = cov_inst.func_wrap(
+                crate::instrument::DETWASM_COMPONENT_COV_HIT,
+                |mut store: wasmtime::StoreContextMut<'_, DetWasiP3Host>, (edge,): (u32,)| {
+                    store.data_mut().cov.record_edge(edge);
+                    Ok(())
+                },
+            );
+            let _ = cov_inst.func_wrap(
+                crate::instrument::DETWASM_COMPONENT_CMP_I32,
+                |mut store: wasmtime::StoreContextMut<'_, DetWasiP3Host>,
+                 (site, lhs, rhs): (u32, u32, u32)| {
+                    store
+                        .data_mut()
+                        .cov
+                        .record_cmp(site, u64::from(lhs), u64::from(rhs), false);
+                    Ok(())
+                },
+            );
+            let _ = cov_inst.func_wrap(
+                crate::instrument::DETWASM_COMPONENT_CMP_I64,
+                |mut store: wasmtime::StoreContextMut<'_, DetWasiP3Host>,
+                 (site, lhs, rhs): (u32, u64, u64)| {
+                    store.data_mut().cov.record_cmp(site, lhs, rhs, false);
+                    Ok(())
+                },
+            );
+        }
 
         let fuel_budget = cfg.fuel_budget;
+        let cov_active = cfg.enable_cov_edges || cfg.enable_cmplog;
         let host = DetWasiP3Host::new_clustered(cfg, vfs, shared.clone(), wait_deadlines, crashed);
+        let total_fuel = if cov_active {
+            fuel_budget.saturating_add(host.cov.max_fuel_allowance)
+        } else {
+            fuel_budget
+        };
         let mut store = Store::new(&engine, host);
         store.limiter(|s| &mut s.limits);
         store
-            .set_fuel(fuel_budget)
+            .set_fuel(total_fuel)
             .map_err(|e| DetError::Runtime(format!("set fuel: {e}")))?;
 
         let fut = async move {
@@ -3529,11 +3566,15 @@ impl DetWasiP3Cluster {
                 exit_code,
                 final_time,
                 virtual_sleeps: data.virtual_sleeps,
-                fuel_consumed: fuel_budget.saturating_sub(remaining_fuel),
+                fuel_consumed: total_fuel
+                    .saturating_sub(remaining_fuel)
+                    .saturating_sub(data.cov.pending_probe_refund),
                 stdout: data.stdout.lock().unwrap().clone(),
                 stderr: data.stderr.lock().unwrap().clone(),
                 vfs_merkle_root,
                 sockets_merkle_root,
+                coverage: data.cov.summary(),
+                cmplog_sample: data.cov.cmplog_sample(),
             };
             Ok((outcome, final_vfs))
         };
@@ -3829,6 +3870,8 @@ impl DetWasiP3Cluster {
                                     stderr: Vec::new(),
                                     vfs_merkle_root: live_vfs[pos].lock().unwrap().merkle_root(),
                                     sockets_merkle_root: sm,
+                                    coverage: None,
+                                    cmplog_sample: Vec::new(),
                                 });
                             } else if let Some(out) = outcomes[pos].as_mut() {
                                 out.vfs_merkle_root = live_vfs[pos].lock().unwrap().merkle_root();
@@ -3896,6 +3939,8 @@ impl DetWasiP3Cluster {
                                     stderr: Vec::new(),
                                     vfs_merkle_root: live_vfs[pos].lock().unwrap().merkle_root(),
                                     sockets_merkle_root: sm,
+                                    coverage: None,
+                                    cmplog_sample: Vec::new(),
                                 });
                             } else if let Some(out) = outcomes[pos].as_mut() {
                                 out.vfs_merkle_root = live_vfs[pos].lock().unwrap().merkle_root();
@@ -4182,6 +4227,8 @@ pub fn run_wasip3_manifest(
                 max_memory_bytes: pool_cfg.max_memory_bytes,
                 clock_offset_ns: node.clock_offset_ns,
                 clock_drift_ppm: node.clock_drift_ppm,
+                enable_cov_edges: false,
+                enable_cmplog: false,
             },
             component,
             {

@@ -273,7 +273,7 @@ pub fn detect_studio_mode(path: &Path, bytes: &[u8]) -> StudioMode {
     }
     for payload in wasmparser::Parser::new(0).parse_all(bytes) {
         if let Ok(wasmparser::Payload::ImportSection(reader)) = payload {
-            for import in reader.into_iter().flatten() {
+            for import in reader.into_imports().flatten() {
                 if import.module == "wasi_snapshot_preview1" {
                     return StudioMode::Wasip1;
                 }

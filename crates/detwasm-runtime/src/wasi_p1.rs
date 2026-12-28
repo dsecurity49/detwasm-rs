@@ -2584,6 +2584,8 @@ fn run_wasip1_bytes_inner(
         stderr: data.stderr.clone(),
         vfs_merkle_root,
         sockets_merkle_root: PageHash::ZERO,
+        coverage: None,
+        cmplog_sample: Vec::new(),
     };
     if trace_enabled {
         let markers = parse_wasi_property_markers(&outcome.stdout, &outcome.stderr);
