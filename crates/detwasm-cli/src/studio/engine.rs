@@ -328,7 +328,12 @@ impl StudioTimelineEngine {
                 base_dir.join(&node.component)
             };
             let safe_comp = validate_workspace_path(workspace_root, &candidate)?;
-            node.component = safe_comp.to_string_lossy().into_owned();
+            node.component = safe_comp
+                .to_str()
+                .ok_or_else(|| {
+                    DetError::Simulation("canonical component path is not valid UTF-8".to_string())
+                })?
+                .to_string();
         }
         for fault in &mut spec.faults {
             if let WasiClusterFault::UpgradeNode { new_wasm, .. } = fault {
@@ -338,7 +343,14 @@ impl StudioTimelineEngine {
                     base_dir.join(new_wasm.as_str())
                 };
                 let safe_upgrade = validate_workspace_path(workspace_root, &candidate)?;
-                *new_wasm = safe_upgrade.to_string_lossy().into_owned();
+                *new_wasm = safe_upgrade
+                    .to_str()
+                    .ok_or_else(|| {
+                        DetError::Simulation(
+                            "canonical upgrade_node path is not valid UTF-8".to_string(),
+                        )
+                    })?
+                    .to_string();
             }
         }
         let num_nodes = u32::try_from(spec.nodes.len()).unwrap_or(1).max(1);

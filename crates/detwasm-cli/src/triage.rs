@@ -110,6 +110,7 @@ fn join_dwarf_path(
 struct DwarfLineSpan {
     start: u64,
     end: u64,
+    prefix_max_end: u64,
     file: String,
     line: Option<u64>,
     col: Option<u64>,
@@ -221,6 +222,7 @@ impl ModuleSymInfo {
                         spans.push(DwarfLineSpan {
                             start,
                             end: addr,
+                            prefix_max_end: addr,
                             file,
                             line,
                             col,
@@ -270,6 +272,7 @@ impl ModuleSymInfo {
                     spans.push(DwarfLineSpan {
                         start,
                         end: addr,
+                        prefix_max_end: addr,
                         file: pfile,
                         line: pline,
                         col: pcol,
@@ -279,6 +282,13 @@ impl ModuleSymInfo {
             }
         }
         spans.sort_by_key(|sp| (sp.start, sp.end));
+        let mut max_end = 0u64;
+        for sp in &mut spans {
+            if sp.end > max_end {
+                max_end = sp.end;
+            }
+            sp.prefix_max_end = max_end;
+        }
         spans
     }
 
@@ -294,11 +304,11 @@ impl ModuleSymInfo {
             return None;
         }
         for sp in spans[..idx].iter().rev() {
+            if sp.prefix_max_end <= code_offset {
+                break;
+            }
             if code_offset < sp.end {
                 return Some((sp.file.clone(), sp.line, sp.col));
-            }
-            if sp.start < spans[idx - 1].start {
-                break;
             }
         }
         None

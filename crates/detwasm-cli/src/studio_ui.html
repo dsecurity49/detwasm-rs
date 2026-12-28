@@ -147,6 +147,10 @@
       return;
     }
     if (frame.frame_type === "delta" && frame.step < currentStep) {
+      fetch(`/api/state?token=${encodeURIComponent(token)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((full) => { if (full) renderFrame(full); })
+        .catch(() => {});
       return;
     }
     currentStep = frame.step;

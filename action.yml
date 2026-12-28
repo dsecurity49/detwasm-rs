@@ -211,10 +211,14 @@ runs:
         write_output() {
           local key="$1"
           local val="$2"
+          local delim="EOF_DETWASM_OUT_$$_${RANDOM:-0}"
+          while [[ "${val}" == *"${delim}"* ]]; do
+            delim="${delim}_X"
+          done
           {
-            echo "${key}<<EOF_DETWASM_OUT"
+            echo "${key}<<${delim}"
             printf '%s\n' "${val}"
-            echo "EOF_DETWASM_OUT"
+            echo "${delim}"
           } >> "${GITHUB_OUTPUT}"
         }
         write_output "exit_code" "${RC}"
