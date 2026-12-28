@@ -22,11 +22,14 @@
     background: var(--bg);
     color: var(--text);
     font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    display: grid;
-    grid-template-rows: 48px auto 1fr 78px;
+    display: flex;
+    flex-direction: column;
     height: 100vh;
+    overflow: hidden;
   }
   header {
+    height: 48px;
+    flex-shrink: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -38,6 +41,7 @@
   .meta { display: flex; gap: 18px; color: var(--muted); }
   .meta b { color: var(--text); }
   main {
+    flex: 1;
     display: grid;
     grid-template-columns: 1.25fr 1fr;
     gap: 12px;
@@ -97,12 +101,12 @@
   }
   button:hover { border-color: var(--accent); color: var(--accent); }
   input[type=range] { flex: 1; accent-color: var(--accent); }
-  .toolbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 14px; background:#0d131d; border-bottom:1px solid #243044; font-size:12px; }
+  .toolbar { flex-shrink:0; display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 14px; background:#0d131d; border-bottom:1px solid #243044; font-size:12px; }
   .toolbar select, .toolbar input[type=number] { background:#111722; color:#e6edf3; border:1px solid #243044; border-radius:4px; padding:3px 6px; font:inherit; width:84px; }
   .toolbar select { width:auto; }
-  #branchCanvas { width:100%; height:56px; display:block; background:#0b0f17; border-bottom:1px solid #243044; cursor:pointer; }
+  #branchCanvas { width:100%; height:56px; flex-shrink:0; display:block; background:#0b0f17; border-bottom:1px solid #243044; cursor:pointer; }
   .diff-tabs { display:flex; gap:6px; padding:6px 14px; border-top:1px solid #243044; background:#0d131d; align-items:center; }
-  .diff-panel { padding:8px 14px; font-size:11px; max-height:170px; overflow-y:auto; border-top:1px solid #1a2333; }
+  .diff-panel { padding:8px 14px; font-size:11px; flex:1; min-height:140px; overflow-y:auto; border-top:1px solid #1a2333; }
   .diff-table { width:100%; border-collapse:collapse; font-size:11px; }
   .diff-table th, .diff-table td { text-align:left; padding:3px 6px; border-bottom:1px solid #1a2333; font-family:inherit; }
   .badge { display:inline-block; padding:1px 5px; border-radius:3px; font-size:10px; margin-right:4px; }
