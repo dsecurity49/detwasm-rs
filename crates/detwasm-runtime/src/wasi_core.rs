@@ -700,6 +700,32 @@ pub struct WasiClusterManifest {
     /// Explicit scheduled faults.
     #[serde(default)]
     pub faults: Vec<WasiClusterFault>,
+    /// Enable load-time bytecode edge-coverage instrumentation for WASI P2/P3 components.
+    #[serde(default)]
+    pub enable_cov_edges: bool,
+    /// Enable load-time CmpLog comparison-operand instrumentation for WASI P2/P3 components.
+    #[serde(default)]
+    pub enable_cmplog: bool,
+    /// Maximum CmpLog comparison sites instrumented per component (default 4096).
+    #[serde(default = "default_max_cmplog_sites")]
+    pub max_cmplog_sites: u32,
+    /// Maximum fault mutations applied per guided fuzzing iteration (default 8).
+    #[serde(default = "default_max_fault_mutations")]
+    pub max_fault_mutations: usize,
+    /// Seed initial guided fuzzing runs with a Taguchi/AETG strength-2 orthogonal covering array.
+    #[serde(default)]
+    pub ortho_seed: bool,
+    /// Quorum crash policy during guided fuzzing (`safety` or `liveness`).
+    #[serde(default)]
+    pub fault_policy: detwasm_types::FaultPolicy,
+}
+
+fn default_max_cmplog_sites() -> u32 {
+    crate::instrument::MAX_CMPLOG_SITES
+}
+
+fn default_max_fault_mutations() -> usize {
+    8
 }
 
 fn default_swizzle_clog_interval_ms() -> u64 {
@@ -721,6 +747,8 @@ pub struct WasiClusterReport {
     pub trace_entries: Vec<TraceEntry>,
     /// Assertion observations preserved from earlier node incarnations cleared on restart.
     pub prior_assertions: detwasm_sim::AssertionMatrix,
+    /// Aggregated cluster-wide bytecode coverage summary when coverage instrumentation is enabled.
+    pub coverage_summary: Option<detwasm_types::CoverageSummary>,
 }
 
 /// Normalizes `restart_args` so callers can pass either full argv (`["guest.wasm", "recover"]`)

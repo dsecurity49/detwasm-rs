@@ -30,6 +30,8 @@ pub mod sockets;
 pub mod vfs;
 /// Shared WASI virtual clock, fault specification, and cluster manifest primitives.
 pub mod wasi_core;
+/// Coverage-guided WASI P2/P3 cluster fuzzing engine (Entropic, Chao1, AETG, AC-3).
+pub mod wasi_fuzz;
 /// Deterministic WASI 0.3.0 (`wasi:http@0.3.0`) service and middleware chaos harness.
 pub mod wasi_http_p3;
 /// Pure-Rust deterministic WASI Preview 1 (`wasi_snapshot_preview1`) host.
@@ -62,6 +64,7 @@ pub use vfs::{
 pub use wasi_core::{
     ComponentCovState, WasiPoolConfig, build_wasi_component_engine_with_pool_config,
 };
+pub use wasi_fuzz::{FaultMutationOp, WasiFuzzConfig, WasiFuzzReport, run_guided_wasi_fuzz};
 
 /// Execute a `WasiClusterManifest` on either the WASI 0.2 or WASI 0.3 cluster runner.
 pub fn run_wasi_manifest(

@@ -477,12 +477,15 @@ impl ClusterTestHarness {
             &outcomes,
             final_sockets_merkle,
         );
-        Ok(WasiClusterReport {
+        let mut report = WasiClusterReport {
             outcomes,
             final_sockets_merkle,
             trace_entries,
             prior_assertions,
-        })
+            coverage_summary: None,
+        };
+        report.coverage_summary = crate::wasi_fuzz::aggregate_cluster_coverage(&report);
+        Ok(report)
     }
 
     /// Executes the configured cluster once using `self.seed`.

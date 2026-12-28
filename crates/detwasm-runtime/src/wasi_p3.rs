@@ -4199,7 +4199,16 @@ pub fn run_wasip3_manifest(
         let component = if let Some(c) = compiled_cache.get(&key) {
             c.clone()
         } else {
-            let bytes = std::fs::read(&comp_path)?;
+            let raw_bytes = std::fs::read(&comp_path)?;
+            let bytes = if manifest.enable_cov_edges || manifest.enable_cmplog {
+                let opts = crate::instrument::CoverageInstrumentOptions {
+                    enable_cmplog: manifest.enable_cmplog,
+                    max_cmplog_sites: manifest.max_cmplog_sites,
+                };
+                crate::instrument::instrument_wasi_component_with_options(&raw_bytes, opts)?.wasm
+            } else {
+                raw_bytes
+            };
             let c = Component::new(&engine, &bytes)
                 .map_err(|e| DetError::Runtime(format!("compile {}: {e}", comp_path.display())))?;
             compiled_cache.insert(key, c.clone());
@@ -4227,8 +4236,8 @@ pub fn run_wasip3_manifest(
                 max_memory_bytes: pool_cfg.max_memory_bytes,
                 clock_offset_ns: node.clock_offset_ns,
                 clock_drift_ppm: node.clock_drift_ppm,
-                enable_cov_edges: false,
-                enable_cmplog: false,
+                enable_cov_edges: manifest.enable_cov_edges,
+                enable_cmplog: manifest.enable_cmplog,
             },
             component,
             {
@@ -4270,12 +4279,15 @@ pub fn run_wasip3_manifest(
             trace_entries.push(e);
         }
     }
-    Ok(WasiClusterReport {
+    let mut report = WasiClusterReport {
         outcomes,
         final_sockets_merkle,
         trace_entries,
         prior_assertions: prior_assertions_handle.lock().unwrap().clone(),
-    })
+        coverage_summary: None,
+    };
+    report.coverage_summary = crate::wasi_fuzz::aggregate_cluster_coverage(&report);
+    Ok(report)
 }
 
 #[cfg(test)]

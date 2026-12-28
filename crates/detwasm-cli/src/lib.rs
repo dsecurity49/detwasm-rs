@@ -427,6 +427,18 @@ pub struct ClusterArgs {
     /// Export a bounded `<= 32 KiB` schema v2 triage JSON bundle on failure.
     #[arg(long)]
     pub triage_bundle: Option<PathBuf>,
+    /// Enable coverage-guided WASI P2/P3 fuzzing (AFL++ edges + Entropic + AC-3).
+    #[arg(long)]
+    pub guided: bool,
+    /// Enable CmpLog operand hints during `--guided` WASI cluster fuzzing.
+    #[arg(long)]
+    pub cmplog: bool,
+    /// Seed initial `--guided` iterations with a Taguchi/AETG strength-2 orthogonal covering array.
+    #[arg(long)]
+    pub ortho_seed: bool,
+    /// Quorum crash policy during `--guided` fuzzing (`safety` or `liveness`).
+    #[arg(long, default_value = "safety")]
+    pub fault_policy: String,
 }
 
 /// Arguments for the `wasip3` subcommand.

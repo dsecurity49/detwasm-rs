@@ -350,6 +350,7 @@ fn check_manifest_violation(
                 final_sockets_merkle: PageHash::ZERO,
                 trace_entries: Vec::new(),
                 prior_assertions: detwasm_sim::AssertionMatrix::default(),
+                coverage_summary: None,
             };
             return Ok((empty, Some(format!("GUEST TRAP: {summary}"))));
         }
@@ -359,6 +360,7 @@ fn check_manifest_violation(
                 final_sockets_merkle: PageHash::ZERO,
                 trace_entries: Vec::new(),
                 prior_assertions: detwasm_sim::AssertionMatrix::default(),
+                coverage_summary: None,
             };
             return Ok((empty, Some(format!("CLUSTER DEADLOCK: {msg}"))));
         }
@@ -1075,6 +1077,10 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 html_report,
                 sarif,
                 triage_bundle,
+                guided,
+                cmplog,
+                ortho_seed,
+                fault_policy,
             } = *args;
             if seeds == 0 {
                 return Err(DetError::Simulation("--seeds must be >= 1".to_string()));
@@ -1089,6 +1095,25 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             if let Some(s) = seed {
                 spec.seed = s;
             }
+            if guided || cmplog {
+                spec.enable_cov_edges = true;
+            }
+            if cmplog {
+                spec.enable_cmplog = true;
+            }
+            if ortho_seed {
+                spec.ortho_seed = true;
+            }
+            let parsed_fault_policy = match fault_policy.to_ascii_lowercase().as_str() {
+                "safety" => detwasm_types::FaultPolicy::Safety,
+                "liveness" => detwasm_types::FaultPolicy::Liveness,
+                other => {
+                    return Err(DetError::Simulation(format!(
+                        "invalid --fault-policy `{other}` (expected `safety` or `liveness`)"
+                    )));
+                }
+            };
+            spec.fault_policy = parsed_fault_policy;
             if let Some(limit) = wasi_max_mem {
                 let mut pool_cfg = spec.pool_config.unwrap_or_default();
                 pool_cfg.max_memory_bytes = limit;
@@ -1210,6 +1235,40 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     disk_fail_slow,
                 })
             };
+
+            if guided {
+                let fuzz_cfg = detwasm_runtime::WasiFuzzConfig {
+                    seeds: seeds.min(u64::from(u32::MAX)) as u32,
+                    base_seed: spec.seed,
+                    enable_cmplog: spec.enable_cmplog,
+                    ortho_seed: spec.ortho_seed,
+                    fault_policy: spec.fault_policy,
+                    max_fault_mutations: spec.max_fault_mutations,
+                    max_cmplog_sites: spec.max_cmplog_sites,
+                    ..detwasm_runtime::WasiFuzzConfig::default()
+                };
+                let frep = detwasm_runtime::run_guided_wasi_fuzz(base_dir, &spec, &fuzz_cfg)?;
+                println!(
+                    "guided-wasi-fuzz seeds={} corpus={} unique_states={} peak_edges={} cmplog={} gt_p0={:.4} chao1={:.1} ac3_rejected={} best_seed={}",
+                    frep.seeds_run,
+                    frep.corpus_size,
+                    frep.unique_coverage_states,
+                    frep.peak_unique_edges,
+                    frep.total_cmplog_entries,
+                    frep.good_turing_unseen_prob,
+                    frep.chao1_estimated_states,
+                    frep.ac3_rejected_mutations,
+                    frep.best_seed,
+                );
+                if let Some(fail_seed) = frep.failing_seed {
+                    eprintln!(
+                        "GUIDED FUZZ FAILURE seed={fail_seed}: {}",
+                        frep.failing_reason.as_deref().unwrap_or("unknown")
+                    );
+                    return Ok(to_exit_code(EXIT_VIOLATION));
+                }
+                return Ok(to_exit_code(EXIT_PASS));
+            }
 
             if seeds == 1 {
                 apply_fuzz_faults(&mut spec, fuzz_faults, fuzz_window_ms);
@@ -2030,6 +2089,7 @@ mod cli_unit_tests {
             final_sockets_merkle: PageHash::ZERO,
             trace_entries: Vec::new(),
             prior_assertions: detwasm_sim::AssertionMatrix::default(),
+            coverage_summary: None,
         };
 
         // Healthy stabilization during the post-fault healing tail passes.
@@ -2109,6 +2169,7 @@ mod cli_unit_tests {
             final_sockets_merkle: PageHash::ZERO,
             trace_entries: Vec::new(),
             prior_assertions: detwasm_sim::AssertionMatrix::default(),
+            coverage_summary: None,
         };
         let multi_err = evaluate_manifest_liveness(&manifest, &multi)
             .expect("node 1 unhealthy must not be masked by node 0 ok=true");
@@ -2132,6 +2193,7 @@ mod cli_unit_tests {
             final_sockets_merkle: PageHash::ZERO,
             trace_entries: Vec::new(),
             prior_assertions: detwasm_sim::AssertionMatrix::default(),
+            coverage_summary: None,
         };
         let early_err = evaluate_manifest_liveness(&manifest, &crashed_early)
             .expect("pre-fault non-zero exit must fail liveness");
