@@ -341,9 +341,14 @@ fn emit_dangling_slice_ends<S: PacketSink>(
     active: BTreeSet<u32>,
     track_base: u64,
     last_ts_ns: u64,
+    is_v2: bool,
 ) -> Result<(), DetError> {
     for nid in active {
-        let is_cluster = nid == node_sentinel::CLUSTER || nid == u32::from(u16::MAX);
+        let is_cluster = if is_v2 {
+            node_sentinel::is_reserved(nid)
+        } else {
+            nid == node_sentinel::CLUSTER || nid == u32::from(u16::MAX)
+        };
         let track_uuid = if is_cluster {
             FAULT_ORACLE_TRACK_UUID
         } else {
@@ -583,6 +588,7 @@ fn emit_perfetto_stream<'a, S: PacketSink>(
         active_partitions,
         PARTITION_TRACK_UUID_BASE,
         last_ts_ns,
+        false,
     )?;
     emit_dangling_slice_ends(
         sink,
@@ -590,6 +596,7 @@ fn emit_perfetto_stream<'a, S: PacketSink>(
         active_crashes,
         NODE_TRACK_UUID_BASE,
         last_ts_ns,
+        false,
     )?;
     Ok(())
 }

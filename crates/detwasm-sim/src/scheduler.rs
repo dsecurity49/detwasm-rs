@@ -718,6 +718,7 @@ impl QlState {
             self.q_table.insert(k, v);
             self.last_touched.insert(k, self.access_clock);
         }
+        self.lru_order.clear();
     }
 
     /// Reseeds the exploration PRNG and clears per-episode cursors while preserving `q_table`.

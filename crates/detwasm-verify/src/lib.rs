@@ -106,14 +106,34 @@ pub struct ReproArtifact {
 impl ReproArtifact {
     /// Serializes this `.detrepro` artifact as pretty-printed JSON.
     pub fn save(&self, path: &Path) -> Result<(), DetError> {
-        let tmp = path.with_extension("detrepro.tmp");
-        {
-            let mut f = File::create(&tmp)?;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("repro");
+        let pid = std::process::id();
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{stem}.{pid}.{seq}.tmp"));
+        let write_res = (|| -> Result<(), DetError> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
             serde_json::to_writer_pretty(&mut f, self)
                 .map_err(|e| DetError::Simulation(format!("save repro: {e}")))?;
             f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        std::fs::rename(&tmp, path)?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 

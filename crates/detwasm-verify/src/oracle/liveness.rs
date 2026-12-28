@@ -199,6 +199,11 @@ impl FairRecoveryLivenessOracle {
             self.healthy_tail_start = None;
             self.last_false_in_tail = None;
             self.last_true_in_tail = None;
+            if matches!(self.property, LivenessProperty::EventuallyAlways { .. })
+                && self.config.pause_during_active_faults
+            {
+                self.inner.healthy_unmet_ns = 0;
+            }
         } else {
             let tail_start = *self.healthy_tail_start.get_or_insert(now);
             if condition_met {

@@ -688,6 +688,7 @@ where
                             } => {
                                 let prefix_chaos = champion.prefix_profile.apply(base_chaos);
                                 factory_ref(champion.base_seed, prefix_chaos).and_then(|mut c| {
+                                    c.configure_urw_horizon(cfg.max_steps_per_run);
                                     let prefix_steps =
                                         champion.prefix_step.min(cfg.max_steps_per_run);
                                     let mut chain_cursor = 0usize;
@@ -831,27 +832,30 @@ where
                 let pool = champions_by_id
                     .entry("__wasm_cov_novelty".to_string())
                     .or_default();
-                upsert_champion(
-                    pool,
-                    ChampionRecipe {
-                        assertion_id: "__wasm_cov_novelty".to_string(),
-                        score: (cov_delta as i128).saturating_add(novel_features as i128),
-                        base_seed: o.root_seed,
-                        prefix_profile: o.root_profile.clone(),
-                        prefix_step: (o.total_steps / 2).max(1).max(
-                            o.branch_chain
-                                .last()
-                                .map_or(1, |b| b.at_step.saturating_add(1)),
-                        ),
-                        branch_chain: o.branch_chain.clone(),
-                        features: run_features.clone(),
-                        times_fuzzed: 0,
-                        entropic_energy_milli: run_energy,
-                    },
-                    &entropic,
-                    k_cap,
-                    true,
+                let cov_prefix_step = (o.total_steps / 2).max(1).max(
+                    o.branch_chain
+                        .last()
+                        .map_or(1, |b| b.at_step.saturating_add(1)),
                 );
+                if cov_prefix_step < cfg.max_steps_per_run {
+                    upsert_champion(
+                        pool,
+                        ChampionRecipe {
+                            assertion_id: "__wasm_cov_novelty".to_string(),
+                            score: (cov_delta as i128).saturating_add(novel_features as i128),
+                            base_seed: o.root_seed,
+                            prefix_profile: o.root_profile.clone(),
+                            prefix_step: cov_prefix_step,
+                            branch_chain: o.branch_chain.clone(),
+                            features: run_features.clone(),
+                            times_fuzzed: 0,
+                            entropic_energy_milli: run_energy,
+                        },
+                        &entropic,
+                        k_cap,
+                        true,
+                    );
+                }
             }
 
             for (aid, best) in &o.report.guidance.best_by_id {

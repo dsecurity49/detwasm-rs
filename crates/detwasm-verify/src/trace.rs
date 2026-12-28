@@ -464,7 +464,7 @@ pub fn write_sidecar_zst(
                 MAX_SIDECAR_RECORD_BYTES
             )));
         }
-        total_bytes = total_bytes.saturating_add(payload.len());
+        total_bytes = total_bytes.saturating_add(payload.len().saturating_add(64));
         if total_bytes > MAX_SIDECAR_TOTAL_BYTES {
             return Err(DetError::Simulation(format!(
                 "sidecar cumulative payload size {} exceeds limit {}",

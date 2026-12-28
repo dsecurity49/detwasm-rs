@@ -993,9 +993,6 @@ impl TrackedRegion {
         if fault_addr < base || fault_addr >= base.saturating_add(active) {
             return false;
         }
-        if self.degraded_full_scan.load(Ordering::Acquire) {
-            return false;
-        }
         #[cfg(target_os = "linux")]
         if self.pagemap_scan.is_some() {
             return false;
@@ -1197,6 +1194,10 @@ impl TrackedRegion {
     /// If any run fails (for example `ENOMEM` under VMA exhaustion), rolls back to
     /// `PROT_READ | PROT_WRITE` and degrades cleanly to zero-trap full-scan page diffing.
     pub fn rearm_os_pages_readonly(&self, sorted_os_pages: &[usize]) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.pagemap_scan.is_some() {
+            return Ok(());
+        }
         let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
         match self.rearm_os_pages_readonly_locked(sorted_os_pages)? {
             RearmOutcome::Armed => Ok(()),
