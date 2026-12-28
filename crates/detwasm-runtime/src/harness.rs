@@ -483,6 +483,7 @@ impl ClusterTestHarness {
             trace_entries,
             prior_assertions,
             coverage_summary: None,
+            final_vfs_snapshots: Vec::new(),
         };
         report.coverage_summary = crate::wasi_fuzz::aggregate_cluster_coverage(&report);
         Ok(report)

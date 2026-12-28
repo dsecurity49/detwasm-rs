@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,8 +11,9 @@ use detwasm_types::DetError;
 use super::engine::WorkerCommand;
 use super::fill_os_random;
 use super::{
-    STUDIO_FRAME_INTERVAL_MS, STUDIO_MAX_HEADER_COUNT, STUDIO_MAX_REQUEST_LINE_BYTES,
-    STUDIO_MAX_TOTAL_HEADER_BYTES, STUDIO_UI_HTML, StudioFrame, StudioWsDelta, StudioWsHeartbeat,
+    STUDIO_FRAME_INTERVAL_MS, STUDIO_MAX_BODY_BYTES, STUDIO_MAX_HEADER_COUNT,
+    STUDIO_MAX_REQUEST_LINE_BYTES, STUDIO_MAX_TOTAL_HEADER_BYTES, STUDIO_UI_HTML, StudioApiError,
+    StudioFrame, StudioInjectedFault, StudioWsDelta, StudioWsHeartbeat,
 };
 
 /// Generates a 128-bit lowercase hex session token from OS CSPRNG entropy.
@@ -569,6 +570,114 @@ pub(super) fn try_acquire_client_slot(
 
 const STUDIO_SCRUB_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(serde::Deserialize)]
+struct BranchInjectRequest {
+    #[serde(default)]
+    from_branch: u32,
+    at_step: u64,
+    fault: StudioInjectedFault,
+    #[serde(default = "default_advance_steps")]
+    advance_steps: u64,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+fn default_advance_steps() -> u64 {
+    20
+}
+
+#[derive(serde::Deserialize)]
+struct BranchSelectRequest {
+    branch_id: u32,
+    #[serde(default)]
+    step: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct BranchDeleteRequest {
+    branch_id: u32,
+}
+
+fn read_bounded_json_body<R: Read>(
+    reader: &mut R,
+    headers: &BTreeMap<String, String>,
+    content_length_count: usize,
+) -> Result<Vec<u8>, (&'static str, &'static str)> {
+    if headers.contains_key("transfer-encoding") {
+        return Err((
+            "501 Not Implemented",
+            r#"{"error":"Transfer-Encoding is not supported; send Content-Length"}"#,
+        ));
+    }
+    let ct = headers
+        .get("content-type")
+        .map(String::as_str)
+        .unwrap_or("");
+    let ct_media = ct.split(';').next().unwrap_or("").trim();
+    if !ct_media.eq_ignore_ascii_case("application/json") {
+        return Err((
+            "415 Unsupported Media Type",
+            r#"{"error":"Content-Type: application/json required"}"#,
+        ));
+    }
+    if content_length_count != 1 {
+        return Err((
+            "400 Bad Request",
+            r#"{"error":"missing or duplicate Content-Length header"}"#,
+        ));
+    }
+    let Some(cl_raw) = headers.get("content-length") else {
+        return Err(("400 Bad Request", r#"{"error":"missing Content-Length"}"#));
+    };
+    let Ok(cl) = cl_raw.trim().parse::<usize>() else {
+        return Err(("400 Bad Request", r#"{"error":"invalid Content-Length"}"#));
+    };
+    if cl > STUDIO_MAX_BODY_BYTES {
+        return Err((
+            "413 Payload Too Large",
+            r#"{"error":"request body exceeds 16 KiB limit"}"#,
+        ));
+    }
+    let mut buf = vec![0u8; cl];
+    if cl > 0 && reader.read_exact(&mut buf).is_err() {
+        return Err(("400 Bad Request", r#"{"error":"truncated request body"}"#));
+    }
+    Ok(buf)
+}
+
+fn write_worker_json_result<T: serde::Serialize>(
+    stream: &mut TcpStream,
+    res: Result<Result<T, StudioApiError>, mpsc::RecvTimeoutError>,
+) {
+    match res {
+        Ok(Ok(val)) => {
+            if let Ok(json) = serde_json::to_vec(&val) {
+                let _ = write_http_response(stream, "200 OK", "application/json", &json);
+            }
+        }
+        Ok(Err(err)) => {
+            let body = serde_json::json!({ "error": err.message }).to_string();
+            let _ = write_http_response(stream, err.status, "application/json", body.as_bytes());
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let _ = write_http_response(
+                stream,
+                "504 Gateway Timeout",
+                "application/json",
+                br#"{"error":"studio worker timed out"}"#,
+            );
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = write_http_response(
+                stream,
+                "503 Service Unavailable",
+                "application/json",
+                br#"{"error":"studio worker disconnected"}"#,
+            );
+        }
+    }
+}
+
 pub(super) fn handle_client(
     stream: TcpStream,
     token: &str,
@@ -629,6 +738,7 @@ pub(super) fn handle_client_with_timeout(
     let mut header_count = 0usize;
     let mut host_count = 0usize;
     let mut origin_count = 0usize;
+    let mut content_length_count = 0usize;
     loop {
         #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
         let now_inst = Instant::now();
@@ -690,6 +800,8 @@ pub(super) fn handle_client_with_timeout(
             host_count = host_count.saturating_add(1);
         } else if key == "origin" {
             origin_count = origin_count.saturating_add(1);
+        } else if key == "content-length" {
+            content_length_count = content_length_count.saturating_add(1);
         }
         headers.insert(key, v.trim().to_string());
     }
@@ -985,7 +1097,264 @@ pub(super) fn handle_client_with_timeout(
                 },
             }
         }
-        (_, "/" | "/index.html" | "/api/state" | "/api/scrub") => {
+        ("GET", "/api/diff/memory") => {
+            let branch_a = parse_query_param(target, "branch_a")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            let branch_b = parse_query_param(target, "branch_b")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(branch_a);
+            let node_id = parse_query_param(target, "node")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            let (Some(step_a), Some(step_b)) = (
+                parse_query_param(target, "step_a").and_then(|v| v.parse::<u64>().ok()),
+                parse_query_param(target, "step_b").and_then(|v| v.parse::<u64>().ok()),
+            ) else {
+                let _ = write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":"missing or invalid step_a / step_b parameters"}"#,
+                );
+                return;
+            };
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if worker_tx
+                .send(WorkerCommand::DiffMemory {
+                    branch_a,
+                    step_a,
+                    branch_b,
+                    step_b,
+                    node_id,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                let _ = write_http_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    br#"{"error":"studio worker unavailable"}"#,
+                );
+                return;
+            }
+            write_worker_json_result(&mut stream, reply_rx.recv_timeout(scrub_timeout));
+        }
+        ("GET", "/api/diff/vfs") => {
+            let node_id = parse_query_param(target, "node")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            let step_a = parse_query_param(target, "step_a")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let step_b = parse_query_param(target, "step_b")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(u64::MAX);
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if worker_tx
+                .send(WorkerCommand::DiffVfs {
+                    step_a,
+                    step_b,
+                    node_id,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                let _ = write_http_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    br#"{"error":"studio worker unavailable"}"#,
+                );
+                return;
+            }
+            write_worker_json_result(&mut stream, reply_rx.recv_timeout(scrub_timeout));
+        }
+        ("GET", "/api/branches") => {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if worker_tx
+                .send(WorkerCommand::ListBranches { reply: reply_tx })
+                .is_err()
+            {
+                let _ = write_http_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    br#"{"error":"studio worker unavailable"}"#,
+                );
+                return;
+            }
+            write_worker_json_result(&mut stream, reply_rx.recv_timeout(scrub_timeout));
+        }
+        ("POST", "/api/branch/inject") => {
+            let body = match read_bounded_json_body(&mut reader, &headers, content_length_count) {
+                Ok(b) => b,
+                Err((status, msg)) => {
+                    let _ = write_http_response(
+                        &mut stream,
+                        status,
+                        "application/json",
+                        msg.as_bytes(),
+                    );
+                    drain_unread_nonblocking(&mut stream);
+                    return;
+                }
+            };
+            let req: BranchInjectRequest = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg =
+                        serde_json::json!({ "error": format!("invalid JSON: {e}") }).to_string();
+                    let _ = write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        msg.as_bytes(),
+                    );
+                    return;
+                }
+            };
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if worker_tx
+                .send(WorkerCommand::BranchInject {
+                    from_branch: req.from_branch,
+                    at_step: req.at_step,
+                    fault: req.fault,
+                    advance_steps: req.advance_steps,
+                    label: req.label,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                let _ = write_http_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    br#"{"error":"studio worker unavailable"}"#,
+                );
+                return;
+            }
+            let res = reply_rx.recv_timeout(scrub_timeout).map(|inner| {
+                inner.map(|(branch, frame)| serde_json::json!({ "branch": branch, "frame": frame }))
+            });
+            write_worker_json_result(&mut stream, res);
+        }
+        ("POST", "/api/branch/select") => {
+            let body = match read_bounded_json_body(&mut reader, &headers, content_length_count) {
+                Ok(b) => b,
+                Err((status, msg)) => {
+                    let _ = write_http_response(
+                        &mut stream,
+                        status,
+                        "application/json",
+                        msg.as_bytes(),
+                    );
+                    drain_unread_nonblocking(&mut stream);
+                    return;
+                }
+            };
+            let req: BranchSelectRequest = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg =
+                        serde_json::json!({ "error": format!("invalid JSON: {e}") }).to_string();
+                    let _ = write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        msg.as_bytes(),
+                    );
+                    return;
+                }
+            };
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if worker_tx
+                .send(WorkerCommand::BranchSelect {
+                    branch_id: req.branch_id,
+                    step: req.step,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                let _ = write_http_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    br#"{"error":"studio worker unavailable"}"#,
+                );
+                return;
+            }
+            write_worker_json_result(&mut stream, reply_rx.recv_timeout(scrub_timeout));
+        }
+        ("DELETE", "/api/branch") => {
+            let branch_id = if let Some(q) = parse_query_param(target, "id") {
+                match q.parse::<u32>() {
+                    Ok(id) => id,
+                    Err(_) => {
+                        let _ = write_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            br#"{"error":"invalid branch id parameter"}"#,
+                        );
+                        return;
+                    }
+                }
+            } else {
+                let body = match read_bounded_json_body(&mut reader, &headers, content_length_count)
+                {
+                    Ok(b) => b,
+                    Err((status, msg)) => {
+                        let _ = write_http_response(
+                            &mut stream,
+                            status,
+                            "application/json",
+                            msg.as_bytes(),
+                        );
+                        drain_unread_nonblocking(&mut stream);
+                        return;
+                    }
+                };
+                match serde_json::from_slice::<BranchDeleteRequest>(&body) {
+                    Ok(r) => r.branch_id,
+                    Err(e) => {
+                        let msg = serde_json::json!({ "error": format!("invalid JSON: {e}") })
+                            .to_string();
+                        let _ = write_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            msg.as_bytes(),
+                        );
+                        return;
+                    }
+                }
+            };
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if worker_tx
+                .send(WorkerCommand::BranchDelete {
+                    branch_id,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                let _ = write_http_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    br#"{"error":"studio worker unavailable"}"#,
+                );
+                return;
+            }
+            write_worker_json_result(&mut stream, reply_rx.recv_timeout(scrub_timeout));
+        }
+        (
+            _,
+            "/" | "/index.html" | "/api/state" | "/api/scrub" | "/api/diff/memory"
+            | "/api/diff/vfs" | "/api/branches" | "/api/branch/inject" | "/api/branch/select"
+            | "/api/branch",
+        ) => {
             let _ = write_http_response(
                 &mut stream,
                 "405 Method Not Allowed",

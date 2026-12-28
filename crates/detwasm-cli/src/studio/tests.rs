@@ -78,9 +78,9 @@ fn studio_timeline_scrub_and_http_token_gate_work_end_to_end() {
     }
     let after_live = engine.live_snapshot_count();
     assert!(
-        after_live <= engine.core_actor().checkpoints.len(),
+        after_live <= engine.core_actor().branches[&0].checkpoints.len(),
         "Studio leaked snapshots: live={after_live} > cached={}",
-        engine.core_actor().checkpoints.len()
+        engine.core_actor().branches[&0].checkpoints.len()
     );
     assert!(
         after_live <= before_live + 4,
@@ -112,6 +112,7 @@ fn studio_timeline_scrub_and_http_token_gate_work_end_to_end() {
                     let _ = reply.send(engine.scrub(step).map_err(|e| e.to_string()));
                 }
                 WorkerCommand::Shutdown => break,
+                _ => {}
             }
         }
     });
@@ -291,11 +292,14 @@ fn studio_lru_touch_on_hit_moves_checkpoint_to_mru_tail() {
     let mut engine = StudioTimelineEngine::new(&wasm_bytes, Seed64(5), 3, 1, 100, 16 * 1024 * 1024)
         .expect("init studio engine");
     let _ = engine.scrub(80).expect("scrub 80");
-    assert!(engine.core_actor().lru_order.len() >= 3);
+    assert!(engine.core_actor().branches[&0].lru_order.len() >= 3);
     let stride = engine.core_actor().checkpoint_stride;
     // Scrubbing back to `stride` touches it as MRU (tail of lru_order).
     let _ = engine.scrub(stride).expect("scrub to first stride ckpt");
-    assert_eq!(engine.core_actor().lru_order.back().copied(), Some(stride));
+    assert_eq!(
+        engine.core_actor().branches[&0].lru_order.back().copied(),
+        Some(stride)
+    );
 }
 
 fn build_masked_client_ws_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
@@ -549,8 +553,8 @@ fn studio_cached_checkpoints_survive_store_budget_pressure() {
         .snapshots
         .set_memory_budget_bytes(Some(1));
     let _ = engine.scrub(80).expect("scrub 80 under budget pressure");
-    assert!(engine.core_actor().checkpoints.len() >= 3);
-    for (&step, &sid) in &engine.core_actor().checkpoints {
+    assert!(engine.core_actor().branches[&0].checkpoints.len() >= 3);
+    for (&step, &sid) in &engine.core_actor().branches[&0].checkpoints {
         assert!(
             engine.core_actor().cluster.snapshots.get(sid).is_some(),
             "cached checkpoint at step {step} was evicted behind Studio's back"
@@ -562,7 +566,7 @@ fn studio_cached_checkpoints_survive_store_budget_pressure() {
     // Lowering Studio's own LRU cap must release both refs so live snapshots stay bounded.
     engine.core_actor_mut().max_checkpoints = 4;
     let _ = engine.scrub(100).expect("scrub 100 with small cache cap");
-    assert!(engine.live_snapshot_count() <= engine.core_actor().checkpoints.len());
+    assert!(engine.live_snapshot_count() <= engine.core_actor().branches[&0].checkpoints.len());
 }
 
 #[test]
@@ -920,4 +924,176 @@ fn f2_f3_f5_studio_ui_ignored_flags_and_strict_origin_and_scrub() {
         "got: {wrong_port_origin}"
     );
     srv.join().unwrap();
+}
+
+#[test]
+fn studio_multi_branch_inject_select_delete_and_memory_diff() {
+    let wasm = std::fs::read(workspace_root().join("guests/kv_raft.wasm")).unwrap();
+    let mut engine = StudioTimelineEngine::new(&wasm, Seed64(7), 2, 0, 80, 16 * 1024 * 1024)
+        .expect("build studio engine");
+
+    let root_f20 = engine.scrub(20).expect("scrub root 20");
+    assert_eq!(engine.list_branches().unwrap().branches.len(), 1);
+
+    // VFS diff must honestly return 501 Not Implemented in Core Actor mode.
+    let vfs_err = engine.diff_vfs(0, 20, 0).unwrap_err();
+    assert_eq!(vfs_err.status, "501 Not Implemented");
+
+    // Fork branch 1 at step 10 with IsolateNode(0), advancing 10 steps to step 20.
+    let (b1, _b1_frame) = engine
+        .branch_inject(
+            0,
+            10,
+            StudioInjectedFault::IsolateNode { node_id: 0 },
+            10,
+            Some("iso-n0".into()),
+        )
+        .expect("fork branch 1");
+    assert_eq!(b1.id, 1);
+    assert_eq!(b1.parent_id, Some(0));
+    assert_eq!(b1.fork_step, 10);
+    assert_eq!(engine.list_branches().unwrap().branches.len(), 2);
+
+    // Fork child branch 2 from branch 1 at step 15.
+    let (b2, _) = engine
+        .branch_inject(1, 15, StudioInjectedFault::HealAllPartitions, 5, None)
+        .expect("fork branch 2");
+    assert_eq!(b2.parent_id, Some(1));
+
+    // Cannot delete root 0 or branch 1 while child branch 2 exists.
+    assert_eq!(engine.branch_delete(0).unwrap_err().status, "409 Conflict");
+    assert_eq!(engine.branch_delete(1).unwrap_err().status, "409 Conflict");
+
+    // Memory diff between step 0 and step 20 on root branch 0 succeeds with bounded response.
+    let mem_diff = engine
+        .diff_memory(0, 0, 0, 20, 0)
+        .expect("memory diff root 0..20");
+    assert_eq!(mem_diff.node_id, 0);
+    assert!(mem_diff.pages.len() <= STUDIO_MEM_DIFF_MAX_PAGES);
+
+    // Switching back to root branch 0 reproduces identical step 20 Merkle root (zero sibling bleed).
+    let root_f20_again = engine.branch_select(0, Some(20)).expect("select root 20");
+    assert_eq!(root_f20_again.merkle_root, root_f20.merkle_root);
+
+    // Delete leaf branch 2, then branch 1 cleanly.
+    let after_del2 = engine.branch_delete(2).expect("delete leaf b2");
+    assert_eq!(after_del2.branches.len(), 2);
+    let after_del1 = engine.branch_delete(1).expect("delete b1");
+    assert_eq!(after_del1.branches.len(), 1);
+}
+
+#[test]
+fn studio_http_bounded_post_body_and_branch_endpoints() {
+    let wasm = std::fs::read(workspace_root().join("guests/kv_raft.wasm")).unwrap();
+    let mut engine =
+        StudioTimelineEngine::new(&wasm, Seed64(11), 2, 0, 60, 16 * 1024 * 1024).expect("engine");
+    let init_frame = engine.scrub(0).expect("init scrub");
+    let latest_frame = Arc::new(Mutex::new(init_frame));
+    let (worker_tx, worker_rx) = mpsc::channel();
+    let lf_worker = Arc::clone(&latest_frame);
+    let worker = std::thread::spawn(move || run_studio_worker(engine, worker_rx, lf_worker));
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let token = "testtoken1234567890abcdef".to_string();
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    let send_raw = |raw_req: String| -> String {
+        let l = listener.try_clone().unwrap();
+        let tok = token.clone();
+        let tx = worker_tx.clone();
+        let lf = Arc::clone(&latest_frame);
+        let sd = Arc::clone(&shutdown);
+        let srv = std::thread::spawn(move || {
+            let (conn, _) = l.accept().unwrap();
+            handle_client(conn, &tok, &tx, &lf, &sd);
+        });
+        let mut cli = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        cli.write_all(raw_req.as_bytes()).unwrap();
+        cli.flush().unwrap();
+        let mut resp = String::new();
+        cli.read_to_string(&mut resp).unwrap();
+        srv.join().unwrap();
+        resp
+    };
+
+    // 1. 415 Unsupported Media Type when Content-Type != application/json
+    let r_415 = send_raw(format!(
+        "POST /api/branch/inject?token={token} HTTP/1.1
+Host: 127.0.0.1:{port}
+Content-Type: text/plain
+Content-Length: 2
+
+{{}}"
+    ));
+    assert!(r_415.starts_with("HTTP/1.1 415 "), "got: {r_415}");
+
+    // 2. 501 Not Implemented on Transfer-Encoding: chunked
+    let r_te = send_raw(format!(
+        "POST /api/branch/inject?token={token} HTTP/1.1
+Host: 127.0.0.1:{port}
+Content-Type: application/json
+Transfer-Encoding: chunked
+
+0
+
+"
+    ));
+    assert!(r_te.starts_with("HTTP/1.1 501 "), "got: {r_te}");
+
+    // 3. 413 Payload Too Large when Content-Length > 16 KiB
+    let r_413 = send_raw(format!(
+        "POST /api/branch/inject?token={token} HTTP/1.1
+Host: 127.0.0.1:{port}
+Content-Type: application/json
+Content-Length: 20000
+
+"
+    ));
+    assert!(r_413.starts_with("HTTP/1.1 413 "), "got: {r_413}");
+
+    // 4. 200 OK on POST /api/branch/inject (verifying BufReader preserves body bytes!)
+    let body = r#"{"from_branch":0,"at_step":5,"fault":{"kind":"isolate_node","node_id":0},"advance_steps":5}"#;
+    let r_ok = send_raw(format!(
+        "POST /api/branch/inject?token={token} HTTP/1.1
+Host: 127.0.0.1:{port}
+Content-Type: application/json
+Content-Length: {}
+
+{body}",
+        body.len()
+    ));
+    assert!(r_ok.starts_with("HTTP/1.1 200 OK"), "got: {r_ok}");
+    assert!(r_ok.contains(r#""id":1"#), "got: {r_ok}");
+
+    // 5. 200 OK on GET /api/branches & GET /api/diff/memory
+    let r_br = send_raw(format!(
+        "GET /api/branches?token={token} HTTP/1.1
+Host: 127.0.0.1:{port}
+
+"
+    ));
+    assert!(r_br.starts_with("HTTP/1.1 200 OK"), "got: {r_br}");
+    assert!(r_br.contains(r#""active_branch":1"#), "got: {r_br}");
+
+    let r_mem = send_raw(format!(
+        "GET /api/diff/memory?token={token}&branch_a=0&step_a=0&branch_b=1&step_b=10&node=0 HTTP/1.1
+Host: 127.0.0.1:{port}
+
+"
+    ));
+    assert!(r_mem.starts_with("HTTP/1.1 200 OK"), "got: {r_mem}");
+    assert!(r_mem.contains(r#""total_differing_pages""#), "got: {r_mem}");
+
+    // 6. 501 Not Implemented on GET /api/diff/vfs in Core Actor mode
+    let r_vfs = send_raw(format!(
+        "GET /api/diff/vfs?token={token}&step_a=0&step_b=10&node=0 HTTP/1.1
+Host: 127.0.0.1:{port}
+
+"
+    ));
+    assert!(r_vfs.starts_with("HTTP/1.1 501 "), "got: {r_vfs}");
+
+    let _ = worker_tx.send(WorkerCommand::Shutdown);
+    worker.join().unwrap();
 }

@@ -4345,7 +4345,12 @@ pub fn run_wasip2_manifest(
 
     let shared_handle = cluster.shared_handle();
     let prior_assertions_handle = cluster.prior_assertions.clone();
-    let (outcomes, _, final_socks) = cluster.run(manifest.max_rounds)?;
+    let (outcomes, final_vfs_vec, final_socks) = cluster.run(manifest.max_rounds)?;
+    let final_vfs_snapshots: Vec<(NodeId, crate::vfs::DetVfsSnapshot)> = outcomes
+        .iter()
+        .zip(final_vfs_vec.iter())
+        .map(|(o, v)| (o.node_id, v.snapshot()))
+        .collect();
     let final_sockets_merkle = final_socks.merkle_root();
     let mut trace_entries = std::mem::take(&mut shared_handle.lock().unwrap().trace_events);
     if trace_entries.is_empty() {
@@ -4367,6 +4372,7 @@ pub fn run_wasip2_manifest(
         trace_entries,
         prior_assertions: prior_assertions_handle.lock().unwrap().clone(),
         coverage_summary: None,
+        final_vfs_snapshots,
     };
     report.coverage_summary = crate::wasi_fuzz::aggregate_cluster_coverage(&report);
     Ok(report)

@@ -5,7 +5,7 @@
 //! - Binds strictly to `127.0.0.1`.
 //! - Generates a 128-bit session token from OS entropy and enforces constant-time `?token=` checks.
 //! - Confines artifact/Wasm paths strictly inside canonicalized `--workspace-root`.
-//! - Decouples deterministic simulation onto a worker thread with a `Revolve`-guided CoW checkpoint
+//! - Decouples deterministic simulation onto a worker thread with a uniform-stride + Braid exponential-recency CoW checkpoint
 //!   cache (`<= 512 MiB` budget) for `< 20 ms` interactive timeline scrubbing and 15 Hz RFC 6455
 //!   WebSocket diff streaming.
 
@@ -43,6 +43,168 @@ pub const STUDIO_MAX_TOTAL_HEADER_BYTES: usize = 16 * 1024;
 
 /// Maximum concurrent HTTP/WebSocket client handler threads.
 pub const STUDIO_MAX_CONCURRENT_CLIENTS: usize = 64;
+
+/// Maximum number of concurrent simulation branches allowed in a Studio session.
+pub const STUDIO_MAX_BRANCHES: usize = 16;
+
+/// Hard ceiling on HTTP `POST`/`DELETE` JSON request body length (`16 KiB`).
+pub const STUDIO_MAX_BODY_BYTES: usize = 16 * 1024;
+
+/// Maximum number of differing 4 KiB pages returned in a single `/api/diff/memory` response.
+pub const STUDIO_MEM_DIFF_MAX_PAGES: usize = 32;
+
+/// Structured HTTP error returned by Studio worker commands with an exact HTTP status line.
+#[derive(Debug, Clone)]
+pub struct StudioApiError {
+    /// HTTP status line (e.g. `"501 Not Implemented"`, `"400 Bad Request"`, `"409 Conflict"`).
+    pub status: &'static str,
+    /// Human-readable diagnostic message.
+    pub message: String,
+}
+
+impl StudioApiError {
+    /// Creates a `400 Bad Request` error.
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self {
+            status: "400 Bad Request",
+            message: msg.into(),
+        }
+    }
+    /// Creates a `404 Not Found` error.
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self {
+            status: "404 Not Found",
+            message: msg.into(),
+        }
+    }
+    /// Creates a `409 Conflict` error.
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self {
+            status: "409 Conflict",
+            message: msg.into(),
+        }
+    }
+    /// Creates an honest `501 Not Implemented` error when a feature is unavailable in the active mode.
+    pub fn not_implemented(msg: impl Into<String>) -> Self {
+        Self {
+            status: "501 Not Implemented",
+            message: msg.into(),
+        }
+    }
+    /// Creates a `500 Internal Server Error`.
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self {
+            status: "500 Internal Server Error",
+            message: msg.into(),
+        }
+    }
+}
+
+/// Interactive fault injected by the user when forking a timeline branch in Studio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StudioInjectedFault {
+    /// Isolate `node_id` from all peers immediately at the fork step.
+    IsolateNode {
+        /// Target node ID.
+        node_id: u32,
+    },
+    /// Heal all active network partitions immediately at the fork step.
+    HealAllPartitions,
+    /// Crash `node_id` immediately with an optional deterministic restart delay in ms.
+    CrashNode {
+        /// Target node ID.
+        node_id: u32,
+        /// Delay before node incarnation + 1 reboots (ms).
+        #[serde(default = "default_crash_restart_delay_ms")]
+        restart_delay_ms: u64,
+    },
+}
+
+fn default_crash_restart_delay_ms() -> u64 {
+    50
+}
+
+/// Metadata describing a single timeline branch in Studio's branch DAG.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudioBranchInfo {
+    /// Dense branch identifier (`0` = root branch).
+    pub id: u32,
+    /// Parent branch identifier (`None` for root).
+    pub parent_id: Option<u32>,
+    /// Simulation step at which this branch forked from `parent_id`.
+    pub fork_step: u64,
+    /// Human-readable branch label.
+    pub label: String,
+    /// Interactive faults injected on this branch.
+    pub injected_faults: Vec<StudioInjectedFault>,
+    /// Maximum scrubbed step reached on this branch.
+    pub max_step: u64,
+    /// Whether this branch is currently selected.
+    pub active: bool,
+}
+
+/// Response payload for `GET /api/branches`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudioBranchListResponse {
+    /// Currently selected branch ID.
+    pub active_branch: u32,
+    /// All live branches in deterministic ID order.
+    pub branches: Vec<StudioBranchInfo>,
+}
+
+/// Single 4 KiB page diff hunk inside [`StudioMemDiffResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudioMemPageDiff {
+    /// Zero-based 4 KiB page index.
+    pub page_index: usize,
+    /// Byte offset of the page start in linear memory (`page_index * 4096`).
+    pub byte_offset: usize,
+    /// Byte offset of the first differing byte inside this page.
+    pub first_diff_offset: usize,
+    /// Length of the hex preview window (capped to 128 bytes per page for compact payloads).
+    pub diff_len: usize,
+    /// Lowercase hex preview of bytes in `(branch_a, step_a)`.
+    pub before_hex: String,
+    /// Lowercase hex preview of bytes in `(branch_b, step_b)`.
+    pub after_hex: String,
+}
+
+/// Response payload for `GET /api/diff/memory`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudioMemDiffResponse {
+    /// Source branch ID (`A`).
+    pub branch_a: u32,
+    /// Source step (`A`).
+    pub step_a: u64,
+    /// Target branch ID (`B`).
+    pub branch_b: u32,
+    /// Target step (`B`).
+    pub step_b: u64,
+    /// Inspected node ID.
+    pub node_id: u32,
+    /// Total number of differing 4 KiB pages before capping.
+    pub total_differing_pages: usize,
+    /// `true` when `pages` was capped at [`STUDIO_MEM_DIFF_MAX_PAGES`].
+    pub truncated: bool,
+    /// Bounded list of differing page hunks.
+    pub pages: Vec<StudioMemPageDiff>,
+    /// Number of differing Wasm mutable globals on `node_id`.
+    pub global_diffs: usize,
+}
+
+/// Response payload for `GET /api/diff/vfs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudioVfsDiffResponse {
+    /// Source step (`A`).
+    pub step_a: u64,
+    /// Target step (`B`).
+    pub step_b: u64,
+    /// Inspected node ID.
+    pub node_id: u32,
+    /// Bounded deterministic VFS diff between the two snapshots.
+    pub diff: detwasm_runtime::DetVfsDiff,
+}
 
 /// Compact per-node CoW linear-memory and Wasm global diff summary for Studio inspection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -749,6 +749,8 @@ pub struct WasiClusterReport {
     pub prior_assertions: detwasm_sim::AssertionMatrix,
     /// Aggregated cluster-wide bytecode coverage summary when coverage instrumentation is enabled.
     pub coverage_summary: Option<detwasm_types::CoverageSummary>,
+    /// Final per-node VFS snapshots captured at cluster completion for Studio VFS diffing.
+    pub final_vfs_snapshots: Vec<(NodeId, crate::vfs::DetVfsSnapshot)>,
 }
 
 /// Normalizes `restart_args` so callers can pass either full argv (`["guest.wasm", "recover"]`)

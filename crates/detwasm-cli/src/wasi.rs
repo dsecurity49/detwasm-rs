@@ -351,6 +351,7 @@ fn check_manifest_violation(
                 trace_entries: Vec::new(),
                 prior_assertions: detwasm_sim::AssertionMatrix::default(),
                 coverage_summary: None,
+                final_vfs_snapshots: Vec::new(),
             };
             return Ok((empty, Some(format!("GUEST TRAP: {summary}"))));
         }
@@ -361,6 +362,7 @@ fn check_manifest_violation(
                 trace_entries: Vec::new(),
                 prior_assertions: detwasm_sim::AssertionMatrix::default(),
                 coverage_summary: None,
+                final_vfs_snapshots: Vec::new(),
             };
             return Ok((empty, Some(format!("CLUSTER DEADLOCK: {msg}"))));
         }
@@ -2090,6 +2092,7 @@ mod cli_unit_tests {
             trace_entries: Vec::new(),
             prior_assertions: detwasm_sim::AssertionMatrix::default(),
             coverage_summary: None,
+            final_vfs_snapshots: Vec::new(),
         };
 
         // Healthy stabilization during the post-fault healing tail passes.
@@ -2170,6 +2173,7 @@ mod cli_unit_tests {
             trace_entries: Vec::new(),
             prior_assertions: detwasm_sim::AssertionMatrix::default(),
             coverage_summary: None,
+                final_vfs_snapshots: Vec::new(),
         };
         let multi_err = evaluate_manifest_liveness(&manifest, &multi)
             .expect("node 1 unhealthy must not be masked by node 0 ok=true");
@@ -2194,6 +2198,7 @@ mod cli_unit_tests {
             trace_entries: Vec::new(),
             prior_assertions: detwasm_sim::AssertionMatrix::default(),
             coverage_summary: None,
+            final_vfs_snapshots: Vec::new(),
         };
         let early_err = evaluate_manifest_liveness(&manifest, &crashed_early)
             .expect("pre-fault non-zero exit must fail liveness");
