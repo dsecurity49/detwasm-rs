@@ -66,3 +66,11 @@ jobs:
           cargo run --locked -p detwasm-runtime --example guided_swarm_benchmark
           cargo run --locked -p detwasm-runtime --example v04_oss_targets_showcase
           cargo run --locked -p detwasm-cli -- validate guests/tinygo_wasip2_kv/cluster.json
+
+      - name: Build and verify real OSS WASI P2 redb showcase
+        run: |
+          cargo build --manifest-path guests/wasip2_redb_kv/Cargo.toml --target wasm32-wasip2 --release --target-dir target/guest_builds/wasip2_redb_kv
+          cargo run --locked -p detwasm-cli -- validate guests/wasip2_redb_kv/cluster.json
+          cargo run --locked -p detwasm-cli -- cluster guests/wasip2_redb_kv/cluster.json --check-isolation --check-determinism
+          cargo run --locked -p detwasm-cli -- pathfinder target/guest_builds/wasip2_redb_kv/wasm32-wasip2/release/wasip2-redb-kv.wasm --workload-arg workload --recover-arg recover --fuel 100000000
+          cargo run --locked -p detwasm-cli -- cluster guests/wasip2_redb_kv/cluster.json --guided --cmplog --ortho-seed --seeds 2

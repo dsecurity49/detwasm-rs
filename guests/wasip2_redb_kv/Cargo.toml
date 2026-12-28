@@ -1,0 +1,15 @@
+[package]
+name = "wasip2-redb-kv"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+redb = { version = "5", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
