@@ -1162,7 +1162,8 @@ impl clocks::system_clock::Host for DetWasiHttpP3Host {
     fn now(&mut self) -> wasmtime::Result<clocks::system_clock::Instant> {
         let ns = DET_WALL_EPOCH_SECS
             .saturating_mul(1_000_000_000)
-            .saturating_add(self.router.lock().unwrap().now.0);
+            .saturating_add(self.router.lock().unwrap().now.0)
+            .saturating_add(self.local_clock_advance_ns);
         Ok(clocks::system_clock::Instant {
             seconds: (ns / 1_000_000_000) as i64,
             nanoseconds: (ns % 1_000_000_000) as u32,

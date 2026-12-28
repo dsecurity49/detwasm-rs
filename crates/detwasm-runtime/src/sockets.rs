@@ -1191,9 +1191,14 @@ impl DetSocketHub {
                         .map(|p| (p.owner, p.options.hop_limit))
                 })
                 .is_some_and(|(src_owner, hop_limit)| src_owner != dst_owner && hop_limit <= 1);
+            let fallback_src_owner = self
+                .sockets
+                .get(&id)
+                .and_then(|st| st.pending_rst.map(|(_, src)| src));
             let data_blocked_or_clogged = peer_hop_expired
                 || peer_opt
                     .and_then(|pid| self.sockets.get(&pid).map(|p| p.owner))
+                    .or(fallback_src_owner)
                     .is_some_and(|src_owner| {
                         self.is_link_blocked(src_owner, dst_owner)
                             || self.is_link_clogged(src_owner, dst_owner, now)
@@ -1448,7 +1453,11 @@ impl DetSocketHub {
                         return None;
                     }
                     if let TcpPhase::Connected { peer, .. } = st.phase
-                        && let Some(src_owner) = self.sockets.get(&peer).map(|p| p.owner)
+                        && let Some(src_owner) = self
+                            .sockets
+                            .get(&peer)
+                            .map(|p| p.owner)
+                            .or_else(|| st.pending_rst.map(|(_, src)| src))
                     {
                         if self.is_link_blocked(src_owner, st.owner) {
                             return None;
@@ -2127,25 +2136,28 @@ impl DetSocketHub {
         }
         let mut delay_ns = self.default_delay_ns;
         let mut to_write = data.len().min(avail);
-        if !delivery_held && src_owner != dst_owner {
-            if self.tcp_pathology.max_jitter_ns > 0 {
-                let jitter = self
-                    .pathology_rng
-                    .gen_range_u64(0, self.tcp_pathology.max_jitter_ns);
-                delay_ns = delay_ns.saturating_add(jitter);
+        if src_owner != dst_owner {
+            if !delivery_held {
+                if self.tcp_pathology.max_jitter_ns > 0 {
+                    let jitter = self
+                        .pathology_rng
+                        .gen_range_u64(0, self.tcp_pathology.max_jitter_ns);
+                    delay_ns = delay_ns.saturating_add(jitter);
+                }
+                // HotOS '17 Pareto heavy-tail latency: bit-exact fixed-point integer math (zero libm).
+                if self.grey_failure.pareto_scale_ns > 0 && self.grey_failure.pareto_max_ns > 0 {
+                    let u_bits = self.pathology_rng.next_u64() | 1;
+                    let tail = sample_pareto_tail_ns(
+                        u_bits,
+                        self.grey_failure.pareto_scale_ns,
+                        self.grey_failure.pareto_alpha_x100,
+                        self.grey_failure.pareto_max_ns,
+                    );
+                    delay_ns = delay_ns.saturating_add(tail);
+                }
             }
-            // HotOS '17 Pareto heavy-tail latency: bit-exact fixed-point integer math (zero libm).
-            if self.grey_failure.pareto_scale_ns > 0 && self.grey_failure.pareto_max_ns > 0 {
-                let u_bits = self.pathology_rng.next_u64() | 1;
-                let tail = sample_pareto_tail_ns(
-                    u_bits,
-                    self.grey_failure.pareto_scale_ns,
-                    self.grey_failure.pareto_alpha_x100,
-                    self.grey_failure.pareto_max_ns,
-                );
-                delay_ns = delay_ns.saturating_add(tail);
-            }
-            // Per-link token-bucket bandwidth congestion limiting.
+            // Per-link token-bucket bandwidth congestion limiting (always charged so partitioned
+            // writes cannot bypass link bandwidth limits upon healing).
             if self.grey_failure.bandwidth_bytes_per_sec > 0 {
                 let burst = (self.grey_failure.burst_bytes as u64).max(1);
                 let bucket =
@@ -2169,7 +2181,8 @@ impl DetSocketHub {
                 bucket.tokens = bucket.tokens.saturating_sub(allowed as u64);
                 to_write = allowed;
             }
-            if self.tcp_pathology.clog_prob_ppm > 0
+            if !delivery_held
+                && self.tcp_pathology.clog_prob_ppm > 0
                 && self.tcp_pathology.clog_duration_ns > 0
                 && self
                     .pathology_rng

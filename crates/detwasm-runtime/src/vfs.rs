@@ -561,6 +561,7 @@ pub struct DetVfs {
     volatile_healed_sectors: BTreeSet<(u64, usize)>,
     /// Operation-time write payloads keyed by `persistence_log` index for exact Pathfinder replay.
     persistence_write_bytes: BTreeMap<usize, Vec<u8>>,
+    persistence_write_bytes_total: usize,
     /// Operation-time inode IDs keyed by `persistence_log` index for exact SyncFile barrier matching.
     persistence_op_inodes: BTreeMap<usize, u64>,
     /// `persistence_log` indices of writes discarded by phantom sync or fsyncgate EIO.
@@ -621,6 +622,7 @@ impl DetVfs {
             pending_dir_renames: BTreeMap::new(),
             volatile_healed_sectors: BTreeSet::new(),
             persistence_write_bytes: BTreeMap::new(),
+            persistence_write_bytes_total: 0,
             persistence_op_inodes: BTreeMap::new(),
             persistence_discarded_ops: BTreeSet::new(),
             durable_times: BTreeMap::new(),
@@ -763,6 +765,7 @@ impl DetVfs {
     pub fn clear_persistence_log(&mut self) {
         self.persistence_log.clear();
         self.persistence_write_bytes.clear();
+        self.persistence_write_bytes_total = 0;
         self.persistence_op_inodes.clear();
         self.persistence_discarded_ops.clear();
     }
@@ -988,6 +991,8 @@ impl DetVfs {
         self.pending_dir_renames = snap.pending_dir_renames.clone();
         self.volatile_healed_sectors = snap.volatile_healed_sectors.clone();
         self.persistence_write_bytes = snap.persistence_write_bytes.clone();
+        self.persistence_write_bytes_total =
+            self.persistence_write_bytes.values().map(Vec::len).sum();
         self.persistence_op_inodes = snap.persistence_op_inodes.clone();
         self.persistence_discarded_ops = snap.persistence_discarded_ops.clone();
         self.durable_times = snap.durable_times.clone();
@@ -1007,7 +1012,10 @@ impl DetVfs {
             *cnt = cnt.saturating_sub(1);
             if *cnt == 0 {
                 self.open_inode_refs.remove(&ino);
-                self.orphan_inodes.remove(&ino);
+                if self.orphan_inodes.remove(&ino).is_some() {
+                    self.corrupted_sectors.retain(|&(i, _), _| i != ino);
+                    self.volatile_healed_sectors.retain(|&(i, _)| i != ino);
+                }
                 self.orphan_times.remove(&ino);
             }
         }
@@ -2247,11 +2255,21 @@ impl DetVfs {
         self.stamp_modified(&p);
         self.propagate_hardlink_peers(&p);
         if self.persistence_log_enabled {
-            let retained: usize = self.persistence_write_bytes.values().map(Vec::len).sum();
-            if retained.saturating_add(effective_len) <= MAX_PERSISTENCE_WRITE_BYTES {
+            if self.persistence_write_bytes_total == 0 && !self.persistence_write_bytes.is_empty() {
+                self.persistence_write_bytes_total =
+                    self.persistence_write_bytes.values().map(Vec::len).sum();
+            }
+            if self
+                .persistence_write_bytes_total
+                .saturating_add(effective_len)
+                <= MAX_PERSISTENCE_WRITE_BYTES
+            {
                 let log_idx = self.persistence_log.len();
                 self.persistence_write_bytes
                     .insert(log_idx, bytes[..effective_len].to_vec());
+                self.persistence_write_bytes_total = self
+                    .persistence_write_bytes_total
+                    .saturating_add(effective_len);
             }
         }
         self.record_op(PersistenceOp::Write {
@@ -3722,6 +3740,7 @@ impl DetVfs {
         self.volatile_healed_sectors.clear();
         self.persistence_log.clear();
         self.persistence_write_bytes.clear();
+        self.persistence_write_bytes_total = 0;
         self.persistence_op_inodes.clear();
         self.persistence_discarded_ops.clear();
 
@@ -3914,6 +3933,7 @@ impl DetVfs {
         self.pending_dir_renames.clear();
         self.persistence_log.clear();
         self.persistence_write_bytes.clear();
+        self.persistence_write_bytes_total = 0;
         self.persistence_op_inodes.clear();
         self.persistence_discarded_ops.clear();
     }
@@ -3955,6 +3975,12 @@ impl DetVfs {
             }
         }
 
+        let clean_profile =
+            if self.disk_faults.persistence_profile == PersistenceProfile::XfsReorder {
+                PersistenceProfile::StrictPosix
+            } else {
+                self.disk_faults.persistence_profile
+            };
         // 1. Clean power loss (all unfsynced dirty sectors rolled back)
         {
             let mut v = self.clone();
@@ -3965,7 +3991,7 @@ impl DetVfs {
                     torn_write_prob_ppm: 0,
                     drop_unfsynced_creates: true,
                     require_parent_dir_sync: false,
-                    persistence_profile: self.disk_faults.persistence_profile,
+                    persistence_profile: clean_profile,
                     ..Default::default()
                 },
             );

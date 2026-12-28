@@ -1129,6 +1129,7 @@ impl WasmActorNode {
                     }
                     // POSIX `si_code` values for invalid permissions on mapped memory
                     // (not exported uniformly across all `libc` target versions).
+                    #[cfg(target_os = "linux")]
                     const POSIX_SEGV_ACCERR: libc::c_int = 2;
                     #[cfg(target_os = "linux")]
                     let is_write_sig =
