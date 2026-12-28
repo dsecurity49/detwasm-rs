@@ -186,7 +186,7 @@ runs:
         if [ -n "${INPUT_EXTRA_ARGS}" ]; then
           if command -v python3 >/dev/null 2>&1; then
             EXTRA_TMP="$(mktemp)"
-            if ! python3 -c 'import os, shlex, sys; [sys.stdout.buffer.write(t.encode("utf-8") + b"\0") for t in shlex.split(os.environ["INPUT_EXTRA_ARGS"])]' > "${EXTRA_TMP}"; then
+            if ! python3 -c 'import os, shlex, sys; [sys.stdout.buffer.write(t.encode("utf-8") + b"\0") for t in [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t for t in shlex.split(os.environ["INPUT_EXTRA_ARGS"], posix=False)]]' > "${EXTRA_TMP}"; then
               rm -f "${EXTRA_TMP}"
               echo "::error::Failed to parse extra-args (check for unclosed quotes)"
               exit 2

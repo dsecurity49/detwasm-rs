@@ -1013,8 +1013,12 @@ impl DetVfs {
             if *cnt == 0 {
                 self.open_inode_refs.remove(&ino);
                 if self.orphan_inodes.remove(&ino).is_some() {
-                    self.corrupted_sectors.retain(|&(i, _), _| i != ino);
-                    self.volatile_healed_sectors.retain(|&(i, _)| i != ino);
+                    let has_durable_ref = self.durable_path_inodes.values().any(|&i| i == ino)
+                        || self.inodes.values().any(|&i| i == ino);
+                    if !has_durable_ref {
+                        self.corrupted_sectors.retain(|&(i, _), _| i != ino);
+                        self.volatile_healed_sectors.retain(|&(i, _)| i != ino);
+                    }
                 }
                 self.orphan_times.remove(&ino);
             }
@@ -3336,10 +3340,34 @@ impl DetVfs {
                     let payload = if was_replaced_durable
                         && self.disk_faults.persistence_profile == PersistenceProfile::Ext4Ordered
                     {
-                        self.cache_files
-                            .get(&p)
-                            .map(|cf| cf.data.clone())
-                            .unwrap_or_default()
+                        if let Some(cf) = self.cache_files.get(&p) {
+                            let mut buf = cf.data.clone();
+                            if !cf.phantom_lost_sectors.is_empty() {
+                                let base = self.durable_inodes.get(&ino);
+                                for &sec in &cf.phantom_lost_sectors {
+                                    let s = sec.saturating_mul(SECTOR_SIZE);
+                                    if s >= buf.len() {
+                                        continue;
+                                    }
+                                    let e = s.saturating_add(SECTOR_SIZE).min(buf.len());
+                                    if let Some(b) = base
+                                        && s < b.len()
+                                    {
+                                        let be = e.min(b.len());
+                                        let copy_len = be - s;
+                                        buf[s..s + copy_len].copy_from_slice(&b[s..be]);
+                                        if copy_len < e - s {
+                                            buf[s + copy_len..e].fill(0);
+                                        }
+                                    } else {
+                                        buf[s..e].fill(0);
+                                    }
+                                }
+                            }
+                            buf
+                        } else {
+                            Vec::new()
+                        }
                     } else {
                         Vec::new()
                     };
@@ -3360,8 +3388,9 @@ impl DetVfs {
                             && self.disk_faults.persistence_profile
                                 == PersistenceProfile::Ext4Ordered
                         {
-                            cf.dirty_sectors.clear();
-                            cf.size_dirty = false;
+                            cf.dirty_sectors
+                                .retain(|s| cf.phantom_lost_sectors.contains(s));
+                            cf.size_dirty = !cf.phantom_lost_sectors.is_empty();
                         }
                     }
                     promoted_rename = true;

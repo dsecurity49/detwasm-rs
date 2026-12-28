@@ -115,17 +115,28 @@ impl ReproArtifact {
         let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("repro");
         let pid = std::process::id();
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".{stem}.{pid}.{seq}.tmp"));
+        let suffix = format!(".{pid}.{seq}.tmp");
+        let max_stem = 255usize.saturating_sub(1 + suffix.len());
+        let mut short_stem = stem;
+        if short_stem.len() > max_stem {
+            let mut end = max_stem;
+            while end > 0 && !short_stem.is_char_boundary(end) {
+                end -= 1;
+            }
+            short_stem = &short_stem[..end];
+        }
+        let tmp = parent.join(format!(".{short_stem}{suffix}"));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         let write_res = (|| -> Result<(), DetError> {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
             serde_json::to_writer_pretty(&mut f, self)
                 .map_err(|e| DetError::Simulation(format!("save repro: {e}")))?;
             f.sync_all()?;
             Ok(())
         })();
+        drop(f);
         if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);

@@ -138,6 +138,7 @@
   let maxSteps = 100;
   let currentStep = 0;
   let eventRows = [];
+  let renderGen = 0;
 
   function renderFrame(frame) {
     if (frame.heartbeat_seq !== undefined) {
@@ -147,12 +148,14 @@
       return;
     }
     if (frame.frame_type === "delta" && frame.step < currentStep) {
+      const gen = renderGen;
       fetch(`/api/state?token=${encodeURIComponent(token)}`)
         .then((r) => (r.ok ? r.json() : null))
-        .then((full) => { if (full) renderFrame(full); })
+        .then((full) => { if (full && gen === renderGen) renderFrame(full); })
         .catch(() => {});
       return;
     }
+    renderGen += 1;
     currentStep = frame.step;
     if (typeof frame.max_steps === "number" && frame.max_steps > 0) {
       maxSteps = frame.max_steps;

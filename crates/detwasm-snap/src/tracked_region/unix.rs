@@ -1194,11 +1194,18 @@ impl TrackedRegion {
     /// If any run fails (for example `ENOMEM` under VMA exhaustion), rolls back to
     /// `PROT_READ | PROT_WRITE` and degrades cleanly to zero-trap full-scan page diffing.
     pub fn rearm_os_pages_readonly(&self, sorted_os_pages: &[usize]) -> io::Result<()> {
+        let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(target_os = "linux")]
         if self.pagemap_scan.is_some() {
+            let active_pages = self.active_len() >> self.os_page_shift;
+            if sorted_os_pages.iter().any(|&p| p >= active_pages) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "rearm_os_pages_readonly page index out of active bounds",
+                ));
+            }
             return Ok(());
         }
-        let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
         match self.rearm_os_pages_readonly_locked(sorted_os_pages)? {
             RearmOutcome::Armed => Ok(()),
             RearmOutcome::DegradedAfterRollback(err) => Err(err),

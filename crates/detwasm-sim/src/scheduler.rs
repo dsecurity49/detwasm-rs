@@ -241,7 +241,8 @@ impl UrwState {
                 .remaining_per_node
                 .get(node_idx as usize)
                 .copied()
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .max(1);
             total_weight = total_weight.saturating_add(w);
         }
         let use_uniform = total_weight == 0;
@@ -261,6 +262,7 @@ impl UrwState {
                     .get(node_idx as usize)
                     .copied()
                     .unwrap_or(0)
+                    .max(1)
             };
             if r < w {
                 return cand_idx;
