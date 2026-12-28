@@ -97,6 +97,19 @@
   }
   button:hover { border-color: var(--accent); color: var(--accent); }
   input[type=range] { flex: 1; accent-color: var(--accent); }
+  .toolbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 14px; background:#0d131d; border-bottom:1px solid #243044; font-size:12px; }
+  .toolbar select, .toolbar input[type=number] { background:#111722; color:#e6edf3; border:1px solid #243044; border-radius:4px; padding:3px 6px; font:inherit; width:84px; }
+  .toolbar select { width:auto; }
+  #branchCanvas { width:100%; height:56px; display:block; background:#0b0f17; border-bottom:1px solid #243044; cursor:pointer; }
+  .diff-tabs { display:flex; gap:6px; padding:6px 14px; border-top:1px solid #243044; background:#0d131d; align-items:center; }
+  .diff-panel { padding:8px 14px; font-size:11px; max-height:170px; overflow-y:auto; border-top:1px solid #1a2333; }
+  .diff-table { width:100%; border-collapse:collapse; font-size:11px; }
+  .diff-table th, .diff-table td { text-align:left; padding:3px 6px; border-bottom:1px solid #1a2333; font-family:inherit; }
+  .badge { display:inline-block; padding:1px 5px; border-radius:3px; font-size:10px; margin-right:4px; }
+  .b-add { background:#123426; color:#34d399; }
+  .b-mod { background:#3b2f12; color:#fbbf24; }
+  .b-rem { background:#3b1720; color:#f87171; }
+  .b-flag { background:#2a1f3d; color:#c084fc; }
 </style>
 </head>
 <body>
@@ -111,12 +124,35 @@
       <span id="status">CONNECTING...</span>
     </div>
   </header>
-  <div id="violationBanner" style="display:none;padding:10px 18px;background:#3b1720;border-bottom:1px solid #f87171;color:#fecdd3;font-size:12px;"></div>
+    <div id="violationBanner" style="display:none;padding:10px 18px;background:#3b1720;border-bottom:1px solid #f87171;color:#fecdd3;font-size:12px;"></div>
+  <div class="toolbar">
+    <span>BRANCH</span>
+    <select id="branchSelect"><option value="0">b0: root</option></select>
+    <button id="deleteBranchBtn">Delete Leaf</button>
+    <span style="margin-left:8px;color:#8b949e;">INJECT @ STEP</span>
+    <select id="faultKind">
+      <option value="isolate_node">Isolate Node</option>
+      <option value="crash_node">Crash Node</option>
+      <option value="heal_all_partitions">Heal All</option>
+    </select>
+    <label>Node <input id="faultNode" type="number" min="0" value="0" /></label>
+    <label>+Steps <input id="faultAdvance" type="number" min="1" max="500" value="10" /></label>
+    <button id="injectFaultBtn">Fork &amp; Inject</button>
+    <span id="branchMsg" style="color:#8b949e;margin-left:auto;"></span>
+  </div>
+  <canvas id="branchCanvas" width="960" height="56"></canvas>
   <main>
     <section>
       <h2>Cluster Topology &amp; CoW State</h2>
       <svg id="topology" viewBox="0 0 600 300"></svg>
-      <div id="memDiffs" style="padding:8px 14px;border-top:1px solid #243044;color:#8b949e;font-size:12px;">CoW Page Diffs: none</div>
+            <div id="memDiffs" style="padding:8px 14px;border-top:1px solid #243044;color:#8b949e;font-size:12px;">CoW Page Diffs: none</div>
+      <div class="diff-tabs">
+        <button id="tabMemBtn">Memory Hex Diff</button>
+        <button id="tabVfsBtn">VFS Tree &amp; Sector Diff</button>
+        <label style="color:#8b949e;">Node <input id="diffNode" type="number" min="0" value="0" style="width:52px;background:#111722;color:#e6edf3;border:1px solid #243044;padding:2px 4px;" /></label>
+        <button id="refreshDiffBtn">Inspect Diff (0 → cur)</button>
+      </div>
+      <div id="diffPanel" class="diff-panel">Click "Inspect Diff" to view side-by-side linear memory or VFS sector diffs.</div>
     </section>
     <section>
       <h2>Deterministic Event Ledger</h2>
@@ -331,6 +367,222 @@
   }
   connectWs();
   scrubTo(0);
+
+  // --- v0.6.0 Branch DAG (Canvas 2D), Click-to-Inject Faults & Memory/VFS Diff Inspector ---
+  let activeBranchId = 0;
+  let activeDiffTab = "mem";
+  let branchNodesCache = [];
+
+  function drawBranchDag(branches, activeId) {
+    const canvas = $("branchCanvas");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width, h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = "#0b0f17";
+    ctx.fillRect(0, 0, w, h);
+    branchNodesCache = [];
+    if (!branches || branches.length === 0) return;
+
+    const coords = new Map();
+    const spacing = Math.min(180, Math.max(80, (w - 80) / Math.max(1, branches.length)));
+    branches.forEach((b, idx) => {
+      const x = 44 + idx * spacing;
+      const y = b.parent_id == null ? 28 : (idx % 2 === 1 ? 18 : 38);
+      coords.set(b.id, { x, y, b });
+    });
+
+    ctx.strokeStyle = "#334155";
+    ctx.lineWidth = 2;
+    for (const { x, y, b } of coords.values()) {
+      if (b.parent_id != null && coords.has(b.parent_id)) {
+        const p = coords.get(b.parent_id);
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
+        ctx.lineTo(x, y);
+        ctx.stroke();
+      }
+    }
+
+    for (const { x, y, b } of coords.values()) {
+      const isAct = b.id === activeId;
+      ctx.beginPath();
+      ctx.arc(x, y, isAct ? 9 : 7, 0, Math.PI * 2);
+      ctx.fillStyle = isAct ? "#38bdf8" : "#1e293b";
+      ctx.fill();
+      ctx.strokeStyle = isAct ? "#e0f2fe" : "#64748b";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = "#e6edf3";
+      ctx.font = "11px monospace";
+      ctx.fillText(`b${b.id}@s${b.fork_step}`, x + 12, y + 4);
+      branchNodesCache.push({ x, y, r: 12, id: b.id });
+    }
+  }
+
+  async function refreshBranches() {
+    try {
+      const r = await fetch(`/api/branches?token=${encodeURIComponent(token)}`);
+      if (r.status === 501) {
+        $("branchMsg").textContent = "Branching unavailable in WASI event-timeline mode (501)";
+        drawBranchDag([], 0);
+        return;
+      }
+      if (!r.ok) return;
+      const data = await r.json();
+      activeBranchId = data.active_branch;
+      const sel = $("branchSelect");
+      sel.textContent = "";
+      for (const b of data.branches) {
+        const opt = document.createElement("option");
+        opt.value = String(b.id);
+        opt.textContent = b.label;
+        if (b.id === activeBranchId) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      drawBranchDag(data.branches, activeBranchId);
+    } catch (_) {}
+  }
+
+  $("branchCanvas").addEventListener("click", async (ev) => {
+    const rect = $("branchCanvas").getBoundingClientRect();
+    const scaleX = $("branchCanvas").width / rect.width;
+    const scaleY = $("branchCanvas").height / rect.height;
+    const mx = (ev.clientX - rect.left) * scaleX;
+    const my = (ev.clientY - rect.top) * scaleY;
+    const hit = branchNodesCache.find((n) => Math.hypot(n.x - mx, n.y - my) <= n.r);
+    if (hit) {
+      await selectBranch(hit.id);
+    }
+  });
+
+  async function selectBranch(branchId) {
+    const r = await fetch(`/api/branch/select?token=${encodeURIComponent(token)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ branch_id: branchId }),
+    });
+    if (r.ok) {
+      renderFrame(await r.json());
+      await refreshBranches();
+    }
+  }
+
+  $("branchSelect").addEventListener("change", () => {
+    selectBranch(Number($("branchSelect").value));
+  });
+
+  $("injectFaultBtn").addEventListener("click", async () => {
+    const kind = $("faultKind").value;
+    const node_id = Number($("faultNode").value) || 0;
+    const advance_steps = Number($("faultAdvance").value) || 10;
+    const fault = kind === "heal_all_partitions"
+      ? { kind }
+      : (kind === "crash_node" ? { kind, node_id, restart_delay_ms: 50 } : { kind, node_id });
+    const r = await fetch(`/api/branch/inject?token=${encodeURIComponent(token)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ from_branch: activeBranchId, at_step: currentStep, fault, advance_steps }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (r.ok && body.frame) {
+      $("branchMsg").textContent = `Forked ${body.branch.label}`;
+      renderFrame(body.frame);
+      await refreshBranches();
+    } else {
+      $("branchMsg").textContent = body.error || `HTTP ${r.status}`;
+    }
+  });
+
+  $("deleteBranchBtn").addEventListener("click", async () => {
+    const r = await fetch(`/api/branch?token=${encodeURIComponent(token)}&id=${activeBranchId}`, {
+      method: "DELETE",
+    });
+    const body = await r.json().catch(() => ({}));
+    if (r.ok) {
+      $("branchMsg").textContent = `Deleted branch ${activeBranchId}`;
+      await refreshBranches();
+    } else {
+      $("branchMsg").textContent = body.error || `HTTP ${r.status}`;
+    }
+  });
+
+  async function refreshDiffInspector() {
+    const panel = $("diffPanel");
+    const node = Number($("diffNode").value) || 0;
+    if (activeDiffTab === "mem") {
+      const r = await fetch(`/api/diff/memory?token=${encodeURIComponent(token)}&branch_a=0&step_a=0&branch_b=${activeBranchId}&step_b=${currentStep}&node=${node}`);
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        panel.textContent = data.error || `Memory diff unavailable (HTTP ${r.status})`;
+        return;
+      }
+      if (!data.pages || data.pages.length === 0) {
+        panel.textContent = `0 differing linear-memory pages on N${node} (globals changed: ${data.global_diffs}).`;
+        return;
+      }
+      const tbl = document.createElement("table");
+      tbl.className = "diff-table";
+      tbl.innerHTML = "<thead><tr><th>Page</th><th>Offset</th><th>Before (hex)</th><th>After (hex)</th></tr></thead>";
+      const tb = document.createElement("tbody");
+      for (const pg of data.pages) {
+        const tr = document.createElement("tr");
+        const cells = [`p${pg.page_index}`, `0x${pg.first_diff_offset.toString(16)}`, pg.before_hex, pg.after_hex];
+        for (const c of cells) {
+          const td = document.createElement("td");
+          td.textContent = c;
+          tr.appendChild(td);
+        }
+        tb.appendChild(tr);
+      }
+      tbl.appendChild(tb);
+      panel.textContent = "";
+      panel.appendChild(tbl);
+    } else {
+      const r = await fetch(`/api/diff/vfs?token=${encodeURIComponent(token)}&step_a=0&step_b=${currentStep}&node=${node}`);
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        panel.textContent = data.error || `VFS diff unavailable (HTTP ${r.status})`;
+        return;
+      }
+      const entries = (data.diff && data.diff.entries) || [];
+      if (entries.length === 0) {
+        panel.textContent = `0 VFS path changes on N${node} between step ${data.step_a} and ${data.step_b}.`;
+        return;
+      }
+      const tbl = document.createElement("table");
+      tbl.className = "diff-table";
+      tbl.innerHTML = "<thead><tr><th>Change</th><th>Path</th><th>Size</th><th>Flags</th></tr></thead>";
+      const tb = document.createElement("tbody");
+      for (const e of entries) {
+        const tr = document.createElement("tr");
+        const tdC = document.createElement("td");
+        tdC.textContent = `${e.change} (${e.node_kind})`;
+        const tdP = document.createElement("td");
+        tdP.textContent = e.path;
+        const tdS = document.createElement("td");
+        tdS.textContent = `${e.before_size ?? "-"} -> ${e.after_size ?? "-"}`;
+        const tdF = document.createElement("td");
+        const f = e.after_flags || {};
+        const tags = [];
+        if (f.dirty_sectors && f.dirty_sectors.length) tags.push(`dirty:${f.dirty_sectors.length}`);
+        if (f.fsyncgate_lost_sectors && f.fsyncgate_lost_sectors.length) tags.push(`fsyncgate:${f.fsyncgate_lost_sectors.length}`);
+        if (f.phantom_lost_sectors && f.phantom_lost_sectors.length) tags.push(`phantom:${f.phantom_lost_sectors.length}`);
+        if (f.bitrot_sectors && f.bitrot_sectors.length) tags.push(`bitrot:${f.bitrot_sectors.length}`);
+        tdF.textContent = tags.join(" ") || (e.durable_changed ? "durable" : "cached");
+        tr.append(tdC, tdP, tdS, tdF);
+        tb.appendChild(tr);
+      }
+      tbl.appendChild(tb);
+      panel.textContent = "";
+      panel.appendChild(tbl);
+    }
+  }
+
+  $("tabMemBtn").addEventListener("click", () => { activeDiffTab = "mem"; refreshDiffInspector(); });
+  $("tabVfsBtn").addEventListener("click", () => { activeDiffTab = "vfs"; refreshDiffInspector(); });
+  $("refreshDiffBtn").addEventListener("click", refreshDiffInspector);
+  refreshBranches();
 </script>
 </body>
 </html>

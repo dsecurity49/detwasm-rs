@@ -4,6 +4,11 @@ All notable changes to `detwasm-rs` are listed below.
 
 ## [Unreleased]
 
+### Added
+- **Real OSS WASI P2 Guest Showcase (`guests/wasip2_redb_kv/`)**: Compiles unmodified third-party `redb 5.0.1` (pure-Rust Copy-on-Write B+tree) to `wasm32-wasip2` and verifies it end-to-end in CI under `detwasm cluster` (Porcupine linearizability + Elle isolation + determinism), `detwasm pathfinder` crash-image recovery, and `--guided` coverage fuzzing.
+- **Coverage-Guided WASI P2/P3 Fuzzing**: Added zero-source-change WebAssembly Component Model bytecode edge-coverage + CmpLog instrumentation (`detwasm:cov/hooks@0.1.0` via `wasm-encoder 0.263` `ReencodeComponent` with transitive `cabi_realloc` exclusion and deferred probe-fuel accounting preserving Wasmtime 51 `fuel_async_yield_interval`), plus `wasi_fuzz` (Entropic power scheduling, bias-corrected Chao1 & Good-Turing saturation, Taguchi/AETG strength-2 orthogonal seeding, Mackworth AC-3 with `FaultPolicy::Safety` vs. `Liveness` quorum separation, 8 fault-schedule mutators, and `--guided` / `--cmplog` / `--ortho-seed` / `--fault-policy` CLI flags).
+- **Studio Interactive Fault & Diff Inspector**: Added multi-branch simulation DAG (`GET /api/branches`, `POST /api/branch/inject`, `POST /api/branch/select`, `DELETE /api/branch`), bounded side-by-side linear-memory hex diff (`GET /api/diff/memory`), bounded `DetVfsSnapshot::diff` (`GET /api/diff/vfs`), `16 KiB` `BufReader`-safe JSON POST body framing (`413`/`415`/`501`), and an offline Canvas 2D branch-DAG + diff inspector UI in `studio_ui.html`.
+
 ### Fixed
 - Completed full-repository deep architecture hardening across `detwasm-types`, `detwasm-sansio`, `detwasm-snap`, `detwasm-runtime` (`DetVfs`, `DetSocketHub`, WASI P1/P2/P3/HTTP P3, actor & instrumentation), `detwasm-sim`, `detwasm-verify` (oracles, shrink, multiverse, trace/report), `detwasm-cli` (WASI CLI, triage/DWARF/SARIF, Studio), CI, and documentation.
 
