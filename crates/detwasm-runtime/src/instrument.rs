@@ -1114,8 +1114,7 @@ fn instrument_core_module_internal(
                         if matches!(
                             exp.kind,
                             wasmparser::ExternalKind::Func | wasmparser::ExternalKind::FuncExact
-                        ) && (exp.name == "cabi_realloc"
-                            || exp.name.starts_with("cabi_realloc")
+                        ) && (exp.name.starts_with("cabi_")
                             || exp.name == "canonical_abi_realloc")
                             && exp.index >= orig_imported_funcs
                         {

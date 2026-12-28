@@ -676,7 +676,18 @@ pub fn run_guided_wasi_fuzz(
             manifest.faults.clone()
         };
 
-        iter_manifest.faults = candidate_faults.clone();
+        let mut resolved_faults = candidate_faults.clone();
+        for f in &mut resolved_faults {
+            if let WasiClusterFault::PowerLossCrash {
+                node, restart_args, ..
+            } = f
+                && restart_args.as_ref().is_some_and(Vec::is_empty)
+                && let Some(spec) = manifest.nodes.iter().find(|n| n.id == node.0)
+            {
+                *restart_args = Some(spec.args.clone());
+            }
+        }
+        iter_manifest.faults = resolved_faults;
         seeds_run += 1;
 
         match crate::run_wasi_manifest(base_dir, &iter_manifest) {
