@@ -511,6 +511,368 @@ pub struct DetVfsSnapshot {
     inode_errseq: BTreeMap<u64, u64>,
 }
 
+/// Default maximum number of VFS diff entries returned in a single diff response.
+pub const DEFAULT_VFS_DIFF_MAX_NODES: usize = 256;
+
+/// Default maximum approximate serialized byte budget for a single VFS diff response (512 KiB).
+pub const DEFAULT_VFS_DIFF_MAX_BYTES: usize = 512 * 1024;
+
+/// Kind of filesystem object represented in a [`VfsDiffEntry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VfsNodeKind {
+    /// Regular file.
+    File,
+    /// Directory.
+    Dir,
+    /// Symbolic link.
+    Symlink,
+}
+
+/// Classification of how a VFS path changed between two [`DetVfsSnapshot`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VfsChangeKind {
+    /// Present only in the `after` snapshot.
+    Added,
+    /// Present only in the `before` snapshot.
+    Removed,
+    /// Present in both snapshots with changed bytes, size, durability, or fault flags.
+    Modified,
+}
+
+/// Per-file 512-byte sector fault and dirty-cache flags in a [`DetVfsSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VfsSectorFlags {
+    /// Sectors written to page cache that have not yet been flushed via `fsync`/`fdatasync`.
+    pub dirty_sectors: Vec<usize>,
+    /// Sectors dropped by an injected fsyncgate `EIO` error.
+    pub fsyncgate_lost_sectors: Vec<usize>,
+    /// Sectors silently discarded by a phantom `fsync` fault.
+    pub phantom_lost_sectors: Vec<usize>,
+    /// Sectors currently carrying unhealed silent bit-rot corruption.
+    pub bitrot_sectors: Vec<usize>,
+}
+
+impl VfsSectorFlags {
+    fn is_empty(&self) -> bool {
+        self.dirty_sectors.is_empty()
+            && self.fsyncgate_lost_sectors.is_empty()
+            && self.phantom_lost_sectors.is_empty()
+            && self.bitrot_sectors.is_empty()
+    }
+
+    fn approx_bytes(&self) -> usize {
+        (self.dirty_sectors.len()
+            + self.fsyncgate_lost_sectors.len()
+            + self.phantom_lost_sectors.len()
+            + self.bitrot_sectors.len())
+            * 10
+    }
+}
+
+/// Single path-level difference between two [`DetVfsSnapshot`] instances.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfsDiffEntry {
+    /// Canonical absolute VFS path (e.g. `"/data/wal.log"`).
+    pub path: String,
+    /// Filesystem node kind (`file`, `dir`, `symlink`).
+    pub node_kind: VfsNodeKind,
+    /// Change classification (`added`, `removed`, `modified`).
+    pub change: VfsChangeKind,
+    /// Visible byte length in `before` (files only).
+    pub before_size: Option<u64>,
+    /// Visible byte length in `after` (files only).
+    pub after_size: Option<u64>,
+    /// Whether the durable (post-`fsync`) representation changed between snapshots.
+    pub durable_changed: bool,
+    /// Whether the volatile page-cache representation changed between snapshots.
+    pub page_cache_changed: bool,
+    /// Hex-encoded BLAKE3 digest of visible file bytes in `before` (files only).
+    pub before_hash: Option<String>,
+    /// Hex-encoded BLAKE3 digest of visible file bytes in `after` (files only).
+    pub after_hash: Option<String>,
+    /// Sector-level dirty and fault flags in the `after` snapshot.
+    pub after_flags: VfsSectorFlags,
+    /// Symlink target in `before` (symlinks only).
+    pub symlink_before: Option<String>,
+    /// Symlink target in `after` (symlinks only).
+    pub symlink_after: Option<String>,
+}
+
+impl VfsDiffEntry {
+    fn approx_bytes(&self) -> usize {
+        192 + self.path.len()
+            + self.before_hash.as_ref().map_or(0, String::len)
+            + self.after_hash.as_ref().map_or(0, String::len)
+            + self.symlink_before.as_ref().map_or(0, String::len)
+            + self.symlink_after.as_ref().map_or(0, String::len)
+            + self.after_flags.approx_bytes()
+    }
+}
+
+/// Bounded deterministic diff between two [`DetVfsSnapshot`] instances.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetVfsDiff {
+    /// Path-level diff entries in deterministic lexicographical order.
+    pub entries: Vec<VfsDiffEntry>,
+    /// Total number of changed paths detected before truncation.
+    pub total_changes: usize,
+    /// `true` when `entries` was truncated by `max_nodes` or `max_bytes`.
+    pub truncated: bool,
+    /// Virtual filesystem clock (ns) in the `before` snapshot.
+    pub before_clock_ns: u64,
+    /// Virtual filesystem clock (ns) in the `after` snapshot.
+    pub after_clock_ns: u64,
+    /// Change in misdirected-write fault counter (`after - before`).
+    pub misdirected_writes_delta: i64,
+    /// Change in fsyncgate `EIO` counter (`after - before`).
+    pub fsyncgate_eios_delta: i64,
+    /// Change in phantom `fsync` counter (`after - before`).
+    pub phantom_syncs_delta: i64,
+}
+
+impl DetVfsSnapshot {
+    fn visible_file_bytes<'a>(&'a self, path: &str) -> Option<&'a [u8]> {
+        if let Some(cf) = self.cache_files.get(path) {
+            if cf.unlinked_unfsynced {
+                return None;
+            }
+            return Some(cf.data.as_slice());
+        }
+        self.durable_files.get(path).map(Vec::as_slice)
+    }
+
+    fn durable_file_bytes<'a>(&'a self, path: &str) -> Option<&'a [u8]> {
+        self.durable_files.get(path).map(Vec::as_slice)
+    }
+
+    fn sector_flags_for_file(&self, path: &str) -> VfsSectorFlags {
+        let mut flags = VfsSectorFlags::default();
+        if let Some(cf) = self.cache_files.get(path)
+            && !cf.unlinked_unfsynced
+        {
+            flags.dirty_sectors = cf.dirty_sectors.iter().copied().collect();
+            flags.fsyncgate_lost_sectors = cf.fsyncgate_lost_sectors.iter().copied().collect();
+            flags.phantom_lost_sectors = cf.phantom_lost_sectors.iter().copied().collect();
+        }
+        if let Some(&ino) = self.inodes.get(path) {
+            for &(c_ino, sector) in self.corrupted_sectors.keys() {
+                if c_ino == ino && !self.volatile_healed_sectors.contains(&(ino, sector)) {
+                    flags.bitrot_sectors.push(sector);
+                }
+            }
+        }
+        flags
+    }
+
+    fn visible_dirs(&self) -> BTreeSet<String> {
+        let mut dirs: BTreeSet<String> = self
+            .durable_dirs
+            .union(&self.pending_dirs)
+            .cloned()
+            .collect();
+        for rm in &self.pending_rmdirs {
+            dirs.remove(rm);
+        }
+        dirs
+    }
+
+    fn visible_symlinks(&self) -> BTreeMap<String, String> {
+        let mut out = self.durable_symlinks.clone();
+        for (k, v) in &self.pending_symlinks {
+            out.insert(k.clone(), v.clone());
+        }
+        for rm in &self.pending_unlink_symlinks {
+            out.remove(rm);
+        }
+        out
+    }
+
+    /// Computes a deterministic VFS diff from `self` (`before`) to `other` (`after`) using
+    /// default caps ([`DEFAULT_VFS_DIFF_MAX_NODES`] and [`DEFAULT_VFS_DIFF_MAX_BYTES`]).
+    pub fn diff(&self, other: &DetVfsSnapshot) -> DetVfsDiff {
+        self.diff_bounded(
+            other,
+            DEFAULT_VFS_DIFF_MAX_NODES,
+            DEFAULT_VFS_DIFF_MAX_BYTES,
+        )
+    }
+
+    /// Computes a deterministic VFS diff from `self` (`before`) to `other` (`after`),
+    /// enforcing explicit `max_nodes` and `max_bytes` response caps.
+    pub fn diff_bounded(
+        &self,
+        other: &DetVfsSnapshot,
+        max_nodes: usize,
+        max_bytes: usize,
+    ) -> DetVfsDiff {
+        let mut entries = Vec::new();
+        let mut total_changes = 0usize;
+        let mut used_bytes = 0usize;
+        let mut truncated = false;
+
+        let mut push_entry = |entry: VfsDiffEntry| {
+            total_changes = total_changes.saturating_add(1);
+            let cost = entry.approx_bytes();
+            if entries.len() < max_nodes && used_bytes.saturating_add(cost) <= max_bytes {
+                used_bytes = used_bytes.saturating_add(cost);
+                entries.push(entry);
+            } else {
+                truncated = true;
+            }
+        };
+
+        // 1. Regular files
+        let mut all_file_paths = BTreeSet::new();
+        for k in self.durable_files.keys().chain(self.cache_files.keys()) {
+            all_file_paths.insert(k.as_str());
+        }
+        for k in other.durable_files.keys().chain(other.cache_files.keys()) {
+            all_file_paths.insert(k.as_str());
+        }
+        for path in all_file_paths {
+            let b_vis = self.visible_file_bytes(path);
+            let a_vis = other.visible_file_bytes(path);
+            let b_dur = self.durable_file_bytes(path);
+            let a_dur = other.durable_file_bytes(path);
+            let b_flags = self.sector_flags_for_file(path);
+            let a_flags = other.sector_flags_for_file(path);
+
+            let durable_changed = b_dur != a_dur;
+            let page_cache_changed = b_vis != a_vis || b_flags != a_flags;
+            if !durable_changed && !page_cache_changed {
+                continue;
+            }
+
+            let change = match (b_vis, a_vis) {
+                (None, Some(_)) => VfsChangeKind::Added,
+                (Some(_), None) => VfsChangeKind::Removed,
+                (Some(_), Some(_)) => VfsChangeKind::Modified,
+                (None, None) => {
+                    // Durable-only transition for a currently unlinked path.
+                    if b_dur.is_none() && a_dur.is_some() {
+                        VfsChangeKind::Added
+                    } else if b_dur.is_some() && a_dur.is_none() {
+                        VfsChangeKind::Removed
+                    } else {
+                        VfsChangeKind::Modified
+                    }
+                }
+            };
+
+            let before_hash = b_vis.map(|b| blake3::hash(b).to_hex().to_string());
+            let after_hash = a_vis.map(|b| blake3::hash(b).to_hex().to_string());
+            push_entry(VfsDiffEntry {
+                path: path.to_string(),
+                node_kind: VfsNodeKind::File,
+                change,
+                before_size: b_vis.map(|b| b.len() as u64),
+                after_size: a_vis.map(|b| b.len() as u64),
+                durable_changed,
+                page_cache_changed,
+                before_hash,
+                after_hash,
+                after_flags: if a_flags.is_empty() {
+                    VfsSectorFlags::default()
+                } else {
+                    a_flags
+                },
+                symlink_before: None,
+                symlink_after: None,
+            });
+        }
+
+        // 2. Directories
+        let b_dirs = self.visible_dirs();
+        let a_dirs = other.visible_dirs();
+        let all_dirs: BTreeSet<&str> = b_dirs
+            .iter()
+            .chain(a_dirs.iter())
+            .map(String::as_str)
+            .collect();
+        for dir in all_dirs {
+            let in_b = b_dirs.contains(dir);
+            let in_a = a_dirs.contains(dir);
+            let dur_b = self.durable_dirs.contains(dir);
+            let dur_a = other.durable_dirs.contains(dir);
+            if in_b == in_a && dur_b == dur_a {
+                continue;
+            }
+            let change = match (in_b, in_a) {
+                (false, true) => VfsChangeKind::Added,
+                (true, false) => VfsChangeKind::Removed,
+                (true, true) | (false, false) => VfsChangeKind::Modified,
+            };
+            push_entry(VfsDiffEntry {
+                path: dir.to_string(),
+                node_kind: VfsNodeKind::Dir,
+                change,
+                before_size: None,
+                after_size: None,
+                durable_changed: dur_b != dur_a,
+                page_cache_changed: in_b != in_a,
+                before_hash: None,
+                after_hash: None,
+                after_flags: VfsSectorFlags::default(),
+                symlink_before: None,
+                symlink_after: None,
+            });
+        }
+
+        // 3. Symlinks
+        let b_syms = self.visible_symlinks();
+        let a_syms = other.visible_symlinks();
+        let all_syms: BTreeSet<&str> = b_syms
+            .keys()
+            .chain(a_syms.keys())
+            .map(String::as_str)
+            .collect();
+        for sym in all_syms {
+            let bv = b_syms.get(sym);
+            let av = a_syms.get(sym);
+            let dur_b = self.durable_symlinks.get(sym);
+            let dur_a = other.durable_symlinks.get(sym);
+            if bv == av && dur_b == dur_a {
+                continue;
+            }
+            let change = match (bv, av) {
+                (None, Some(_)) => VfsChangeKind::Added,
+                (Some(_), None) => VfsChangeKind::Removed,
+                (Some(_), Some(_)) | (None, None) => VfsChangeKind::Modified,
+            };
+            push_entry(VfsDiffEntry {
+                path: sym.to_string(),
+                node_kind: VfsNodeKind::Symlink,
+                change,
+                before_size: None,
+                after_size: None,
+                durable_changed: dur_b != dur_a,
+                page_cache_changed: bv != av,
+                before_hash: None,
+                after_hash: None,
+                after_flags: VfsSectorFlags::default(),
+                symlink_before: bv.cloned(),
+                symlink_after: av.cloned(),
+            });
+        }
+
+        DetVfsDiff {
+            entries,
+            total_changes,
+            truncated,
+            before_clock_ns: self.clock_ns,
+            after_clock_ns: other.clock_ns,
+            misdirected_writes_delta: (other.misdirected_writes as i64)
+                .saturating_sub(self.misdirected_writes as i64),
+            fsyncgate_eios_delta: (other.fsyncgate_eios as i64)
+                .saturating_sub(self.fsyncgate_eios as i64),
+            phantom_syncs_delta: (other.phantom_syncs as i64)
+                .saturating_sub(self.phantom_syncs as i64),
+        }
+    }
+}
+
 /// Two-tier crash-consistent virtual filesystem (`durable_disk` + `page_cache`).
 ///
 /// All reads/writes operate on `page_cache` until `sync_file` (`fsync`) or `sync_dir` flushes
@@ -6315,5 +6677,80 @@ mod tests {
         let mut rng = Seed64(1).derive_disk_rng(NodeId(0));
         pvfs.crash_power_loss(&mut rng, &DiskFaultConfig::default());
         assert!(pvfs.stat("/ghost_dir").is_err());
+    }
+
+    #[test]
+    fn vfs_snapshot_diff_tracks_files_dirs_symlinks_sector_flags_and_caps() {
+        let mut vfs = DetVfs::new();
+        let snap0 = vfs.snapshot();
+        assert_eq!(snap0.diff(&snap0).total_changes, 0);
+        assert!(snap0.diff(&snap0).entries.is_empty());
+
+        // Add directory, symlink, and dirty file.
+        vfs.mkdir("/data").unwrap();
+        vfs.symlink("/data/wal.log", "/latest").unwrap();
+        vfs.open_file("/data/wal.log", true, false, true).unwrap();
+        vfs.write_at("/data/wal.log", 0, &[0xABu8; 600]).unwrap();
+        let snap1 = vfs.snapshot();
+
+        let d01 = snap0.diff(&snap1);
+        assert!(!d01.truncated);
+        assert_eq!(d01.total_changes, 3);
+        let wal = d01
+            .entries
+            .iter()
+            .find(|e| e.path == "/data/wal.log")
+            .expect("wal.log entry missing");
+        assert_eq!(wal.node_kind, VfsNodeKind::File);
+        assert_eq!(wal.change, VfsChangeKind::Added);
+        assert_eq!(wal.before_size, None);
+        assert_eq!(wal.after_size, Some(600));
+        assert!(!wal.durable_changed);
+        assert!(wal.page_cache_changed);
+        assert_eq!(wal.after_flags.dirty_sectors, vec![0, 1]);
+
+        let dir = d01
+            .entries
+            .iter()
+            .find(|e| e.path == "/data")
+            .expect("/data dir missing");
+        assert_eq!(dir.node_kind, VfsNodeKind::Dir);
+        assert_eq!(dir.change, VfsChangeKind::Added);
+
+        let sym = d01
+            .entries
+            .iter()
+            .find(|e| e.path == "/latest")
+            .expect("/latest symlink missing");
+        assert_eq!(sym.node_kind, VfsNodeKind::Symlink);
+        assert_eq!(sym.symlink_after.as_deref(), Some("/data/wal.log"));
+
+        // Sync flushes durable bytes and clears dirty sectors.
+        vfs.sync_file("/data/wal.log").unwrap();
+        let snap2 = vfs.snapshot();
+        let d12 = snap1.diff(&snap2);
+        assert_eq!(d12.total_changes, 1);
+        assert_eq!(d12.entries[0].path, "/data/wal.log");
+        assert_eq!(d12.entries[0].change, VfsChangeKind::Modified);
+        assert!(d12.entries[0].durable_changed);
+        assert!(d12.entries[0].after_flags.dirty_sectors.is_empty());
+
+        // Unlink and verify removal.
+        vfs.unlink("/data/wal.log").unwrap();
+        let snap3 = vfs.snapshot();
+        let d23 = snap2.diff(&snap3);
+        let removed = d23
+            .entries
+            .iter()
+            .find(|e| e.path == "/data/wal.log")
+            .expect("removed wal.log missing");
+        assert_eq!(removed.change, VfsChangeKind::Removed);
+        assert_eq!(removed.after_size, None);
+
+        // Hard cap truncation check (max_nodes = 1).
+        let capped = snap0.diff_bounded(&snap1, 1, DEFAULT_VFS_DIFF_MAX_BYTES);
+        assert!(capped.truncated);
+        assert_eq!(capped.total_changes, 3);
+        assert_eq!(capped.entries.len(), 1);
     }
 }

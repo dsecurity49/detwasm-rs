@@ -939,6 +939,66 @@ pub enum DetError {
     Io(#[from] std::io::Error),
 }
 
+/// Single comparison operand observation recorded by bytecode CmpLog instrumentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CmpLogEntry {
+    /// Deterministic comparison site identifier.
+    pub site_id: u32,
+    /// Left-hand comparison operand (sign- or zero-extended to `u64`).
+    pub lhs: u64,
+    /// Right-hand comparison operand (sign- or zero-extended to `u64`).
+    pub rhs: u64,
+    /// Whether the comparison opcode was unsigned.
+    pub unsigned: bool,
+}
+
+/// Deterministic summary of bytecode edge coverage and CmpLog observations for a run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CoverageSummary {
+    /// Total distinct edges hit at least once.
+    pub unique_edges: u64,
+    /// Total edge hit events observed (saturates at `u64::MAX`).
+    pub total_hits: u64,
+    /// Total CmpLog comparison observations recorded.
+    pub cmplog_entries: u64,
+    /// Deterministic 64-bit hash of the canonical hit-bucket coverage bitmap.
+    pub bitmap_hash: u64,
+    /// Bias-corrected Chao1 asymptotic edge richness estimate (`>= unique_edges`).
+    pub chao1_estimated_edges: f64,
+}
+
+/// Bias-corrected Chao1 asymptotic richness estimator (Chao 1984).
+///
+/// Computes `S_obs + f1 * (f1 - 1) / (2 * (f2 + 1))` so it never divides by zero
+/// when `f2 == 0`, returns `S_obs` when `f1 <= 1`, and is always finite and `>= s_obs as f64`.
+pub fn chao1_bias_corrected(s_obs: u64, f1: u64, f2: u64) -> f64 {
+    let base = s_obs as f64;
+    if f1 <= 1 {
+        return base;
+    }
+    let num = (f1 as f64) * ((f1 - 1) as f64);
+    let den = 2.0 * ((f2 as f64) + 1.0);
+    let est = base + (num / den);
+    if est.is_finite() && est >= base {
+        est
+    } else {
+        base
+    }
+}
+
+/// Fault-injection policy governing quorum bounds during coverage-guided cluster fuzzing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultPolicy {
+    /// Unbounded crash count up to `N` (including total power loss + restart) to verify
+    /// safety invariants (linearizability, isolation, split-brain prevention).
+    #[default]
+    Safety,
+    /// Caps concurrent crashes to `<= floor((N - 1) / 2)` during healing tails so liveness
+    /// progress assertions remain satisfiable under partial synchrony.
+    Liveness,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1310,5 +1370,37 @@ mod tests {
         assert!(u64_to_ordered_i64(0) < u64_to_ordered_i64(i64::MAX as u64));
         assert!(u64_to_ordered_i64(i64::MAX as u64) < u64_to_ordered_i64((i64::MAX as u64) + 1));
         assert!(u64_to_ordered_i64((i64::MAX as u64) + 1) < u64_to_ordered_i64(u64::MAX));
+    }
+
+    #[test]
+    fn cmplog_coverage_summary_chao1_and_fault_policy() {
+        let entry = CmpLogEntry {
+            site_id: 7,
+            lhs: 100,
+            rhs: 200,
+            unsigned: true,
+        };
+        assert_eq!(entry.site_id, 7);
+        assert_eq!(entry.lhs, 100);
+        assert_eq!(entry.rhs, 200);
+        assert!(entry.unsigned);
+
+        // Bias-corrected Chao1 edge cases: f1 == 0, f1 == 1, f2 == 0 (no div-by-zero), normal.
+        assert_eq!(chao1_bias_corrected(10, 0, 0), 10.0);
+        assert_eq!(chao1_bias_corrected(10, 1, 0), 10.0);
+        assert_eq!(chao1_bias_corrected(10, 4, 0), 16.0);
+        assert_eq!(chao1_bias_corrected(10, 5, 1), 15.0);
+        assert!(chao1_bias_corrected(100, 100, 0).is_finite());
+
+        let summary = CoverageSummary {
+            unique_edges: 42,
+            total_hits: 512,
+            cmplog_entries: 18,
+            bitmap_hash: 0xDEAD_BEEF,
+            chao1_estimated_edges: chao1_bias_corrected(42, 6, 2),
+        };
+        assert_eq!(summary.chao1_estimated_edges, 47.0);
+        assert_eq!(FaultPolicy::default(), FaultPolicy::Safety);
+        assert_ne!(FaultPolicy::Safety, FaultPolicy::Liveness);
     }
 }

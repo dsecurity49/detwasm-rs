@@ -219,18 +219,7 @@ fn refund_probe_fuel(caller: &mut Caller<'_, ActorHostState>, requested: u64) {
     }
 }
 
-/// Single comparison operand observation recorded into [`CmpLogRing`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CmpLogEntry {
-    /// Deterministic comparison site identifier.
-    pub site_id: u32,
-    /// Left-hand comparison operand (sign- or zero-extended to `u64`).
-    pub lhs: u64,
-    /// Right-hand comparison operand (sign- or zero-extended to `u64`).
-    pub rhs: u64,
-    /// Whether the comparison opcode was unsigned.
-    pub unsigned: bool,
-}
+pub use detwasm_types::CmpLogEntry;
 
 /// Bounded 4,096-slot ring buffer with per-PC saturation capping (`64` hits per site per step).
 #[derive(Debug, Clone)]

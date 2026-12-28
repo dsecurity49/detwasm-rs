@@ -45,6 +45,7 @@ pub use actor::{
     ActorHostState, CMPLOG_PER_PC_CAP, CMPLOG_RING_CAPACITY, CmpLogEntry, CmpLogRing,
     WasmActorBlueprint, WasmActorNode,
 };
+pub use detwasm_types::{CoverageSummary, FaultPolicy, chao1_bias_corrected};
 pub use engine::{DetEngineOptions, build_deterministic_engine};
 pub use instrument::{
     COV_BR_TABLE_FLAG, CoverageInstrumentOptions, InstrumentationMap, MAX_CMPLOG_SITES,
@@ -52,7 +53,10 @@ pub use instrument::{
 };
 pub use memory::{PooledRegionHandle, TrackedRegionPool};
 pub use sockets::{GreyFailureConfig, NodeNetNs, SwizzleClogConfig, TcpRfcState};
-pub use vfs::PersistenceProfile;
+pub use vfs::{
+    DEFAULT_VFS_DIFF_MAX_BYTES, DEFAULT_VFS_DIFF_MAX_NODES, DetVfsDiff, DetVfsSnapshot,
+    PersistenceProfile, VfsChangeKind, VfsDiffEntry, VfsNodeKind, VfsSectorFlags,
+};
 pub use wasi_core::{WasiPoolConfig, build_wasi_component_engine_with_pool_config};
 
 /// Execute a `WasiClusterManifest` on either the WASI 0.2 or WASI 0.3 cluster runner.
