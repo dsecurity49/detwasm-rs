@@ -2,17 +2,21 @@
 
 All notable changes to `detwasm-rs` are listed below.
 
-## [Unreleased]
-
 ## [0.6.0] - 2026-12-29
 
-### Added
-- **Real OSS WASI P2 Guest Showcase (`guests/wasip2_redb_kv/`)**: Compiles unmodified third-party `redb 5.0.1` (pure-Rust Copy-on-Write B+tree) to `wasm32-wasip2` and verifies it end-to-end in CI under `detwasm cluster` (Porcupine linearizability + Elle isolation + determinism), `detwasm pathfinder` crash-image recovery, and `--guided` coverage fuzzing.
-- **Coverage-Guided WASI P2/P3 Fuzzing**: Added zero-source-change WebAssembly Component Model bytecode edge-coverage + CmpLog instrumentation (`detwasm:cov/hooks@0.1.0` via `wasm-encoder 0.263` `ReencodeComponent` with transitive `cabi_realloc` exclusion and deferred probe-fuel accounting preserving Wasmtime 51 `fuel_async_yield_interval`), plus `wasi_fuzz` (Entropic power scheduling, bias-corrected Chao1 & Good-Turing saturation, Taguchi/AETG strength-2 orthogonal seeding, Mackworth AC-3 with `FaultPolicy::Safety` vs. `Liveness` quorum separation, 8 fault-schedule mutators, and `--guided` / `--cmplog` / `--ortho-seed` / `--fault-policy` CLI flags).
-- **Studio Interactive Fault & Diff Inspector**: Added multi-branch simulation DAG (`GET /api/branches`, `POST /api/branch/inject`, `POST /api/branch/select`, `DELETE /api/branch`), bounded side-by-side linear-memory hex diff (`GET /api/diff/memory`), bounded `DetVfsSnapshot::diff` (`GET /api/diff/vfs`), `16 KiB` `BufReader`-safe JSON POST body framing (`413`/`415`/`501`), and an offline Canvas 2D branch-DAG + diff inspector UI in `studio_ui.html`.
+### Added & Improved
+- Added a real third-party OSS WASI Preview 2 showcase (`guests/wasip2_redb_kv/`) compiling unmodified `redb 5.0.1` to `wasm32-wasip2`, gated in CI under `detwasm cluster` (Porcupine linearizability + Elle isolation), `detwasm pathfinder`, and `--guided` fuzzing.
+- Added zero-source-change WASI P2/P3 Component Model edge-coverage and CmpLog instrumentation (`detwasm:cov/hooks@0.1.0` via `wasm-encoder 0.263` `ReencodeComponent`) with transitive `cabi_*` exclusion and deferred probe-fuel accounting preserving `fuel_async_yield_interval`.
+- Added the `wasi_fuzz` coverage-guided cluster fuzzing engine with Entropic power scheduling, bias-corrected Chao1 and Good-Turing saturation metrics, Taguchi/AETG strength-2 orthogonal seeding, Mackworth AC-3 validation (`FaultPolicy::Safety` vs. `Liveness`), and 8 deterministic fault-schedule mutators.
+- Added `--guided`, `--cmplog`, `--ortho-seed`, and `--fault-policy <safety|liveness>` flags to `detwasm cluster`, plus 6 backward-compatible `#[serde(default)]` fields on `WasiClusterManifest`.
+- Added shared `CmpLogEntry`, `CoverageSummary`, `FaultPolicy`, and `chao1_bias_corrected` in `detwasm-types` (keeping `detwasm-verify` zero-Wasmtime) and bounded `DetVfsSnapshot::diff` (`256` nodes / `512 KiB` cap with dirty/fsyncgate/phantom/bitrot sector flags).
+- Added interactive multi-branch fault injection and diff inspection to `detwasm studio` (`GET /api/branches`, `POST /api/branch/inject`, `POST /api/branch/select`, `DELETE /api/branch`, `GET /api/diff/memory`, `GET /api/diff/vfs`) with `16 KiB` `BufReader`-safe JSON POST framing and honest `501` mode gating.
+- Upgraded `studio_ui.html` with an offline Canvas 2D branch-DAG toolbar, click-to-inject fault controls, and side-by-side linear-memory hex and VFS sector diff panels.
 
 ### Fixed
-- Completed full-repository deep architecture hardening across `detwasm-types`, `detwasm-sansio`, `detwasm-snap`, `detwasm-runtime` (`DetVfs`, `DetSocketHub`, WASI P1/P2/P3/HTTP P3, actor & instrumentation), `detwasm-sim`, `detwasm-verify` (oracles, shrink, multiverse, trace/report), `detwasm-cli` (WASI CLI, triage/DWARF/SARIF, Studio), CI, and documentation.
+- Hardened core runtime, VFS, sockets, WASI P1/P2/P3/HTTP P3, simulation schedulers, verification oracles, shrinkers, Studio HTTP/WS framing, and CI across all 7 workspace crates.
+- Fixed `PowerLossCrash` restarts in `wasi_fuzz` to preserve each node's original manifest arguments instead of rebooting with empty argv.
+- Updated `guests/sansio_kv_core/Cargo.lock`, `action.yml`, and `docs/cli-guide.md` for `v0.6.0` release consistency.
 
 ## [0.5.0] - 2026-12-21
 

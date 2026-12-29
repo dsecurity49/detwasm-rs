@@ -128,14 +128,14 @@ detwasm studio my_guest_p1.wasm --workspace-root . --mode wasip1
 detwasm studio guests/wasip2_kv_service/cluster_buggy.json --workspace-root .
 ```
 
-Use `--mode auto|actor|wasip1|wasi-manifest` to override auto-detection, and `--wasi-version p2|p3` to override a manifest's WASI version. When `--seed` is omitted for a WASI manifest, Studio preserves the manifest's declared `seed`.
+Use `--mode auto|actor|wasip1|wasi-manifest` to override auto-detection, and `--wasi-version p2|p3` to override a manifest's WASI version. When `--seed` is omitted for a WASI manifest, Studio preserves the manifest's declared `seed`. In Core Actor mode, Studio supports live branch forking (`POST /api/branch/inject`), branch switching/deletion, and side-by-side linear-memory hex diffs (`GET /api/diff/memory`); in WASI modes, `GET /api/diff/vfs` inspects VFS path and sector diffs. For coverage-guided WASI P2/P3 cluster fuzzing, pass `--guided --cmplog --ortho-seed --fault-policy safety|liveness` to `detwasm cluster`.
 
 ## 6. GitHub Action CI
 
 Use the bundled composite action (`action.yml`) to run deterministic checks and upload `.detrepro`, SARIF, and triage artifacts automatically:
 
 ```yaml
-- uses: dsecurity49/detwasm-rs@v0.5.0
+- uses: dsecurity49/detwasm-rs@v0.6.0
   with:
     command: swarm
     target: guests/kv_raft.wasm
