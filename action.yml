@@ -15,7 +15,7 @@ inputs:
     description: "Path to the guest .wasm binary or WASI cluster manifest .json file."
     required: true
   version:
-    description: "detwasm-cli version to install ('latest', a tag like 'v0.5.0', or 'source' to build from the checked-out workspace)."
+    description: "detwasm-cli version to install ('latest', a tag like 'v0.6.0', or 'source' to build from the checked-out workspace)."
     required: false
     default: "latest"
   seeds:
