@@ -377,7 +377,10 @@ fn test_6_parallel_swarm_determinism_and_ddmin_shrinker_e2e() {
         &fail.recorded_faults,
         &fail.violation.kind,
         600,
-        &ShrinkConfig::default(),
+        &ShrinkConfig {
+            snap_interval: 1,
+            ..ShrinkConfig::default()
+        },
     )
     .unwrap();
 

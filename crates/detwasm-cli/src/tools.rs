@@ -434,6 +434,8 @@ fn run_init(dir: &Path, force: bool) -> Result<ExitCode, DetError> {
 name = "detwasm-starter"
 version = "0.1.0"
 edition = "2024"
+
+[workspace]
 "#,
         ),
         (
@@ -781,68 +783,303 @@ fn run_validate(manifest: &Path) -> Result<ExitCode, DetError> {
     Ok(to_exit_code(EXIT_PASS))
 }
 
-fn run_completions(shell: &str) -> Result<ExitCode, DetError> {
+fn escape_single_quotes(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
+/// Generates full clap-introspected shell completion scripts (subcommands, per-subcommand flags,
+/// possible enum values, help descriptions, and file completions) for `bash`, `zsh`, `fish`, and `powershell`.
+pub(crate) fn render_completions_script(shell: &str) -> Result<String, DetError> {
+    use std::fmt::Write as _;
+
     let cmd = Cli::command();
-    let subcommands: Vec<String> = cmd
-        .get_subcommands()
-        .map(|s| s.get_name().to_string())
+    let global_flags: Vec<String> = cmd
+        .get_arguments()
+        .filter(|a| !a.is_positional() && !a.is_hide_set())
+        .flat_map(|a| {
+            let mut flags = Vec::new();
+            if let Some(long) = a.get_long() {
+                flags.push(format!("--{long}"));
+            }
+            if let Some(short) = a.get_short() {
+                flags.push(format!("-{short}"));
+            }
+            flags
+        })
         .collect();
-    let sub_list = subcommands.join(" ");
+    let subcommands: Vec<&clap::Command> = cmd.get_subcommands().collect();
+    let sub_names: Vec<&str> = subcommands.iter().map(|s| s.get_name()).collect();
+    let mut out = String::new();
 
     match shell.to_ascii_lowercase().as_str() {
         "bash" => {
-            println!(
-                r#"_detwasm_completions() {{
-    local cur="${{COMP_WORDS[COMP_CWORD]}}"
-    if [[ ${{COMP_CWORD}} -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "{sub_list} --mem-limit-mib --help --version" -- "$cur") )
-    fi
-}}
-complete -F _detwasm_completions detwasm"#
+            let top_words = format!(
+                "{} {} --help --version",
+                sub_names.join(" "),
+                global_flags.join(" ")
             );
+            let _ = writeln!(out, "_detwasm_completions() {{");
+            let _ = writeln!(out, "    local cur prev subcmd");
+            let _ = writeln!(out, "    cur=\"${{COMP_WORDS[COMP_CWORD]}}\"");
+            let _ = writeln!(out, "    prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"");
+            let _ = writeln!(out, "    subcmd=\"\"");
+            let _ = writeln!(out, "    for ((i=1; i<COMP_CWORD; i++)); do");
+            let _ = writeln!(out, "        case \"${{COMP_WORDS[i]}}\" in");
+            let _ = writeln!(out, "            --mem-limit-mib) ((i++)) ;;");
+            let _ = writeln!(out, "            -*) ;;");
+            let _ = writeln!(
+                out,
+                "            *) subcmd=\"${{COMP_WORDS[i]}}\"; break ;;"
+            );
+            let _ = writeln!(out, "        esac");
+            let _ = writeln!(out, "    done");
+            let _ = writeln!(out, "    if [[ -z \"$subcmd\" ]]; then");
+            let _ = writeln!(
+                out,
+                "        COMPREPLY=( $(compgen -W \"{top_words}\" -- \"$cur\") )"
+            );
+            let _ = writeln!(out, "        return 0");
+            let _ = writeln!(out, "    fi");
+            let _ = writeln!(out, "    case \"$subcmd\" in");
+            for sub in &subcommands {
+                let mut opts: Vec<String> = global_flags.clone();
+                opts.push("--help".to_string());
+                let mut value_cases: Vec<(String, String)> = Vec::new();
+                for arg in sub.get_arguments() {
+                    if arg.is_positional() || arg.is_hide_set() {
+                        continue;
+                    }
+                    let vals: Vec<String> = arg
+                        .get_possible_values()
+                        .into_iter()
+                        .filter(|v| !v.is_hide_set())
+                        .map(|v| v.get_name().to_string())
+                        .collect();
+                    if let Some(long) = arg.get_long() {
+                        let f = format!("--{long}");
+                        if !vals.is_empty() {
+                            value_cases.push((f.clone(), vals.join(" ")));
+                        }
+                        opts.push(f);
+                    }
+                    if let Some(short) = arg.get_short() {
+                        let f = format!("-{short}");
+                        if !vals.is_empty() {
+                            value_cases.push((f.clone(), vals.join(" ")));
+                        }
+                        opts.push(f);
+                    }
+                }
+                let _ = writeln!(out, "        {})", sub.get_name());
+                if !value_cases.is_empty() {
+                    let _ = writeln!(out, "            case \"$prev\" in");
+                    for (flag, vlist) in &value_cases {
+                        let _ = writeln!(
+                            out,
+                            "                {flag}) COMPREPLY=( $(compgen -W \"{vlist}\" -- \"$cur\") ); return 0 ;;"
+                        );
+                    }
+                    let _ = writeln!(out, "            esac");
+                }
+                let _ = writeln!(out, "            if [[ \"$cur\" == -* ]]; then");
+                let _ = writeln!(
+                    out,
+                    "                COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") )",
+                    opts.join(" ")
+                );
+                let _ = writeln!(out, "            else");
+                let _ = writeln!(
+                    out,
+                    "                local IFS=$'\\n'; COMPREPLY=( $(compgen -f -- \"$cur\") )"
+                );
+                let _ = writeln!(out, "            fi ;;");
+            }
+            let _ = writeln!(out, "    esac");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out, "complete -F _detwasm_completions detwasm");
         }
         "zsh" => {
-            println!(
-                r#"#compdef detwasm
-_detwasm() {{
-    local -a commands
-    commands=(
-{}
-    )
-    _describe 'command' commands
-}}
-compdef _detwasm detwasm"#,
-                subcommands
-                    .iter()
-                    .map(|s| format!("        '{s}:{s} subcommand'"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
-        }
-        "fish" => {
-            for s in &subcommands {
-                println!(
-                    "complete -c detwasm -n '__fish_use_subcommand' -a '{s}' -d '{s} subcommand'"
+            let _ = writeln!(out, "#compdef detwasm");
+            let _ = writeln!(out, "_detwasm() {{");
+            let _ = writeln!(out, "    local -a commands");
+            let _ = writeln!(out, "    commands=(");
+            for sub in &subcommands {
+                let about = sub
+                    .get_about()
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| format!("{} subcommand", sub.get_name()));
+                let _ = writeln!(
+                    out,
+                    "        '{}:{}'",
+                    sub.get_name(),
+                    escape_single_quotes(&about).replace(':', r"\:")
                 );
             }
-            println!(
-                "complete -c detwasm -l mem-limit-mib -d 'Global soft memory ceiling per actor in MiB'"
-            );
+            let _ = writeln!(out, "    )");
+            let _ = writeln!(out, "    _arguments -C '1:command:->cmd' '*::arg:->args'");
+            let _ = writeln!(out, "    case \"$state\" in");
+            let _ = writeln!(out, "        cmd) _describe 'command' commands ;;");
+            let _ = writeln!(out, "        args)");
+            let _ = writeln!(out, "            case \"$words[1]\" in");
+            for sub in &subcommands {
+                let mut specs: Vec<String> = Vec::new();
+                for arg in sub.get_arguments() {
+                    if arg.is_positional() || arg.is_hide_set() {
+                        continue;
+                    }
+                    let help = arg
+                        .get_help()
+                        .map(|h| escape_single_quotes(&h.to_string()).replace(['[', ']'], ""))
+                        .unwrap_or_default();
+                    let vals: Vec<String> = arg
+                        .get_possible_values()
+                        .into_iter()
+                        .filter(|v| !v.is_hide_set())
+                        .map(|v| v.get_name().to_string())
+                        .collect();
+                    let suffix = if !vals.is_empty() {
+                        format!(":value:({})", vals.join(" "))
+                    } else if arg.get_action().takes_values() {
+                        ":value:_files".to_string()
+                    } else {
+                        String::new()
+                    };
+                    if let Some(long) = arg.get_long() {
+                        specs.push(format!("'--{long}[{help}]{suffix}'"));
+                    }
+                }
+                specs.push("'*:file:_files'".to_string());
+                let _ = writeln!(
+                    out,
+                    "                {}) _arguments {} ;;",
+                    sub.get_name(),
+                    specs.join(" ")
+                );
+            }
+            let _ = writeln!(out, "            esac ;;");
+            let _ = writeln!(out, "    esac");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out, "compdef _detwasm detwasm");
+        }
+        "fish" => {
+            for sub in &subcommands {
+                let about = sub
+                    .get_about()
+                    .map(|a| escape_single_quotes(&a.to_string()))
+                    .unwrap_or_else(|| format!("{} subcommand", sub.get_name()));
+                let _ = writeln!(
+                    out,
+                    "complete -c detwasm -n '__fish_use_subcommand' -a '{}' -d '{}'",
+                    sub.get_name(),
+                    about
+                );
+                for arg in sub.get_arguments() {
+                    if arg.is_positional() || arg.is_hide_set() {
+                        continue;
+                    }
+                    let help = arg
+                        .get_help()
+                        .map(|h| escape_single_quotes(&h.to_string()))
+                        .unwrap_or_default();
+                    let vals: Vec<String> = arg
+                        .get_possible_values()
+                        .into_iter()
+                        .filter(|v| !v.is_hide_set())
+                        .map(|v| v.get_name().to_string())
+                        .collect();
+                    let mut line = format!(
+                        "complete -c detwasm -n '__fish_seen_subcommand_from {}'",
+                        sub.get_name()
+                    );
+                    if let Some(short) = arg.get_short() {
+                        let _ = write!(line, " -s {short}");
+                    }
+                    if let Some(long) = arg.get_long() {
+                        let _ = write!(line, " -l {long}");
+                    }
+                    if !vals.is_empty() {
+                        let _ = write!(line, " -xa '{}'", vals.join(" "));
+                    } else if arg.get_action().takes_values() {
+                        line.push_str(" -r");
+                    }
+                    if !help.is_empty() {
+                        let _ = write!(line, " -d '{help}'");
+                    }
+                    let _ = writeln!(out, "{line}");
+                }
+            }
+            for arg in cmd.get_arguments() {
+                if arg.is_positional() || arg.is_hide_set() {
+                    continue;
+                }
+                if let Some(long) = arg.get_long() {
+                    let help = arg
+                        .get_help()
+                        .map(|h| escape_single_quotes(&h.to_string()))
+                        .unwrap_or_default();
+                    let _ = writeln!(out, "complete -c detwasm -l {long} -d '{help}'");
+                }
+            }
         }
         "powershell" => {
-            let quoted = subcommands
+            let _ = writeln!(
+                out,
+                "Register-ArgumentCompleter -Native -CommandName detwasm -ScriptBlock {{"
+            );
+            let _ = writeln!(
+                out,
+                "    param($wordToComplete, $commandAst, $cursorPosition)"
+            );
+            let _ = writeln!(out, "    $elements = $commandAst.CommandElements");
+            let _ = writeln!(out, "    $sub = ''");
+            let _ = writeln!(out, "    for ($i = 1; $i -lt $elements.Count; $i++) {{");
+            let _ = writeln!(out, "        $tok = $elements[$i].Extent.Text");
+            let _ = writeln!(
+                out,
+                "        if ($tok -eq '--mem-limit-mib') {{ $i++; continue }}"
+            );
+            let _ = writeln!(out, "        if ($tok -like '-*') {{ continue }}");
+            let _ = writeln!(out, "        $sub = $tok; break");
+            let _ = writeln!(out, "    }}");
+            let sub_quoted = sub_names
                 .iter()
                 .map(|s| format!("'{s}'"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            println!(
-                r#"Register-ArgumentCompleter -Native -CommandName detwasm -ScriptBlock {{
-    param($wordToComplete, $commandAst, $cursorPosition)
-    @({quoted}) | Where-Object {{ $_ -like "$wordToComplete*" }} | ForEach-Object {{
-        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
-    }}
-}}"#
+            let _ = writeln!(out, "    $candidates = switch ($sub) {{");
+            for sub in &subcommands {
+                let mut opts: Vec<String> = Vec::new();
+                for arg in sub.get_arguments() {
+                    if arg.is_positional() || arg.is_hide_set() {
+                        continue;
+                    }
+                    if let Some(long) = arg.get_long() {
+                        opts.push(format!("'--{long}'"));
+                    }
+                    if let Some(short) = arg.get_short() {
+                        opts.push(format!("'-{short}'"));
+                    }
+                }
+                opts.push("'--help'".to_string());
+                let _ = writeln!(
+                    out,
+                    "        '{}' {{ @({}) }}",
+                    sub.get_name(),
+                    opts.join(", ")
+                );
+            }
+            let _ = writeln!(out, "        default {{ @({sub_quoted}) }}");
+            let _ = writeln!(out, "    }}");
+            let _ = writeln!(
+                out,
+                "    $candidates | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{"
             );
+            let _ = writeln!(
+                out,
+                "        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)"
+            );
+            let _ = writeln!(out, "    }}");
+            let _ = writeln!(out, "}}");
         }
         other => {
             return Err(DetError::Simulation(format!(
@@ -850,6 +1087,12 @@ compdef _detwasm detwasm"#,
             )));
         }
     }
+    Ok(out)
+}
+
+fn run_completions(shell: &str) -> Result<ExitCode, DetError> {
+    let script = render_completions_script(shell)?;
+    print!("{script}");
     Ok(to_exit_code(EXIT_PASS))
 }
 
@@ -1098,5 +1341,27 @@ mod tests {
         let err = run_validate(&bad_manifest).expect_err("must reject empty new_wasm");
         assert!(err.to_string().contains("empty new_wasm"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod completions_tests {
+    use super::render_completions_script;
+
+    #[test]
+    fn f8_completions_emit_subcommand_flags_for_all_four_shells() {
+        for shell in ["bash", "zsh", "fish", "powershell"] {
+            let script = render_completions_script(shell).unwrap();
+            assert!(script.contains("swarm"), "{shell} missing swarm subcommand");
+            assert!(
+                script.contains("--seeds") || script.contains("-l seeds"),
+                "{shell} missing per-subcommand flag completion"
+            );
+            assert!(
+                script.contains("--triage-bundle") || script.contains("-l triage-bundle"),
+                "{shell} missing --triage-bundle flag completion"
+            );
+        }
+        assert!(render_completions_script("tcsh").is_err());
     }
 }

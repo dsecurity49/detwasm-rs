@@ -44,49 +44,58 @@ pub(crate) fn parse_kv_history_from_outcomes(
     for out in outcomes {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
-            if let Some(json_str) = line.strip_prefix("DETWASM_EVENT ")
-                && let Ok(ev) = serde_json::from_str::<serde_json::Value>(json_str.trim())
-                && ev.get("kind").and_then(|v| v.as_str()) == Some("kv_op")
-            {
-                let client = ev
-                    .get("client")
-                    .and_then(|v| v.as_u64())
-                    .map(|c| c as u32)
-                    .unwrap_or(out.node_id.0);
-                let inv = ev.get("invoke_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                let ret = ev.get("return_ms").and_then(|v| v.as_u64());
-                let op = ev.get("op").and_then(|v| v.as_str()).unwrap_or("");
-                let key = ev.get("key").and_then(|v| v.as_i64()).map(|k| k as i32);
-                match (op, key) {
-                    ("put", Some(k)) => {
-                        if let Some(val) = ev.get("val").and_then(|v| v.as_i64()) {
+            if let Some(json_str) = line.strip_prefix("DETWASM_EVENT ") {
+                let ev = match serde_json::from_str::<serde_json::Value>(json_str.trim()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!(
+                            "warning: ignoring malformed DETWASM_EVENT JSON on node {}: {e}",
+                            out.node_id.0
+                        );
+                        continue;
+                    }
+                };
+                if ev.get("kind").and_then(|v| v.as_str()) == Some("kv_op") {
+                    let client = ev
+                        .get("client")
+                        .and_then(|v| v.as_u64())
+                        .map(|c| c as u32)
+                        .unwrap_or(out.node_id.0);
+                    let inv = ev.get("invoke_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let ret = ev.get("return_ms").and_then(|v| v.as_u64());
+                    let op = ev.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                    let key = ev.get("key").and_then(|v| v.as_i64()).map(|k| k as i32);
+                    match (op, key) {
+                        ("put", Some(k)) => {
+                            if let Some(val) = ev.get("val").and_then(|v| v.as_i64()) {
+                                history.push(HistoryOp {
+                                    id: op_id,
+                                    client,
+                                    invoke_ns: SimTimeNs::from_ms(inv),
+                                    return_ns: ret.map(SimTimeNs::from_ms),
+                                    input: KvInput::Put {
+                                        key: k,
+                                        val: val as i32,
+                                    },
+                                    output: ret.map(|_| KvOutput::Ack),
+                                });
+                                op_id += 1;
+                            }
+                        }
+                        ("get", Some(k)) => {
+                            let val = ev.get("val").and_then(|v| v.as_i64()).map(|v| v as i32);
                             history.push(HistoryOp {
                                 id: op_id,
                                 client,
                                 invoke_ns: SimTimeNs::from_ms(inv),
                                 return_ns: ret.map(SimTimeNs::from_ms),
-                                input: KvInput::Put {
-                                    key: k,
-                                    val: val as i32,
-                                },
-                                output: ret.map(|_| KvOutput::Ack),
+                                input: KvInput::Get { key: k },
+                                output: ret.map(|_| KvOutput::Value(val)),
                             });
                             op_id += 1;
                         }
+                        _ => {}
                     }
-                    ("get", Some(k)) => {
-                        let val = ev.get("val").and_then(|v| v.as_i64()).map(|v| v as i32);
-                        history.push(HistoryOp {
-                            id: op_id,
-                            client,
-                            invoke_ns: SimTimeNs::from_ms(inv),
-                            return_ns: ret.map(SimTimeNs::from_ms),
-                            input: KvInput::Get { key: k },
-                            output: ret.map(|_| KvOutput::Value(val)),
-                        });
-                        op_id += 1;
-                    }
-                    _ => {}
                 }
                 continue;
             }
@@ -175,7 +184,16 @@ fn parse_elle_txns_from_outcomes(
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
             if let Some(json_str) = line.strip_prefix("DETWASM_EVENT ")
-                && let Ok(ev) = serde_json::from_str::<serde_json::Value>(json_str.trim())
+                && let Some(ev) = match serde_json::from_str::<serde_json::Value>(json_str.trim()) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        eprintln!(
+                            "warning: ignoring malformed DETWASM_EVENT JSON on node {}: {e}",
+                            out.node_id.0
+                        );
+                        None
+                    }
+                }
                 && ev.get("kind").and_then(|v| v.as_str()) == Some("txn")
             {
                 let client = ev
@@ -326,12 +344,14 @@ fn check_manifest_violation(
         Err(DetError::Runtime(msg))
             if msg.contains("wasi p2 trap") || msg.contains("wasip3 trap") =>
         {
-            let summary = msg.lines().next().unwrap_or(&msg).to_string();
+            let summary = format_wasi_trap_summary(&msg);
             let empty = detwasm_runtime::wasi_p2::WasiClusterReport {
                 outcomes: Vec::new(),
                 final_sockets_merkle: PageHash::ZERO,
                 trace_entries: Vec::new(),
                 prior_assertions: detwasm_sim::AssertionMatrix::default(),
+                coverage_summary: None,
+                final_vfs_snapshots: Vec::new(),
             };
             return Ok((empty, Some(format!("GUEST TRAP: {summary}"))));
         }
@@ -341,6 +361,8 @@ fn check_manifest_violation(
                 final_sockets_merkle: PageHash::ZERO,
                 trace_entries: Vec::new(),
                 prior_assertions: detwasm_sim::AssertionMatrix::default(),
+                coverage_summary: None,
+                final_vfs_snapshots: Vec::new(),
             };
             return Ok((empty, Some(format!("CLUSTER DEADLOCK: {msg}"))));
         }
@@ -410,7 +432,16 @@ pub(crate) fn evaluate_manifest_liveness(
         let text = String::from_utf8_lossy(&o.stdout);
         for line in text.lines() {
             if let Some(json_str) = line.strip_prefix("DETWASM_EVENT ")
-                && let Ok(ev) = serde_json::from_str::<serde_json::Value>(json_str.trim())
+                && let Some(ev) = match serde_json::from_str::<serde_json::Value>(json_str.trim()) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        eprintln!(
+                            "warning: ignoring malformed DETWASM_EVENT JSON on node {}: {e}",
+                            o.node_id.0
+                        );
+                        None
+                    }
+                }
                 && ev.get("kind").and_then(|v| v.as_str()) == Some("liveness")
                 && let (Some(t_ms), Some(ok)) = (
                     ev.get("time_ms").and_then(|v| v.as_u64()),
@@ -502,15 +533,16 @@ pub(crate) fn evaluate_manifest_liveness(
             ));
         }
     }
-    oracle.finalize(SimTimeNs(max_end_ns)).map(|v| {
-        format!(
+    match oracle.finalize_verdict(SimTimeNs(max_end_ns)) {
+        detwasm_verify::oracle::LivenessVerdict::Violated(v) => Some(format!(
             "LIVENESS_VIOLATION: {} (healthy_elapsed={}ms > bound={}ms at t={}ms)",
             v.property,
             v.healthy_elapsed_ns / 1_000_000,
             v.bound_ns / 1_000_000,
             v.detected_at.as_ms()
-        )
-    })
+        )),
+        _ => None,
+    }
 }
 
 fn check_manifest_determinism(
@@ -597,8 +629,59 @@ fn wasi_report_assertion_matrix(
     merged
 }
 
+fn format_wasi_trap_summary(msg: &str) -> String {
+    let first = msg.lines().next().unwrap_or(msg).trim();
+    let before_stderr = msg.split("| stderr=").next().unwrap_or(msg);
+    let caused = before_stderr.lines().map(str::trim).find_map(|l| {
+        if l.starts_with("wasm trap:") {
+            Some(l)
+        } else {
+            l.strip_prefix("Caused by:")
+                .map(str::trim)
+                .filter(|rest| !rest.is_empty())
+        }
+    });
+    let stderr_part = msg
+        .find("| stderr=")
+        .map(|idx| msg[idx + 9..].trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\n', " "));
+    let top_frame = msg
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("0:") || l.starts_with("1:"));
+    let mut parts = vec![first.to_string()];
+    if let Some(c) = caused
+        && !c.is_empty()
+        && !first.contains(c)
+    {
+        parts.push(c.to_string());
+    }
+    if let Some(se) = stderr_part {
+        let clipped: String = se.chars().take(240).collect();
+        parts.push(format!("stderr={clipped}"));
+    } else if let Some(fr) = top_frame {
+        parts.push(format!("frame=[{fr}]"));
+    }
+    parts.join(" | ")
+}
+
 fn violation_class(msg: &str) -> &str {
-    msg.split(':').next().unwrap_or(msg).trim()
+    let trimmed = msg.trim();
+    if let Some(colon_idx) = trimmed.find(':') {
+        let prefix = trimmed[..colon_idx].trim();
+        if prefix == "ALWAYS_VIOLATION" || prefix == "UNREACHABLE_HIT" {
+            let after_colon = &trimmed[colon_idx + 1..];
+            let trimmed_after = after_colon.trim_start();
+            let id_len = trimmed_after
+                .find(|c: char| c.is_whitespace() || c == ':')
+                .unwrap_or(trimmed_after.len());
+            let end = (trimmed.len() - trimmed_after.len()) + id_len;
+            return trimmed[..end].trim();
+        }
+        return prefix;
+    }
+    trimmed
 }
 
 fn shrink_manifest_faults(
@@ -607,38 +690,76 @@ fn shrink_manifest_faults(
     target_violation: &str,
     check_isolation: bool,
 ) -> Result<(WasiClusterManifest, usize), DetError> {
+    const MAX_SHRINK_EVALS: usize = 256;
     let target_cls = violation_class(target_violation);
     let mut current = manifest.faults.clone();
     let mut evals = 0usize;
-    let mut i = 0usize;
-    while i < current.len() {
-        let mut cand_faults = Vec::with_capacity(current.len() - 1);
-        cand_faults.extend_from_slice(&current[..i]);
-        cand_faults.extend_from_slice(&current[i + 1..]);
+    if current.is_empty() {
+        return Ok((manifest.clone(), 0));
+    }
+
+    // Fast path: check if zero faults already reproduces the same violation class.
+    {
         let mut cand = manifest.clone();
-        cand.faults = cand_faults;
+        cand.faults.clear();
         evals += 1;
         let (_, viol) = check_manifest_violation(base_dir, &cand, check_isolation)?;
         if viol
             .as_deref()
             .is_some_and(|v| violation_class(v) == target_cls)
         {
-            current = cand.faults;
-        } else {
-            i += 1;
+            return Ok((cand, evals));
         }
     }
+
+    // Chunked ddmin bounded by MAX_SHRINK_EVALS.
+    let mut granularity = 2usize;
+    while current.len() >= 2 && evals < MAX_SHRINK_EVALS {
+        let chunks = granularity.min(current.len());
+        let chunk_size = current.len().div_ceil(chunks);
+        let mut reduced = false;
+
+        // Try removing each chunk (complements) first for rapid reduction.
+        let mut idx = 0usize;
+        while idx < current.len() && evals < MAX_SHRINK_EVALS {
+            let end = (idx + chunk_size).min(current.len());
+            let mut cand_faults = Vec::with_capacity(current.len() - (end - idx));
+            cand_faults.extend_from_slice(&current[..idx]);
+            cand_faults.extend_from_slice(&current[end..]);
+            let mut cand = manifest.clone();
+            cand.faults = cand_faults;
+            evals += 1;
+            let (_, viol) = check_manifest_violation(base_dir, &cand, check_isolation)?;
+            if viol
+                .as_deref()
+                .is_some_and(|v| violation_class(v) == target_cls)
+            {
+                current = cand.faults;
+                granularity = (granularity - 1).max(2);
+                reduced = true;
+                break;
+            }
+            idx = end;
+        }
+
+        if !reduced {
+            if granularity >= current.len() {
+                break;
+            }
+            granularity = (granularity.saturating_mul(2)).min(current.len());
+        }
+    }
+
     let mut out = manifest.clone();
     out.faults = current;
     Ok((out, evals))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn format_cluster_replay_cmd(
-    manifest: &std::path::Path,
+struct ClusterReplayCmdArgs<'a> {
+    manifest: &'a std::path::Path,
     seed: u64,
     mem_limit_mib: Option<u64>,
-    wasi: Option<&str>,
+    wasi: Option<&'a str>,
     fuzz_faults: usize,
     fuzz_window_ms: u64,
     check_isolation: bool,
@@ -647,7 +768,7 @@ fn format_cluster_replay_cmd(
     write_misdirect_ppm: Option<u32>,
     crash_corrupt_ppm: Option<u32>,
     fsync_eio_ppm: Option<u32>,
-    persistence_profile: Option<&str>,
+    persistence_profile: Option<&'a str>,
     phantom_write_ppm: Option<u32>,
     swizzle_clog_ms: Option<u64>,
     grey_pareto_ms: Option<u64>,
@@ -655,12 +776,41 @@ fn format_cluster_replay_cmd(
     grey_pareto_max_ms: Option<u64>,
     grey_bandwidth_bps: Option<u64>,
     grey_burst_bytes: Option<usize>,
-    grey_asymmetric_drop: &[String],
-    grey_slow_loris: &[String],
+    grey_asymmetric_drop: &'a [String],
+    grey_slow_loris: &'a [String],
     isolate_loopback: bool,
     pooling_allocator: bool,
     disk_fail_slow: bool,
-) -> String {
+}
+
+fn format_cluster_replay_cmd(args: &ClusterReplayCmdArgs<'_>) -> String {
+    let ClusterReplayCmdArgs {
+        manifest,
+        seed,
+        mem_limit_mib,
+        wasi,
+        fuzz_faults,
+        fuzz_window_ms,
+        check_isolation,
+        check_liveness,
+        read_bitrot_ppm,
+        write_misdirect_ppm,
+        crash_corrupt_ppm,
+        fsync_eio_ppm,
+        persistence_profile,
+        phantom_write_ppm,
+        swizzle_clog_ms,
+        grey_pareto_ms,
+        grey_pareto_alpha_x100,
+        grey_pareto_max_ms,
+        grey_bandwidth_bps,
+        grey_burst_bytes,
+        grey_asymmetric_drop,
+        grey_slow_loris,
+        isolate_loopback,
+        pooling_allocator,
+        disk_fail_slow,
+    } = *args;
     use std::fmt::Write as _;
     let mut cmd = String::from("detwasm");
     if let Some(mib) = mem_limit_mib {
@@ -929,6 +1079,10 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 html_report,
                 sarif,
                 triage_bundle,
+                guided,
+                cmplog,
+                ortho_seed,
+                fault_policy,
             } = *args;
             if seeds == 0 {
                 return Err(DetError::Simulation("--seeds must be >= 1".to_string()));
@@ -943,6 +1097,25 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             if let Some(s) = seed {
                 spec.seed = s;
             }
+            if guided || cmplog {
+                spec.enable_cov_edges = true;
+            }
+            if cmplog {
+                spec.enable_cmplog = true;
+            }
+            if ortho_seed {
+                spec.ortho_seed = true;
+            }
+            let parsed_fault_policy = match fault_policy.to_ascii_lowercase().as_str() {
+                "safety" => detwasm_types::FaultPolicy::Safety,
+                "liveness" => detwasm_types::FaultPolicy::Liveness,
+                other => {
+                    return Err(DetError::Simulation(format!(
+                        "invalid --fault-policy `{other}` (expected `safety` or `liveness`)"
+                    )));
+                }
+            };
+            spec.fault_policy = parsed_fault_policy;
             if let Some(limit) = wasi_max_mem {
                 let mut pool_cfg = spec.pool_config.unwrap_or_default();
                 pool_cfg.max_memory_bytes = limit;
@@ -967,9 +1140,14 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                 spec.disk_faults.phantom_write_prob_ppm = ppm.min(1_000_000);
             }
             if let Some(clog_ms) = swizzle_clog_ms {
+                let max_clogged_links = spec
+                    .swizzle_clog
+                    .as_ref()
+                    .map(|c| c.max_clogged_links)
+                    .unwrap_or(2);
                 spec.swizzle_clog = Some(SwizzleClogConfig {
                     clog_duration_ns: clog_ms.max(1).saturating_mul(1_000_000),
-                    max_clogged_links: 2,
+                    max_clogged_links,
                 });
             }
             if let Some(pareto_ms) = grey_pareto_ms {
@@ -1031,11 +1209,11 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             }
 
             let make_replay_cmd = |replay_seed: u64| -> String {
-                format_cluster_replay_cmd(
-                    &manifest,
-                    replay_seed,
+                format_cluster_replay_cmd(&ClusterReplayCmdArgs {
+                    manifest: &manifest,
+                    seed: replay_seed,
                     mem_limit_mib,
-                    wasi.as_deref(),
+                    wasi: wasi.as_deref(),
                     fuzz_faults,
                     fuzz_window_ms,
                     check_isolation,
@@ -1044,7 +1222,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     write_misdirect_ppm,
                     crash_corrupt_ppm,
                     fsync_eio_ppm,
-                    persistence_profile.as_deref(),
+                    persistence_profile: persistence_profile.as_deref(),
                     phantom_write_ppm,
                     swizzle_clog_ms,
                     grey_pareto_ms,
@@ -1052,13 +1230,47 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                     grey_pareto_max_ms,
                     grey_bandwidth_bps,
                     grey_burst_bytes,
-                    &grey_asymmetric_drop,
-                    &grey_slow_loris,
+                    grey_asymmetric_drop: &grey_asymmetric_drop,
+                    grey_slow_loris: &grey_slow_loris,
                     isolate_loopback,
                     pooling_allocator,
                     disk_fail_slow,
-                )
+                })
             };
+
+            if guided {
+                let fuzz_cfg = detwasm_runtime::WasiFuzzConfig {
+                    seeds: seeds.min(u64::from(u32::MAX)) as u32,
+                    base_seed: spec.seed,
+                    enable_cmplog: spec.enable_cmplog,
+                    ortho_seed: spec.ortho_seed,
+                    fault_policy: spec.fault_policy,
+                    max_fault_mutations: spec.max_fault_mutations,
+                    max_cmplog_sites: spec.max_cmplog_sites,
+                    ..detwasm_runtime::WasiFuzzConfig::default()
+                };
+                let frep = detwasm_runtime::run_guided_wasi_fuzz(base_dir, &spec, &fuzz_cfg)?;
+                println!(
+                    "guided-wasi-fuzz seeds={} corpus={} unique_states={} peak_edges={} cmplog={} gt_p0={:.4} chao1={:.1} ac3_rejected={} best_seed={}",
+                    frep.seeds_run,
+                    frep.corpus_size,
+                    frep.unique_coverage_states,
+                    frep.peak_unique_edges,
+                    frep.total_cmplog_entries,
+                    frep.good_turing_unseen_prob,
+                    frep.chao1_estimated_states,
+                    frep.ac3_rejected_mutations,
+                    frep.best_seed,
+                );
+                if let Some(fail_seed) = frep.failing_seed {
+                    eprintln!(
+                        "GUIDED FUZZ FAILURE seed={fail_seed}: {}",
+                        frep.failing_reason.as_deref().unwrap_or("unknown")
+                    );
+                    return Ok(to_exit_code(EXIT_VIOLATION));
+                }
+                return Ok(to_exit_code(EXIT_PASS));
+            }
 
             if seeds == 1 {
                 apply_fuzz_faults(&mut spec, fuzz_faults, fuzz_window_ms);
@@ -1302,7 +1514,7 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
                                         earliest_fail_offset.fetch_min(offset, Ordering::Release);
                                         failures
                                             .lock()
-                                            .unwrap()
+                                            .unwrap_or_else(|e| e.into_inner())
                                             .push((offset, seed_spec, rep, reason));
                                     }
                                 }
@@ -1321,16 +1533,16 @@ pub(crate) fn dispatch(cmd: Command, mem_limit_mib: Option<u64>) -> Result<ExitC
             });
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
-            if let Some(e) = first_err.into_inner().unwrap() {
+            if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
                 return Err(e);
             }
-            let mut nondet_list = nondet_seeds.into_inner().unwrap();
+            let mut nondet_list = nondet_seeds.into_inner().unwrap_or_else(|e| e.into_inner());
             nondet_list.sort_by_key(|(offset, _)| *offset);
             if let Some((_, bad_seed)) = nondet_list.first() {
                 eprintln!("NON-DETERMINISM DETECTED on cluster seed={bad_seed}");
                 return Ok(to_exit_code(EXIT_NONDETERMINISM));
             }
-            let mut fail_list = failures.into_inner().unwrap();
+            let mut fail_list = failures.into_inner().unwrap_or_else(|e| e.into_inner());
             fail_list.sort_by_key(|(offset, _, _, _)| *offset);
             if stop_on_first && fail_list.len() > 1 {
                 fail_list.truncate(1);
@@ -1733,6 +1945,8 @@ mod cli_unit_tests {
             stderr: Vec::new(),
             vfs_merkle_root: PageHash([0u8; 32]),
             sockets_merkle_root: PageHash([0u8; 32]),
+            coverage: None,
+            cmplog_sample: Vec::new(),
         };
         let outcomes = vec![
             mk(
@@ -1778,6 +1992,8 @@ mod cli_unit_tests {
             stderr: Vec::new(),
             vfs_merkle_root: detwasm_types::PageHash([0u8; 32]),
             sockets_merkle_root: detwasm_types::PageHash([0u8; 32]),
+            coverage: None,
+            cmplog_sample: Vec::new(),
         };
         let txns = parse_elle_txns_from_outcomes(&[out]);
         assert_eq!(txns.len(), 2);
@@ -1822,6 +2038,8 @@ mod cli_unit_tests {
             stderr: Vec::new(),
             vfs_merkle_root: PageHash([0u8; 32]),
             sockets_merkle_root: PageHash([0u8; 32]),
+            coverage: None,
+            cmplog_sample: Vec::new(),
         };
         let hist = parse_kv_history_from_outcomes(std::slice::from_ref(&out));
         assert_eq!(hist.len(), 2);
@@ -1867,10 +2085,14 @@ mod cli_unit_tests {
                 stderr: Vec::new(),
                 vfs_merkle_root: PageHash::ZERO,
                 sockets_merkle_root: PageHash::ZERO,
+                coverage: None,
+                cmplog_sample: Vec::new(),
             }],
             final_sockets_merkle: PageHash::ZERO,
             trace_entries: Vec::new(),
             prior_assertions: detwasm_sim::AssertionMatrix::default(),
+            coverage_summary: None,
+            final_vfs_snapshots: Vec::new(),
         };
 
         // Healthy stabilization during the post-fault healing tail passes.
@@ -1925,6 +2147,8 @@ mod cli_unit_tests {
                     stderr: Vec::new(),
                     vfs_merkle_root: PageHash::ZERO,
                     sockets_merkle_root: PageHash::ZERO,
+            coverage: None,
+            cmplog_sample: Vec::new(),
                 },
                 detwasm_runtime::wasi_p2::WasiP2RunOutcome {
                     node_id: NodeId(1),
@@ -1941,11 +2165,15 @@ mod cli_unit_tests {
                     stderr: Vec::new(),
                     vfs_merkle_root: PageHash::ZERO,
                     sockets_merkle_root: PageHash::ZERO,
+            coverage: None,
+            cmplog_sample: Vec::new(),
                 },
             ],
             final_sockets_merkle: PageHash::ZERO,
             trace_entries: Vec::new(),
             prior_assertions: detwasm_sim::AssertionMatrix::default(),
+            coverage_summary: None,
+                final_vfs_snapshots: Vec::new(),
         };
         let multi_err = evaluate_manifest_liveness(&manifest, &multi)
             .expect("node 1 unhealthy must not be masked by node 0 ok=true");
@@ -1963,10 +2191,14 @@ mod cli_unit_tests {
                 stderr: Vec::new(),
                 vfs_merkle_root: PageHash::ZERO,
                 sockets_merkle_root: PageHash::ZERO,
+                coverage: None,
+                cmplog_sample: Vec::new(),
             }],
             final_sockets_merkle: PageHash::ZERO,
             trace_entries: Vec::new(),
             prior_assertions: detwasm_sim::AssertionMatrix::default(),
+            coverage_summary: None,
+            final_vfs_snapshots: Vec::new(),
         };
         let early_err = evaluate_manifest_liveness(&manifest, &crashed_early)
             .expect("pre-fault non-zero exit must fail liveness");
@@ -1975,33 +2207,33 @@ mod cli_unit_tests {
 
     #[test]
     fn format_cluster_replay_cmd_preserves_all_active_flags() {
-        let cmd = format_cluster_replay_cmd(
-            std::path::Path::new("cluster.json"),
-            42,
-            Some(32),
-            Some("p3"),
-            5,
-            250,
-            true,
-            true,
-            Some(100),
-            Some(200),
-            Some(300),
-            Some(400),
-            Some("ext4"),
-            Some(500),
-            Some(50),
-            Some(10),
-            Some(180),
-            Some(90),
-            Some(65536),
-            Some(4096),
-            &["0:1".to_string()],
-            &["1:2".to_string()],
-            true,
-            true,
-            true,
-        );
+        let cmd = format_cluster_replay_cmd(&ClusterReplayCmdArgs {
+            manifest: std::path::Path::new("cluster.json"),
+            seed: 42,
+            mem_limit_mib: Some(32),
+            wasi: Some("p3"),
+            fuzz_faults: 5,
+            fuzz_window_ms: 250,
+            check_isolation: true,
+            check_liveness: true,
+            read_bitrot_ppm: Some(100),
+            write_misdirect_ppm: Some(200),
+            crash_corrupt_ppm: Some(300),
+            fsync_eio_ppm: Some(400),
+            persistence_profile: Some("ext4"),
+            phantom_write_ppm: Some(500),
+            swizzle_clog_ms: Some(50),
+            grey_pareto_ms: Some(10),
+            grey_pareto_alpha_x100: Some(180),
+            grey_pareto_max_ms: Some(90),
+            grey_bandwidth_bps: Some(65536),
+            grey_burst_bytes: Some(4096),
+            grey_asymmetric_drop: &["0:1".to_string()],
+            grey_slow_loris: &["1:2".to_string()],
+            isolate_loopback: true,
+            pooling_allocator: true,
+            disk_fail_slow: true,
+        });
         for expected in [
             "--mem-limit-mib 32",
             "cluster cluster.json --seed 42",
@@ -2029,6 +2261,46 @@ mod cli_unit_tests {
         ] {
             assert!(cmd.contains(expected), "missing `{expected}` in `{cmd}`");
         }
+    }
+
+    #[test]
+    fn partial_disk_fault_config_and_power_loss_crash_use_serde_defaults() {
+        let partial: detwasm_runtime::vfs::DiskFaultConfig =
+            serde_json::from_str(r#"{"persistence_profile":"Ext4Writeback"}"#).unwrap();
+        assert_eq!(partial.torn_write_prob_ppm, 500_000);
+        assert!(partial.drop_unfsynced_creates);
+        assert!(!partial.require_parent_dir_sync);
+        assert_eq!(
+            partial.persistence_profile,
+            detwasm_runtime::vfs::PersistenceProfile::Ext4Writeback
+        );
+
+        let fault: detwasm_runtime::wasi_core::WasiClusterFault = serde_json::from_str(
+            r#"{"PowerLossCrash":{"at_ms":5,"node":0,"restart_args":["recover"]}}"#,
+        )
+        .unwrap();
+        match fault {
+            detwasm_runtime::wasi_core::WasiClusterFault::PowerLossCrash { disk_cfg, .. } => {
+                assert_eq!(disk_cfg, detwasm_runtime::vfs::DiskFaultConfig::default());
+            }
+            other => panic!("unexpected fault: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn format_wasi_trap_summary_preserves_cause_and_guest_stderr() {
+        let msg = "node 1 wasi p2 trap: error while executing at wasm backtrace:
+    0: 0x10 - app.wasm!abort
+
+Caused by:
+    wasm trap: wasm `unreachable` instruction executed | stderr=thread 'main' panicked at 'boom'";
+        let s = super::format_wasi_trap_summary(msg);
+        assert!(s.contains("node 1 wasi p2 trap"), "got: {s}");
+        assert!(s.contains("wasm trap:"), "got: {s}");
+        assert!(
+            s.contains("stderr=thread 'main' panicked at 'boom'"),
+            "got: {s}"
+        );
     }
 
     #[test]

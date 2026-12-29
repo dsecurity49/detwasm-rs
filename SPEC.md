@@ -1,7 +1,7 @@
 # Technical Specification
 
 **Version:** `0.5.0`  
-**Wasm Engine:** `wasmtime 51.0.2` (Cranelift backend, NaN canonicalization enabled, optional pooling allocator and `RRConfig` record/replay mode; threads and relaxed SIMD disabled)  
+**Wasm Engine:** `wasmtime 51.0.2` (Cranelift backend, NaN canonicalization enabled, optional pooling allocator; threads and relaxed SIMD disabled)  
 **Platforms:** Linux (`x86_64`, `aarch64`), macOS (Apple Silicon and Intel), Windows (`x86_64`)
 
 This document describes how `detwasm-rs` is structured and how it guarantees deterministic execution, memory snapshots, virtual I/O, verification checks, and CLI reporting.
@@ -47,7 +47,7 @@ Given the same seed, `.wasm` binary, workload, and fault config, every run produ
 - **Canonical 4 KiB page tree:** Regardless of host page size (4 KiB on Linux/Windows, 16 KiB on Apple Silicon), linear memory maps into canonical 4 KiB (`SNAP_PAGE_SIZE = 4096`) BLAKE3 `PageTree` leaves with incremental 128-bit Zobrist hashes.
 - **3-tier dirty tracking & delta storage:**
   - Linux uses `mprotect` + `SIGSEGV` (or `PAGEMAP_SCAN` when supported), macOS uses `mprotect` + `SIGBUS`, and Windows uses portable SIMD 4 KiB chunk diffing without signal handlers.
-  - Modified pages are XOR-delta compressed (with opt-in `CasSlabArena` via `SnapshotStore::with_slab_arena()`), evicted with reference-counted GC (`PurgeTag` / cache tiers), and scheduled via `Revolve` checkpoints for fast timeline scrubbing.
+  - Modified pages are structurally shared in `PageTree`, evicted with reference-counted GC (`PurgeTag` / cache tiers), and scheduled via `Revolve` / Braid checkpoints for fast timeline scrubbing.
 - **Load-time coverage & symbolization:** Optional branch-edge probes and a bounded CmpLog ring run with automatic fuel headroom/refunds so guest fuel limits stay unchanged. Bytecode offsets are remapped back to the uninstrumented binary so DWARF (`gimli`) and Wasm `name` stack traces resolve accurately.
 
 ---
@@ -68,7 +68,7 @@ Given the same seed, `.wasm` binary, workload, and fault config, every run produ
 
 ## 5. Verification, Shrinking & Reporting (`detwasm-verify`, `detwasm-cli`)
 
-- **Schedulers & Search:** Supports `fifo`, `pctcp`, `urw`, `pos`, `dpor`, and `ql` schedulers. Coverage-guided swarm search prioritizes rare coverage/comparison features, and `ExploreStrategy` supports `bfs`, `dfs`, and bounded `beam` frontier search.
+- **Schedulers & Search:** Supports `fifo`, `pctcp`, `urw`, `pos`, `dpor` (bounded sleep-set deferral), and `ql` schedulers. Coverage-guided swarm search prioritizes rare coverage/comparison features, and `ExploreStrategy` supports `bfs`, `dfs`, and bounded `beam` frontier search.
 - **Fault Shrinking:** `ProbDD` traces parent causality across `TraceEntryV2::parent_seq_id` (skipping sub-event self-loops) to prioritize causal faults before pruning noise, falling back cleanly to `ddmin` when requested; `.detrepro` preserves `ReplayAnchored` semantics across replay and shrinking.
 - **Formal Oracles:**
   - **Linearizability (`Porcupine`):** Partitioned by key with an iterative bounded search and counterexample witness on failure.
@@ -76,7 +76,7 @@ Given the same seed, `.wasm` binary, workload, and fault config, every run produ
   - **Liveness:** Evaluates per-node health and recovery over fault-free healing tails, including pre-fault unexpected node exits.
 - **Artifacts, Triage & Studio:**
   - `.detrepro` (v1/v2), `.dettrace` / `.dettrace.zst` (v1/v2), Perfetto `.pftrace`, and standalone HTML/SVG audit reports.
-  - Monotonic 5-state `AssertionMatrix` (`AlwaysPassed`, `AlwaysFailed`, `SometimesReached`, `SometimesUnreached`, `UnreachableHit`) and retroactive `replay --verbose-sink` / `--export-rr` (`detwasm-rr-v1`).
+  - Monotonic 5-state `AssertionMatrix` (`AlwaysPassed`, `AlwaysFailed`, `SometimesReached`, `SometimesUnreached`, `UnreachableHit`) and retroactive `replay --verbose-sink`.
   - SARIF 2.1.0 (`DETWASM001`–`DETWASM008`), strict `<= 32 KiB` `TriageBundle` JSON, and a reusable composite GitHub Action (`action.yml`).
   - Opt-in `detwasm studio` (`--features studio`) supporting Core Actor CoW scrubbing and event-level WASI P1/P2/P3 scrubbing over localhost HTTP/WebSocket with `?token=` auth and `--workspace-root` path confinement.
 

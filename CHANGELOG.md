@@ -2,14 +2,30 @@
 
 All notable changes to `detwasm-rs` are listed below.
 
+## [0.6.0] - 2026-12-29
+
+### Added & Improved
+- Added a real third-party OSS WASI Preview 2 showcase (`guests/wasip2_redb_kv/`) compiling unmodified `redb 5.0.1` to `wasm32-wasip2`, gated in CI under `detwasm cluster` (Porcupine linearizability + Elle isolation), `detwasm pathfinder`, and `--guided` fuzzing.
+- Added zero-source-change WASI P2/P3 Component Model edge-coverage and CmpLog instrumentation (`detwasm:cov/hooks@0.1.0` via `wasm-encoder 0.263` `ReencodeComponent`) with transitive `cabi_*` exclusion and deferred probe-fuel accounting preserving `fuel_async_yield_interval`.
+- Added the `wasi_fuzz` coverage-guided cluster fuzzing engine with Entropic power scheduling, bias-corrected Chao1 and Good-Turing saturation metrics, Taguchi/AETG strength-2 orthogonal seeding, Mackworth AC-3 validation (`FaultPolicy::Safety` vs. `Liveness`), and 8 deterministic fault-schedule mutators.
+- Added `--guided`, `--cmplog`, `--ortho-seed`, and `--fault-policy <safety|liveness>` flags to `detwasm cluster`, plus 6 backward-compatible `#[serde(default)]` fields on `WasiClusterManifest`.
+- Added shared `CmpLogEntry`, `CoverageSummary`, `FaultPolicy`, and `chao1_bias_corrected` in `detwasm-types` (keeping `detwasm-verify` zero-Wasmtime) and bounded `DetVfsSnapshot::diff` (`256` nodes / `512 KiB` cap with dirty/fsyncgate/phantom/bitrot sector flags).
+- Added interactive multi-branch fault injection and diff inspection to `detwasm studio` (`GET /api/branches`, `POST /api/branch/inject`, `POST /api/branch/select`, `DELETE /api/branch`, `GET /api/diff/memory`, `GET /api/diff/vfs`) with `16 KiB` `BufReader`-safe JSON POST framing and honest `501` mode gating.
+- Upgraded `studio_ui.html` with an offline Canvas 2D branch-DAG toolbar, click-to-inject fault controls, and side-by-side linear-memory hex and VFS sector diff panels.
+
+### Fixed
+- Hardened core runtime, VFS, sockets, WASI P1/P2/P3/HTTP P3, simulation schedulers, verification oracles, shrinkers, Studio HTTP/WS framing, and CI across all 7 workspace crates.
+- Fixed `PowerLossCrash` restarts in `wasi_fuzz` to preserve each node's original manifest arguments instead of rebooting with empty argv.
+- Updated `guests/sansio_kv_core/Cargo.lock`, `action.yml`, and `docs/cli-guide.md` for `v0.6.0` release consistency.
+
 ## [0.5.0] - 2026-12-21
 
 ### Added & Improved
-- Upgraded `wasmtime` to `51.0` (`51.0.2` in `Cargo.lock`, with `rr` feature enabled), aligned Windows WASI component guard-size and `signals_based_traps(false)` parity, and refreshed stale runtime doc comments.
+- Upgraded `wasmtime` to `51.0` (`51.0.2` in `Cargo.lock`), aligned Windows WASI component guard-size and `signals_based_traps(false)` parity, and refreshed stale runtime doc comments.
 - Added `WasiClusterFault::WipeDisk` and `UpgradeNode` (with pre-loop compilation, restart state clearing, and P2/P3/CLI trace parity), honest `fdatasync` vs `fsync` metadata rollback (`durable_times` across WASI P1/P2/P3 and `DetVfs`), and decoupled `NodeClockConfig::realtime_drift_ppm`.
 - Added a monotonic 5-state Antithesis `AssertionMatrix` (`AlwaysPassed`, `AlwaysFailed`, `SometimesReached`, `SometimesUnreached`, `UnreachableHit`) across simulation, swarm, HTML reports, triage bundles, and CLI output, plus `detwasm replay --verbose-sink` with strict `trace_hash` verification.
 - Added a zero-Tokio deterministic `wasi:http@0.3.0` service and middleware chaos harness (`wit_p3/deps/http.wit`, `wasi_http_p3.rs`) over in-memory `stream<u8>` + completion `future` pipes with seeded L7 fault injection and BLAKE3 trace Merkle roots.
-- Extended `detwasm studio` with `--mode auto|actor|wasip1|wasi-manifest` and `--wasi-version` for zero-perturbation WASI P1 tracing and O(1) event-level WASI P2/P3 manifest scrubbing (with full workspace path confinement), and added `detwasm replay --export-rr` (`detwasm-rr-v1` JSON verified under Wasmtime `RRConfig::Recording`).
+- Extended `detwasm studio` with `--mode auto|actor|wasip1|wasi-manifest` and `--wasi-version` for zero-perturbation WASI P1 tracing and O(1) event-level WASI P2/P3 manifest scrubbing (with full workspace path confinement).
 - Added a reusable `TrackedRegionPool` (`TrackedRegion::reset_for_reuse`, `PooledRegionHandle`) wired into `DetMemoryCreator` and `WasmActorBlueprint` to recycle linear-memory mappings without `mmap`/`munmap` churn, plus a reusable composite GitHub Action (`action.yml`).
 - Added `PersistenceProfile::Ext4Writeback` CLI parsing (`--persistence-profile ext4-writeback`), `ClusterTestHarness::with_last_node_fuel`, `export_perfetto_pftrace_v2` CLI export wiring, and `IsolationAnomaly::StrongSiViolation` separating Adya SI from Strong SI.
 - Added RFC 6455 Ping/Pong and Close handling, IPv6 `[::1]` loopback support, and strict single-`Host` header validation in `detwasm studio`.

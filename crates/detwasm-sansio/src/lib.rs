@@ -49,12 +49,21 @@ pub trait DetHost {
     fn commit(&mut self, term: i32, key: i32, val: i32);
 
     /// Asserts a safety invariant that must hold on every evaluation (`cond == true`).
+    ///
+    /// Note: the default implementation is a no-op for minimal harness stubs; production and test
+    /// hosts ([`WasmHost`], `MockHost`) override this to record or fail on violations.
     fn always(&mut self, _id: &str, _cond: bool) {}
 
     /// Records a reachability property that should evaluate to `true` at least once across a swarm.
+    ///
+    /// Note: the default implementation is a no-op for minimal harness stubs; override in custom
+    /// hosts to track reachability coverage.
     fn sometimes(&mut self, _id: &str, _cond: bool) {}
 
     /// Marks a code path as unreachable; hitting it immediately records a safety violation.
+    ///
+    /// Note: the default implementation is a no-op for minimal harness stubs; override in custom
+    /// hosts to fail immediately when reached.
     fn unreachable(&mut self, _id: &str) {}
 
     /// Deterministically biases a fault/branch with probability `ppm / 1_000_000`.
@@ -70,6 +79,7 @@ pub trait DetHost {
 
     /// Emits a legacy boolean conjunction guidance signal (`true_count` satisfied out of `total_count`,
     /// implicitly maximizing `true_count`).
+    #[deprecated(note = "use `guide_bool_directed` or `guide_assertion_delta` instead")]
     fn guide_bool(&mut self, _id: &str, _true_count: u32, _total_count: u32) {}
 
     /// Emits a directed boolean guidance signal (`true_count` out of `total_count`, never inverted).
@@ -90,6 +100,7 @@ pub trait DetHost {
         } else {
             total_count - clamped_true
         };
+        #[allow(deprecated)]
         self.guide_bool(id, progress, total_count);
     }
 
@@ -182,6 +193,7 @@ impl<H: DetHost + ?Sized> DetHost for &mut H {
         (**self).guide_numeric(id, maximize, left, right);
     }
     fn guide_bool(&mut self, id: &str, true_count: u32, total_count: u32) {
+        #[allow(deprecated)]
         (**self).guide_bool(id, true_count, total_count);
     }
     fn guide_bool_directed(
@@ -381,8 +393,8 @@ impl DetHost for WasmHost {
             ffi::det_guide_bool(
                 id.as_ptr() as i32,
                 id.len() as i32,
-                true_count as i32,
-                total_count as i32,
+                true_count.min(i32::MAX as u32) as i32,
+                total_count.min(i32::MAX as u32) as i32,
             );
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -405,8 +417,8 @@ impl DetHost for WasmHost {
                 id.as_ptr() as i32,
                 id.len() as i32,
                 i32::from(maximize_true),
-                true_count as i32,
-                total_count as i32,
+                true_count.min(i32::MAX as u32) as i32,
+                total_count.min(i32::MAX as u32) as i32,
             );
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -521,7 +533,7 @@ impl<T: Default> StateCell<T> {
         }
 
         #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
-        {
+        let was_poisoned = {
             let me = current_thread_tag();
             loop {
                 let cur = self.state.load(Ordering::Acquire);
@@ -533,7 +545,7 @@ impl<T: Default> StateCell<T> {
                         .compare_exchange_weak(cur, me, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
-                        break;
+                        break cur == Self::POISONED || cur == Self::STALE_BORROWED;
                     }
                     continue;
                 }
@@ -545,10 +557,10 @@ impl<T: Default> StateCell<T> {
                 }
                 std::thread::yield_now();
             }
-        }
+        };
 
         #[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
-        {
+        let was_poisoned = {
             loop {
                 let cur = self.state.load(Ordering::Acquire);
                 // Never steal `BORROWED` even on `reset == true`: stealing a live borrow aliases `&mut T`.
@@ -563,7 +575,7 @@ impl<T: Default> StateCell<T> {
                         )
                         .is_ok()
                     {
-                        break;
+                        break cur == Self::POISONED;
                     }
                     continue;
                 }
@@ -572,18 +584,23 @@ impl<T: Default> StateCell<T> {
                 }
                 return Err(StateError::Reentrant);
             }
-        }
+        };
 
         let mut guard = StateGuard {
             state: &self.state,
-            armed: true,
+            armed: was_poisoned,
         };
         // SAFETY: Atomic ownership transition guarantees exclusive mutable access until `guard` drops.
         let slot = unsafe { &mut *self.value.get() };
-        let val = if reset {
-            slot.insert(T::default())
+        // Construct `T::default()` before arming poison-on-panic so a panic in `T::default()`
+        // leaves the cell cleanly `IDLE` without poisoning previously unmutated state.
+        let val = if reset || slot.is_none() {
+            let fresh = T::default();
+            guard.armed = true;
+            slot.insert(fresh)
         } else {
-            slot.get_or_insert_with(T::default)
+            guard.armed = true;
+            slot.as_mut().unwrap()
         };
         let out = f(val);
         guard.armed = false;
@@ -634,15 +651,13 @@ impl<T: Default> StateCell<T> {
         use core::sync::atomic::Ordering;
         #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "std")))]
         {
-            let cur = self.state.load(Ordering::Acquire);
-            if cur != Self::IDLE && cur != Self::POISONED {
-                let _ = self.state.compare_exchange(
-                    cur,
-                    Self::POISONED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-            }
+            let tid = current_thread_tag();
+            let _ = self.state.compare_exchange(
+                tid,
+                Self::POISONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
         #[cfg(any(target_arch = "wasm32", not(any(test, feature = "std"))))]
         {
@@ -1138,6 +1153,9 @@ impl MiniChaCha8 {
 pub struct MockHost {
     /// Simulated logical clock in milliseconds returned by [`DetHost::now_ms`].
     pub now_ms: i64,
+    /// Optional explicit wall-clock override in nanoseconds returned by [`DetHost::realtime_ns`].
+    /// When `None`, defaults to `now_ms * 1_000_000`.
+    pub realtime_ns: Option<i64>,
     /// Guest ChaCha8 PRNG stream for `rand_u64()`.
     guest_rng: MiniChaCha8,
     /// Isolated ChaCha8 PRNG stream for [`DetHost::buggify`] so fault rolls never perturb `guest_rng`.
@@ -1168,6 +1186,7 @@ impl MockHost {
     pub fn new(seed: u64) -> Self {
         Self {
             now_ms: 0,
+            realtime_ns: None,
             guest_rng: MiniChaCha8::from_seed(seed, 0),
             fault_rng: MiniChaCha8::from_seed(seed, 1),
             sent: std::vec::Vec::new(),
@@ -1194,6 +1213,11 @@ impl Default for MockHost {
 impl DetHost for MockHost {
     fn now_ms(&mut self) -> i64 {
         self.now_ms
+    }
+
+    fn realtime_ns(&mut self) -> i64 {
+        self.realtime_ns
+            .unwrap_or_else(|| self.now_ms.saturating_mul(1_000_000))
     }
 
     fn rand_u64(&mut self) -> u64 {
@@ -1720,5 +1744,31 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn b10_state_cell_default_panic_does_not_poison_and_mock_host_realtime_override() {
+        struct PanicDefault;
+        impl Default for PanicDefault {
+            fn default() -> Self {
+                panic!("default boom");
+            }
+        }
+        let cell = StateCell::<PanicDefault>::new();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cell.try_with(|_| ());
+        }));
+        assert!(res.is_err());
+        // Cell must NOT be poisoned because `T::default()` panicked before state mutation.
+        assert_ne!(
+            cell.state.load(core::sync::atomic::Ordering::Acquire),
+            StateCell::<()>::POISONED
+        );
+
+        let mut h = MockHost::new(9);
+        h.now_ms = 50;
+        assert_eq!(h.realtime_ns(), 50_000_000);
+        h.realtime_ns = Some(12_345);
+        assert_eq!(h.realtime_ns(), 12_345);
     }
 }

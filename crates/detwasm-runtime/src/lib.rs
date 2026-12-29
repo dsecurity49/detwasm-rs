@@ -30,6 +30,8 @@ pub mod sockets;
 pub mod vfs;
 /// Shared WASI virtual clock, fault specification, and cluster manifest primitives.
 pub mod wasi_core;
+/// Coverage-guided WASI P2/P3 cluster fuzzing engine (Entropic, Chao1, AETG, AC-3).
+pub mod wasi_fuzz;
 /// Deterministic WASI 0.3.0 (`wasi:http@0.3.0`) service and middleware chaos harness.
 pub mod wasi_http_p3;
 /// Pure-Rust deterministic WASI Preview 1 (`wasi_snapshot_preview1`) host.
@@ -45,20 +47,24 @@ pub use actor::{
     ActorHostState, CMPLOG_PER_PC_CAP, CMPLOG_RING_CAPACITY, CmpLogEntry, CmpLogRing,
     WasmActorBlueprint, WasmActorNode,
 };
-pub use engine::{
-    DetEngineOptions, RrEngineMode, build_deterministic_engine, engine_is_rr_recording,
-    engine_is_rr_replaying,
-};
+pub use detwasm_types::{CoverageSummary, FaultPolicy, chao1_bias_corrected};
+pub use engine::{DetEngineOptions, build_deterministic_engine};
 pub use instrument::{
-    COV_BR_TABLE_FLAG, CoverageInstrumentOptions, InstrumentationMap, MAX_CMPLOG_SITES,
+    COV_BR_TABLE_FLAG, ComponentCoverageResult, CoverageInstrumentOptions,
+    DETWASM_COV_HOOKS_INTERFACE, InstrumentationMap, MAX_CMPLOG_SITES,
     export_mutable_globals_with_map, instrument_edge_coverage_with_options,
+    instrument_wasi_component, instrument_wasi_component_with_options,
 };
 pub use memory::{PooledRegionHandle, TrackedRegionPool};
-pub use sockets::{
-    DetHttpRequest, DetHttpResponse, GreyFailureConfig, NodeNetNs, SwizzleClogConfig, TcpRfcState,
+pub use sockets::{GreyFailureConfig, NodeNetNs, SwizzleClogConfig, TcpRfcState};
+pub use vfs::{
+    DEFAULT_VFS_DIFF_MAX_BYTES, DEFAULT_VFS_DIFF_MAX_NODES, DetVfsDiff, DetVfsSnapshot,
+    PersistenceProfile, VfsChangeKind, VfsDiffEntry, VfsNodeKind, VfsSectorFlags,
 };
-pub use vfs::PersistenceProfile;
-pub use wasi_core::{WasiPoolConfig, build_wasi_component_engine_with_pool_config};
+pub use wasi_core::{
+    ComponentCovState, WasiPoolConfig, build_wasi_component_engine_with_pool_config,
+};
+pub use wasi_fuzz::{FaultMutationOp, WasiFuzzConfig, WasiFuzzReport, run_guided_wasi_fuzz};
 
 /// Execute a `WasiClusterManifest` on either the WASI 0.2 or WASI 0.3 cluster runner.
 pub fn run_wasi_manifest(

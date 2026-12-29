@@ -128,7 +128,6 @@ fn eval_checkpoint_prob<N: SimNode>(
     snap_id: SnapshotId,
     ckpt_step: u64,
     remaining_horizon: u64,
-    salt: u64,
     total_cow_restores: &mut usize,
 ) -> Result<(usize, f64), DetError> {
     let branches = cfg.branches_per_checkpoint.max(1);
@@ -142,14 +141,12 @@ fn eval_checkpoint_prob<N: SimNode>(
             continue;
         }
         // Paired Common Random Numbers (CRN): branch `b` uses the same future chaos seed across
-        // all checkpoints (independent of `ckpt_step` and `salt`), dramatically reducing estimator
-        // variance on ΔP(bug) between adjacent steps.
+        // all checkpoints (independent of `ckpt_step`), reducing estimator variance on ΔP(bug).
         let branch_seed = Seed64(
             cfg.failing_seed
                 .0
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add((b as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-                .wrapping_add(salt.wrapping_mul(0)),
+                .wrapping_add((b as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
         );
         cluster.fork_branch(branch_seed, cfg.chaos.clone());
         let steps_left = remaining_horizon.saturating_sub(ckpt_step);
@@ -320,14 +317,13 @@ where
     let mut total_cow_restores = 0usize;
     let remaining_horizon = cfg.max_steps;
 
-    for (idx, &(ckpt_step, snap_id, merkle_root, _)) in captured.iter().enumerate() {
+    for &(ckpt_step, snap_id, merkle_root, _) in &captured {
         let (failures, failure_prob_pct) = eval_checkpoint_prob(
             &mut cluster,
             cfg,
             snap_id,
             ckpt_step,
             remaining_horizon,
-            idx as u64,
             &mut total_cow_restores,
         )?;
         checkpoints.push(BlameCheckpoint {
@@ -362,6 +358,8 @@ where
     let mut hi_snap = captured[best_to_idx].1;
     let mut hi_trace_len = captured[best_to_idx].3;
     let mut hi_prob = checkpoints[best_to_idx].failure_prob_pct;
+    let coarse_lo_snap = lo_snap;
+    let coarse_hi_snap = hi_snap;
 
     let mut refine_snaps: Vec<SnapshotId> = Vec::new();
     let max_refine_iters =
@@ -404,7 +402,6 @@ where
             mid_snap,
             cur,
             remaining_horizon,
-            1000 + refine_iter,
             &mut total_cow_restores,
         )?;
         checkpoints.push(BlameCheckpoint {
@@ -442,12 +439,27 @@ where
         Vec::new()
     };
 
-    // Compute byte-exact Wasm linear memory + global diffs across the refined causal window.
+    // Compute byte-exact Wasm linear memory + global diffs across the refined causal window,
+    // falling back to the enclosing coarse bracket if the refined window only held scheduler events.
     let mut causal_memory_diffs = Vec::new();
     if let (Some(snap_a), Some(snap_b)) = (
         cluster.snapshots.get(lo_snap),
         cluster.snapshots.get(hi_snap),
     ) {
+        for (na, nb) in snap_a.nodes.iter().zip(snap_b.nodes.iter()) {
+            let d = diff_node_snapshots(na, nb, 32);
+            if d.total_differing_pages > 0 || !d.global_diffs.is_empty() {
+                causal_memory_diffs.push(d);
+            }
+        }
+    }
+    if causal_memory_diffs.is_empty()
+        && (coarse_lo_snap != lo_snap || coarse_hi_snap != hi_snap)
+        && let (Some(snap_a), Some(snap_b)) = (
+            cluster.snapshots.get(coarse_lo_snap),
+            cluster.snapshots.get(coarse_hi_snap),
+        )
+    {
         for (na, nb) in snap_a.nodes.iter().zip(snap_b.nodes.iter()) {
             let d = diff_node_snapshots(na, nb, 32);
             if d.total_differing_pages > 0 || !d.global_diffs.is_empty() {
@@ -633,8 +645,16 @@ pub fn export_blame_html_report(report: &BlameReport) -> String {
 /// Default hard cap on concurrently live frontier snapshots held by [`run_snapshot_tree_explorer`].
 pub const DEFAULT_MAX_LIVE_SNAPSHOTS: usize = 2_048;
 
+/// Default hard cap on exact `PageHash` entries retained in the `visited` set before falling back
+/// to the bounded `SpinBitstate` filter.
+pub const DEFAULT_MAX_VISITED_STATES: usize = 250_000;
+
 fn default_max_live_snapshots() -> usize {
     DEFAULT_MAX_LIVE_SNAPSHOTS
+}
+
+fn default_max_visited_states() -> usize {
+    DEFAULT_MAX_VISITED_STATES
 }
 
 /// Traversal strategy for [`run_snapshot_tree_explorer`].
@@ -666,8 +686,14 @@ pub enum ExploreAction {
     CrashRestart(u32),
     /// Switch scheduler to ASPLOS '25 Selectively Uniform Random Walk (`URW`).
     UrwSchedule,
-    /// Switch scheduler to randomized `PCT-CP` (`depth=3`).
+    /// Switch scheduler to randomized node-level PCT (`depth=3`).
     PctcpSchedule,
+    /// Switch scheduler to OOPSLA '18 Partial Order Sampling (`POS`).
+    PosSchedule,
+    /// Switch scheduler to single-pass conflict-aware sleep-set heuristic (`DPOR`).
+    DporSchedule,
+    /// Switch scheduler to Coyote-style Tabular Q-Learning (`QL`).
+    QlSchedule,
 }
 
 impl ExploreAction {
@@ -680,6 +706,9 @@ impl ExploreAction {
             Self::CrashRestart(n) => format!("crash_restart({n})"),
             Self::UrwSchedule => "scheduler(urw)".into(),
             Self::PctcpSchedule => "scheduler(pctcp:d=3)".into(),
+            Self::PosSchedule => "scheduler(pos)".into(),
+            Self::DporSchedule => "scheduler(dpor)".into(),
+            Self::QlSchedule => "scheduler(ql)".into(),
         }
     }
 }
@@ -706,6 +735,9 @@ pub struct ExploreConfig {
     /// Hard cap on concurrently live frontier snapshots (`default: 2,048`).
     #[serde(default = "default_max_live_snapshots")]
     pub max_live_snapshots: usize,
+    /// Hard cap on exact `PageHash` entries retained in `visited` (`default: 250,000`).
+    #[serde(default = "default_max_visited_states")]
+    pub max_visited_states: usize,
     /// Base chaos configuration.
     pub chaos: ChaosConfig,
 }
@@ -752,6 +784,9 @@ fn build_full_semantic_actions(num_nodes: u32) -> Vec<ExploreAction> {
         ExploreAction::HealPartitions,
         ExploreAction::UrwSchedule,
         ExploreAction::PctcpSchedule,
+        ExploreAction::PosSchedule,
+        ExploreAction::DporSchedule,
+        ExploreAction::QlSchedule,
     ]);
     actions
 }
@@ -846,12 +881,37 @@ where
         &mut live_snapshots,
         &mut peak_live_snapshots,
     )?;
-    let root_hash = cluster
-        .protocol_state_hash(root_id)
-        .unwrap_or(PageHash([0u8; 32]));
+    let root_hash = cluster.protocol_state_hash(root_id).ok_or_else(|| {
+        DetError::Simulation(format!(
+            "missing root snapshot {:?} when computing protocol_state_hash",
+            root_id
+        ))
+    })?;
 
+    let max_visited = cfg.max_visited_states.max(1);
     let mut visited: BTreeSet<PageHash> = BTreeSet::new();
     visited.insert(root_hash);
+    let mut unique_states = 1usize;
+    let check_and_record_visited = |visited: &mut BTreeSet<PageHash>,
+                                    bitstate: &mut detwasm_snap::SpinBitstate,
+                                    unique_states: &mut usize,
+                                    hash: PageHash,
+                                    h128: u128|
+     -> bool {
+        if visited.contains(&hash) {
+            return false;
+        }
+        if visited.len() < max_visited {
+            visited.insert(hash);
+            *unique_states += 1;
+            true
+        } else if bitstate.insert_and_check(h128) {
+            *unique_states += 1;
+            true
+        } else {
+            false
+        }
+    };
 
     let root_128 = u128::from_le_bytes(root_hash.0[0..16].try_into().unwrap());
     let _ = bitstate.insert_and_check(root_128);
@@ -879,6 +939,7 @@ where
             depth: usize,
             path: Vec<u64>,
             actions: Vec<String>,
+            cov_edges: Vec<u32>,
         }
         // Strictly enforce `live_snapshots <= max_live_snaps` at every instant:
         // while expanding each parent, `candidate_cap = max_live_snaps - (active_parents + 1)`
@@ -933,6 +994,15 @@ where
                                 window_ms: 50,
                             };
                         }
+                        ExploreAction::PosSchedule => {
+                            edge_chaos.scheduler = SchedulerMode::Pos { window_ms: 50 };
+                        }
+                        ExploreAction::DporSchedule => {
+                            edge_chaos.scheduler = SchedulerMode::Dpor { window_ms: 50 };
+                        }
+                        ExploreAction::QlSchedule => {
+                            edge_chaos.scheduler = SchedulerMode::Ql { window_ms: 50 };
+                        }
                     }
                     cluster.fork_branch(Seed64(branch_seed_val), edge_chaos);
                     match action {
@@ -977,7 +1047,7 @@ where
                             ExploreReport {
                                 strategy: cfg.strategy,
                                 states_explored,
-                                unique_states: visited.len(),
+                                unique_states,
                                 states_pruned,
                                 max_depth_reached,
                                 total_cow_restores,
@@ -1011,23 +1081,31 @@ where
                         &mut live_snapshots,
                         &mut peak_live_snapshots,
                     )?;
-                    let child_hash = cluster
-                        .protocol_state_hash(child_id)
-                        .unwrap_or(PageHash([0u8; 32]));
+                    let child_hash = cluster.protocol_state_hash(child_id).ok_or_else(|| {
+                        DetError::Simulation(format!(
+                            "missing child snapshot {:?} when computing protocol_state_hash",
+                            child_id
+                        ))
+                    })?;
                     let child_128 = u128::from_le_bytes(child_hash.0[0..16].try_into().unwrap());
-                    let novel_bit = bitstate.insert_and_check(child_128);
-                    if visited.insert(child_hash) {
+                    if check_and_record_visited(
+                        &mut visited,
+                        &mut bitstate,
+                        &mut unique_states,
+                        child_hash,
+                        child_128,
+                    ) {
                         if next_depth < cfg.max_depth && candidate_cap > 0 {
-                            // Deterministic beam score: novel coverage edges + SPIN bitstate novelty + HB novelty.
-                            let mut new_edges = 0u64;
-                            for &e in &cluster.cov_edges {
-                                if seen_cov_edges.insert(e) {
-                                    new_edges += 1;
-                                }
-                            }
+                            // Deterministic beam score: read-only check against `seen_cov_edges`
+                            // so rejected/evicted candidates never pollute coverage novelty.
+                            let new_edges = cluster
+                                .cov_edges
+                                .iter()
+                                .filter(|e| !seen_cov_edges.contains(e))
+                                .count() as u64;
                             let score = new_edges
                                 .saturating_mul(100)
-                                .saturating_add(u64::from(novel_bit) * 10)
+                                .saturating_add(10)
                                 .saturating_add(cluster.hb_novelty.len() as u64)
                                 .saturating_add(1);
                             let cand = BeamCandidate {
@@ -1037,6 +1115,7 @@ where
                                 depth: next_depth,
                                 path: next_path,
                                 actions: next_actions,
+                                cov_edges: cluster.cov_edges.iter().copied().collect(),
                             };
                             if next_candidates.len() < candidate_cap {
                                 next_candidates.push(cand);
@@ -1094,6 +1173,7 @@ where
             next_candidates
                 .sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.hash.0.cmp(&b.hash.0)));
             for cand in next_candidates {
+                seen_cov_edges.extend(cand.cov_edges);
                 current_level.push_back((cand.snap_id, cand.depth, cand.path, cand.actions));
             }
         }
@@ -1105,7 +1185,7 @@ where
             ExploreReport {
                 strategy: cfg.strategy,
                 states_explored,
-                unique_states: visited.len(),
+                unique_states,
                 states_pruned,
                 max_depth_reached,
                 total_cow_restores,
@@ -1169,6 +1249,15 @@ where
                         window_ms: 50,
                     };
                 }
+                ExploreAction::PosSchedule => {
+                    edge_chaos.scheduler = SchedulerMode::Pos { window_ms: 50 };
+                }
+                ExploreAction::DporSchedule => {
+                    edge_chaos.scheduler = SchedulerMode::Dpor { window_ms: 50 };
+                }
+                ExploreAction::QlSchedule => {
+                    edge_chaos.scheduler = SchedulerMode::Ql { window_ms: 50 };
+                }
             }
             cluster.fork_branch(Seed64(branch_seed_val), edge_chaos);
 
@@ -1209,7 +1298,7 @@ where
                     ExploreReport {
                         strategy: cfg.strategy,
                         states_explored,
-                        unique_states: visited.len(),
+                        unique_states,
                         states_pruned,
                         max_depth_reached,
                         total_cow_restores,
@@ -1235,14 +1324,23 @@ where
                 &mut live_snapshots,
                 &mut peak_live_snapshots,
             )?;
-            let child_hash = cluster
-                .protocol_state_hash(child_id)
-                .unwrap_or(PageHash([0u8; 32]));
+            let child_hash = cluster.protocol_state_hash(child_id).ok_or_else(|| {
+                DetError::Simulation(format!(
+                    "missing child snapshot {:?} when computing protocol_state_hash",
+                    child_id
+                ))
+            })?;
             let child_128 = u128::from_le_bytes(child_hash.0[0..16].try_into().unwrap());
-            // Record in SpinBitstate for telemetry, but gate exact BFS/DFS strictly on
-            // the lossless `visited` set so bloom collisions never drop unseen states.
-            let _ = bitstate.insert_and_check(child_128);
-            if visited.insert(child_hash) {
+            // Below `max_visited_states`, exact `visited` deduplication guarantees lossless
+            // completeness even if `SpinBitstate` is saturated; once `visited` reaches its cap,
+            // fall back cleanly to `SpinBitstate` so memory stays strictly bounded.
+            if check_and_record_visited(
+                &mut visited,
+                &mut bitstate,
+                &mut unique_states,
+                child_hash,
+                child_128,
+            ) {
                 // Account for `snap_id` + `child_id` currently held alongside `frontier`.
                 let max_frontier_len = max_live_snaps.saturating_sub(2);
                 if next_depth < cfg.max_depth && frontier.len() < max_frontier_len {
@@ -1269,7 +1367,7 @@ where
         ExploreReport {
             strategy: cfg.strategy,
             states_explored,
-            unique_states: visited.len(),
+            unique_states,
             states_pruned,
             max_depth_reached,
             total_cow_restores,
@@ -1445,6 +1543,7 @@ mod tests {
             stride_steps: 4,
             max_states: 40,
             max_live_snapshots: DEFAULT_MAX_LIVE_SNAPSHOTS,
+            max_visited_states: DEFAULT_MAX_VISITED_STATES,
             chaos,
         };
         let report = run_snapshot_tree_explorer(&cfg, |s, n| {
@@ -1486,6 +1585,7 @@ mod tests {
             stride_steps: 5,
             max_states: 50,
             max_live_snapshots: DEFAULT_MAX_LIVE_SNAPSHOTS,
+            max_visited_states: DEFAULT_MAX_VISITED_STATES,
             chaos,
         };
         let report = run_snapshot_tree_explorer(&cfg, |s, n| {
@@ -1579,6 +1679,7 @@ mod tests {
             stride_steps: 2,
             max_states: 64,
             max_live_snapshots: 4,
+            max_visited_states: DEFAULT_MAX_VISITED_STATES,
             chaos,
         };
         let report = run_snapshot_tree_explorer(&cfg, |s, n| {
@@ -1655,6 +1756,7 @@ mod tests {
             stride_steps: 2,
             max_states: 80,
             max_live_snapshots: 5,
+            max_visited_states: DEFAULT_MAX_VISITED_STATES,
             chaos,
         };
         let report = run_snapshot_tree_explorer(&cfg, |s, n| {
@@ -1694,6 +1796,7 @@ mod tests {
                 stride_steps: 2,
                 max_states: 64,
                 max_live_snapshots: max_live,
+                max_visited_states: DEFAULT_MAX_VISITED_STATES,
                 chaos: chaos.clone(),
             };
             let (_rep, peak_live) = run_snapshot_tree_explorer_inner(
@@ -1739,6 +1842,7 @@ mod tests {
                 stride_steps: 2,
                 max_states: 40,
                 max_live_snapshots: 32,
+                max_visited_states: DEFAULT_MAX_VISITED_STATES,
                 chaos: chaos.clone(),
             };
             let (full_rep, _) = run_snapshot_tree_explorer_inner(

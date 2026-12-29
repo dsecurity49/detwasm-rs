@@ -342,6 +342,7 @@ pub fn diff_traces_v2(a: &[TraceEntryV2], b: &[TraceEntryV2]) -> Option<TraceDiv
 #[derive(Serialize)]
 struct JsonTraceRow<'a> {
     index: usize,
+    sim_time_ns: u64,
     sim_time_ms: u64,
     seq_id: u64,
     node_id: u16,
@@ -352,6 +353,7 @@ struct JsonTraceRow<'a> {
 #[derive(Serialize)]
 struct JsonTraceV2Row<'a> {
     index: usize,
+    sim_time_ns: u64,
     sim_time_ms: u64,
     seq_id: u64,
     parent_seq_id: u64,
@@ -377,6 +379,7 @@ pub fn export_trace_json(path: &Path, entries: &[TraceEntry]) -> Result<(), DetE
             }
             JsonTraceRow {
                 index,
+                sim_time_ns: e.sim_time_ns,
                 sim_time_ms: e.sim_time_ns / 1_000_000,
                 seq_id: e.seq_id,
                 node_id: e.node_id,
@@ -405,6 +408,7 @@ pub fn export_trace_v2_json(path: &Path, entries: &[TraceEntryV2]) -> Result<(),
             }
             JsonTraceV2Row {
                 index,
+                sim_time_ns: e.sim_time_ns(),
                 sim_time_ms: e.sim_time_ns() / 1_000_000,
                 seq_id: e.seq_id(),
                 parent_seq_id: e.parent_seq_id(),
@@ -460,7 +464,7 @@ pub fn write_sidecar_zst(
                 MAX_SIDECAR_RECORD_BYTES
             )));
         }
-        total_bytes = total_bytes.saturating_add(payload.len());
+        total_bytes = total_bytes.saturating_add(payload.len().saturating_add(64));
         if total_bytes > MAX_SIDECAR_TOTAL_BYTES {
             return Err(DetError::Simulation(format!(
                 "sidecar cumulative payload size {} exceeds limit {}",
@@ -500,6 +504,8 @@ pub fn read_sidecar_zst(path: &Path) -> Result<BTreeMap<u64, Vec<u8>>, DetError>
     let file = File::open(path)?;
     let mut dec = zstd::stream::Decoder::new(BufReader::new(file))
         .map_err(|e| DetError::Simulation(format!("zstd decoder init: {e}")))?;
+    dec.window_log_max(27)
+        .map_err(|e| DetError::Simulation(format!("zstd window_log_max: {e}")))?;
 
     let mut magic = [0u8; 8];
     dec.read_exact(&mut magic)?;
@@ -531,8 +537,9 @@ pub fn read_sidecar_zst(path: &Path) -> Result<BTreeMap<u64, Vec<u8>>, DetError>
                 "sidecar record size {len} exceeds max {MAX_SIDECAR_RECORD_BYTES}"
             )));
         }
+        // Charge 64B per BTreeMap entry so 10M zero-length records cannot bypass the 256 MiB cap.
         total_bytes = total_bytes
-            .checked_add(len)
+            .checked_add(len.saturating_add(64))
             .filter(|&t| t <= MAX_SIDECAR_TOTAL_BYTES)
             .ok_or_else(|| {
                 DetError::Simulation(format!(
@@ -546,6 +553,12 @@ pub fn read_sidecar_zst(path: &Path) -> Result<BTreeMap<u64, Vec<u8>>, DetError>
         }
         map.insert(offset, buf);
         offset = offset.saturating_add(4 + len as u64);
+    }
+    let mut trailing = [0u8; 1];
+    if dec.read(&mut trailing)? != 0 {
+        return Err(DetError::Simulation(
+            "unexpected trailing bytes in zstd sidecar".into(),
+        ));
     }
     Ok(map)
 }
@@ -907,5 +920,48 @@ mod tests {
             !p2.exists(),
             "rejected write_dettrace_v2 must not create output file"
         );
+    }
+
+    #[test]
+    fn e11_json_export_preserves_exact_sim_time_ns() {
+        let dir = std::env::temp_dir().join(format!("detwasm_e11_json_ns_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let v1_path = dir.join("v1.json");
+        let v2_path = dir.join("v2.json");
+
+        let e1 = TraceEntry {
+            sim_time_ns: 1_234_567,
+            seq_id: 1,
+            node_id: 0,
+            event_kind: trace_kind::TICK,
+            flags: 0,
+            state_merkle_root: [0u8; 32],
+            payload_hash: [0u8; 16],
+            payload_ref: 0,
+        };
+        export_trace_json(&v1_path, &[e1]).unwrap();
+        let v1_rows: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&v1_path).unwrap()).unwrap();
+        assert_eq!(v1_rows[0]["sim_time_ns"].as_u64(), Some(1_234_567));
+        assert_eq!(v1_rows[0]["sim_time_ms"].as_u64(), Some(1));
+
+        let e2 = TraceEntryV2::new(
+            2,
+            1,
+            9_876_543,
+            0,
+            42,
+            100,
+            trace_kind::TICK,
+            0,
+            0,
+            [0u8; 16],
+        );
+        export_trace_v2_json(&v2_path, &[e2]).unwrap();
+        let v2_rows: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&v2_path).unwrap()).unwrap();
+        assert_eq!(v2_rows[0]["sim_time_ns"].as_u64(), Some(9_876_543));
+        assert_eq!(v2_rows[0]["sim_time_ms"].as_u64(), Some(9));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

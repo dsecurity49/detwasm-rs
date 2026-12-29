@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 pub use faults::{
     ChaosConfig, FaultOp, FaultTapeMode, PartitionMatrix, ScheduledFault, SwarmProfile,
 };
-use scheduler::{DporState, PctcpState, PosState, QlState, UrwState};
+use scheduler::SchedulerState;
 pub use scheduler::{EventKind, NodeLifecycle, ScheduledEvent, SchedulerMode, events_conflict};
 pub use survival::{
     DEFAULT_MAX_ARENA_BYTES, DEFAULT_PARACHUTE_RESERVE_BYTES, EmergencyReproInput,
@@ -411,7 +411,7 @@ impl AssertionMatrix {
                 fail_count: 0,
             });
         entry.fail_count = entry.fail_count.saturating_add(1);
-        entry.status = AssertionStatus::UnreachableHit;
+        entry.status = entry.status.join(AssertionStatus::UnreachableHit);
     }
 
     /// Ensures every required `sometimes!` property is present, marking unseen ones as [`AssertionStatus::SometimesUnreached`].
@@ -599,6 +599,52 @@ fn default_snapshot_rng_version() -> RngVersion {
     RngVersion::V1LegacyModulo
 }
 
+#[derive(Debug, Clone)]
+struct TraceChunk {
+    parent: Option<Arc<TraceChunk>>,
+    entries: Vec<TraceEntry>,
+    entries_v2: Vec<TraceEntryV2>,
+}
+
+impl TraceChunk {
+    fn is_ancestor_or_eq(
+        ancestor: Option<&Arc<TraceChunk>>,
+        mut cur: Option<&Arc<TraceChunk>>,
+    ) -> bool {
+        match ancestor {
+            None => true,
+            Some(anc) => {
+                while let Some(node) = cur {
+                    if Arc::ptr_eq(node, anc) {
+                        return true;
+                    }
+                    cur = node.parent.as_ref();
+                }
+                false
+            }
+        }
+    }
+
+    fn materialize(tip: Option<&Arc<TraceChunk>>) -> (Vec<TraceEntry>, Vec<TraceEntryV2>) {
+        let mut chain = Vec::new();
+        let mut cur = tip;
+        while let Some(node) = cur {
+            chain.push(node);
+            cur = node.parent.as_ref();
+        }
+        chain.reverse();
+        let total_v1: usize = chain.iter().map(|c| c.entries.len()).sum();
+        let total_v2: usize = chain.iter().map(|c| c.entries_v2.len()).sum();
+        let mut v1 = Vec::with_capacity(total_v1);
+        let mut v2 = Vec::with_capacity(total_v2);
+        for c in chain {
+            v1.extend_from_slice(&c.entries);
+            v2.extend_from_slice(&c.entries_v2);
+        }
+        (v1, v2)
+    }
+}
+
 /// Serializable snapshot of [`SimCluster`]'s host-side scheduling state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimStateSnapshot {
@@ -643,16 +689,11 @@ pub struct SimStateSnapshot {
     pub cov_edges: BTreeSet<u32>,
     violations: Vec<InvariantViolation>,
     trace_entries_len: usize,
+    #[serde(default)]
+    trace_entries_v2_len: usize,
     last_merkle_root: [u8; 32],
-    pctcp: PctcpState,
     #[serde(default)]
-    urw: UrwState,
-    #[serde(default)]
-    pos: PosState,
-    #[serde(default)]
-    dpor: DporState,
-    #[serde(default)]
-    ql: QlState,
+    scheduler: SchedulerState,
     #[serde(default)]
     use_orthogonal_prf: bool,
     #[serde(default)]
@@ -675,9 +716,7 @@ pub struct SimStateSnapshot {
     #[serde(default)]
     trap_policy: TrapPolicy,
     #[serde(skip)]
-    trace_entries: Vec<TraceEntry>,
-    #[serde(skip)]
-    trace_entries_v2: Vec<TraceEntryV2>,
+    trace_chunk: Option<Arc<TraceChunk>>,
     #[allow(dead_code)]
     #[serde(default)]
     net_frames_len: usize,
@@ -697,6 +736,8 @@ pub struct SimStateSnapshot {
     node_fuel_budgets: Vec<FuelBudget>,
     #[serde(default)]
     survival_ladder: SurvivalLadder,
+    #[serde(default)]
+    pending_replay_fault_ids: BTreeMap<u64, usize>,
 }
 
 /// Final summary returned by [`SimCluster::run`].
@@ -779,6 +820,10 @@ pub struct SimCluster<N: SimNode> {
     pub trace_entries: Vec<TraceEntry>,
     /// Captured 64-byte cache-line-aligned [`TraceEntryV2`] records with `parent_seq_id` causality.
     pub trace_entries_v2: Vec<TraceEntryV2>,
+    /// Maps recorded fault `trace_seq_id` -> exact index in the active replay fault tape (for collision-free causal-cone slicing).
+    pub replayed_fault_seqs: BTreeMap<u64, usize>,
+    /// Pending event `seq_id` -> replay fault tape index (preserved across snapshot/restore).
+    pending_replay_fault_ids: BTreeMap<u64, usize>,
     /// Whether to buffer full [`TraceEntry`] and [`TraceEntryV2`] records in memory.
     pub record_trace_entries: bool,
     last_merkle_root: [u8; 32],
@@ -798,11 +843,13 @@ pub struct SimCluster<N: SimNode> {
     pub cov_edges: SparseSetU32,
     /// Reference-counted CoW snapshot store for time-travel restore and shrinking.
     pub snapshots: SnapshotStore<SimStateSnapshot>,
-    pctcp: PctcpState,
-    urw: UrwState,
-    pos: PosState,
-    dpor: DporState,
-    ql: QlState,
+    scheduler: SchedulerState,
+    last_trace_chunk: Option<Arc<TraceChunk>>,
+    last_chunk_entries_len: usize,
+    last_chunk_entries_v2_len: usize,
+    last_chunk_last_seq: Option<u64>,
+    last_chunk_v2_last_seq: Option<u64>,
+    last_step_v2_idx: Option<(SeqId, usize)>,
     /// When `true`, network drops and latencies use stateless [`detwasm_types::OrthogonalPrf`] draws keyed by `(src, dst, edge_seq)`.
     pub use_orthogonal_prf: bool,
     edge_send_counts: BTreeMap<(u32, u32), u64>,
@@ -898,28 +945,7 @@ impl<N: SimNode> SimCluster<N> {
         let mut fault_mode = fault_mode;
         fault_mode.normalize();
         let num_nodes = nodes.len() as u32;
-        let pctcp = match chaos.scheduler {
-            SchedulerMode::Pctcp { depth, .. } => {
-                PctcpState::new(seed, num_nodes as usize, depth, 600)
-            }
-            _ => PctcpState::default(),
-        };
-        let urw = match chaos.scheduler {
-            SchedulerMode::Urw { .. } => UrwState::new(seed, num_nodes as usize, 200),
-            _ => UrwState::default(),
-        };
-        let pos = match chaos.scheduler {
-            SchedulerMode::Pos { .. } => PosState::new(seed),
-            _ => PosState::default(),
-        };
-        let dpor = match chaos.scheduler {
-            SchedulerMode::Dpor { .. } => DporState::new(seed),
-            _ => DporState::default(),
-        };
-        let ql = match chaos.scheduler {
-            SchedulerMode::Ql { .. } => QlState::new(seed),
-            _ => QlState::default(),
-        };
+        let scheduler = SchedulerState::for_mode(chaos.scheduler, seed, num_nodes as usize, 0);
         let initial_fuel_budget = FuelBudget::new(chaos.fuel_per_step);
         let mut cluster = Self {
             seed,
@@ -941,6 +967,8 @@ impl<N: SimNode> SimCluster<N> {
             trace_hasher: blake3::Hasher::new(),
             trace_entries: Vec::new(),
             trace_entries_v2: Vec::new(),
+            replayed_fault_seqs: BTreeMap::new(),
+            pending_replay_fault_ids: BTreeMap::new(),
             record_trace_entries: false,
             last_merkle_root: [0u8; 32],
             fault_mode,
@@ -951,11 +979,13 @@ impl<N: SimNode> SimCluster<N> {
             guidance: GuidanceSummary::default(),
             cov_edges: SparseSetU32::with_universe(4096),
             snapshots: SnapshotStore::new(),
-            pctcp,
-            urw,
-            pos,
-            dpor,
-            ql,
+            scheduler,
+            last_trace_chunk: None,
+            last_chunk_entries_len: 0,
+            last_chunk_entries_v2_len: 0,
+            last_chunk_last_seq: None,
+            last_chunk_v2_last_seq: None,
+            last_step_v2_idx: None,
             use_orthogonal_prf: false,
             edge_send_counts: BTreeMap::new(),
             node_clocks: vec![NodeClockState::default(); num_nodes as usize],
@@ -1068,17 +1098,24 @@ impl<N: SimNode> SimCluster<N> {
 
     /// Exports the learned Q-table from the [`SchedulerMode::Ql`] scheduler for persistence across runs.
     pub fn export_ql_table(&self) -> BTreeMap<(u64, u64), i64> {
-        self.ql.export_q_table()
+        match &self.scheduler {
+            SchedulerState::Ql(ql) => ql.export_q_table(),
+            _ => BTreeMap::new(),
+        }
     }
 
     /// Imports a previously exported Q-table into the [`SchedulerMode::Ql`] scheduler.
     pub fn import_ql_table(&mut self, table: &BTreeMap<(u64, u64), i64>) {
-        self.ql.import_q_table(table);
+        if let SchedulerState::Ql(ql) = &mut self.scheduler {
+            ql.import_q_table(table);
+        }
     }
 
     /// Reseeds the [`SchedulerMode::Ql`] exploration PRNG while preserving its learned Q-table.
     pub fn reseed_ql_preserving_table(&mut self, seed: Seed64) {
-        self.ql.reseed_preserving_q_table(seed);
+        if let SchedulerState::Ql(ql) = &mut self.scheduler {
+            ql.reseed_preserving_q_table(seed);
+        }
     }
 
     /// Read-only host OS RSS diagnostic (never mixed into deterministic simulation state).
@@ -1224,30 +1261,12 @@ impl<N: SimNode> SimCluster<N> {
         }
 
         self.chaos = new_chaos;
-        match self.chaos.scheduler {
-            SchedulerMode::Pctcp { depth, .. } => {
-                self.pctcp = PctcpState::new_at_step(
-                    branch_seed,
-                    self.nodes.len(),
-                    depth,
-                    self.steps_executed,
-                    600,
-                );
-            }
-            SchedulerMode::Urw { .. } => {
-                self.urw = UrwState::new(branch_seed, self.nodes.len(), 200);
-            }
-            SchedulerMode::Pos { .. } => {
-                self.pos = PosState::new(branch_seed);
-            }
-            SchedulerMode::Dpor { .. } => {
-                self.dpor = DporState::new(branch_seed);
-            }
-            SchedulerMode::Ql { .. } => {
-                self.ql = QlState::new(branch_seed);
-            }
-            SchedulerMode::Fifo => {}
-        }
+        self.scheduler = SchedulerState::for_mode(
+            self.chaos.scheduler,
+            branch_seed,
+            self.nodes.len(),
+            self.steps_executed,
+        );
     }
 
     /// Forks the simulator's network/fault RNG streams, swaps the active [`ChaosConfig`],
@@ -1452,7 +1471,9 @@ impl<N: SimNode> SimCluster<N> {
                 payload_bytes.len() as u32,
                 payload_hash,
             );
+            let v2_idx = self.trace_entries_v2.len();
             self.trace_entries_v2.push(v2);
+            self.last_step_v2_idx = Some((SeqId(trace_seq), v2_idx));
         }
         SeqId(trace_seq)
     }
@@ -1573,7 +1594,7 @@ impl<N: SimNode> SimCluster<N> {
                         ),
                         wasm_backtrace: outbox.trap_frames.clone(),
                     });
-                } else if term == hi_term && val != hi_val && src != hi_node {
+                } else if term == hi_term && src != hi_node && val != hi_val {
                     let vseq =
                         self.record_trace_full(src, trace_kind::VIOLATION, 0, None, None, &p);
                     self.violations.push(InvariantViolation {
@@ -1672,7 +1693,7 @@ impl<N: SimNode> SimCluster<N> {
                 while self.replay_cursor < tape.len()
                     && tape[self.replay_cursor].trigger_step <= current_step
                 {
-                    to_enqueue.push(tape[self.replay_cursor].clone());
+                    to_enqueue.push((self.replay_cursor, tape[self.replay_cursor].clone()));
                     self.replay_cursor += 1;
                 }
             }
@@ -1680,12 +1701,12 @@ impl<N: SimNode> SimCluster<N> {
                 while self.replay_cursor < tape.len()
                     && tape[self.replay_cursor].deliver_at <= self.now
                 {
-                    to_enqueue.push(tape[self.replay_cursor].clone());
+                    to_enqueue.push((self.replay_cursor, tape[self.replay_cursor].clone()));
                     self.replay_cursor += 1;
                 }
             }
         }
-        for sf in to_enqueue {
+        for (tape_idx, sf) in to_enqueue {
             let idx = sf.target.0 as usize;
             if idx >= self.nodes.len() {
                 return Err(DetError::Simulation(format!(
@@ -1695,15 +1716,13 @@ impl<N: SimNode> SimCluster<N> {
                 )));
             }
             let deliver_at = sf.deliver_at.max(self.now);
-            match sf.op {
-                FaultOp::PartitionNode { isolated } => {
-                    self.push_event(
-                        deliver_at,
-                        sf.target,
-                        None,
-                        EventKind::PartitionNode { isolated },
-                    );
-                }
+            let ev_seq = match sf.op {
+                FaultOp::PartitionNode { isolated } => self.push_event(
+                    deliver_at,
+                    sf.target,
+                    None,
+                    EventKind::PartitionNode { isolated },
+                ),
                 FaultOp::CrashNode { restart_delay_ms } => {
                     let inc = self.nodes[idx].incarnation();
                     self.push_event(
@@ -1714,8 +1733,11 @@ impl<N: SimNode> SimCluster<N> {
                             restart_delay_ms,
                             reason: CrashReason::InjectedPowerLoss,
                         },
-                    );
+                    )
                 }
+            };
+            if self.record_trace_entries {
+                self.pending_replay_fault_ids.insert(ev_seq.0, tape_idx);
             }
         }
         Ok(())
@@ -1733,11 +1755,11 @@ impl<N: SimNode> SimCluster<N> {
                 if !due {
                     break;
                 }
-                to_enqueue.push(tape[self.replay_cursor].clone());
+                to_enqueue.push((self.replay_cursor, tape[self.replay_cursor].clone()));
                 self.replay_cursor += 1;
             }
         }
-        for sf in to_enqueue {
+        for (tape_idx, sf) in to_enqueue {
             let idx = sf.target.0 as usize;
             if idx >= self.nodes.len() {
                 return Err(DetError::Simulation(format!(
@@ -1747,15 +1769,13 @@ impl<N: SimNode> SimCluster<N> {
                 )));
             }
             let deliver_at = sf.deliver_at.max(self.now);
-            match sf.op {
-                FaultOp::PartitionNode { isolated } => {
-                    self.push_event(
-                        deliver_at,
-                        sf.target,
-                        None,
-                        EventKind::PartitionNode { isolated },
-                    );
-                }
+            let ev_seq = match sf.op {
+                FaultOp::PartitionNode { isolated } => self.push_event(
+                    deliver_at,
+                    sf.target,
+                    None,
+                    EventKind::PartitionNode { isolated },
+                ),
                 FaultOp::CrashNode { restart_delay_ms } => {
                     let inc = self.nodes[idx].incarnation();
                     self.push_event(
@@ -1766,8 +1786,11 @@ impl<N: SimNode> SimCluster<N> {
                             restart_delay_ms,
                             reason: CrashReason::InjectedPowerLoss,
                         },
-                    );
+                    )
                 }
+            };
+            if self.record_trace_entries {
+                self.pending_replay_fault_ids.insert(ev_seq.0, tape_idx);
             }
         }
         Ok(())
@@ -1804,26 +1827,20 @@ impl<N: SimNode> SimCluster<N> {
                     return None;
                 }
                 let mut candidates = std::mem::take(&mut self.scratch.candidates);
-                // Epoch-frozen causal frontier: advance watermark only when no active-epoch
-                // event remains in the window so self-rearming ticks cannot starve peers.
-                let has_epoch_event = candidates
-                    .iter()
-                    .any(|c| c.seq_id.0 <= self.pctcp.epoch_watermark_seq);
-                if !has_epoch_event {
-                    self.pctcp.epoch_watermark_seq =
-                        candidates.iter().map(|c| c.seq_id.0).max().unwrap_or(0);
-                }
-                let watermark = self.pctcp.epoch_watermark_seq;
+                // Strict Burckhardt PCT selection: pure priority order without aging or watermark overrides.
                 let mut best_idx = 0usize;
                 let lc0 = self
                     .lifecycle
                     .get(candidates[0].target.0 as usize)
                     .copied()
                     .unwrap_or(NodeLifecycle::Running);
+                let prio_of = |node: NodeId| match &self.scheduler {
+                    SchedulerState::Pctcp(p) => p.priority_of(node),
+                    _ => 0,
+                };
                 let mut best_key = (
                     candidates[0].kind.is_eligible(lc0),
-                    candidates[0].seq_id.0 <= watermark,
-                    self.pctcp.effective_priority(candidates[0].target),
+                    prio_of(candidates[0].target),
                     Reverse(candidates[0].deliver_at),
                     Reverse(candidates[0].seq_id),
                 );
@@ -1835,8 +1852,7 @@ impl<N: SimNode> SimCluster<N> {
                         .unwrap_or(NodeLifecycle::Running);
                     let key = (
                         c.kind.is_eligible(lc),
-                        c.seq_id.0 <= watermark,
-                        self.pctcp.effective_priority(c.target),
+                        prio_of(c.target),
                         Reverse(c.deliver_at),
                         Reverse(c.seq_id),
                     );
@@ -1846,8 +1862,6 @@ impl<N: SimNode> SimCluster<N> {
                     }
                 }
                 let chosen = candidates.swap_remove(best_idx);
-                self.pctcp
-                    .note_dispatch(chosen.target, &candidates, &self.lifecycle);
                 for rem in candidates.drain(..) {
                     self.queue.push(rem);
                 }
@@ -1859,7 +1873,10 @@ impl<N: SimNode> SimCluster<N> {
                     return None;
                 }
                 let mut candidates = std::mem::take(&mut self.scratch.candidates);
-                let best_idx = self.urw.pick_index(&candidates, &self.lifecycle);
+                let best_idx = match &mut self.scheduler {
+                    SchedulerState::Urw(u) => u.pick_index(&candidates, &self.lifecycle),
+                    _ => 0,
+                };
                 let chosen = candidates.swap_remove(best_idx);
                 for rem in candidates.drain(..) {
                     self.queue.push(rem);
@@ -1872,10 +1889,22 @@ impl<N: SimNode> SimCluster<N> {
                     return None;
                 }
                 let mut candidates = std::mem::take(&mut self.scratch.candidates);
-                let best_idx = self.pos.pick_index(&candidates, &self.lifecycle);
+                let best_idx = match &mut self.scheduler {
+                    SchedulerState::Pos(p) => p.pick_index(&candidates, &self.lifecycle),
+                    _ => 0,
+                };
                 let chosen = candidates.swap_remove(best_idx);
                 for rem in candidates.drain(..) {
                     self.queue.push(rem);
+                }
+                if let SchedulerState::Pos(p) = &mut self.scheduler
+                    && p.needs_prune()
+                {
+                    let mut live_seqs = BTreeSet::new();
+                    self.queue.for_each_seq_id(|seq| {
+                        live_seqs.insert(seq);
+                    });
+                    p.retain_live_seqs(&live_seqs);
                 }
                 self.scratch.candidates = candidates;
                 Some(chosen)
@@ -1885,7 +1914,10 @@ impl<N: SimNode> SimCluster<N> {
                     return None;
                 }
                 let mut candidates = std::mem::take(&mut self.scratch.candidates);
-                let best_idx = self.dpor.pick_index(&candidates, &self.lifecycle);
+                let best_idx = match &mut self.scheduler {
+                    SchedulerState::SleepSet(s) => s.pick_index(&candidates, &self.lifecycle),
+                    _ => 0,
+                };
                 let chosen = candidates.swap_remove(best_idx);
                 for rem in candidates.drain(..) {
                     self.queue.push(rem);
@@ -1898,12 +1930,15 @@ impl<N: SimNode> SimCluster<N> {
                     return None;
                 }
                 let mut candidates = std::mem::take(&mut self.scratch.candidates);
-                let best_idx = self.ql.pick_index(
-                    &candidates,
-                    &self.lifecycle,
-                    self.cov_edges.len(),
-                    self.recorded_faults.len(),
-                );
+                let best_idx = match &mut self.scheduler {
+                    SchedulerState::Ql(ql) => ql.pick_index(
+                        &candidates,
+                        &self.lifecycle,
+                        self.cov_edges.len(),
+                        self.recorded_faults.len(),
+                    ),
+                    _ => 0,
+                };
                 let chosen = candidates.swap_remove(best_idx);
                 for rem in candidates.drain(..) {
                     self.queue.push(rem);
@@ -1917,6 +1952,17 @@ impl<N: SimNode> SimCluster<N> {
     /// Returns all invariant violations recorded so far in this simulation.
     pub fn violations(&self) -> &[InvariantViolation] {
         &self.violations
+    }
+
+    /// Configures the URW scheduler horizon when driving [`Self::step_once`] directly
+    /// (for example in replay or shrinker loops) so URW weights match [`Self::run`].
+    pub fn configure_urw_horizon(&mut self, max_steps: u64) {
+        if self.steps_executed == 0
+            && max_steps > 0
+            && let SchedulerState::Urw(u) = &mut self.scheduler
+        {
+            u.configure_horizon(max_steps);
+        }
     }
 
     /// Pops and executes the next earliest discrete event in the cluster queue.
@@ -1964,6 +2010,7 @@ impl<N: SimNode> SimCluster<N> {
         {
             self.msg_send_trace_seq.remove(&ev.seq_id.0);
             self.msg_frame_refs.remove(&ev.seq_id.0);
+            self.pending_replay_fault_ids.remove(&ev.seq_id.0);
             self.sometimes.hit("stale_event_dropped");
             self.record_trace_full(
                 ev.target,
@@ -1973,24 +2020,26 @@ impl<N: SimNode> SimCluster<N> {
                 None,
                 &[],
             );
-            self.ql.clear_last_action();
+            if let SchedulerState::Ql(ql) = &mut self.scheduler {
+                ql.clear_last_action();
+            }
             self.inject_replay_faults_for_step(current_step)?;
             return Ok(true);
         }
         let prev_cov_len = self.cov_edges.len();
         let prev_hb_len = self.hb_novelty.len();
         if self.lifecycle[idx] == NodeLifecycle::Running {
-            match self.chaos.scheduler {
-                SchedulerMode::Pctcp { .. } => {
+            match &mut self.scheduler {
+                SchedulerState::Pctcp(p) => {
                     if !matches!(ev.kind, EventKind::PartitionNode { .. }) {
-                        self.pctcp.on_step(current_step, ev.target);
+                        p.on_step(current_step, ev.target);
                     }
                 }
-                SchedulerMode::Urw { .. } => self.urw.on_step(ev.target),
-                SchedulerMode::Fifo
-                | SchedulerMode::Pos { .. }
-                | SchedulerMode::Dpor { .. }
-                | SchedulerMode::Ql { .. } => {}
+                SchedulerState::Urw(u) => u.on_step(ev.target),
+                SchedulerState::Fifo
+                | SchedulerState::Pos(_)
+                | SchedulerState::SleepSet(_)
+                | SchedulerState::Ql(_) => {}
             }
         }
 
@@ -2008,7 +2057,9 @@ impl<N: SimNode> SimCluster<N> {
                             &[],
                         );
                     }
-                    self.ql.clear_last_action();
+                    if let SchedulerState::Ql(ql) = &mut self.scheduler {
+                        ql.clear_last_action();
+                    }
                     self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
@@ -2035,6 +2086,7 @@ impl<N: SimNode> SimCluster<N> {
                     let inc = self.nodes[idx].incarnation();
                     let next_tick = self
                         .now
+                        .max(ev.deliver_at)
                         .saturating_add(self.chaos.tick_interval_ms.saturating_mul(1_000_000));
                     self.push_event(next_tick, ev.target, Some(inc), EventKind::Tick);
 
@@ -2106,7 +2158,9 @@ impl<N: SimNode> SimCluster<N> {
                             &[],
                         );
                     }
-                    self.ql.clear_last_action();
+                    if let SchedulerState::Ql(ql) = &mut self.scheduler {
+                        ql.clear_last_action();
+                    }
                     self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
@@ -2166,7 +2220,9 @@ impl<N: SimNode> SimCluster<N> {
                             &[],
                         );
                     }
-                    self.ql.clear_last_action();
+                    if let SchedulerState::Ql(ql) = &mut self.scheduler {
+                        ql.clear_last_action();
+                    }
                     self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
@@ -2202,7 +2258,7 @@ impl<N: SimNode> SimCluster<N> {
                 if isolated {
                     self.sometimes.hit("partition_injected");
                 }
-                self.record_trace_full(
+                let fault_trace_seq = self.record_trace_full(
                     ev.target,
                     if isolated {
                         trace_kind::PARTITION_ON
@@ -2214,6 +2270,9 @@ impl<N: SimNode> SimCluster<N> {
                     None,
                     &[u8::from(isolated)],
                 );
+                if let Some(tape_idx) = self.pending_replay_fault_ids.remove(&ev.seq_id.0) {
+                    self.replayed_fault_seqs.insert(fault_trace_seq.0, tape_idx);
+                }
                 self.matrix.set_isolated(ev.target, isolated);
             }
             EventKind::CrashNode {
@@ -2221,7 +2280,9 @@ impl<N: SimNode> SimCluster<N> {
                 reason,
             } => {
                 if self.lifecycle[idx] == NodeLifecycle::Crashed {
-                    self.ql.clear_last_action();
+                    if let SchedulerState::Ql(ql) = &mut self.scheduler {
+                        ql.clear_last_action();
+                    }
                     self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
@@ -2234,7 +2295,7 @@ impl<N: SimNode> SimCluster<N> {
                 let mut payload = [0u8; 9];
                 payload[0..8].copy_from_slice(&restart_delay_ms.to_le_bytes());
                 payload[8] = reason_tag;
-                self.record_trace_full(
+                let fault_trace_seq = self.record_trace_full(
                     ev.target,
                     trace_kind::NODE_CRASH,
                     trace_flags::FAULT_INJECTED,
@@ -2242,6 +2303,9 @@ impl<N: SimNode> SimCluster<N> {
                     None,
                     &payload,
                 );
+                if let Some(tape_idx) = self.pending_replay_fault_ids.remove(&ev.seq_id.0) {
+                    self.replayed_fault_seqs.insert(fault_trace_seq.0, tape_idx);
+                }
                 self.lifecycle[idx] = NodeLifecycle::Crashed;
                 self.push_event(
                     self.now
@@ -2253,7 +2317,9 @@ impl<N: SimNode> SimCluster<N> {
             }
             EventKind::RestartNode => {
                 if self.lifecycle[idx] != NodeLifecycle::Crashed {
-                    self.ql.clear_last_action();
+                    if let SchedulerState::Ql(ql) = &mut self.scheduler {
+                        ql.clear_last_action();
+                    }
                     self.inject_replay_faults_for_step(current_step)?;
                     return Ok(true);
                 }
@@ -2280,10 +2346,10 @@ impl<N: SimNode> SimCluster<N> {
                 );
             }
         }
-        if matches!(self.chaos.scheduler, SchedulerMode::Ql { .. }) {
+        if let SchedulerState::Ql(ql) = &mut self.scheduler {
             let delta = (self.cov_edges.len().saturating_sub(prev_cov_len)
                 + self.hb_novelty.len().saturating_sub(prev_hb_len)) as i64;
-            self.ql.observe_reward(
+            ql.observe_reward(
                 delta * 1_000,
                 &self.lifecycle,
                 self.cov_edges.len(),
@@ -2307,15 +2373,21 @@ impl<N: SimNode> SimCluster<N> {
             | StepOutcome::FuelExhausted { consumed_fuel }
             | StepOutcome::Trapped { consumed_fuel, .. } => *consumed_fuel,
         };
-        if let Some(v2) = self
+        let fuel_le = u32::try_from(consumed_fuel)
+            .unwrap_or(u32::MAX)
+            .to_le_bytes();
+        if let Some((last_seq, v2_idx)) = self.last_step_v2_idx
+            && last_seq == step_seq
+            && let Some(v2) = self.trace_entries_v2.get_mut(v2_idx)
+        {
+            v2.fuel_consumed_le = fuel_le;
+        } else if let Some(v2) = self
             .trace_entries_v2
             .iter_mut()
             .rev()
             .find(|e| u64::from_le_bytes(e.seq_id_le) == step_seq.0)
         {
-            v2.fuel_consumed_le = u32::try_from(consumed_fuel)
-                .unwrap_or(u32::MAX)
-                .to_le_bytes();
+            v2.fuel_consumed_le = fuel_le;
         }
         match outcome {
             StepOutcome::Completed { consumed_fuel } => {
@@ -2450,6 +2522,7 @@ impl<N: SimNode> SimCluster<N> {
     where
         F: FnMut(u64, SimTimeNs, &[TraceEntry], &mut [N]),
     {
+        self.configure_urw_horizon(max_steps);
         let mut steps = 0;
         while steps < max_steps {
             let prev_trace_len = self.trace_entries.len();
@@ -2552,12 +2625,9 @@ impl<N: SimNode> SimCluster<N> {
             cov_edges: self.cov_edges.to_btree_set(),
             violations: self.violations.clone(),
             trace_entries_len: self.trace_entries.len(),
+            trace_entries_v2_len: self.trace_entries_v2.len(),
             last_merkle_root: self.last_merkle_root,
-            pctcp: self.pctcp.clone(),
-            urw: self.urw.clone(),
-            pos: self.pos.clone(),
-            dpor: self.dpor.clone(),
-            ql: self.ql.clone(),
+            scheduler: self.scheduler.clone(),
             use_orthogonal_prf: self.use_orthogonal_prf,
             edge_send_counts: self.edge_send_counts.clone(),
             node_clocks: self.node_clocks.clone(),
@@ -2570,15 +2640,68 @@ impl<N: SimNode> SimCluster<N> {
             chaos: self.chaos.clone(),
             fault_mode: self.fault_mode.clone(),
             trap_policy: self.trap_policy,
-            trace_entries: if self.record_trace_entries {
-                self.trace_entries.clone()
+            trace_chunk: if self.record_trace_entries
+                || !self.trace_entries.is_empty()
+                || !self.trace_entries_v2.is_empty()
+            {
+                let entries_invalidated = self.trace_entries.len() < self.last_chunk_entries_len
+                    || (self.last_chunk_entries_len > 0
+                        && self
+                            .trace_entries
+                            .get(self.last_chunk_entries_len - 1)
+                            .map(|e| e.seq_id)
+                            != self.last_chunk_last_seq);
+                let entries_v2_invalidated = self.trace_entries_v2.len()
+                    < self.last_chunk_entries_v2_len
+                    || (self.last_chunk_entries_v2_len > 0
+                        && self
+                            .trace_entries_v2
+                            .get(self.last_chunk_entries_v2_len - 1)
+                            .map(|e| e.seq_id())
+                            != self.last_chunk_v2_last_seq);
+                if entries_invalidated || entries_v2_invalidated {
+                    // External truncate/clear/refill invalidated the cached delta cursor: rebuild root chunk.
+                    let chunk = if self.trace_entries.is_empty() && self.trace_entries_v2.is_empty()
+                    {
+                        None
+                    } else {
+                        Some(Arc::new(TraceChunk {
+                            parent: None,
+                            entries: self.trace_entries.clone(),
+                            entries_v2: self.trace_entries_v2.clone(),
+                        }))
+                    };
+                    self.last_trace_chunk = chunk.clone();
+                    self.last_chunk_entries_len = self.trace_entries.len();
+                    self.last_chunk_entries_v2_len = self.trace_entries_v2.len();
+                    self.last_chunk_last_seq = self.trace_entries.last().map(|e| e.seq_id);
+                    self.last_chunk_v2_last_seq = self.trace_entries_v2.last().map(|e| e.seq_id());
+                    chunk
+                } else if self.trace_entries.len() > self.last_chunk_entries_len
+                    || self.trace_entries_v2.len() > self.last_chunk_entries_v2_len
+                {
+                    let chunk = Arc::new(TraceChunk {
+                        parent: self.last_trace_chunk.clone(),
+                        entries: self.trace_entries[self.last_chunk_entries_len..].to_vec(),
+                        entries_v2: self.trace_entries_v2[self.last_chunk_entries_v2_len..]
+                            .to_vec(),
+                    });
+                    self.last_trace_chunk = Some(Arc::clone(&chunk));
+                    self.last_chunk_entries_len = self.trace_entries.len();
+                    self.last_chunk_entries_v2_len = self.trace_entries_v2.len();
+                    self.last_chunk_last_seq = self.trace_entries.last().map(|e| e.seq_id);
+                    self.last_chunk_v2_last_seq = self.trace_entries_v2.last().map(|e| e.seq_id());
+                    Some(chunk)
+                } else {
+                    self.last_trace_chunk.clone()
+                }
             } else {
-                Vec::new()
-            },
-            trace_entries_v2: if self.record_trace_entries {
-                self.trace_entries_v2.clone()
-            } else {
-                Vec::new()
+                self.last_trace_chunk = None;
+                self.last_chunk_entries_len = 0;
+                self.last_chunk_entries_v2_len = 0;
+                self.last_chunk_last_seq = None;
+                self.last_chunk_v2_last_seq = None;
+                None
             },
             net_frames_len: self.net_frames.len_bytes(),
             parachute_deployed: self.parachute_deployed,
@@ -2592,6 +2715,7 @@ impl<N: SimNode> SimCluster<N> {
             rng_version: self.rng_version,
             node_fuel_budgets: self.node_fuel_budgets.clone(),
             survival_ladder: self.survival_ladder.clone(),
+            pending_replay_fault_ids: self.pending_replay_fault_ids.clone(),
         };
 
         let id = self
@@ -2708,10 +2832,13 @@ impl<N: SimNode> SimCluster<N> {
             h.update(&key.to_le_bytes());
             h.update(&val.to_le_bytes());
         }
-        h.update(&(st.violations.len() as u64).to_le_bytes());
-        for v in &st.violations {
-            h.update(&(v.kind.len() as u32).to_le_bytes());
-            h.update(v.kind.as_bytes());
+        let mut sorted_violations: Vec<&str> =
+            st.violations.iter().map(|v| v.kind.as_str()).collect();
+        sorted_violations.sort_unstable();
+        h.update(&(sorted_violations.len() as u64).to_le_bytes());
+        for kind in sorted_violations {
+            h.update(&(kind.len() as u32).to_le_bytes());
+            h.update(kind.as_bytes());
         }
         let mut pending_semantic: Vec<(u8, u32, u64, i32, i32, i32, i32)> = st
             .events
@@ -2770,22 +2897,8 @@ impl<N: SimNode> SimCluster<N> {
             .clone();
 
         let mut patched_pages = 0usize;
-        for (node_idx, (node, ns)) in self.nodes.iter_mut().zip(snap.nodes.iter()).enumerate() {
-            if ns.memory.is_stripped() {
-                let full_mem = self
-                    .snapshots
-                    .reconstruct_node_page_tree(target_id, node_idx)
-                    .ok_or_else(|| {
-                        DetError::Snapshot(format!(
-                            "failed to reconstruct slab PageTree for {target_id:?} / node {node_idx}"
-                        ))
-                    })?;
-                let mut full_ns = ns.clone();
-                full_ns.memory = full_mem;
-                patched_pages += node.restore_snapshot(&full_ns)?;
-            } else {
-                patched_pages += node.restore_snapshot(ns)?;
-            }
+        for (node, ns) in self.nodes.iter_mut().zip(snap.nodes.iter()) {
+            patched_pages += node.restore_snapshot(ns)?;
         }
 
         let st = snap.sim_state.as_ref();
@@ -2802,6 +2915,8 @@ impl<N: SimNode> SimCluster<N> {
         self.next_client_val = st.next_client_val;
         self.total_fuel = st.total_fuel;
         self.recorded_faults = st.recorded_faults.clone();
+        self.pending_replay_fault_ids = st.pending_replay_fault_ids.clone();
+        self.replayed_fault_seqs.clear();
         self.replay_cursor = st.replay_cursor;
         self.sometimes = st.sometimes.clone();
         self.assertions = st.assertions.clone();
@@ -2845,19 +2960,38 @@ impl<N: SimNode> SimCluster<N> {
         self.fault_mode = st.fault_mode.clone();
         self.trap_policy = st.trap_policy;
         self.violations = st.violations.clone();
-        if self.record_trace_entries || !st.trace_entries.is_empty() {
-            self.trace_entries = st.trace_entries.clone();
-            self.trace_entries_v2 = st.trace_entries_v2.clone();
+        if st.trace_chunk.is_some() || (st.trace_entries_len == 0 && st.trace_entries_v2_len == 0) {
+            if TraceChunk::is_ancestor_or_eq(
+                st.trace_chunk.as_ref(),
+                self.last_trace_chunk.as_ref(),
+            ) && self.trace_entries.len() >= st.trace_entries_len
+                && self.trace_entries_v2.len() >= st.trace_entries_v2_len
+            {
+                self.trace_entries.truncate(st.trace_entries_len);
+                self.trace_entries_v2.truncate(st.trace_entries_v2_len);
+            } else {
+                let (v1, v2) = TraceChunk::materialize(st.trace_chunk.as_ref());
+                self.trace_entries = v1;
+                self.trace_entries_v2 = v2;
+            }
+            self.last_trace_chunk = st.trace_chunk.clone();
+            self.last_chunk_entries_len = self.trace_entries.len();
+            self.last_chunk_entries_v2_len = self.trace_entries_v2.len();
+            self.last_chunk_last_seq = self.trace_entries.last().map(|e| e.seq_id);
+            self.last_chunk_v2_last_seq = self.trace_entries_v2.last().map(|e| e.seq_id());
         } else {
+            // Deserialized snapshot without in-memory TraceChunk: truncate and reset chunk cursor.
             self.trace_entries.truncate(st.trace_entries_len);
-            self.trace_entries_v2.truncate(st.trace_entries_len);
+            self.trace_entries_v2.truncate(st.trace_entries_v2_len);
+            self.last_trace_chunk = None;
+            self.last_chunk_entries_len = 0;
+            self.last_chunk_entries_v2_len = 0;
+            self.last_chunk_last_seq = None;
+            self.last_chunk_v2_last_seq = None;
         }
+        self.last_step_v2_idx = None;
         self.last_merkle_root = snap.cluster_hash.0;
-        self.pctcp = st.pctcp.clone();
-        self.urw = st.urw.clone();
-        self.pos = st.pos.clone();
-        self.dpor = st.dpor.clone();
-        self.ql = st.ql.clone();
+        self.scheduler = st.scheduler.clone();
         self.use_orthogonal_prf = st.use_orthogonal_prf;
         self.edge_send_counts = st.edge_send_counts.clone();
         self.node_clocks = st.node_clocks.clone();
@@ -2873,16 +3007,12 @@ impl<N: SimNode> SimCluster<N> {
         }
         Ok(patched_pages)
     }
-
-    /// Returns the default crash classification used for injected power-loss faults.
-    pub fn crash_reason_stub() -> CrashReason {
-        CrashReason::InjectedPowerLoss
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scheduler::UrwState;
     use detwasm_snap::PageTree;
     use std::sync::Arc;
 
@@ -3601,7 +3731,10 @@ mod tests {
             ..Default::default()
         };
         cluster.fork_branch(Seed64(606), chaos);
-        assert!(cluster.pctcp.change_points.iter().all(|&cp| cp > 25));
+        let SchedulerState::Pctcp(ref p) = cluster.scheduler else {
+            panic!("expected Pctcp")
+        };
+        assert!(p.change_points.iter().all(|&cp| cp > 25));
 
         let mut urw = UrwState::new(Seed64(707), 2, 100);
         let cands = vec![
@@ -3659,7 +3792,7 @@ mod tests {
     }
 
     #[test]
-    fn pctcp_tick_aging_prevents_indefinite_starvation_of_low_priority_node() {
+    fn pctcp_strict_burckhardt_priority_holds_without_aging_override() {
         let seed = Seed64(808);
         let nodes = vec![
             MockNode::new(NodeId(0), seed, 1),
@@ -3676,21 +3809,31 @@ mod tests {
             ..ChaosConfig::default()
         };
         let mut cluster = SimCluster::new(seed, nodes, chaos, 0).unwrap();
+        let high_node = if let SchedulerState::Pctcp(ref p) = cluster.scheduler
+            && p.priority_of(NodeId(0)) > p.priority_of(NodeId(1))
+        {
+            0u16
+        } else {
+            1u16
+        };
+        let low_node = 1 - high_node;
         cluster.enable_trace_recording(true);
-        cluster.run(40, false).unwrap();
-        let node0_ticks = cluster
+        // Under strict Burckhardt PCT (depth=1, no aging override), high_node runs exclusively
+        // while its re-armed ticks remain inside the 500ms window around low_node's tick.
+        cluster.run(20, false).unwrap();
+        let high_ticks = cluster
             .trace_entries
             .iter()
-            .filter(|e| e.node_id == 0 && e.event_kind == trace_kind::TICK)
+            .filter(|e| e.node_id == high_node && e.event_kind == trace_kind::TICK)
             .count();
-        let node1_ticks = cluster
+        let low_ticks = cluster
             .trace_entries
             .iter()
-            .filter(|e| e.node_id == 1 && e.event_kind == trace_kind::TICK)
+            .filter(|e| e.node_id == low_node && e.event_kind == trace_kind::TICK)
             .count();
         assert!(
-            node0_ticks > 0 && node1_ticks > 0,
-            "PCTCP aging must allow both nodes to progress (node0={node0_ticks}, node1={node1_ticks})"
+            high_ticks > 0 && low_ticks == 0,
+            "expected strict priority without aging (high={high_ticks}, low={low_ticks})"
         );
     }
 
@@ -4556,9 +4699,10 @@ mod tests {
     fn non_fifo_window_reordering_does_not_clamp_deferred_events_or_fire_anchored_faults_early() {
         let seed = Seed64(8080);
         let mut chaos = quiet_chaos();
+        chaos.tick_interval_ms = 50;
         chaos.scheduler = SchedulerMode::Pctcp {
             depth: 2,
-            window_ms: 100,
+            window_ms: 45,
         };
         let mut c = SimCluster::new(
             seed,
@@ -4576,7 +4720,9 @@ mod tests {
         // - Higher-priority node at t = 50ms
         // And an anchored fault at t = 30ms (strictly between 10ms and 50ms).
         c.queue.clear();
-        let high_node = if c.pctcp.priority_of(NodeId(0)) > c.pctcp.priority_of(NodeId(1)) {
+        let high_node = if let SchedulerState::Pctcp(ref p) = c.scheduler
+            && p.priority_of(NodeId(0)) > p.priority_of(NodeId(1))
+        {
             NodeId(0)
         } else {
             NodeId(1)
@@ -4876,126 +5022,6 @@ mod tests {
     }
 
     #[test]
-    fn restore_reconstructs_slab_stripped_page_trees() {
-        use detwasm_snap::SNAP_PAGE_SIZE;
-
-        struct MemNode {
-            id: NodeId,
-            inc: IncarnationId,
-            rng: DetRng,
-            page0: [u8; SNAP_PAGE_SIZE],
-        }
-        impl SimNode for MemNode {
-            fn node_id(&self) -> NodeId {
-                self.id
-            }
-            fn incarnation(&self) -> IncarnationId {
-                self.inc
-            }
-            fn is_quiescent(&self) -> bool {
-                true
-            }
-            fn call_init(&mut self, _: u32, _: i32) -> Result<StepOutcome, DetError> {
-                Ok(StepOutcome::Completed { consumed_fuel: 1 })
-            }
-            fn call_tick(
-                &mut self,
-                _: SimTimeNs,
-                _: u64,
-            ) -> Result<(StepOutcome, HostOutbox), DetError> {
-                Ok((
-                    StepOutcome::Completed { consumed_fuel: 1 },
-                    HostOutbox::default(),
-                ))
-            }
-            fn call_msg(
-                &mut self,
-                _: SimTimeNs,
-                _: &NetMessage,
-                _: u64,
-            ) -> Result<(StepOutcome, HostOutbox), DetError> {
-                Ok((
-                    StepOutcome::Completed { consumed_fuel: 1 },
-                    HostOutbox::default(),
-                ))
-            }
-            fn call_client_write(
-                &mut self,
-                _: SimTimeNs,
-                _: i32,
-                _: i32,
-                _: u64,
-            ) -> Result<(StepOutcome, HostOutbox), DetError> {
-                Ok((
-                    StepOutcome::Completed { consumed_fuel: 1 },
-                    HostOutbox::default(),
-                ))
-            }
-            fn simulate_crash_and_restart(
-                &mut self,
-                new_inc: IncarnationId,
-                new_rng: DetRng,
-            ) -> Result<(), DetError> {
-                self.inc = new_inc;
-                self.rng = new_rng;
-                Ok(())
-            }
-            fn capture_snapshot(&mut self) -> Result<(NodeSnapshot, usize), DetError> {
-                let mem = PageTree::empty(SNAP_PAGE_SIZE)
-                    .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(self.page0)))]);
-                let globals = Arc::new(BTreeMap::new());
-                let tables = Arc::new(BTreeMap::new());
-                let rng = self.rng.snapshot();
-                let hash =
-                    NodeSnapshot::compute_hash(self.id, self.inc, &mem, &globals, &tables, &rng);
-                Ok((
-                    NodeSnapshot {
-                        node_id: self.id,
-                        incarnation: self.inc,
-                        memory: mem,
-                        globals,
-                        tables,
-                        rng,
-                        fault_rng: None,
-                        state_hash: hash,
-                    },
-                    1,
-                ))
-            }
-            fn restore_snapshot(&mut self, snap: &NodeSnapshot) -> Result<usize, DetError> {
-                assert!(
-                    !snap.memory.is_stripped(),
-                    "SimCluster::restore must reconstruct slab-stripped PageTree leaves before restore_snapshot"
-                );
-                let restored = snap.memory.get_page(0).expect("page 0 must be present");
-                self.page0.copy_from_slice(restored);
-                self.inc = snap.incarnation;
-                self.rng = DetRng::restore(&snap.rng);
-                Ok(1)
-            }
-        }
-
-        let seed = Seed64(8181);
-        let node = MemNode {
-            id: NodeId(0),
-            inc: IncarnationId(0),
-            rng: seed.derive_node_rng(NodeId(0), IncarnationId(0)),
-            page0: [0xAB; SNAP_PAGE_SIZE],
-        };
-        let mut c = SimCluster::new(seed, vec![node], quiet_chaos(), 0).unwrap();
-        c.snapshots = SnapshotStore::with_slab_arena();
-
-        let (s0, _) = c.snapshot(None).unwrap();
-        assert!(
-            c.snapshots.get(s0).unwrap().nodes[0].memory.is_stripped(),
-            "slab-enabled store must strip PageTree leaves"
-        );
-        c.nodes[0].page0.fill(0x00);
-        c.restore(s0).unwrap();
-        assert_eq!(c.nodes[0].page0, [0xAB; SNAP_PAGE_SIZE]);
-    }
-
-    #[test]
     fn unsorted_replay_fault_tape_is_stably_sorted_on_enter() {
         let seed = Seed64(9292);
         let unsorted = vec![
@@ -5158,5 +5184,44 @@ mod tests {
             d1.entries["shared_pass"].status,
             AssertionStatus::AlwaysPassed
         );
+    }
+
+    #[test]
+    fn b9_trace_chunk_handles_recording_toggle_and_external_clear_across_branches() {
+        let seed = Seed64(909);
+        let nodes = vec![
+            MockNode::new(NodeId(0), seed, 1),
+            MockNode::new(NodeId(1), seed, 2),
+        ];
+        let mut c = SimCluster::new(seed, nodes, quiet_chaos(), 0).unwrap();
+        c.enable_trace_recording(true);
+        for _ in 0..5 {
+            c.step_once().unwrap();
+        }
+        let expected_prefix = c.trace_entries.clone();
+        let (s1, _) = c.snapshot(None).unwrap();
+
+        // Toggle recording off, take s2, toggle back on, run sibling, and restore s2.
+        c.enable_trace_recording(false);
+        let (s2, _) = c.snapshot(Some(s1)).unwrap();
+        c.enable_trace_recording(true);
+        for _ in 0..3 {
+            c.step_once().unwrap();
+        }
+        let (s_branch, _) = c.snapshot(Some(s2)).unwrap();
+        c.restore(s2).unwrap();
+        assert_eq!(c.trace_entries, expected_prefix);
+
+        // External clear followed by new steps + snapshot must rebuild a clean root chunk.
+        c.trace_entries.clear();
+        c.trace_entries_v2.clear();
+        c.step_once().unwrap();
+        let cleared_entries = c.trace_entries.clone();
+        let (s_cleared, _) = c.snapshot(None).unwrap();
+
+        c.restore(s_branch).unwrap();
+        assert!(c.trace_entries.len() > expected_prefix.len());
+        c.restore(s_cleared).unwrap();
+        assert_eq!(c.trace_entries, cleared_entries);
     }
 }

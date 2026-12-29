@@ -107,10 +107,11 @@ pub enum SchedulerMode {
     /// Standard earliest-timestamp FIFO ordering (tie-broken by monotonic `seq_id`).
     #[default]
     Fifo,
-    /// Protocol-level chain-based Probabilistic Concurrency Testing (PCTCP, Ozkan et al. OOPSLA '18).
+    /// Node-level Burckhardt Probabilistic Concurrency Testing (PCT, ASPLOS '10).
     ///
-    /// Assigns deterministic random priorities to per-node chains and lowers the active chain's
-    /// priority at `depth - 1` random step points, reordering ready events within `window_ms`.
+    /// Assigns deterministic random priorities to per-node chains and lowers the active node's
+    /// priority at `depth - 1` random step points (`>= 1 / (n * k^(d-1))` bug-depth bound),
+    /// reordering ready events within `window_ms`. Does not perform online poset chain partitioning.
     Pctcp {
         /// Target bug depth (`d >= 1`; `d - 1` priority-change points are scheduled).
         depth: usize,
@@ -135,11 +136,12 @@ pub enum SchedulerMode {
         /// Concurrent event reordering window in virtual milliseconds.
         window_ms: u64,
     },
-    /// Single-pass conflict-aware sleep-set scheduler inspired by DPOR.
+    /// Single-pass conflict-aware sleep-set heuristic (non-backtracking; not full Flanagan-Godefroid DPOR).
     ///
-    /// Maintains a conflict-tracked sleep set aligned with [`events_conflict`] to collapse
-    /// independent peer permutations within `window_ms` into a canonical order while waking
-    /// any slept event that conflicts with a dispatched event (single-pass, non-backtracking).
+    /// Maintains a bounded conflict-tracked sleep set aligned with [`events_conflict`] (with no
+    /// DFS backtrack sets or vector clocks) to collapse independent peer permutations within
+    /// `window_ms` into a canonical order while waking any slept event that conflicts with a
+    /// dispatched event.
     Dpor {
         /// Concurrent event reordering window in virtual milliseconds.
         window_ms: u64,
@@ -205,6 +207,13 @@ impl UrwState {
         }
     }
 
+    /// Reconfigures each node's remaining event budget from a total `max_steps` horizon.
+    pub(crate) fn configure_horizon(&mut self, max_steps: u64) {
+        let n = self.remaining_per_node.len().max(1) as u64;
+        let per_node = (max_steps / n).max(16);
+        self.remaining_per_node.fill(per_node);
+    }
+
     pub(crate) fn pick_index(
         &mut self,
         candidates: &[ScheduledEvent],
@@ -232,23 +241,29 @@ impl UrwState {
                 .remaining_per_node
                 .get(node_idx as usize)
                 .copied()
-                .unwrap_or(1)
+                .unwrap_or(0)
                 .max(1);
             total_weight = total_weight.saturating_add(w);
         }
-        if total_weight == 0 {
-            return *per_node.values().next().unwrap_or(&0);
-        }
+        let use_uniform = total_weight == 0;
+        let eff_total = if use_uniform {
+            per_node.len() as u64
+        } else {
+            total_weight
+        };
         let mut rng = DetRng::restore(&self.rng_state);
-        let mut r = rng.gen_range_u64(0, total_weight - 1);
+        let mut r = rng.gen_range_u64(0, eff_total.saturating_sub(1));
         self.rng_state = rng.snapshot();
         for (&node_idx, &cand_idx) in &per_node {
-            let w = self
-                .remaining_per_node
-                .get(node_idx as usize)
-                .copied()
-                .unwrap_or(1)
-                .max(1);
+            let w = if use_uniform {
+                1
+            } else {
+                self.remaining_per_node
+                    .get(node_idx as usize)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(1)
+            };
             if r < w {
                 return cand_idx;
             }
@@ -259,32 +274,26 @@ impl UrwState {
 
     pub(crate) fn on_step(&mut self, node: NodeId) {
         if let Some(rem) = self.remaining_per_node.get_mut(node.0 as usize) {
-            *rem = rem.saturating_sub(1).max(1);
+            *rem = rem.saturating_sub(1);
         }
     }
 }
 
-/// Deterministic PCTCP priority-chain scheduler state (snapshotted for CoW rewind).
+/// Deterministic node-level Burckhardt PCT scheduler state (snapshotted for CoW rewind).
+///
+/// Strictly honors initial random node priorities and `depth - 1` chronological priority drops
+/// without aging or epoch-watermark overrides so Burckhardt's `>= 1 / (n * k^(d-1))` bug-depth
+/// probability bound holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PctcpState {
     depth: usize,
     chain_priorities: Vec<u32>,
     pub(crate) change_points: Vec<u64>,
     next_drop_idx: usize,
-    /// Consecutive steps each node had an eligible waiting event deferred in favor of another node.
-    /// Prevents indefinite starvation of low-priority chains while preserving PCTCP priority inversions.
-    #[serde(default)]
-    tick_ages: Vec<u32>,
-    /// Epoch-frozen causal frontier sequence watermark (events with `seq_id <= watermark` belong
-    /// to the active epoch and take precedence over newly re-armed ticks from the same node).
-    #[serde(default)]
-    pub(crate) epoch_watermark_seq: u64,
 }
 
-/// Number of deferred dispatches before a waiting node's effective priority rises by 1 level.
-const PCTCP_AGING_DIVISOR: u32 = 4;
-
 impl PctcpState {
+    #[cfg(test)]
     pub(crate) fn new(seed: Seed64, num_nodes: usize, depth: usize, horizon_steps: u64) -> Self {
         Self::new_at_step(seed, num_nodes, depth, 0, horizon_steps)
     }
@@ -320,8 +329,6 @@ impl PctcpState {
             chain_priorities: prios,
             change_points,
             next_drop_idx: 0,
-            tick_ages: vec![0; n],
-            epoch_watermark_seq: 0,
         }
     }
 
@@ -332,49 +339,9 @@ impl PctcpState {
             .unwrap_or(0)
     }
 
-    /// Priority boosted by waiting age (bounded to `depth + n` so priorities stay calibrated).
-    pub(crate) fn effective_priority(&self, node: NodeId) -> u32 {
-        let base = self.priority_of(node);
-        let age = self.tick_ages.get(node.0 as usize).copied().unwrap_or(0);
-        let max_boost = (self.depth.saturating_add(self.chain_priorities.len())) as u32;
-        base.saturating_add((age / PCTCP_AGING_DIVISOR).min(max_boost))
-    }
-
-    /// Increments wait age for every eligible candidate whose node was not chosen, and resets the
-    /// chosen node's wait age back to `0`.
-    pub(crate) fn note_dispatch(
-        &mut self,
-        chosen_node: NodeId,
-        deferred_candidates: &[ScheduledEvent],
-        lifecycle: &[NodeLifecycle],
-    ) {
-        let need_len = self.chain_priorities.len().max(lifecycle.len());
-        if self.tick_ages.len() < need_len {
-            self.tick_ages.resize(need_len, 0);
-        }
-        let mut seen = vec![false; self.tick_ages.len()];
-        for c in deferred_candidates {
-            let idx = c.target.0 as usize;
-            if idx >= self.tick_ages.len() || c.target == chosen_node || seen[idx] {
-                continue;
-            }
-            let lc = lifecycle
-                .get(idx)
-                .copied()
-                .unwrap_or(NodeLifecycle::Running);
-            if c.kind.is_eligible(lc) {
-                self.tick_ages[idx] = self.tick_ages[idx].saturating_add(1);
-                seen[idx] = true;
-            }
-        }
-        if let Some(slot) = self.tick_ages.get_mut(chosen_node.0 as usize) {
-            *slot = 0;
-        }
-    }
-
     pub(crate) fn on_step(&mut self, step: u64, active_node: NodeId) {
         if self.next_drop_idx < self.change_points.len()
-            && step >= self.change_points[self.next_drop_idx]
+            && step.saturating_add(1) >= self.change_points[self.next_drop_idx]
         {
             // Under highest-priority-wins (`key > best_key`), each chronological priority-drop
             // point assigns a strictly decreasing priority below all initial priorities (`d..d+n`):
@@ -392,19 +359,16 @@ impl PctcpState {
 }
 
 /// Deterministic OOPSLA '18 Partial Order Sampling (POS) scheduler state.
+///
+/// Strictly preserves uniform priority ordering without starvation overrides or window-scoped
+/// priority eviction; stale priorities for dropped/expired events are pruned against the full
+/// live event queue via [`PosState::retain_live_seqs`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PosState {
     /// Persistent random priority assigned to each pending event's `seq_id`.
     priorities: BTreeMap<u64, u64>,
-    /// Consecutive steps each eligible waiting event has been deferred in the active window.
-    #[serde(default)]
-    defer_ages: BTreeMap<u64, u32>,
     rng_state: DetRngState,
 }
-
-/// Number of consecutive deferrals after which a waiting POS event is boosted to prevent
-/// sliding-window starvation while preserving polynomial race sampling on asymmetric chains.
-const POS_STARVATION_LIMIT: u32 = 24;
 
 impl Default for PosState {
     fn default() -> Self {
@@ -417,9 +381,17 @@ impl PosState {
         let rng = seed.derive_stream_v2(b"sched:pos", &[]);
         Self {
             priorities: BTreeMap::new(),
-            defer_ages: BTreeMap::new(),
             rng_state: rng.snapshot(),
         }
+    }
+
+    pub(crate) fn needs_prune(&self) -> bool {
+        self.priorities.len() > 4096
+    }
+
+    /// Prunes priorities whose `seq_id` is no longer present anywhere in the live event queue.
+    pub(crate) fn retain_live_seqs(&mut self, live_seqs: &std::collections::BTreeSet<u64>) {
+        self.priorities.retain(|k, _| live_seqs.contains(k));
     }
 
     pub(crate) fn pick_index(
@@ -430,12 +402,11 @@ impl PosState {
         if candidates.len() <= 1 {
             if let Some(c) = candidates.first() {
                 self.priorities.remove(&c.seq_id.0);
-                self.defer_ages.remove(&c.seq_id.0);
             }
             return 0;
         }
         let mut rng = DetRng::restore(&self.rng_state);
-        // Ensure every candidate in the active window has a persistent priority.
+        // Ensure every candidate in the active window has a persistent non-zero priority.
         for c in candidates {
             self.priorities
                 .entry(c.seq_id.0)
@@ -443,7 +414,6 @@ impl PosState {
         }
         let mut best_idx = 0usize;
         let mut best_key = (
-            false,
             false,
             0u64,
             std::cmp::Reverse(SimTimeNs(u64::MAX)),
@@ -455,12 +425,9 @@ impl PosState {
                 .copied()
                 .unwrap_or(NodeLifecycle::Running);
             let eligible = c.kind.is_eligible(lc);
-            let age = self.defer_ages.get(&c.seq_id.0).copied().unwrap_or(0);
-            let starving = eligible && age >= POS_STARVATION_LIMIT;
             let prio = self.priorities.get(&c.seq_id.0).copied().unwrap_or(0);
             let key = (
                 eligible,
-                starving,
                 prio,
                 std::cmp::Reverse(c.deliver_at),
                 std::cmp::Reverse(c.seq_id),
@@ -472,36 +439,18 @@ impl PosState {
         }
         let chosen = &candidates[best_idx];
         self.priorities.remove(&chosen.seq_id.0);
-        self.defer_ages.remove(&chosen.seq_id.0);
         // POS key invariant: reassign fresh priorities ONLY to remaining events conflicting with `chosen`.
         for (i, c) in candidates.iter().enumerate() {
-            if i != best_idx {
-                if events_conflict(chosen, c) {
-                    self.priorities.insert(c.seq_id.0, rng.next_u64());
-                }
-                let lc = lifecycle
-                    .get(c.target.0 as usize)
-                    .copied()
-                    .unwrap_or(NodeLifecycle::Running);
-                if c.kind.is_eligible(lc) {
-                    let age = self.defer_ages.entry(c.seq_id.0).or_insert(0);
-                    *age = age.saturating_add(1);
-                }
+            if i != best_idx && events_conflict(chosen, c) {
+                self.priorities.insert(c.seq_id.0, rng.next_u64());
             }
-        }
-        // Bound map memory if events were dropped/pruned externally.
-        if self.priorities.len() > 4096 {
-            let live_seqs: std::collections::BTreeSet<u64> =
-                candidates.iter().map(|c| c.seq_id.0).collect();
-            self.priorities.retain(|k, _| live_seqs.contains(k));
-            self.defer_ages.retain(|k, _| live_seqs.contains(k));
         }
         self.rng_state = rng.snapshot();
         best_idx
     }
 }
 
-/// Sufficient conflict key for an event stored in [`DporState::sleep_set`].
+/// Sufficient conflict key for an event stored in [`SleepSetState::sleep_set`].
 ///
 /// Captures every attribute inspected by [`events_conflict`] (`target`, `kind_tag`, and optional
 /// `msg_src` for `DeliverMsg`), guaranteeing the sleep-set wake check matches [`events_conflict`]
@@ -567,7 +516,7 @@ impl SleptEventKey {
 /// and collapse symmetric permutations into a canonical order, waking any slept entry that
 /// conflicts with the dispatched event (plus a bounded deferral fairness guard).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct DporState {
+pub(crate) struct SleepSetState {
     /// Sleep set of conflict keys deferred because an independent peer event was already chosen.
     #[serde(default)]
     sleep_set: std::collections::BTreeSet<SleptEventKey>,
@@ -580,13 +529,13 @@ pub(crate) struct DporState {
 /// Maximum consecutive deferrals before a slept peer is forcefully woken.
 const DPOR_MAX_DEFER: u32 = 4;
 
-impl Default for DporState {
+impl Default for SleepSetState {
     fn default() -> Self {
         Self::new(Seed64(1))
     }
 }
 
-impl DporState {
+impl SleepSetState {
     pub(crate) fn new(seed: Seed64) -> Self {
         let rng = seed.derive_stream_v2(b"sched:dpor", &[]);
         Self {
@@ -708,8 +657,19 @@ impl DporState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct QlState {
     /// Fixed-point Q-table (`q_value * 1000`) keyed by `(state_bucket, action_key)`.
-    /// Bounded to `MAX_QL_ENTRIES` so state space never explodes.
+    /// Bounded to `MAX_QL_ENTRIES` via LRU staleness eviction so state space never explodes.
     q_table: BTreeMap<(u64, u64), i64>,
+    /// Monotonic update timestamp per Q-table entry for LRU eviction (retaining active low-Q entries).
+    #[serde(default)]
+    last_touched: BTreeMap<(u64, u64), u64>,
+    #[serde(skip)]
+    lru_order: std::collections::BTreeSet<(u64, (u64, u64))>,
+    /// Monotonic clock incremented on each Q-table write.
+    #[serde(default)]
+    access_clock: u64,
+    /// Number of scheduling decisions made, driving deterministic epsilon annealing (`50% -> 5%`).
+    #[serde(default)]
+    steps_taken: u64,
     last_state_action: Option<(u64, u64)>,
     /// Per-node consecutive skip counter enforcing a strict starvation bound under greedy selection.
     #[serde(default)]
@@ -735,6 +695,10 @@ impl QlState {
         let rng = seed.derive_stream_v2(b"sched:ql", &[]);
         Self {
             q_table: BTreeMap::new(),
+            last_touched: BTreeMap::new(),
+            lru_order: std::collections::BTreeSet::new(),
+            access_clock: 0,
+            steps_taken: 0,
             last_state_action: None,
             defer_counts: BTreeMap::new(),
             rng_state: rng.snapshot(),
@@ -752,8 +716,11 @@ impl QlState {
             if self.q_table.len() >= MAX_QL_ENTRIES && !self.q_table.contains_key(&k) {
                 break;
             }
+            self.access_clock = self.access_clock.saturating_add(1);
             self.q_table.insert(k, v);
+            self.last_touched.insert(k, self.access_clock);
         }
+        self.lru_order.clear();
     }
 
     /// Reseeds the exploration PRNG and clears per-episode cursors while preserving `q_table`.
@@ -783,15 +750,35 @@ impl QlState {
 
     #[inline]
     fn action_key(ev: &ScheduledEvent) -> u64 {
-        let tag: u64 = match ev.kind {
-            EventKind::Tick => 0,
-            EventKind::DeliverMsg(_) => 1,
-            EventKind::ClientWrite { .. } => 2,
-            EventKind::CrashNode { .. } => 3,
-            EventKind::RestartNode => 4,
-            EventKind::PartitionNode { .. } => 5,
+        // Upper 32 bits carry the full target NodeId (zero collision across all u32 NodeIds);
+        // middle 28 bits carry event-specific discriminators (src/msg_type/term/key/isolated);
+        // lower 4 bits carry the EventKind tag.
+        let (tag, detail): (u64, u64) = match &ev.kind {
+            EventKind::Tick => (0, 0),
+            EventKind::DeliverMsg(m) => {
+                let mut h = u64::from(m.src.0).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (u64::from(m.msg_type as u32) << 17)
+                    ^ (u64::from(m.term as u32).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                    ^ (u64::from(m.key as u32).wrapping_mul(0x94D0_49BB_1331_11EB));
+                h ^= h >> 30;
+                (1, h & 0x0FFF_FFFF)
+            }
+            EventKind::ClientWrite { key, .. } => {
+                let h = u64::from(*key as u32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                (2, (h ^ (h >> 24)) & 0x0FFF_FFFF)
+            }
+            EventKind::CrashNode { .. } => (3, 0),
+            EventKind::RestartNode => (4, 0),
+            EventKind::PartitionNode { isolated } => (5, u64::from(*isolated)),
         };
-        (u64::from(ev.target.0) << 8) | tag
+        (u64::from(ev.target.0) << 32) | (detail << 4) | tag
+    }
+
+    /// Smoothly annealed exploration rate in parts-per-million (`500_000` -> `50_000`).
+    #[inline]
+    pub(crate) fn epsilon_ppm(&self) -> u32 {
+        let denom = 1u64.saturating_add(self.steps_taken / 100);
+        (500_000 / denom).clamp(50_000, 500_000) as u32
     }
 
     pub(crate) fn pick_index(
@@ -858,8 +845,8 @@ impl QlState {
                     )
                 })
                 .unwrap()
-        } else if rng.chance_ppm(200_000) {
-            // 20% epsilon exploration, 80% greedy Q-value exploitation.
+        } else if rng.chance_ppm(self.epsilon_ppm()) {
+            // Annealed epsilon-greedy exploration (50% -> 5% floor).
             let pick = rng.gen_range_u64(0, (eligible.len() - 1) as u64) as usize;
             eligible[pick]
         } else {
@@ -894,6 +881,7 @@ impl QlState {
             }
         }
 
+        self.steps_taken = self.steps_taken.saturating_add(1);
         self.last_state_action = Some((state, Self::action_key(&candidates[chosen_idx])));
         self.rng_state = rng.snapshot();
         chosen_idx
@@ -929,17 +917,61 @@ impl QlState {
             .unwrap_or(0);
         let discounted_next = (max_next_q.saturating_mul(QL_GAMMA_NUM)) / QL_GAMMA_DEN;
         let target = reward_milli.saturating_add(discounted_next);
-        if self.q_table.len() >= MAX_QL_ENTRIES && !self.q_table.contains_key(&sa) {
-            // Evict the lowest-value entry after computing the Bellman backup so evicting
-            // a `next_state` entry cannot zero `max_next_q` for this transition.
-            if let Some((&victim, _)) = self.q_table.iter().min_by_key(|&(&k, &v)| (v, k)) {
-                self.q_table.remove(&victim);
+        if self.lru_order.is_empty() && !self.last_touched.is_empty() {
+            for (&k, &clk) in &self.last_touched {
+                self.lru_order.insert((clk, k));
             }
         }
+        if self.q_table.len() >= MAX_QL_ENTRIES && !self.q_table.contains_key(&sa) {
+            // O(log N) LRU eviction via sorted (access_clock, key) index.
+            while let Some((_, victim)) = self.lru_order.pop_first() {
+                if self.q_table.remove(&victim).is_some() {
+                    self.last_touched.remove(&victim);
+                    break;
+                }
+            }
+        }
+        self.access_clock = self.access_clock.saturating_add(1);
+        if let Some(old_clk) = self.last_touched.insert(sa, self.access_clock) {
+            self.lru_order.remove(&(old_clk, sa));
+        }
+        self.lru_order.insert((self.access_clock, sa));
         let entry = self.q_table.entry(sa).or_insert(0);
         // Fixed-point TD update (alpha = 0.25, gamma = 0.9):
         // Q(s, a) <- Q(s, a) + (r + gamma * max_a' Q(s', a') - Q(s, a)) / 4
         *entry = entry.saturating_add(target.saturating_sub(*entry) / 4);
+    }
+}
+
+/// Active scheduler state enum replacing 5 unconditional per-policy fields on `SimCluster`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum SchedulerState {
+    #[default]
+    Fifo,
+    Pctcp(PctcpState),
+    Urw(UrwState),
+    Pos(PosState),
+    SleepSet(SleepSetState),
+    Ql(QlState),
+}
+
+impl SchedulerState {
+    pub(crate) fn for_mode(
+        mode: SchedulerMode,
+        seed: Seed64,
+        num_nodes: usize,
+        base_step: u64,
+    ) -> Self {
+        match mode {
+            SchedulerMode::Fifo => Self::Fifo,
+            SchedulerMode::Pctcp { depth, .. } => Self::Pctcp(PctcpState::new_at_step(
+                seed, num_nodes, depth, base_step, 600,
+            )),
+            SchedulerMode::Urw { .. } => Self::Urw(UrwState::new(seed, num_nodes, 200)),
+            SchedulerMode::Pos { .. } => Self::Pos(PosState::new(seed)),
+            SchedulerMode::Dpor { .. } => Self::SleepSet(SleepSetState::new(seed)),
+            SchedulerMode::Ql { .. } => Self::Ql(QlState::new(seed)),
+        }
     }
 }
 
@@ -1037,7 +1069,7 @@ mod tests {
 
     #[test]
     fn dpor_collapses_independent_events_and_ql_learns_reward() {
-        let mut dpor = DporState::new(Seed64(7));
+        let mut dpor = SleepSetState::new(Seed64(7));
         let lc = [NodeLifecycle::Running; 3];
         let cands = vec![
             ScheduledEvent {
@@ -1068,7 +1100,7 @@ mod tests {
 
     #[test]
     fn dpor_wakes_slept_independent_peers_without_permanent_starvation() {
-        let mut dpor = DporState::new(Seed64(42));
+        let mut dpor = SleepSetState::new(Seed64(42));
         let lc = [NodeLifecycle::Running; 2];
         let mut seq = 1u64;
         let mut n0_steps = 0usize;
@@ -1115,10 +1147,11 @@ mod tests {
     }
 
     #[test]
-    fn pos_bounds_sliding_window_starvation_for_low_priority_event() {
+    fn pos_preserves_strict_uniform_priority_without_starvation_override() {
         let mut pos = PosState::new(Seed64(77));
         let lc = [NodeLifecycle::Running; 2];
-        // Give seq 1 the lowest possible priority (`0`) while continually injecting high-priority peers.
+        // Strict OOPSLA '18 POS: seq 1 with priority 0 must NEVER overtake higher-priority
+        // peers even after >24 steps, preserving exact uniform priority semantics.
         pos.priorities.insert(1, 0);
         let mut pending = vec![ScheduledEvent {
             deliver_at: SimTimeNs(10),
@@ -1127,7 +1160,6 @@ mod tests {
             target_incarnation: None,
             kind: EventKind::Tick,
         }];
-        let mut seq1_dispatched_at = None;
         for step in 0..40u64 {
             let new_seq = 2 + step;
             pos.priorities.insert(new_seq, u64::MAX - step);
@@ -1140,15 +1172,9 @@ mod tests {
             });
             let idx = pos.pick_index(&pending, &lc);
             let ev = pending.swap_remove(idx);
-            if ev.seq_id == SeqId(1) {
-                seq1_dispatched_at = Some(step as usize);
-                break;
-            }
+            assert_ne!(ev.seq_id, SeqId(1));
         }
-        assert!(
-            seq1_dispatched_at.is_some_and(|s| s <= POS_STARVATION_LIMIT as usize),
-            "POS must dispatch low-priority waiting event within POS_STARVATION_LIMIT steps (got {seq1_dispatched_at:?})"
-        );
+        assert_eq!(pos.priorities.get(&1), Some(&0));
     }
 
     #[test]
@@ -1217,7 +1243,7 @@ mod tests {
 
     #[test]
     fn dpor_sleep_set_wake_aligns_strictly_with_events_conflict() {
-        let mut dpor = DporState::new(Seed64(11));
+        let mut dpor = SleepSetState::new(Seed64(11));
         let lc = [NodeLifecycle::Running; 3];
 
         // Step 1: Node 0 Tick and DeliverMsg(src=1 -> target=2) are independent.
@@ -1371,30 +1397,75 @@ mod tests {
         };
         assert_ne!(QlState::action_key(&ev_low), QlState::action_key(&ev_high));
         assert_ne!(QlState::action_key(&ev_high), QlState::action_key(&ev_max));
-        assert_eq!(QlState::action_key(&ev_high), (1u64 << 29) << 8);
+        assert_eq!(QlState::action_key(&ev_high), (1u64 << 29) << 32);
     }
 
     #[test]
-    fn pctcp_aging_is_bounded_and_ql_evicts_lowest_entry_at_capacity() {
-        let mut pctcp = PctcpState::new(Seed64(7), 3, 2, 100);
-        pctcp.tick_ages = vec![u32::MAX, 0, 0];
-        let base0 = pctcp.priority_of(NodeId(0));
-        assert_eq!(pctcp.effective_priority(NodeId(0)), base0 + 5);
+    fn ql_distinguishes_message_fields_anneals_epsilon_and_evicts_lru() {
+        let m1 = ScheduledEvent {
+            deliver_at: SimTimeNs(10),
+            seq_id: SeqId(1),
+            target: NodeId(2),
+            target_incarnation: None,
+            kind: EventKind::DeliverMsg(NetMessage {
+                src: NodeId(0),
+                dst: NodeId(2),
+                msg_type: 1,
+                term: 1,
+                key: 10,
+                val: 0,
+            }),
+        };
+        let m2 = ScheduledEvent {
+            deliver_at: SimTimeNs(10),
+            seq_id: SeqId(2),
+            target: NodeId(2),
+            target_incarnation: None,
+            kind: EventKind::DeliverMsg(NetMessage {
+                src: NodeId(1),
+                dst: NodeId(2),
+                msg_type: 2,
+                term: 1,
+                key: 10,
+                val: 0,
+            }),
+        };
+        assert_ne!(QlState::action_key(&m1), QlState::action_key(&m2));
 
         let mut ql = QlState::new(Seed64(8));
+        assert_eq!(ql.epsilon_ppm(), 500_000);
+        ql.steps_taken = 1_000;
+        assert!(ql.epsilon_ppm() < 200_000 && ql.epsilon_ppm() >= 50_000);
+
+        // Insert stale high-Q entry at clock=1 and recent low-Q entry at clock=MAX_QL_ENTRIES.
         for i in 0..MAX_QL_ENTRIES as u64 {
-            ql.q_table.insert((i, 1), (i as i64) + 10);
+            let q = if i == 0 { 999_999 } else { -100 };
+            ql.q_table.insert((i, 1), q);
+            ql.last_touched.insert((i, 1), i + 1);
         }
+        ql.access_clock = MAX_QL_ENTRIES as u64;
         ql.last_state_action = Some((999_999, 1));
         ql.observe_reward_in_state(5_000, 1);
         assert_eq!(ql.q_table.len(), MAX_QL_ENTRIES);
         assert!(
             !ql.q_table.contains_key(&(0, 1)),
-            "lowest-Q entry must be evicted"
+            "stale LRU entry must be evicted even if high-Q"
         );
         assert!(
-            ql.q_table.contains_key(&(999_999, 1)),
-            "new entry must be inserted"
+            ql.q_table.contains_key(&((MAX_QL_ENTRIES - 1) as u64, 1)),
+            "recent low-Q entry must be retained"
         );
+        assert!(ql.q_table.contains_key(&(999_999, 1)));
+    }
+
+    #[test]
+    fn urw_configure_horizon_scales_weights_beyond_200_steps() {
+        let mut urw = UrwState::new(Seed64(5), 2, 200);
+        urw.configure_horizon(2_000);
+        assert_eq!(urw.remaining_per_node, vec![1_000, 1_000]);
+        for _ in 0..500 {
+            urw.on_step(NodeId(0));
+        }
+        assert_eq!(urw.remaining_per_node, vec![500, 1_000]);
     }
 }

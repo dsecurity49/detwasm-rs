@@ -307,7 +307,7 @@ impl TrackedRegion {
         unsafe { self.restore_in_place_with_delta(current_tree, target, |_, _| false) }
     }
 
-    /// Restores live memory in-place with an optional Depth-1 `XorDelta4K` fast path.
+    /// Restores live memory in-place with an optional caller-supplied delta fast path.
     /// # Safety
     /// Caller must guarantee the Wasm store is quiescent (no concurrent guest or host access).
     pub unsafe fn restore_in_place_with_delta<F>(

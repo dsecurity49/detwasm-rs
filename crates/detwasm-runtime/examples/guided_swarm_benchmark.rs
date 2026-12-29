@@ -201,6 +201,7 @@ fn main() {
             champions_per_assertion: 2,
             stop_on_first: false,
             required_sometimes: Vec::new(),
+            bitstate_bytes: detwasm_verify::DEFAULT_SWARM_BITSTATE_BYTES,
         },
         &chaos,
         |seed, c| make_staged_cluster(seed, c, 1, FaultTapeMode::Record),

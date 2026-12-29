@@ -4,9 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use detwasm_sim::{
-    FaultOp, FaultTapeMode, InvariantViolation, ScheduledFault, SimCluster, SimNode,
-};
+use detwasm_sim::{FaultTapeMode, InvariantViolation, ScheduledFault, SimCluster, SimNode};
 use detwasm_types::{DetError, SnapshotId, TraceEntryV2, trace_kind};
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +28,10 @@ impl FailureSignature {
             .message
             .split_whitespace()
             .find(|tok| tok.starts_with("key="))
-            .map(ToString::to_string);
+            .map(|tok| {
+                tok.trim_end_matches(|c: char| !c.is_ascii_alphanumeric())
+                    .to_string()
+            });
         Self {
             kind: v.kind.clone(),
             key_clause,
@@ -43,7 +44,9 @@ impl FailureSignature {
             return false;
         }
         match &self.key_clause {
-            Some(kc) => v.message.split_whitespace().any(|tok| tok == kc.as_str()),
+            Some(kc) => v.message.split_whitespace().any(|tok| {
+                tok.trim_end_matches(|c: char| !c.is_ascii_alphanumeric()) == kc.as_str()
+            }),
             None => true,
         }
     }
@@ -219,6 +222,16 @@ struct ShrinkEvalState {
     steps_skipped_via_snap: u64,
     step_limit: u64,
     use_anchored: bool,
+    anchored_checkpoint_cursors: BTreeMap<u64, usize>,
+}
+
+fn first_anchored_divergence_idx(base: &[ScheduledFault], cand: &[ScheduledFault]) -> usize {
+    for i in 0..base.len().min(cand.len()) {
+        if base[i] != cand[i] {
+            return i;
+        }
+    }
+    base.len().min(cand.len())
 }
 
 fn eval_candidate<N: SimNode>(
@@ -231,33 +244,74 @@ fn eval_candidate<N: SimNode>(
     state: &mut ShrinkEvalState,
 ) -> Result<Option<InvariantViolation>, DetError> {
     state.evals += 1;
-    let diff_step = first_divergence_step(base_tape, cand);
 
-    // Under `ReplayAnchored`, faults fire by `deliver_at` virtual time (sorted by `(deliver_at, target)`),
-    // so always restore to the step-0 CoW checkpoint and normalize the tape to avoid cursor/order skew.
-    let (&snap_step, &snap_id) = if state.use_anchored {
-        checkpoints
-            .get_key_value(&0)
-            .expect("step 0 checkpoint always exists")
-    } else {
-        checkpoints
-            .range(..=diff_step)
-            .next_back()
-            .expect("step 0 checkpoint always exists")
-    };
-    state.steps_skipped_via_snap += snap_step;
-
-    cluster.restore(snap_id)?;
     if state.use_anchored {
         let mut mode = FaultTapeMode::ReplayAnchored(cand.to_vec());
         mode.normalize();
+        let norm_cand = match &mode {
+            FaultTapeMode::ReplayAnchored(t) => t.as_slice(),
+            _ => unreachable!(),
+        };
+        let diff_idx = first_anchored_divergence_idx(base_tape, norm_cand);
+        let (&snap_step, &snap_id) = checkpoints
+            .iter()
+            .rev()
+            .find(|(step, _)| {
+                state
+                    .anchored_checkpoint_cursors
+                    .get(step)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+                    <= diff_idx
+            })
+            .unwrap_or_else(|| {
+                checkpoints
+                    .get_key_value(&0)
+                    .expect("step 0 checkpoint always exists")
+            });
+        let restored_cursor = state
+            .anchored_checkpoint_cursors
+            .get(&snap_step)
+            .copied()
+            .unwrap_or(0);
+        state.steps_skipped_via_snap += snap_step;
+        cluster.restore(snap_id)?;
         cluster.fault_mode = mode;
-        cluster.replay_cursor = 0;
-    } else {
-        let replay_cursor = cand.iter().filter(|f| f.trigger_step < snap_step).count();
-        cluster.fault_mode = FaultTapeMode::Replay(cand.to_vec());
-        cluster.replay_cursor = replay_cursor;
+        cluster.replay_cursor = restored_cursor;
+        let mut branch_cursor = branch_chain
+            .iter()
+            .filter(|st| st.at_step < snap_step)
+            .count();
+
+        while cluster.steps_executed < state.step_limit {
+            while branch_cursor < branch_chain.len()
+                && branch_chain[branch_cursor].at_step <= cluster.steps_executed
+            {
+                let st = &branch_chain[branch_cursor];
+                cluster.apply_branch_replay(st.branch_seed, st.chaos.clone());
+                branch_cursor += 1;
+            }
+            if !cluster.step_once()? {
+                break;
+            }
+            if let Some(v) = cluster.violations.iter().find(|v| sig.matches(v)) {
+                return Ok(Some(v.clone()));
+            }
+        }
+        return Ok(None);
     }
+
+    let diff_step = first_divergence_step(base_tape, cand);
+    let (&snap_step, &snap_id) = checkpoints
+        .range(..=diff_step)
+        .next_back()
+        .expect("step 0 checkpoint always exists");
+    state.steps_skipped_via_snap += snap_step;
+
+    cluster.restore(snap_id)?;
+    let replay_cursor = cand.iter().filter(|f| f.trigger_step < snap_step).count();
+    cluster.fault_mode = FaultTapeMode::Replay(cand.to_vec());
+    cluster.replay_cursor = replay_cursor;
     let mut branch_cursor = branch_chain
         .iter()
         .filter(|st| st.at_step < snap_step)
@@ -394,6 +448,7 @@ where
         baseline_trace_v2.append(&mut cluster.trace_entries_v2);
         cluster.trace_entries.clear();
     }
+    cluster.configure_urw_horizon(max_steps);
     let (s0, _) = cluster.snapshot(None)?;
     checkpoints.insert(0, s0);
 
@@ -425,8 +480,10 @@ where
             break;
         }
     }
+    let mut baseline_fault_seqs: BTreeMap<u64, usize> = BTreeMap::new();
     if auto_extract_cone {
         baseline_trace_v2.append(&mut cluster.trace_entries_v2);
+        baseline_fault_seqs = std::mem::take(&mut cluster.replayed_fault_seqs);
         cluster.trace_entries.clear();
         cluster.enable_trace_recording(false);
     }
@@ -434,6 +491,8 @@ where
     // If plain `Replay` did not reproduce the violation, retry baseline with `ReplayAnchored`
     // and preserve that mode across every shrink candidate evaluation.
     let mut use_anchored = false;
+    let mut anchored_fail_cursor = 0usize;
+    let mut anchored_checkpoint_cursors: BTreeMap<u64, usize> = BTreeMap::new();
     if baseline_violation.is_none()
         && let Ok(mut anchored_cluster) =
             cluster_factory(FaultTapeMode::ReplayAnchored(full_tape.to_vec()))
@@ -445,11 +504,14 @@ where
             anchored_cluster.trace_entries.clear();
         }
         let mut anchored_ckpts: BTreeMap<u64, SnapshotId> = BTreeMap::new();
+        let mut anchored_cursors: BTreeMap<u64, usize> = BTreeMap::new();
+        anchored_cluster.configure_urw_horizon(max_steps);
         let (as0, _) = anchored_cluster.snapshot(None)?;
         anchored_ckpts.insert(0, as0);
+        anchored_cursors.insert(0, anchored_cluster.replay_cursor);
         let mut anchored_branch_cursor = 0usize;
         let mut anchored_fail_step = max_steps;
-        let mut anchored_fail_time = detwasm_types::SimTimeNs::ZERO;
+        let mut run_anchored_fail_cursor = 0usize;
         let mut anchored_viol: Option<InvariantViolation> = None;
         for step in 0..max_steps {
             if cfg.snap_interval > 0 && step > 0 && step % cfg.snap_interval == 0 {
@@ -459,6 +521,7 @@ where
                 }
                 let (sid, _) = anchored_cluster.snapshot(None)?;
                 anchored_ckpts.insert(step, sid);
+                anchored_cursors.insert(step, anchored_cluster.replay_cursor);
             }
             while anchored_branch_cursor < branch_chain.len()
                 && branch_chain[anchored_branch_cursor].at_step <= step
@@ -477,22 +540,26 @@ where
             {
                 anchored_viol = Some(v.clone());
                 anchored_fail_step = step + 1;
-                anchored_fail_time = anchored_cluster.now;
+                run_anchored_fail_cursor = anchored_cluster.replay_cursor;
                 break;
             }
         }
+        let mut anchored_fault_seqs: BTreeMap<u64, usize> = BTreeMap::new();
         if auto_extract_cone {
             anchored_trace_v2.append(&mut anchored_cluster.trace_entries_v2);
+            anchored_fault_seqs = std::mem::take(&mut anchored_cluster.replayed_fault_seqs);
             anchored_cluster.trace_entries.clear();
             anchored_cluster.enable_trace_recording(false);
         }
         if anchored_viol.is_some() {
             cluster = anchored_cluster;
             checkpoints = anchored_ckpts;
+            anchored_checkpoint_cursors = anchored_cursors;
             baseline_trace_v2 = anchored_trace_v2;
+            baseline_fault_seqs = anchored_fault_seqs;
             baseline_violation = anchored_viol;
             fail_step = anchored_fail_step;
-            let _ = anchored_fail_time;
+            anchored_fail_cursor = run_anchored_fail_cursor;
             use_anchored = true;
         }
     }
@@ -506,14 +573,42 @@ where
 
     let target_sig = FailureSignature::from_violation(&best_violation);
 
-    // Phase 1: Prefix truncation (drop faults scheduled after failure step), preserving original index mapping.
-    // Under anchored replay, virtual time can lag behind an executed fault's `deliver_at`, so keep
-    // the full baseline tape until replay validates any reduction.
+    // Capture the exact normalized tape executed during the baseline run so both CoW checkpoint
+    // divergence checks and collision-free `replayed_fault_seqs` indices match 1:1.
+    let exec_base_tape: Vec<ScheduledFault> = match &cluster.fault_mode {
+        FaultTapeMode::Replay(t) | FaultTapeMode::ReplayAnchored(t) => t.clone(),
+        FaultTapeMode::Record => full_tape.to_vec(),
+    };
+
+    // Phase 1: Prefix truncation (drop faults never enqueued before the failure),
+    // preserving original index mapping. Under `ReplayAnchored`, gate on the exact
+    // `anchored_fail_cursor` (or max enqueued `deliver_at` when indexing `full_tape`) so
+    // non-FIFO window scheduling where `cluster.now` lags behind an executed fault's
+    // `deliver_at` can never drop a causal fault.
+    let using_full_tape = causal_cone_fault_indices.is_some();
+    let source_tape: &[ScheduledFault] = if using_full_tape {
+        full_tape
+    } else {
+        &exec_base_tape
+    };
+    let max_enqueued_anchored_time = if use_anchored {
+        exec_base_tape
+            .iter()
+            .take(anchored_fail_cursor)
+            .map(|f| f.deliver_at)
+            .max()
+    } else {
+        None
+    };
     let mut kept_orig_indices: Vec<usize> = Vec::new();
     let mut current: Vec<ScheduledFault> = Vec::new();
-    for (orig_idx, f) in full_tape.iter().enumerate() {
+    for (orig_idx, f) in source_tape.iter().enumerate() {
         let keep = if use_anchored {
-            true
+            if using_full_tape {
+                max_enqueued_anchored_time.is_some_and(|max_t| f.deliver_at <= max_t)
+            } else {
+                orig_idx < anchored_fail_cursor
+            }
         } else {
             f.trigger_step <= fail_step
         };
@@ -543,31 +638,15 @@ where
                     .unwrap_or(best_violation.seq_id.0)
             };
             let seq_cone = extract_causal_cone(&baseline_trace_v2, failure_seq);
-            let mut in_cone_faults: BTreeSet<(u64, u32, u16)> = BTreeSet::new();
-            for ev in &baseline_trace_v2 {
-                if seq_cone.contains(&ev.seq_id())
-                    && matches!(
-                        ev.kind(),
-                        trace_kind::PARTITION_ON
-                            | trace_kind::PARTITION_OFF
-                            | trace_kind::NODE_CRASH
-                    )
-                {
-                    in_cone_faults.insert((ev.sim_time_ns(), ev.node_id(), ev.kind()));
-                }
-            }
-            current
+            let in_cone_tape_indices: BTreeSet<usize> = seq_cone
+                .iter()
+                .filter_map(|seq| baseline_fault_seqs.get(seq).copied())
+                .collect();
+            kept_orig_indices
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, f)| {
-                    let kind = match f.op {
-                        FaultOp::PartitionNode { isolated: true } => trace_kind::PARTITION_ON,
-                        FaultOp::PartitionNode { isolated: false } => trace_kind::PARTITION_OFF,
-                        FaultOp::CrashNode { .. } => trace_kind::NODE_CRASH,
-                    };
-                    in_cone_faults
-                        .contains(&(f.deliver_at.0, f.target.0, kind))
-                        .then_some(idx)
+                .filter_map(|(new_i, orig_i)| {
+                    in_cone_tape_indices.contains(orig_i).then_some(new_i)
                 })
                 .collect()
         }
@@ -579,6 +658,7 @@ where
         steps_skipped_via_snap: 0,
         step_limit: fail_step.saturating_add(cfg.step_slack).min(max_steps),
         use_anchored,
+        anchored_checkpoint_cursors,
     };
 
     // First test empty tape (0 faults) in case the bug triggers without any injected faults.
@@ -586,7 +666,7 @@ where
         && state.evals < cfg.max_evals
         && let Some(v) = eval_candidate(
             &[],
-            full_tape,
+            &exec_base_tape,
             branch_chain,
             &target_sig,
             &mut cluster,
@@ -601,7 +681,7 @@ where
             snapshots_cached: checkpoints.len(),
             steps_skipped_via_snap: state.steps_skipped_via_snap,
             reproduced_violation: v,
-            replay_anchored: false,
+            replay_anchored: use_anchored,
         });
     }
 
@@ -648,7 +728,7 @@ where
 
                 if let Some(v) = eval_candidate(
                     &cand,
-                    full_tape,
+                    &exec_base_tape,
                     branch_chain,
                     &target_sig,
                     &mut cluster,
@@ -663,6 +743,11 @@ where
                     }
                     current = cand;
                     probs = next_probs;
+                    for p in &mut probs {
+                        if *p >= 1.0 {
+                            *p = 0.95;
+                        }
+                    }
                     // Clear `proven_essential` whenever `current` shrinks so non-monotone tapes
                     // re-check earlier elements in the final 1-minimal sweep.
                     proven_essential = vec![false; current.len()];
@@ -704,7 +789,7 @@ where
                     }
                     if let Some(v) = eval_candidate(
                         &cand,
-                        full_tape,
+                        &exec_base_tape,
                         branch_chain,
                         &target_sig,
                         &mut cluster,
@@ -747,7 +832,7 @@ where
 
                         if let Some(v) = eval_candidate(
                             &cand,
-                            full_tape,
+                            &exec_base_tape,
                             branch_chain,
                             &target_sig,
                             &mut cluster,
@@ -789,7 +874,7 @@ where
         cand.extend_from_slice(&current[i + 1..]);
         if let Some(v) = eval_candidate(
             &cand,
-            full_tape,
+            &exec_base_tape,
             branch_chain,
             &target_sig,
             &mut cluster,
@@ -828,7 +913,7 @@ where
             };
             if let Some(v) = eval_candidate(
                 &cand,
-                full_tape,
+                &exec_base_tape,
                 branch_chain,
                 &target_sig,
                 &mut cluster,
@@ -860,7 +945,7 @@ where
             cand.extend_from_slice(&current[i + 1..]);
             if let Some(v) = eval_candidate(
                 &cand,
-                full_tape,
+                &exec_base_tape,
                 branch_chain,
                 &target_sig,
                 &mut cluster,
@@ -883,6 +968,7 @@ where
     let mut cold_ok = false;
     let mut replay_anchored = false;
     if let Ok(mut cold) = cluster_factory(FaultTapeMode::Replay(current.clone())) {
+        cold.configure_urw_horizon(max_steps);
         let mut hit = None;
         let mut cold_branch_cursor = 0usize;
         while cold.steps_executed < state.step_limit {
@@ -909,6 +995,7 @@ where
     if !cold_ok
         && let Ok(mut anchored) = cluster_factory(FaultTapeMode::ReplayAnchored(current.clone()))
     {
+        anchored.configure_urw_horizon(max_steps);
         let mut hit = None;
         let mut anchored_branch_cursor = 0usize;
         while anchored.steps_executed < state.step_limit {

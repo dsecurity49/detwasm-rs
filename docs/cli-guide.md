@@ -18,7 +18,7 @@ For low-level architecture, snapshot internals, and exit codes, see [`SPEC.md`](
 | `detwasm run <wasm>` | Core Actor | Executes one seeded simulation run |
 | `detwasm swarm <wasm>` | Core Actor | Multi-core coverage-guided swarm fuzzing across seeds |
 | `detwasm shrink <repro>` | Core Actor | Minimizes a failing `.detrepro` fault tape (`ProbDD` or `ddmin`) |
-| `detwasm replay <repro>` | Core Actor | Replays a `.detrepro` with probes, Perfetto, HTML, SARIF, `--verbose-sink`, or `--export-rr` |
+| `detwasm replay <repro>` | Core Actor | Replays a `.detrepro` with probes, Perfetto, HTML, SARIF, or `--verbose-sink` |
 | `detwasm explore --wasm <wasm>` | Core Actor | State-tree search (`bfs`, `dfs`, `beam:<width>`) from checkpoints |
 | `detwasm blame` | Core Actor | Pinpoints the step window where a failure probability spikes |
 | `detwasm bisect` | Core Actor | Pinpoints the first divergent step between a good and bad `.wasm` build |
@@ -81,12 +81,11 @@ detwasm shrink fail.detrepro -o min.detrepro
 # Inspect schema metadata and resolved DWARF / Wasm symbols
 detwasm inspect min.detrepro --json
 
-# Replay with HTML report, Perfetto trace, retroactive verbose NDJSON, and Wasmtime RR bundle
+# Replay with HTML report, Perfetto trace, and retroactive verbose NDJSON
 detwasm replay min.detrepro \
   --html-report audit.html \
   --perfetto trace.pftrace \
-  --verbose-sink verbose.ndjson \
-  --export-rr trace.rr.json
+  --verbose-sink verbose.ndjson
 
 # Explore alternative schedules from checkpoints using bounded beam search
 detwasm explore --wasm guests/kv_raft.wasm --strategy beam:16 --max-depth 5
@@ -95,7 +94,6 @@ detwasm explore --wasm guests/kv_raft.wasm --strategy beam:16 --max-depth 5
 ### Retroactive Replay Flags
 
 - **`--verbose-sink <PATH>`**: Re-executes a `.detrepro` with full per-step NDJSON logging enabled and fails if the resulting `trace_hash` differs from the recorded artifact (proving zero observer perturbation). Legacy artifacts without a recorded `trace_hash` are compared against a fresh silent control replay instead.
-- **`--export-rr <PATH>`**: Compiles the guest under Wasmtime's `RRConfig::Recording` determinism mode, verifies bit-identical `cluster_merkle_root` and `trace_hash` against the normal replay, and writes a `detwasm-rr-v1` JSON trace bundle.
 - **`--probe <seq_id|start..=end>`** & **`--probe-mem <node:offset:len>`**: Reads host-side state and linear-memory slices at specific sequence IDs without perturbing guest fuel or RNG.
 
 ## 4. Fault Injection & Assertions
@@ -125,18 +123,19 @@ detwasm studio guests/kv_raft.wasm --workspace-root . --seed 6
 # WASI Preview 1 module (auto-detected via wasi_snapshot_preview1 import)
 detwasm studio my_guest_p1.wasm --workspace-root . --mode wasip1
 
+# Build the WASI P2 KV guest first (`cargo build --manifest-path guests/wasip2_kv_service/Cargo.toml --target wasm32-wasip2 --release`), then launch Studio:
 # WASI Preview 2 or 3 cluster manifest (O(1) event-level timeline scrubbing)
 detwasm studio guests/wasip2_kv_service/cluster_buggy.json --workspace-root .
 ```
 
-Use `--mode auto|actor|wasip1|wasi-manifest` to override auto-detection, and `--wasi-version p2|p3` to override a manifest's WASI version. When `--seed` is omitted for a WASI manifest, Studio preserves the manifest's declared `seed`.
+Use `--mode auto|actor|wasip1|wasi-manifest` to override auto-detection, and `--wasi-version p2|p3` to override a manifest's WASI version. When `--seed` is omitted for a WASI manifest, Studio preserves the manifest's declared `seed`. In Core Actor mode, Studio supports live branch forking (`POST /api/branch/inject`), branch switching/deletion, and side-by-side linear-memory hex diffs (`GET /api/diff/memory`); in WASI modes, `GET /api/diff/vfs` inspects VFS path and sector diffs. For coverage-guided WASI P2/P3 cluster fuzzing, pass `--guided --cmplog --ortho-seed --fault-policy safety|liveness` to `detwasm cluster`.
 
 ## 6. GitHub Action CI
 
 Use the bundled composite action (`action.yml`) to run deterministic checks and upload `.detrepro`, SARIF, and triage artifacts automatically:
 
 ```yaml
-- uses: dsecurity49/detwasm-rs@v0.5.0
+- uses: dsecurity49/detwasm-rs@v0.6.0
   with:
     command: swarm
     target: guests/kv_raft.wasm
@@ -146,4 +145,4 @@ Use the bundled composite action (`action.yml`) to run deterministic checks and 
     triage-bundle: triage.json
 ```
 
-All inputs (`command`, `target`, `version`, `seeds`, `jobs`, `nodes`, `steps`, `repro-output`, `sarif-output`, `triage-bundle`, `extra-args`, `upload-artifacts`) are documented in [`action.yml`](../action.yml).
+All inputs (`command`, `target`, `version`, `seeds`, `jobs`, `nodes`, `steps`, `repro-output`, `sarif-output`, `triage-bundle`, `extra-args`, `upload-artifacts`, `artifact-name`) are documented in [`action.yml`](../action.yml).

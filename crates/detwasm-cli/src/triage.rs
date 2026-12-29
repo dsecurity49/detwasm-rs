@@ -48,7 +48,7 @@ impl SymbolLocation {
 }
 
 fn is_dwarf_tombstone(addr: u64) -> bool {
-    addr == 0 || addr == u32::MAX as u64 || addr == u64::MAX
+    addr == 0 || addr == (u32::MAX as u64 - 1) || addr == u32::MAX as u64 || addr == u64::MAX
 }
 
 fn is_absolute_source_path(path: &str) -> bool {
@@ -106,6 +106,16 @@ fn join_dwarf_path(
     full
 }
 
+#[derive(Debug, Clone)]
+struct DwarfLineSpan {
+    start: u64,
+    end: u64,
+    prefix_max_end: u64,
+    file: String,
+    line: Option<u64>,
+    col: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ModuleSymInfo {
     debug_sections: BTreeMap<String, Vec<u8>>,
@@ -120,6 +130,7 @@ struct ModuleSymInfo {
     code_section_base: u64,
     code_section_end: u64,
     defined_idx: u32,
+    dwarf_line_index: std::sync::OnceLock<Vec<DwarfLineSpan>>,
 }
 
 impl ModuleSymInfo {
@@ -163,9 +174,10 @@ impl ModuleSymInfo {
         }
     }
 
-    fn lookup_dwarf_line(&self, code_offset: u64) -> Option<(String, Option<u64>, Option<u64>)> {
+    fn build_dwarf_line_index(&self) -> Vec<DwarfLineSpan> {
+        let mut spans = Vec::new();
         if !self.has_dwarf() {
-            return None;
+            return spans;
         }
         let load_section = |id: SectionId| -> Result<EndianSlice<'_, LittleEndian>, gimli::Error> {
             let bytes = self
@@ -175,7 +187,9 @@ impl ModuleSymInfo {
                 .unwrap_or(&[]);
             Ok(EndianSlice::new(bytes, LittleEndian))
         };
-        let dwarf = Dwarf::load(load_section).ok()?;
+        let Ok(dwarf) = Dwarf::load(load_section) else {
+            return spans;
+        };
         let mut units = dwarf.units();
         while let Ok(Some(header)) = units.next() {
             let Ok(unit) = dwarf.unit(header) else {
@@ -185,7 +199,7 @@ impl ModuleSymInfo {
                 continue;
             };
             let mut rows = program.rows();
-            let mut best_match: Option<(u64, String, Option<u64>, Option<u64>)> = None;
+            let mut prev: Option<(u64, String, Option<u64>, Option<u64>)> = None;
             let mut in_seq = false;
             let mut in_tombstone_seq = false;
             while let Ok(Some((line_header, row))) = rows.next_row() {
@@ -199,61 +213,103 @@ impl ModuleSymInfo {
                     in_seq = false;
                     in_tombstone_seq = false;
                     if was_tombstone || is_dwarf_tombstone(addr) {
-                        best_match = None;
+                        prev = None;
                         continue;
                     }
-                    if let Some((best_addr, file, line, col)) = best_match.take()
-                        && code_offset >= best_addr
-                        && code_offset < addr
+                    if let Some((start, file, line, col)) = prev.take()
+                        && addr > start
                     {
-                        return Some((file, line, col));
+                        spans.push(DwarfLineSpan {
+                            start,
+                            end: addr,
+                            prefix_max_end: addr,
+                            file,
+                            line,
+                            col,
+                        });
                     }
                     continue;
                 }
                 if in_tombstone_seq || is_dwarf_tombstone(addr) {
                     continue;
                 }
-                if addr <= code_offset {
-                    let dwarf_version = line_header.version();
-                    let file_name = row
-                        .file(line_header)
-                        .and_then(|f| {
-                            let base = dwarf
-                                .attr_string(&unit, f.path_name())
-                                .ok()
-                                .and_then(|s| s.to_string().ok())?
-                                .to_string();
-                            let dir = f
-                                .directory(line_header)
-                                .and_then(|d| dwarf.attr_string(&unit, d).ok())
-                                .and_then(|s| s.to_string().ok())
-                                .map(|s| s.to_string());
-                            let comp_dir = unit
-                                .comp_dir
-                                .as_ref()
-                                .and_then(|s| s.to_string().ok())
-                                .map(|s| s.to_string());
-                            Some(join_dwarf_path(
-                                comp_dir.as_deref(),
-                                dir.as_deref(),
-                                &base,
-                                dwarf_version,
-                                f.directory_index(),
-                            ))
-                        })
-                        .unwrap_or_else(|| "<unknown>".to_string());
-                    let line = row.line().map(|n| n.get());
-                    let col = match row.column() {
-                        gimli::ColumnType::LeftEdge => None,
-                        gimli::ColumnType::Column(c) => Some(c.get()),
-                    };
-                    best_match = Some((addr, file_name, line, col));
-                } else if let Some((_, file, line, col)) = best_match.take() {
-                    return Some((file, line, col));
+                let dwarf_version = line_header.version();
+                let file_name = row
+                    .file(line_header)
+                    .and_then(|f| {
+                        let base = dwarf
+                            .attr_string(&unit, f.path_name())
+                            .ok()
+                            .and_then(|s| s.to_string().ok())?
+                            .to_string();
+                        let dir = f
+                            .directory(line_header)
+                            .and_then(|d| dwarf.attr_string(&unit, d).ok())
+                            .and_then(|s| s.to_string().ok())
+                            .map(|s| s.to_string());
+                        let comp_dir = unit
+                            .comp_dir
+                            .as_ref()
+                            .and_then(|s| s.to_string().ok())
+                            .map(|s| s.to_string());
+                        Some(join_dwarf_path(
+                            comp_dir.as_deref(),
+                            dir.as_deref(),
+                            &base,
+                            dwarf_version,
+                            f.directory_index(),
+                        ))
+                    })
+                    .unwrap_or_else(|| "<unknown>".to_string());
+                let line = row.line().map(|n| n.get());
+                let col = match row.column() {
+                    gimli::ColumnType::LeftEdge => None,
+                    gimli::ColumnType::Column(c) => Some(c.get()),
+                };
+                if let Some((start, pfile, pline, pcol)) = prev.take()
+                    && addr > start
+                {
+                    spans.push(DwarfLineSpan {
+                        start,
+                        end: addr,
+                        prefix_max_end: addr,
+                        file: pfile,
+                        line: pline,
+                        col: pcol,
+                    });
                 }
+                prev = Some((addr, file_name, line, col));
             }
-            // Do not match arbitrary trailing offsets if a DWARF line sequence was truncated
-            // without an `end_sequence` row providing an upper bound.
+        }
+        spans.sort_by_key(|sp| (sp.start, sp.end));
+        let mut max_end = 0u64;
+        for sp in &mut spans {
+            if sp.end > max_end {
+                max_end = sp.end;
+            }
+            sp.prefix_max_end = max_end;
+        }
+        spans
+    }
+
+    fn lookup_dwarf_line(&self, code_offset: u64) -> Option<(String, Option<u64>, Option<u64>)> {
+        let spans = self
+            .dwarf_line_index
+            .get_or_init(|| self.build_dwarf_line_index());
+        if spans.is_empty() {
+            return None;
+        }
+        let idx = spans.partition_point(|sp| sp.start <= code_offset);
+        if idx == 0 {
+            return None;
+        }
+        for sp in spans[..idx].iter().rev() {
+            if sp.prefix_max_end <= code_offset {
+                break;
+            }
+            if code_offset < sp.end {
+                return Some((sp.file.clone(), sp.line, sp.col));
+            }
         }
         None
     }
@@ -286,14 +342,14 @@ impl WasmSymbolizer {
                 Payload::ModuleSection {
                     unchecked_range, ..
                 } => {
-                    pending_module_base = Some(unchecked_range.start as u64);
+                    pending_module_base = Some(unchecked_range.start);
                 }
                 Payload::Version {
                     encoding, range, ..
                 } => {
                     if encoding == wasmparser::Encoding::Module {
                         let idx = sym.modules.len();
-                        let file_base = pending_module_base.take().unwrap_or(range.start as u64);
+                        let file_base = pending_module_base.take().unwrap_or(range.start);
                         sym.modules.push(ModuleSymInfo {
                             module_file_base: file_base,
                             ..ModuleSymInfo::default()
@@ -309,28 +365,30 @@ impl WasmSymbolizer {
                 Payload::ImportSection(reader) => {
                     if let Some(Some(mod_idx)) = scope_stack.last().copied() {
                         let m = &mut sym.modules[mod_idx];
-                        for imp in reader.into_iter().flatten() {
+                        for imp in reader.into_imports().flatten() {
                             if matches!(imp.ty, wasmparser::TypeRef::Func(_)) {
                                 m.imported_func_count = m.imported_func_count.saturating_add(1);
                             }
                         }
                     }
                 }
-                Payload::CodeSectionStart { range, .. } => {
+                Payload::CodeSectionStart {
+                    unchecked_range: range,
+                    ..
+                } => {
                     if let Some(Some(mod_idx)) = scope_stack.last().copied() {
                         let m = &mut sym.modules[mod_idx];
-                        m.code_section_file_base = range.start as u64;
-                        m.code_section_base =
-                            (range.start as u64).saturating_sub(m.module_file_base);
-                        m.code_section_end = (range.end as u64).saturating_sub(m.module_file_base);
+                        m.code_section_file_base = range.start;
+                        m.code_section_base = (range.start).saturating_sub(m.module_file_base);
+                        m.code_section_end = range.end.saturating_sub(m.module_file_base);
                     }
                 }
                 Payload::CodeSectionEntry(body) => {
                     if let Some(Some(mod_idx)) = scope_stack.last().copied() {
                         let m = &mut sym.modules[mod_idx];
                         let r = body.range();
-                        let rel_start = (r.start as u64).saturating_sub(m.code_section_file_base);
-                        let rel_end = (r.end as u64).saturating_sub(m.code_section_file_base);
+                        let rel_start = r.start.saturating_sub(m.code_section_file_base);
+                        let rel_end = r.end.saturating_sub(m.code_section_file_base);
                         let func_idx = m.imported_func_count.saturating_add(m.defined_idx);
                         m.code_ranges.push((rel_start, rel_end, func_idx));
                         m.defined_idx = m.defined_idx.saturating_add(1);
@@ -718,7 +776,14 @@ impl SarifRuleId {
             Self::DETWASM006
         } else if has_ascii_token(&combined, "TRAP")
             || has_ascii_token(&combined, "DEADLOCK")
-            || combined.contains("EXITED WITH CODE")
+            || combined.split("EXITED WITH CODE").skip(1).any(|tail| {
+                let code = tail.trim_start_matches([':', '=', ' ']);
+                let num = code
+                    .split(|c: char| !c.is_ascii_digit() && c != '-')
+                    .next()
+                    .unwrap_or("");
+                !num.is_empty() && num != "0"
+            })
         {
             Self::DETWASM007
         } else {
@@ -833,7 +898,7 @@ pub fn build_sarif_2_1_0(findings: &[SarifFinding]) -> serde_json::Value {
                 uri,
                 f.location
                     .as_ref()
-                    .map(|l| l.display_short())
+                    .map(|l| l.function.as_str())
                     .unwrap_or_default()
             );
             let fp_hex = blake3::hash(fp_input.as_bytes()).to_hex().to_string();
@@ -1494,6 +1559,7 @@ mod tests {
                     code_section_base: 0x100,
                     code_section_end: 0x200,
                     defined_idx: 1,
+                    dwarf_line_index: std::sync::OnceLock::new(),
                 },
                 ModuleSymInfo {
                     debug_sections: BTreeMap::new(),
@@ -1505,6 +1571,7 @@ mod tests {
                     code_section_base: 0x100,
                     code_section_end: 0x200,
                     defined_idx: 1,
+                    dwarf_line_index: std::sync::OnceLock::new(),
                 },
             ],
             primary_module: 0,

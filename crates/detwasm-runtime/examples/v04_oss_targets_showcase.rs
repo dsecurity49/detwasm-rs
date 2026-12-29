@@ -118,7 +118,10 @@ fn run_openraft_style_grey_failure_and_liveness() {
             .observe(SimTimeNs::from_ms(140), true, false)
             .is_none()
     );
-    assert!(liveness.finalize(SimTimeNs::from_ms(140)).is_none());
+    assert!(!matches!(
+        liveness.finalize_verdict(SimTimeNs::from_ms(140)),
+        detwasm_verify::oracle::LivenessVerdict::Violated(_)
+    ));
 
     // Porcupine v2 key-disjoint linearizability verification over multiple keys.
     let history = vec![

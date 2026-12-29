@@ -47,10 +47,23 @@ pub struct SwarmFailure {
     pub merkle_root: PageHash,
     /// Rolling BLAKE3 digest of the failing run's executed event trace.
     pub trace_hash: PageHash,
-    /// Optional per-seed [`ChaosConfig`] override used (e.g., from a VOPR [`SwarmProfile`]).
+    /// Initial step-0 [`ChaosConfig`] override used for deterministic replay from `seed`
+    /// (before any [`Self::branch_chain`] transitions; call [`Self::active_chaos`] for the
+    /// chaos active at the moment of failure).
     pub chaos_used: Option<ChaosConfig>,
     /// Multi-stage prefix branch chain if this failure was reached via guided trace-prefix branching.
     pub branch_chain: Vec<BranchStep>,
+}
+
+impl SwarmFailure {
+    /// Returns the [`ChaosConfig`] active at the moment of failure: the last branch's chaos
+    /// when this failure occurred on a branched suffix, or [`Self::chaos_used`] otherwise.
+    pub fn active_chaos(&self) -> Option<&ChaosConfig> {
+        self.branch_chain
+            .last()
+            .map(|b| &b.chaos)
+            .or(self.chaos_used.as_ref())
+    }
 }
 
 /// Aggregated outcome of [`run_swarm`].
@@ -373,7 +386,12 @@ pub struct GuidedSwarmConfig {
     pub stop_on_first: bool,
     /// Required `sometimes!` properties that must hit at least once across the campaign.
     pub required_sometimes: Vec<String>,
+    /// Size in bytes of the Holzmann SPIN bitstate filter (`default: 128 KiB`).
+    pub bitstate_bytes: usize,
 }
+
+/// Default size in bytes for [`GuidedSwarmConfig::bitstate_bytes`] (128 KiB).
+pub const DEFAULT_SWARM_BITSTATE_BYTES: usize = 128 * 1024;
 
 impl Default for GuidedSwarmConfig {
     fn default() -> Self {
@@ -386,6 +404,7 @@ impl Default for GuidedSwarmConfig {
             champions_per_assertion: 2,
             stop_on_first: true,
             required_sometimes: Vec::new(),
+            bitstate_bytes: DEFAULT_SWARM_BITSTATE_BYTES,
         }
     }
 }
@@ -517,7 +536,7 @@ where
 
     let mut champions_by_id: BTreeMap<String, Vec<ChampionRecipe>> = BTreeMap::new();
     let mut entropic = EntropicCorpus::default();
-    let mut state_bitstate = SpinBitstate::new(128 * 1024); // 128 KiB fast bitstate filter
+    let mut state_bitstate = SpinBitstate::new(cfg.bitstate_bytes.max(64));
     let mut unique_states_bitstate = 0u64;
     let mut all_failures: Vec<SwarmFailure> = Vec::new();
     let mut merged_sometimes = SometimesSummary::default();
@@ -669,6 +688,7 @@ where
                             } => {
                                 let prefix_chaos = champion.prefix_profile.apply(base_chaos);
                                 factory_ref(champion.base_seed, prefix_chaos).and_then(|mut c| {
+                                    c.configure_urw_horizon(cfg.max_steps_per_run);
                                     let prefix_steps =
                                         champion.prefix_step.min(cfg.max_steps_per_run);
                                     let mut chain_cursor = 0usize;
@@ -807,27 +827,35 @@ where
             merged_hb.extend(o.report.hb_novelty.iter().copied());
             let prev_cov = merged_cov.len();
             merged_cov.extend(o.report.cov_edges.iter().copied());
-            if merged_cov.len() > prev_cov || (is_novel_state && novel_features > 0) {
+            let cov_delta = merged_cov.len().saturating_sub(prev_cov);
+            if cov_delta > 0 || (is_novel_state && novel_features > 0) {
                 let pool = champions_by_id
                     .entry("__wasm_cov_novelty".to_string())
                     .or_default();
-                upsert_champion(
-                    pool,
-                    ChampionRecipe {
-                        assertion_id: "__wasm_cov_novelty".to_string(),
-                        score: (merged_cov.len() as i128).saturating_add(novel_features as i128),
-                        base_seed: o.root_seed,
-                        prefix_profile: o.root_profile.clone(),
-                        prefix_step: (o.total_steps / 2).max(1),
-                        branch_chain: o.branch_chain.clone(),
-                        features: run_features.clone(),
-                        times_fuzzed: 0,
-                        entropic_energy_milli: run_energy,
-                    },
-                    &entropic,
-                    k_cap,
-                    true,
+                let cov_prefix_step = (o.total_steps / 2).max(1).max(
+                    o.branch_chain
+                        .last()
+                        .map_or(1, |b| b.at_step.saturating_add(1)),
                 );
+                if cov_prefix_step < cfg.max_steps_per_run {
+                    upsert_champion(
+                        pool,
+                        ChampionRecipe {
+                            assertion_id: "__wasm_cov_novelty".to_string(),
+                            score: (cov_delta as i128).saturating_add(novel_features as i128),
+                            base_seed: o.root_seed,
+                            prefix_profile: o.root_profile.clone(),
+                            prefix_step: cov_prefix_step,
+                            branch_chain: o.branch_chain.clone(),
+                            features: run_features.clone(),
+                            times_fuzzed: 0,
+                            entropic_energy_milli: run_energy,
+                        },
+                        &entropic,
+                        k_cap,
+                        true,
+                    );
+                }
             }
 
             for (aid, best) in &o.report.guidance.best_by_id {
@@ -1178,6 +1206,7 @@ mod tests {
             required_sometimes: Vec::new(),
             champions_per_assertion: 4,
             batch_size: 2,
+            bitstate_bytes: DEFAULT_SWARM_BITSTATE_BYTES,
         };
         let chaos = ChaosConfig {
             drop_prob_ppm: 0,
@@ -1241,6 +1270,7 @@ mod tests {
             required_sometimes: Vec::new(),
             champions_per_assertion: 2,
             batch_size: 4,
+            bitstate_bytes: DEFAULT_SWARM_BITSTATE_BYTES,
         };
         let chaos = ChaosConfig::default();
         let gerr = run_guided_swarm::<SwarmTestNode, _>(&gcfg, &chaos, |seed, _ch| {
@@ -1257,5 +1287,42 @@ mod tests {
             gerr.to_string().contains("guided-err-0"),
             "run_guided_swarm must deterministically select lowest-offset error, got {gerr}"
         );
+    }
+
+    #[test]
+    fn e7_active_chaos_returns_last_branch_and_bitstate_bytes_configurable() {
+        let root_chaos = ChaosConfig {
+            drop_prob_ppm: 10_000,
+            ..ChaosConfig::default()
+        };
+        let branch_chaos = ChaosConfig {
+            drop_prob_ppm: 250_000,
+            ..ChaosConfig::default()
+        };
+        let viol = detwasm_sim::InvariantViolation {
+            kind: "test".into(),
+            message: "boom".into(),
+            sim_time_ns: detwasm_types::SimTimeNs(10),
+            seq_id: detwasm_types::SeqId(1),
+            wasm_backtrace: Vec::new(),
+        };
+        let mut f = SwarmFailure {
+            seed: Seed64(1),
+            steps: 10,
+            violation: viol,
+            recorded_faults: Vec::new(),
+            merkle_root: detwasm_types::PageHash([0u8; 32]),
+            trace_hash: detwasm_types::PageHash([0u8; 32]),
+            chaos_used: Some(root_chaos.clone()),
+            branch_chain: Vec::new(),
+        };
+        assert_eq!(f.active_chaos().unwrap().drop_prob_ppm, 10_000);
+        f.branch_chain.push(BranchStep {
+            at_step: 5,
+            branch_seed: Seed64(99),
+            chaos: branch_chaos,
+        });
+        assert_eq!(f.active_chaos().unwrap().drop_prob_ppm, 250_000);
+        assert_eq!(f.chaos_used.as_ref().unwrap().drop_prob_ppm, 10_000);
     }
 }

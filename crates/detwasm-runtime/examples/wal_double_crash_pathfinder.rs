@@ -162,6 +162,7 @@ fn main() {
     hub.set_udp_pathology(UdpPathologyConfig {
         loss_ppm: 250_000,
         duplicate_ppm: 250_000,
+        max_jitter_ns: 0,
     });
 
     let srv = hub.create_tcp(NodeId(0));

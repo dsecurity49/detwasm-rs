@@ -1,0 +1,16 @@
+{
+  "seed": 42,
+  "wasi_version": "p2",
+  "max_rounds": 400,
+  "check_kv_linearizability": true,
+  "nodes": [
+    {
+      "id": 0,
+      "component": "../../target/guest_builds/wasip2_redb_kv/wasm32-wasip2/release/wasip2-redb-kv.wasm",
+      "args": ["workload"],
+      "env": [["NODE_ID", "0"]],
+      "fuel": 100000000
+    }
+  ],
+  "faults": []
+}

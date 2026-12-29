@@ -132,6 +132,8 @@ pub struct DetWasiP3Host {
     tcp_send_started: std::collections::BTreeSet<SocketId>,
     tcp_recv_started: std::collections::BTreeSet<SocketId>,
     udp_sockets: BTreeMap<u32, SocketId>,
+    /// Host-side bytecode edge-coverage & CmpLog accumulator (zero `set_fuel` inside hooks).
+    pub cov: crate::wasi_core::ComponentCovState,
 }
 
 impl DetWasiP3Host {
@@ -177,6 +179,7 @@ impl DetWasiP3Host {
             tcp_send_started: std::collections::BTreeSet::new(),
             tcp_recv_started: std::collections::BTreeSet::new(),
             udp_sockets: BTreeMap::new(),
+            cov: crate::wasi_core::ComponentCovState::new(cfg.enable_cov_edges, cfg.enable_cmplog),
         }
     }
 
@@ -510,7 +513,7 @@ impl<D, E: Send + 'static> StreamConsumer<D> for VecByteConsumer<E> {
         let mut chunk = Vec::with_capacity(cap);
         source.read(&mut store, &mut chunk)?;
         if !chunk.is_empty() {
-            crate::wasi_p2::append_bounded_stdio(&mut self.target.lock().unwrap(), &chunk);
+            crate::wasi_core::append_bounded_stdio(&mut self.target.lock().unwrap(), &chunk);
         }
         Poll::Ready(Ok(StreamResult::Completed))
     }
@@ -867,8 +870,10 @@ impl clocks::monotonic_clock::HostWithStore<DetWasiP3Host> for P3HostData {
     ) -> wasmtime::Result<()> {
         let (global_when, timer_id, deadlines, shared) = accessor.with(|mut store| {
             let host = store.get();
-            host.virtual_sleeps += 1;
             let gw = local_monotonic_to_global_ns(when, host.clock_offset_ns, host.clock_drift_ppm);
+            if gw > host.now_ns() {
+                host.virtual_sleeps += 1;
+            }
             let tid = host.next_timer_id;
             host.next_timer_id = host.next_timer_id.wrapping_add(1).max(1);
             (gw, tid, host.wait_deadlines.clone(), host.shared.clone())
@@ -1721,7 +1726,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 return Err(filesystem::types::ErrorCode::NotPermitted);
             }
             let mut vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &path, false)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &path, false)
                 .map_err(map_vfs_err)?;
             vfs.mkdir(&full).map_err(map_vfs_err)
         }))
@@ -1766,7 +1771,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             }
             let follow = path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
             let vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &path, follow)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &path, follow)
                 .map_err(map_vfs_err)?;
             vfs.stat_with_follow(&full, follow)
                 .map(|st| vfs_stat_to_p3(st, host.now_ns()))
@@ -1798,7 +1803,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             let atime = resolve_p3_new_ts(data_access_timestamp, wall_ns);
             let mtime = resolve_p3_new_ts(data_modification_timestamp, wall_ns);
             let mut vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &path, follow)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &path, follow)
                 .map_err(map_vfs_err)?;
             vfs.set_clock_ns(wall_ns);
             vfs.set_times(&full, atime, mtime, follow)
@@ -1832,10 +1837,10 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             let wall_ns = host.wall_clock_ns();
             let mut vfs = host.vfs.lock().unwrap();
             let old_full =
-                crate::wasi_p2::resolve_contained_path(&vfs, &old_d.path, &old_path, follow)
+                crate::wasi_core::resolve_contained_path(&vfs, &old_d.path, &old_path, follow)
                     .map_err(map_vfs_err)?;
             let new_full =
-                crate::wasi_p2::resolve_contained_path(&vfs, &new_d.path, &new_path, false)
+                crate::wasi_core::resolve_contained_path(&vfs, &new_d.path, &new_path, false)
                     .map_err(map_vfs_err)?;
             vfs.set_clock_ns(wall_ns);
             vfs.link_at(&old_full, &new_full, follow).map_err(|e| {
@@ -1886,7 +1891,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             let (resolved, is_dir, ino) = {
                 let mut vfs = host.vfs.lock().unwrap();
                 let full =
-                    crate::wasi_p2::resolve_contained_path(&vfs, &parent.path, &path, follow)
+                    crate::wasi_core::resolve_contained_path(&vfs, &parent.path, &path, follow)
                         .map_err(map_vfs_err)?;
                 vfs.set_clock_ns(wall_ns);
                 if directory {
@@ -1961,10 +1966,10 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 return Err(filesystem::types::ErrorCode::NotDirectory);
             }
             let vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &path, false)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &path, false)
                 .map_err(map_vfs_err)?;
             let target = vfs.readlink(&full).map_err(map_vfs_err)?;
-            crate::wasi_p2::validate_contained_symlink_target(&d.path, &full, &target)
+            crate::wasi_core::validate_contained_symlink_target(&d.path, &full, &target)
                 .map_err(map_vfs_err)?;
             Ok(target)
         }))
@@ -1987,7 +1992,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 return Err(filesystem::types::ErrorCode::NotPermitted);
             }
             let mut vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &path, false)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &path, false)
                 .map_err(map_vfs_err)?;
             vfs.rmdir(&full).map_err(map_vfs_err)
         }))
@@ -2015,10 +2020,12 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 return Err(filesystem::types::ErrorCode::NotPermitted);
             }
             let mut vfs = host.vfs.lock().unwrap();
-            let src = crate::wasi_p2::resolve_contained_path(&vfs, &old_dir.path, &old_path, false)
-                .map_err(map_vfs_err)?;
-            let dst = crate::wasi_p2::resolve_contained_path(&vfs, &new_dir.path, &new_path, false)
-                .map_err(map_vfs_err)?;
+            let src =
+                crate::wasi_core::resolve_contained_path(&vfs, &old_dir.path, &old_path, false)
+                    .map_err(map_vfs_err)?;
+            let dst =
+                crate::wasi_core::resolve_contained_path(&vfs, &new_dir.path, &new_path, false)
+                    .map_err(map_vfs_err)?;
             vfs.rename(&src, &dst).map_err(map_vfs_err)
         }))
     }
@@ -2040,10 +2047,10 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             if !d.mutate_directory {
                 return Err(filesystem::types::ErrorCode::NotPermitted);
             }
-            crate::wasi_p2::validate_symlink_target(&old_path).map_err(map_vfs_err)?;
+            crate::wasi_core::validate_symlink_target(&old_path).map_err(map_vfs_err)?;
             let wall_ns = host.wall_clock_ns();
             let mut vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &new_path, false)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &new_path, false)
                 .map_err(map_vfs_err)?;
             vfs.set_clock_ns(wall_ns);
             vfs.symlink(&old_path, &full).map_err(map_vfs_err)
@@ -2067,7 +2074,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
                 return Err(filesystem::types::ErrorCode::NotPermitted);
             }
             let mut vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &path, false)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &path, false)
                 .map_err(map_vfs_err)?;
             vfs.unlink(&full).map_err(map_vfs_err)
         }))
@@ -2139,7 +2146,7 @@ impl filesystem::types::HostDescriptorWithStore<DetWasiP3Host> for P3HostData {
             }
             let follow = path_flags.contains(filesystem::types::PathFlags::SYMLINK_FOLLOW);
             let vfs = host.vfs.lock().unwrap();
-            let full = crate::wasi_p2::resolve_contained_path(&vfs, &d.path, &path, follow)
+            let full = crate::wasi_core::resolve_contained_path(&vfs, &d.path, &path, follow)
                 .map_err(map_vfs_err)?;
             let st = vfs.stat_with_follow(&full, follow).map_err(map_vfs_err)?;
             Ok(filesystem::types::MetadataHashValue {
@@ -2438,12 +2445,17 @@ impl StreamConsumer<DetWasiP3Host> for TcpSendConsumer {
 
 impl Drop for TcpSendConsumer {
     fn drop(&mut self) {
-        if let Ok(mut sh) = self.shared.lock() {
-            let _ = sh.sockets.shutdown(self.sock_id, false, true);
-            sh.io_progress = true;
-            sh.wake_all_p3();
-        }
-        CompletionState::finish(&self.completion, None);
+        let err = if self.pending.is_empty() {
+            if let Ok(mut sh) = self.shared.lock() {
+                let _ = sh.sockets.shutdown(self.sock_id, false, true);
+                sh.io_progress = true;
+                sh.wake_all_p3();
+            }
+            None
+        } else {
+            Some(sockets::types::ErrorCode::ConnectionReset)
+        };
+        CompletionState::finish(&self.completion, err);
     }
 }
 
@@ -3396,6 +3408,12 @@ impl sockets::ip_name_lookup::HostWithStore<DetWasiP3Host> for P3HostData {
                     )),
                 })
                 .collect())),
+            Err(SocketErr::InvalidArgument) => {
+                Ok(Err(sockets::ip_name_lookup::ErrorCode::InvalidArgument))
+            }
+            Err(SocketErr::WouldBlock) => Ok(Err(
+                sockets::ip_name_lookup::ErrorCode::TemporaryResolverFailure,
+            )),
             Err(_) => Ok(Err(sockets::ip_name_lookup::ErrorCode::NameUnresolvable)),
         }
     }
@@ -3468,13 +3486,47 @@ impl DetWasiP3Cluster {
         link_opts.clocks_timezone(true);
         bindings::DetwasmP3Command::add_to_linker::<_, P3HostData>(&mut linker, &link_opts, |s| s)
             .map_err(|e| DetError::Runtime(format!("link wasip3 cluster host: {e}")))?;
+        if let Ok(mut cov_inst) = linker.instance(crate::instrument::DETWASM_COV_HOOKS_INTERFACE) {
+            let _ = cov_inst.func_wrap(
+                crate::instrument::DETWASM_COMPONENT_COV_HIT,
+                |mut store: wasmtime::StoreContextMut<'_, DetWasiP3Host>, (edge,): (u32,)| {
+                    store.data_mut().cov.record_edge(edge);
+                    Ok(())
+                },
+            );
+            let _ = cov_inst.func_wrap(
+                crate::instrument::DETWASM_COMPONENT_CMP_I32,
+                |mut store: wasmtime::StoreContextMut<'_, DetWasiP3Host>,
+                 (site, lhs, rhs): (u32, u32, u32)| {
+                    store
+                        .data_mut()
+                        .cov
+                        .record_cmp(site, u64::from(lhs), u64::from(rhs), false);
+                    Ok(())
+                },
+            );
+            let _ = cov_inst.func_wrap(
+                crate::instrument::DETWASM_COMPONENT_CMP_I64,
+                |mut store: wasmtime::StoreContextMut<'_, DetWasiP3Host>,
+                 (site, lhs, rhs): (u32, u64, u64)| {
+                    store.data_mut().cov.record_cmp(site, lhs, rhs, false);
+                    Ok(())
+                },
+            );
+        }
 
         let fuel_budget = cfg.fuel_budget;
+        let cov_active = cfg.enable_cov_edges || cfg.enable_cmplog;
         let host = DetWasiP3Host::new_clustered(cfg, vfs, shared.clone(), wait_deadlines, crashed);
+        let total_fuel = if cov_active {
+            fuel_budget.saturating_add(host.cov.max_fuel_allowance)
+        } else {
+            fuel_budget
+        };
         let mut store = Store::new(&engine, host);
         store.limiter(|s| &mut s.limits);
         store
-            .set_fuel(fuel_budget)
+            .set_fuel(total_fuel)
             .map_err(|e| DetError::Runtime(format!("set fuel: {e}")))?;
 
         let fut = async move {
@@ -3514,11 +3566,15 @@ impl DetWasiP3Cluster {
                 exit_code,
                 final_time,
                 virtual_sleeps: data.virtual_sleeps,
-                fuel_consumed: fuel_budget.saturating_sub(remaining_fuel),
+                fuel_consumed: total_fuel
+                    .saturating_sub(remaining_fuel)
+                    .saturating_sub(data.cov.pending_probe_refund),
                 stdout: data.stdout.lock().unwrap().clone(),
                 stderr: data.stderr.lock().unwrap().clone(),
                 vfs_merkle_root,
                 sockets_merkle_root,
+                coverage: data.cov.summary(),
+                cmplog_sample: data.cov.cmplog_sample(),
             };
             Ok((outcome, final_vfs))
         };
@@ -3780,7 +3836,11 @@ impl DetWasiP3Cluster {
                                 );
                                 outcomes[pos] = None;
                                 node_cfgs[pos].incarnation += 1;
-                                node_cfgs[pos].args = new_args;
+                                node_cfgs[pos].args = crate::wasi_core::normalize_restart_args(
+                                    &node_cfgs[pos].args,
+                                    new_args,
+                                    None,
+                                );
                                 let dl = Arc::new(Mutex::new(BTreeMap::new()));
                                 let crashed = Arc::new(AtomicBool::new(false));
                                 let fut = Self::spawn_node_task(
@@ -3810,6 +3870,8 @@ impl DetWasiP3Cluster {
                                     stderr: Vec::new(),
                                     vfs_merkle_root: live_vfs[pos].lock().unwrap().merkle_root(),
                                     sockets_merkle_root: sm,
+                                    coverage: None,
+                                    cmplog_sample: Vec::new(),
                                 });
                             } else if let Some(out) = outcomes[pos].as_mut() {
                                 out.vfs_merkle_root = live_vfs[pos].lock().unwrap().merkle_root();
@@ -3843,7 +3905,11 @@ impl DetWasiP3Cluster {
                                 );
                                 outcomes[pos] = None;
                                 node_cfgs[pos].incarnation += 1;
-                                node_cfgs[pos].args = new_args;
+                                node_cfgs[pos].args = crate::wasi_core::normalize_restart_args(
+                                    &node_cfgs[pos].args,
+                                    new_args,
+                                    None,
+                                );
                                 let dl = Arc::new(Mutex::new(BTreeMap::new()));
                                 let crashed = Arc::new(AtomicBool::new(false));
                                 let fut = Self::spawn_node_task(
@@ -3873,6 +3939,8 @@ impl DetWasiP3Cluster {
                                     stderr: Vec::new(),
                                     vfs_merkle_root: live_vfs[pos].lock().unwrap().merkle_root(),
                                     sockets_merkle_root: sm,
+                                    coverage: None,
+                                    cmplog_sample: Vec::new(),
                                 });
                             } else if let Some(out) = outcomes[pos].as_mut() {
                                 out.vfs_merkle_root = live_vfs[pos].lock().unwrap().merkle_root();
@@ -3926,7 +3994,14 @@ impl DetWasiP3Cluster {
                             node_comps[pos] = new_comp;
                             node_cfgs[pos].incarnation += 1;
                             if let Some(new_args) = restart_args {
-                                node_cfgs[pos].args = new_args;
+                                let new_argv0 = std::path::Path::new(&new_wasm)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string());
+                                node_cfgs[pos].args = crate::wasi_core::normalize_restart_args(
+                                    &node_cfgs[pos].args,
+                                    new_args,
+                                    new_argv0.as_deref(),
+                                );
                             } else if let Some(fname) = std::path::Path::new(&new_wasm)
                                 .file_name()
                                 .map(|n| n.to_string_lossy().to_string())
@@ -4124,7 +4199,16 @@ pub fn run_wasip3_manifest(
         let component = if let Some(c) = compiled_cache.get(&key) {
             c.clone()
         } else {
-            let bytes = std::fs::read(&comp_path)?;
+            let raw_bytes = std::fs::read(&comp_path)?;
+            let bytes = if manifest.enable_cov_edges || manifest.enable_cmplog {
+                let opts = crate::instrument::CoverageInstrumentOptions {
+                    enable_cmplog: manifest.enable_cmplog,
+                    max_cmplog_sites: manifest.max_cmplog_sites,
+                };
+                crate::instrument::instrument_wasi_component_with_options(&raw_bytes, opts)?.wasm
+            } else {
+                raw_bytes
+            };
             let c = Component::new(&engine, &bytes)
                 .map_err(|e| DetError::Runtime(format!("compile {}: {e}", comp_path.display())))?;
             compiled_cache.insert(key, c.clone());
@@ -4152,6 +4236,8 @@ pub fn run_wasip3_manifest(
                 max_memory_bytes: pool_cfg.max_memory_bytes,
                 clock_offset_ns: node.clock_offset_ns,
                 clock_drift_ppm: node.clock_drift_ppm,
+                enable_cov_edges: manifest.enable_cov_edges,
+                enable_cmplog: manifest.enable_cmplog,
             },
             component,
             {
@@ -4177,7 +4263,12 @@ pub fn run_wasip3_manifest(
 
     let shared_handle = cluster.shared_handle();
     let prior_assertions_handle = cluster.prior_assertions.clone();
-    let (outcomes, _, final_socks) = cluster.run(manifest.max_rounds)?;
+    let (outcomes, final_vfs_vec, final_socks) = cluster.run(manifest.max_rounds)?;
+    let final_vfs_snapshots: Vec<(NodeId, crate::vfs::DetVfsSnapshot)> = outcomes
+        .iter()
+        .zip(final_vfs_vec.iter())
+        .map(|(o, v)| (o.node_id, v.snapshot()))
+        .collect();
     let final_sockets_merkle = final_socks.merkle_root();
     let mut trace_entries = std::mem::take(&mut shared_handle.lock().unwrap().trace_events);
     if trace_entries.is_empty() {
@@ -4193,12 +4284,16 @@ pub fn run_wasip3_manifest(
             trace_entries.push(e);
         }
     }
-    Ok(WasiClusterReport {
+    let mut report = WasiClusterReport {
         outcomes,
         final_sockets_merkle,
         trace_entries,
         prior_assertions: prior_assertions_handle.lock().unwrap().clone(),
-    })
+        coverage_summary: None,
+        final_vfs_snapshots,
+    };
+    report.coverage_summary = crate::wasi_fuzz::aggregate_cluster_coverage(&report);
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -4657,23 +4752,23 @@ mod tests {
         vfs.open_file("/box/ok.txt", true, false, true).unwrap();
         vfs.symlink("../secret.txt", "/box/esc").unwrap();
         assert_eq!(
-            crate::wasi_p2::resolve_contained_path(&vfs, "/box", "/secret.txt", false),
+            crate::wasi_core::resolve_contained_path(&vfs, "/box", "/secret.txt", false),
             Err(VfsError::NotPermitted)
         );
         assert_eq!(
-            crate::wasi_p2::resolve_contained_path(&vfs, "/box", "../secret.txt", false),
+            crate::wasi_core::resolve_contained_path(&vfs, "/box", "../secret.txt", false),
             Err(VfsError::NotPermitted)
         );
         assert_eq!(
-            crate::wasi_p2::resolve_contained_path(&vfs, "/box", "esc", true),
+            crate::wasi_core::resolve_contained_path(&vfs, "/box", "esc", true),
             Err(VfsError::NotPermitted)
         );
         assert_eq!(
-            crate::wasi_p2::validate_symlink_target("/secret.txt"),
+            crate::wasi_core::validate_symlink_target("/secret.txt"),
             Err(VfsError::NotPermitted)
         );
         assert_eq!(
-            crate::wasi_p2::resolve_contained_path(&vfs, "/box", "ok.txt", false),
+            crate::wasi_core::resolve_contained_path(&vfs, "/box", "ok.txt", false),
             Ok("/box/ok.txt".to_string())
         );
 
@@ -4760,7 +4855,7 @@ mod tests {
         let vfs_arc = host.vfs.clone();
         let mut store = Store::new(&engine, host);
 
-        let mut fut = Box::pin(store.run_concurrent(async |accessor| {
+        let mut fut = std::pin::pin!(store.run_concurrent(async |accessor| {
             let p3_acc = accessor.with_getter::<P3HostData>(|h| h);
             let root_rep = p3_acc.with(|mut s| {
                 use bindings::wasi::filesystem::preopens::Host as HostPreopens;

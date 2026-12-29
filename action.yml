@@ -15,7 +15,7 @@ inputs:
     description: "Path to the guest .wasm binary or WASI cluster manifest .json file."
     required: true
   version:
-    description: "detwasm-cli version to install ('latest', a tag like 'v0.5.0', or 'source' to build from the checked-out workspace)."
+    description: "detwasm-cli version to install ('latest', a tag like 'v0.6.0', or 'source' to build from the checked-out workspace)."
     required: false
     default: "latest"
   seeds:
@@ -155,20 +155,51 @@ runs:
           fi
         elif [ "${INPUT_COMMAND}" = "cluster" ]; then
           ARGS+=(--seeds "${INPUT_SEEDS}" --jobs "${INPUT_JOBS}")
+          if [ -n "${INPUT_REPRO}" ]; then
+            echo "::warning::repro-output is only supported for command 'swarm' and is ignored for '${INPUT_COMMAND}'"
+          fi
         elif [ "${INPUT_COMMAND}" = "run" ]; then
           ARGS+=(--nodes "${INPUT_NODES}" --steps "${INPUT_STEPS}")
+          if [ -n "${INPUT_REPRO}" ]; then
+            echo "::warning::repro-output is only supported for command 'swarm' and is ignored for '${INPUT_COMMAND}'"
+          fi
+        else
+          if [ -n "${INPUT_REPRO}" ]; then
+            echo "::warning::repro-output is only supported for command 'swarm' and is ignored for '${INPUT_COMMAND}'"
+          fi
         fi
 
-        if [ -n "${INPUT_SARIF}" ] && { [ "${INPUT_COMMAND}" = "swarm" ] || [ "${INPUT_COMMAND}" = "cluster" ]; }; then
-          ARGS+=(--sarif "${INPUT_SARIF}")
+        if [ -n "${INPUT_SARIF}" ]; then
+          if [ "${INPUT_COMMAND}" = "swarm" ] || [ "${INPUT_COMMAND}" = "cluster" ]; then
+            ARGS+=(--sarif "${INPUT_SARIF}")
+          else
+            echo "::warning::sarif-output is only supported for 'swarm' and 'cluster' and is ignored for '${INPUT_COMMAND}'"
+          fi
         fi
-        if [ -n "${INPUT_TRIAGE}" ] && { [ "${INPUT_COMMAND}" = "swarm" ] || [ "${INPUT_COMMAND}" = "cluster" ]; }; then
-          ARGS+=(--triage-bundle "${INPUT_TRIAGE}")
+        if [ -n "${INPUT_TRIAGE}" ]; then
+          if [ "${INPUT_COMMAND}" = "swarm" ] || [ "${INPUT_COMMAND}" = "cluster" ]; then
+            ARGS+=(--triage-bundle "${INPUT_TRIAGE}")
+          else
+            echo "::warning::triage-bundle is only supported for 'swarm' and 'cluster' and is ignored for '${INPUT_COMMAND}'"
+          fi
         fi
         if [ -n "${INPUT_EXTRA_ARGS}" ]; then
-          while IFS= read -r -d '' tok; do
-            [ -n "${tok}" ] && ARGS+=("${tok}")
-          done < <(printf '%s' "${INPUT_EXTRA_ARGS}" | tr '[:space:]' '\0')
+          if command -v python3 >/dev/null 2>&1; then
+            EXTRA_TMP="$(mktemp)"
+            if ! python3 -c 'import os, shlex, sys; [sys.stdout.buffer.write(t.encode("utf-8") + b"\0") for t in [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t for t in shlex.split(os.environ["INPUT_EXTRA_ARGS"], posix=False)]]' > "${EXTRA_TMP}"; then
+              rm -f "${EXTRA_TMP}"
+              echo "::error::Failed to parse extra-args (check for unclosed quotes)"
+              exit 2
+            fi
+            while IFS= read -r -d '' tok; do
+              ARGS+=("${tok}")
+            done < "${EXTRA_TMP}"
+            rm -f "${EXTRA_TMP}"
+          else
+            while IFS= read -r -d '' tok; do
+              [ -n "${tok}" ] && ARGS+=("${tok}")
+            done < <(printf '%s' "${INPUT_EXTRA_ARGS}" | tr '[:space:]' '\0')
+          fi
         fi
 
         echo "Running: ${DETWASM_BIN} ${ARGS[*]}"
@@ -177,26 +208,39 @@ runs:
         RC=$?
         set -e
 
-        echo "exit_code=${RC}" >> "${GITHUB_OUTPUT}"
+        write_output() {
+          local key="$1"
+          local val="$2"
+          local delim="EOF_DETWASM_OUT_$$_${RANDOM:-0}"
+          while [[ "${val}" == *"${delim}"* ]]; do
+            delim="${delim}_X"
+          done
+          {
+            echo "${key}<<${delim}"
+            printf '%s\n' "${val}"
+            echo "${delim}"
+          } >> "${GITHUB_OUTPUT}"
+        }
+        write_output "exit_code" "${RC}"
         if [ -n "${INPUT_REPRO}" ] && [ -f "${INPUT_REPRO}" ]; then
-          echo "repro_path=${INPUT_REPRO}" >> "${GITHUB_OUTPUT}"
+          write_output "repro_path" "${INPUT_REPRO}"
         else
-          echo "repro_path=" >> "${GITHUB_OUTPUT}"
+          write_output "repro_path" ""
         fi
         if [ -n "${INPUT_SARIF}" ] && [ -f "${INPUT_SARIF}" ]; then
-          echo "sarif_path=${INPUT_SARIF}" >> "${GITHUB_OUTPUT}"
+          write_output "sarif_path" "${INPUT_SARIF}"
         else
-          echo "sarif_path=" >> "${GITHUB_OUTPUT}"
+          write_output "sarif_path" ""
         fi
         if [ -n "${INPUT_TRIAGE}" ] && [ -f "${INPUT_TRIAGE}" ]; then
-          echo "triage_path=${INPUT_TRIAGE}" >> "${GITHUB_OUTPUT}"
+          write_output "triage_path" "${INPUT_TRIAGE}"
         else
-          echo "triage_path=" >> "${GITHUB_OUTPUT}"
+          write_output "triage_path" ""
         fi
 
     - name: Upload simulation artifacts
       if: ${{ inputs.upload-artifacts == 'true' && (steps.run.outputs.repro_path != '' || steps.run.outputs.sarif_path != '' || steps.run.outputs.triage_path != '') }}
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: ${{ inputs.artifact-name != '' && inputs.artifact-name || format('detwasm-artifacts-{0}-{1}-{2}-{3}', github.run_id, github.run_attempt, github.job, strategy.job-index) }}
         path: |

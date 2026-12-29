@@ -25,16 +25,16 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Install Rust toolchain & Wasm/WASI targets
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip2, wasm32-wasip3
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -65,3 +65,12 @@ jobs:
           cargo run --locked -p detwasm-runtime --example wal_double_crash_pathfinder
           cargo run --locked -p detwasm-runtime --example guided_swarm_benchmark
           cargo run --locked -p detwasm-runtime --example v04_oss_targets_showcase
+          cargo run --locked -p detwasm-cli -- validate guests/tinygo_wasip2_kv/cluster.json
+
+      - name: Build and verify real OSS WASI P2 redb showcase
+        run: |
+          cargo build --manifest-path guests/wasip2_redb_kv/Cargo.toml --target wasm32-wasip2 --release --target-dir target/guest_builds/wasip2_redb_kv
+          cargo run --locked -p detwasm-cli -- validate guests/wasip2_redb_kv/cluster.json
+          cargo run --locked -p detwasm-cli -- cluster guests/wasip2_redb_kv/cluster.json --check-isolation --check-determinism
+          cargo run --locked -p detwasm-cli -- pathfinder target/guest_builds/wasip2_redb_kv/wasm32-wasip2/release/wasip2-redb-kv.wasm --workload-arg workload --recover-arg recover --fuel 100000000
+          cargo run --locked -p detwasm-cli -- cluster guests/wasip2_redb_kv/cluster.json --guided --cmplog --ortho-seed --seeds 2

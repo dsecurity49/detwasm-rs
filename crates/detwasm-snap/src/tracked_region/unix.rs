@@ -21,7 +21,7 @@ enum RearmOutcome {
 }
 
 #[cfg(target_os = "linux")]
-mod pagemap_scan {
+pub(super) mod pagemap_scan {
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -96,6 +96,29 @@ mod pagemap_scan {
         uffd: libc::c_int,
         pagemap_fd: libc::c_int,
         initial_armed: AtomicBool,
+    }
+
+    /// Safe startup capability check for Linux >= 6.7 `UFFD_FEATURE_WP_ASYNC` + `PAGEMAP_SCAN`.
+    pub(crate) fn probe_supported() -> bool {
+        let page_sz = crate::tracked_region::host_os_page_size();
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page_sz,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return false;
+        }
+        let ok = PagemapScanState::try_init(raw as usize, page_sz).is_some();
+        unsafe {
+            let _ = libc::munmap(raw, page_sz);
+        }
+        ok
     }
 
     impl PagemapScanState {
@@ -970,6 +993,10 @@ impl TrackedRegion {
         if fault_addr < base || fault_addr >= base.saturating_add(active) {
             return false;
         }
+        #[cfg(target_os = "linux")]
+        if self.pagemap_scan.is_some() {
+            return false;
+        }
 
         // Save host errno (async-signal-safe).
         let saved_errno = unsafe { read_errno() };
@@ -981,9 +1008,8 @@ impl TrackedRegion {
             unsafe { write_errno(saved_errno) };
             return false;
         }
-        // Splitting an interior page of a PROT_READ VMA turns 1 VMA into 3 (+2 net).
-        let vmas = self.dirty_vma_count.fetch_add(2, Ordering::Relaxed);
-        let global_vmas = GLOBAL_VMA_SPLITS.fetch_add(2, Ordering::Relaxed);
+        let vmas = self.dirty_vma_count.load(Ordering::Relaxed);
+        let global_vmas = GLOBAL_VMA_SPLITS.load(Ordering::Relaxed);
 
         // Coalesce to 64 KiB Wasm-page granularity if local or process-global VMA count exceeds watermark.
         let (prot_start, prot_len, first_os_page, count_os_pages) = if (vmas >= self.vma_high_water
@@ -1013,11 +1039,8 @@ impl TrackedRegion {
         };
 
         if rc != 0 {
-            // Roll back speculative VMA accounting and attempt coalescing whole-region RW
-            // recovery so VMA exhaustion (`ENOMEM`) degrades deterministically instead of
-            // causing a spurious guest OOB trap.
-            self.dirty_vma_count.fetch_sub(2, Ordering::Relaxed);
-            saturating_sub_global_vma_splits(2);
+            // Attempt coalescing whole-region RW recovery so VMA exhaustion (`ENOMEM`)
+            // degrades deterministically instead of causing a spurious guest OOB trap.
             let recover_rc = unsafe {
                 libc::mprotect(
                     self.base.as_ptr().cast(),
@@ -1034,6 +1057,11 @@ impl TrackedRegion {
             }
             return false;
         }
+
+        // Splitting an interior page of a PROT_READ VMA turns 1 VMA into 3 (+2 net).
+        // Account only after `mprotect` succeeds so failure never races with `swap(0)`.
+        self.dirty_vma_count.fetch_add(2, Ordering::Relaxed);
+        GLOBAL_VMA_SPLITS.fetch_add(2, Ordering::Relaxed);
 
         unsafe { write_errno(saved_errno) };
 
@@ -1167,6 +1195,17 @@ impl TrackedRegion {
     /// `PROT_READ | PROT_WRITE` and degrades cleanly to zero-trap full-scan page diffing.
     pub fn rearm_os_pages_readonly(&self, sorted_os_pages: &[usize]) -> io::Result<()> {
         let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(target_os = "linux")]
+        if self.pagemap_scan.is_some() {
+            let active_pages = self.active_len() >> self.os_page_shift;
+            if sorted_os_pages.iter().any(|&p| p >= active_pages) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "rearm_os_pages_readonly page index out of active bounds",
+                ));
+            }
+            return Ok(());
+        }
         match self.rearm_os_pages_readonly_locked(sorted_os_pages)? {
             RearmOutcome::Armed => Ok(()),
             RearmOutcome::DegradedAfterRollback(err) => Err(err),
@@ -1352,12 +1391,6 @@ impl TrackedRegion {
     /// Caller must guarantee the Wasm store is quiescent (no concurrent guest or host writes
     /// to this linear memory region during snapshotting).
     pub unsafe fn snapshot_into_tree(&self, prev_tree: &PageTree) -> io::Result<(PageTree, usize)> {
-        if prev_tree.is_stripped() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot snapshot_into_tree against a stripped PageTree",
-            ));
-        }
         let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
         let active_len = self.active_len();
 
@@ -1462,7 +1495,7 @@ impl TrackedRegion {
         unsafe { self.restore_in_place_with_delta(current_tree, target, |_, _| false) }
     }
 
-    /// Restores live memory in-place with an optional Depth-1 `XorDelta4K` fast path.
+    /// Restores live memory in-place with an optional caller-supplied delta fast path.
     ///
     /// For each differing 4 KiB page whose live RAM contents still match `current_tree`
     /// (i.e. NOT dirtied since `current_tree` was captured and target is non-zero), invokes
@@ -1481,12 +1514,6 @@ impl TrackedRegion {
         F: FnMut(usize, &mut [u8; SNAP_PAGE_SIZE]) -> bool,
     {
         let _guard = self.host_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if current_tree.is_stripped() || target.is_stripped() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot restore in-place with a stripped PageTree; reconstruct full tree first",
-            ));
-        }
         let cur_len = self.active_len();
         if cur_len > target.byte_len {
             return Err(io::Error::new(
@@ -1512,14 +1539,24 @@ impl TrackedRegion {
             // dirty bits; diff live RAM directly against `target` and skip `current_tree` XORs.
             for p4k in 0..target_4k_pages {
                 let off = p4k * SNAP_PAGE_SIZE;
-                if off + SNAP_PAGE_SIZE > target.byte_len {
+                let valid = target.byte_len.saturating_sub(off).min(SNAP_PAGE_SIZE);
+                if valid == 0 {
                     break;
                 }
-                let live_slice: &[u8; SNAP_PAGE_SIZE] =
-                    unsafe { &*(self.base.as_ptr().add(off) as *const [u8; SNAP_PAGE_SIZE]) };
-                let matches_target = match target.get_page(p4k) {
-                    Some(t) => Self::pages_equal_4k(live_slice, t),
-                    None => simd_page_is_zero_4k(live_slice),
+                let matches_target = if valid == SNAP_PAGE_SIZE {
+                    let live_slice: &[u8; SNAP_PAGE_SIZE] =
+                        unsafe { &*(self.base.as_ptr().add(off) as *const [u8; SNAP_PAGE_SIZE]) };
+                    match target.get_page(p4k) {
+                        Some(t) => Self::pages_equal_4k(live_slice, t),
+                        None => simd_page_is_zero_4k(live_slice),
+                    }
+                } else {
+                    let live_part =
+                        unsafe { std::slice::from_raw_parts(self.base.as_ptr().add(off), valid) };
+                    match target.get_page(p4k) {
+                        Some(t) => live_part == &t[..valid],
+                        None => live_part.iter().all(|&b| b == 0),
+                    }
                 };
                 if !matches_target {
                     diff_pages.push((p4k, target.get_page_arc(p4k)));
@@ -1614,10 +1651,12 @@ impl TrackedRegion {
                         None => {
                             #[cfg(target_os = "linux")]
                             {
-                                // On Linux with 4 KiB OS pages, MADV_DONTNEED immediately drops
-                                // physical RAM and guarantees fresh zero-fill on next read without
-                                // dirtying physical pages.
-                                if self.os_page_size == SNAP_PAGE_SIZE
+                                // On Linux with 4 KiB OS pages, MADV_DONTNEED drops the PTE
+                                // (including any uffd-wp bit on UFFD_FEATURE_WP_ASYNC mappings).
+                                // Only use it when `pagemap_scan` is inactive so we never discard
+                                // uffd-wp tracking bits on active WP-async regions.
+                                if self.pagemap_scan.is_none()
+                                    && self.os_page_size == SNAP_PAGE_SIZE
                                     && libc::madvise(
                                         dst.cast(),
                                         SNAP_PAGE_SIZE,
@@ -2001,49 +2040,6 @@ mod tests {
     }
 
     #[test]
-    fn degraded_restore_with_delta_does_not_corrupt_already_matching_live_ram() {
-        let ps = host_os_page_size();
-        let region =
-            TrackedRegion::new_with_tier(ps, 2 * ps, 0, DirtyBackendTier::SimdPageDiff).unwrap();
-        assert!(region.is_degraded_full_scan());
-
-        let page_a = [0xAAu8; SNAP_PAGE_SIZE];
-        let mut page_b = page_a;
-        page_b[32..64].fill(0xBB);
-        let mut xor_ab = Vec::new();
-        assert!(crate::delta::xor_delta_encode(
-            &page_a,
-            &page_b,
-            &mut xor_ab
-        ));
-
-        let tree_a = PageTree::empty(ps).apply_dirty_batch(ps, &[(0, Some(Arc::new(page_a)))]);
-        let tree_b = PageTree::empty(ps).apply_dirty_batch(ps, &[(0, Some(Arc::new(page_b)))]);
-
-        // Live RAM was already dirtied in-place to B while `current_tree` is still A.
-        unsafe {
-            std::ptr::copy_nonoverlapping(page_b.as_ptr(), region.base_ptr(), SNAP_PAGE_SIZE);
-        }
-        let mut delta_invoked = false;
-        let restored = unsafe {
-            region
-                .restore_in_place_with_delta(&tree_a, &tree_b, |_p4k, live| {
-                    delta_invoked = true;
-                    crate::delta::xor_delta_apply_inplace(live, &xor_ab).unwrap();
-                    true
-                })
-                .unwrap()
-        };
-        assert!(!delta_invoked, "XOR delta must not run in degraded mode");
-        assert_eq!(restored, 0);
-        let live_after = unsafe { std::slice::from_raw_parts(region.base_ptr(), SNAP_PAGE_SIZE) };
-        assert_eq!(
-            live_after, &page_b,
-            "live RAM must remain B and not be XOR-corrupted back to A"
-        );
-    }
-
-    #[test]
     fn adaptive_pagemap_scan_init_failure_without_signal_handler_degrades_safely() {
         let ps = host_os_page_size();
         let init = 2 * ps;
@@ -2137,49 +2133,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_into_tree_preserves_dirty_bitmap_when_apply_fails() {
-        let ps = host_os_page_size();
-        let region =
-            TrackedRegion::new_with_tier(ps, 2 * ps, ps, DirtyBackendTier::MprotectSigsegv)
-                .expect("create region");
-        unsafe {
-            *region.base_ptr() = 0x5A;
-        }
-        let mut page = [0u8; SNAP_PAGE_SIZE];
-        page[0] = 0x11;
-        let mut stripped = PageTree::empty(ps).apply_dirty_batch(ps, &[(0, Some(Arc::new(page)))]);
-        stripped.strip_leaves_preserving_hashes();
-        assert!(stripped.is_stripped());
-        let err = unsafe { region.snapshot_into_tree(&stripped) };
-        assert!(err.is_err(), "stripped prev_tree must return error");
-        // Dirty bitmap must still contain page 0 so a subsequent valid snapshot captures 0x5A.
-        let valid_base = PageTree::empty(ps);
-        let (t1, dirty) = unsafe { region.snapshot_into_tree(&valid_base) }.expect("valid snap");
-        assert!(dirty >= 1);
-        assert_eq!(t1.get_page(0).unwrap()[0], 0x5A);
-    }
-
-    #[test]
-    fn restore_in_place_rejects_stripped_tree_before_growing() {
-        let ps = host_os_page_size();
-        let region = TrackedRegion::new(ps, 4 * ps, ps).unwrap();
-        let cur = PageTree::empty(ps);
-        let page = [0xABu8; SNAP_PAGE_SIZE];
-        let mut stripped_target = PageTree::empty(2 * ps)
-            .try_apply_dirty_batch(2 * ps, &[(0, Some(Arc::new(page)))])
-            .unwrap();
-        stripped_target.strip_leaves_preserving_hashes();
-        assert!(stripped_target.is_stripped());
-        let err = unsafe { region.restore_in_place(&cur, &stripped_target) }.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(
-            region.active_len(),
-            ps,
-            "rejecting a stripped PageTree must not mutate active_len via grow_to_locked"
-        );
-    }
-
-    #[test]
     fn reset_for_reuse_zeroes_memory_shrinks_active_len_and_preserves_base() {
         let ps = host_os_page_size();
         let region = TrackedRegion::new_adaptive_with_signal_handler(ps, 4 * ps, ps, false)
@@ -2202,5 +2155,47 @@ mod tests {
         // SAFETY: `[0, 3*ps)` is active and readable after grow_to.
         let full = unsafe { std::slice::from_raw_parts(base, 3 * ps) };
         assert!(full.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn degraded_restore_with_delta_does_not_corrupt_already_matching_live_ram() {
+        let ps = host_os_page_size();
+        let region =
+            TrackedRegion::new_with_tier(ps, 2 * ps, 0, DirtyBackendTier::SimdPageDiff).unwrap();
+        assert!(region.is_degraded_full_scan());
+
+        let page_a = [0xAAu8; SNAP_PAGE_SIZE];
+        let mut page_b = page_a;
+        page_b[32..64].fill(0xBB);
+
+        let tree_a = PageTree::empty(ps).apply_dirty_batch(ps, &[(0, Some(Arc::new(page_a)))]);
+        let tree_b = PageTree::empty(ps).apply_dirty_batch(ps, &[(0, Some(Arc::new(page_b)))]);
+
+        // Live RAM was already dirtied in-place to B while `current_tree` is still A.
+        unsafe {
+            std::ptr::copy_nonoverlapping(page_b.as_ptr(), region.base_ptr(), SNAP_PAGE_SIZE);
+        }
+        let mut delta_invoked = false;
+        let restored = unsafe {
+            region
+                .restore_in_place_with_delta(&tree_a, &tree_b, |_p4k, live| {
+                    delta_invoked = true;
+                    for b in &mut live[32..64] {
+                        *b ^= 0xAA ^ 0xBB;
+                    }
+                    true
+                })
+                .unwrap()
+        };
+        assert!(
+            !delta_invoked,
+            "delta callback must not run in degraded mode"
+        );
+        assert_eq!(restored, 0);
+        let live_after = unsafe { std::slice::from_raw_parts(region.base_ptr(), SNAP_PAGE_SIZE) };
+        assert_eq!(
+            live_after, &page_b,
+            "live RAM must remain B and not be corrupted back to A"
+        );
     }
 }

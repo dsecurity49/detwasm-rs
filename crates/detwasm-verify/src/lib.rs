@@ -35,15 +35,15 @@ use detwasm_types::{DetError, PageHash, Seed64};
 use serde::{Deserialize, Serialize};
 
 pub use detwasm_sim::{AssertionEntry, AssertionMatrix, AssertionStatus};
-pub use multiverse::DEFAULT_MAX_LIVE_SNAPSHOTS;
+pub use multiverse::{DEFAULT_MAX_LIVE_SNAPSHOTS, DEFAULT_MAX_VISITED_STATES};
 pub use shrink::{
     FailureSignature, ShrinkAlgorithm, ShrinkConfig, ShrinkResult, compute_adaptive_probdd_priors,
     extract_causal_cone, shrink_fault_tape, shrink_fault_tape_with_algorithm,
     shrink_fault_tape_with_branches, shrink_fault_tape_with_causal_cone,
 };
 pub use swarm::{
-    ChampionRecipe, EntropicCorpus, GuidedSwarmConfig, GuidedSwarmReport, SwarmConfig,
-    SwarmFailure, SwarmReport, run_guided_swarm, run_swarm,
+    ChampionRecipe, DEFAULT_SWARM_BITSTATE_BYTES, EntropicCorpus, GuidedSwarmConfig,
+    GuidedSwarmReport, SwarmConfig, SwarmFailure, SwarmReport, run_guided_swarm, run_swarm,
 };
 
 /// Single deterministic trace-prefix branch step (`fork_branch`) recorded during guided swarm exploration.
@@ -106,15 +106,60 @@ pub struct ReproArtifact {
 impl ReproArtifact {
     /// Serializes this `.detrepro` artifact as pretty-printed JSON.
     pub fn save(&self, path: &Path) -> Result<(), DetError> {
-        let f = File::create(path)?;
-        serde_json::to_writer_pretty(f, self)
-            .map_err(|e| DetError::Simulation(format!("save repro: {e}")))
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("repro");
+        let pid = std::process::id();
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let suffix = format!(".{pid}.{seq}.tmp");
+        let max_stem = 255usize.saturating_sub(1 + suffix.len());
+        let mut short_stem = stem;
+        if short_stem.len() > max_stem {
+            let mut end = max_stem;
+            while end > 0 && !short_stem.is_char_boundary(end) {
+                end -= 1;
+            }
+            short_stem = &short_stem[..end];
+        }
+        let tmp = parent.join(format!(".{short_stem}{suffix}"));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let write_res = (|| -> Result<(), DetError> {
+            serde_json::to_writer_pretty(&mut f, self)
+                .map_err(|e| DetError::Simulation(format!("save repro: {e}")))?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        drop(f);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
     }
 
-    /// Loads and deserializes a `.detrepro` artifact from disk.
+    /// Loads and deserializes a `.detrepro` artifact from disk, validating `schema_version`.
     pub fn load(path: &Path) -> Result<Self, DetError> {
         let f = File::open(path)?;
-        serde_json::from_reader(f).map_err(|e| DetError::Simulation(format!("load repro: {e}")))
+        let repro: Self = serde_json::from_reader(f)
+            .map_err(|e| DetError::Simulation(format!("load repro: {e}")))?;
+        if repro.schema_version == 0 || repro.schema_version > REPRO_SCHEMA_VERSION {
+            return Err(DetError::Simulation(format!(
+                "unsupported .detrepro schema_version={} (supported: 1..={REPRO_SCHEMA_VERSION})",
+                repro.schema_version
+            )));
+        }
+        Ok(repro)
     }
 
     /// Returns the deterministic [`detwasm_types::RngVersion`] corresponding to this artifact's

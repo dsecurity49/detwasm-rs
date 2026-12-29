@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "detwasm-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "clap",
@@ -448,12 +448,12 @@ dependencies = [
  "gimli",
  "serde",
  "serde_json",
- "wasmparser 0.240.0",
+ "wasmparser 0.263.0",
 ]
 
 [[package]]
 name = "detwasm-runtime"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "detwasm-sansio",
@@ -463,8 +463,8 @@ dependencies = [
  "detwasm-verify",
  "libc",
  "serde",
- "wasm-encoder 0.240.0",
- "wasmparser 0.240.0",
+ "wasm-encoder",
+ "wasmparser 0.263.0",
  "wasmtime",
  "wat",
  "wit-parser 0.261.0",
@@ -472,11 +472,11 @@ dependencies = [
 
 [[package]]
 name = "detwasm-sansio"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "detwasm-sim"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "detwasm-snap",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "detwasm-snap"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "detwasm-types",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "detwasm-types"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -507,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "detwasm-verify"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -588,12 +588,6 @@ name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
-
-[[package]]
-name = "foldhash"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
 name = "foldhash"
@@ -712,16 +706,6 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.15.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
-dependencies = [
- "foldhash 0.1.5",
- "serde",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
@@ -732,7 +716,7 @@ version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
- "foldhash 0.2.0",
+ "foldhash",
  "serde",
  "serde_core",
 ]
@@ -1231,16 +1215,6 @@ dependencies = [
 
 [[package]]
 name = "wasm-encoder"
-version = "0.240.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06d642d8c5ecc083aafe9ceb32809276a304547a3a6eeecceb5d8152598bc71f"
-dependencies = [
- "leb128fmt",
- "wasmparser 0.240.0",
-]
-
-[[package]]
-name = "wasm-encoder"
 version = "0.263.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b883a26aea02eaabe2d2c3fba7eb039ef5cdcb5d5201ae5551e73d5e251a81f"
@@ -1257,21 +1231,8 @@ checksum = "8997a297f42413bee775d73a750def062ee1ec4a6d904703cb08046c0296774d"
 dependencies = [
  "anyhow",
  "indexmap",
- "wasm-encoder 0.263.0",
+ "wasm-encoder",
  "wasmparser 0.263.0",
-]
-
-[[package]]
-name = "wasmparser"
-version = "0.240.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b722dcf61e0ea47440b53ff83ccb5df8efec57a69d150e4f24882e4eba7e24a4"
-dependencies = [
- "bitflags",
- "hashbrown 0.15.5",
- "indexmap",
- "semver",
- "serde",
 ]
 
 [[package]]
@@ -1372,10 +1333,9 @@ dependencies = [
  "semver",
  "serde",
  "serde_derive",
- "sha2",
  "smallvec",
  "target-lexicon",
- "wasm-encoder 0.263.0",
+ "wasm-encoder",
  "wasmparser 0.263.0",
  "wasmprinter",
  "wasmtime-internal-component-util",
@@ -1522,7 +1482,7 @@ dependencies = [
  "leb128fmt",
  "memchr",
  "unicode-width",
- "wasm-encoder 0.263.0",
+ "wasm-encoder",
 ]
 
 [[package]]
@@ -1577,7 +1537,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
- "wasm-encoder 0.263.0",
+ "wasm-encoder",
  "wasm-metadata",
  "wasmparser 0.263.0",
  "wit-parser 0.263.0",

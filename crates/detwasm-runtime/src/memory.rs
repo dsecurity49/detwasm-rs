@@ -85,8 +85,9 @@ impl SignalRegionSlots {
 }
 
 thread_local! {
-    /// Scoped buffer capturing newly allocated `TrackedRegion`s during `Instance::new`.
-    static CREATED_REGIONS: RefCell<Vec<Arc<TrackedRegion>>> = const { RefCell::new(Vec::new()) };
+    /// Scoped buffer capturing newly allocated `(TrackedRegion, TrackedRegionPool)` pairs during `Instance::new`.
+    static CREATED_REGIONS: RefCell<Vec<(Arc<TrackedRegion>, Arc<TrackedRegionPool>)>> =
+        const { RefCell::new(Vec::new()) };
     /// Optional early-binding target populated as each `TrackedRegion` is created,
     /// so signal handlers installed before `linker.instantiate` can handle `start`-function writes.
     static SIGNAL_TARGET: RefCell<Option<Arc<SignalRegionSlots>>> = const { RefCell::new(None) };
@@ -109,6 +110,17 @@ impl CreatedRegionsGuard {
     pub fn take_regions(self) -> Vec<Arc<TrackedRegion>> {
         take_created_regions()
     }
+
+    /// Takes all [`PooledRegionHandle`]s created during the guarded instantiation scope,
+    /// preserving each region's owning [`TrackedRegionPool`] for automatic recycling on drop.
+    pub fn take_pooled_regions(self) -> Vec<PooledRegionHandle> {
+        CREATED_REGIONS.with(|cell| {
+            std::mem::take(&mut *cell.borrow_mut())
+                .into_iter()
+                .map(|(region, pool)| PooledRegionHandle::new(region, Some(pool)))
+                .collect()
+        })
+    }
 }
 
 impl Drop for CreatedRegionsGuard {
@@ -127,14 +139,19 @@ pub fn clear_created_regions() {
 
 /// Takes all [`TrackedRegion`]s created during the most recent `Instance::new` on this thread.
 pub fn take_created_regions() -> Vec<Arc<TrackedRegion>> {
-    CREATED_REGIONS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+    CREATED_REGIONS.with(|cell| {
+        std::mem::take(&mut *cell.borrow_mut())
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect()
+    })
 }
 
 /// Takes the most recently allocated [`TrackedRegion`] on the current thread and clears any earlier entries.
 pub fn take_last_created_region() -> Option<Arc<TrackedRegion>> {
     CREATED_REGIONS.with(|cell| {
         let mut guard = cell.borrow_mut();
-        let last = guard.pop();
+        let last = guard.pop().map(|(r, _)| r);
         guard.clear();
         last
     })
@@ -455,7 +472,8 @@ impl DetMemoryCreator {
             }
         });
         CREATED_REGIONS.with(|cell| {
-            cell.borrow_mut().push(Arc::clone(&region));
+            cell.borrow_mut()
+                .push((Arc::clone(&region), Arc::clone(&self.pool)));
         });
 
         Ok(Box::new(TrackedLinearMemory {

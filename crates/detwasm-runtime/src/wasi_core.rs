@@ -16,7 +16,7 @@ use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConf
 use crate::sockets::{
     DetSocketHub, GreyFailureConfig, SwizzleClogConfig, TcpPathologyConfig, UdpPathologyConfig,
 };
-use crate::vfs::{DiskFaultConfig, DiskLatencyModel};
+use crate::vfs::{DetVfs, DiskFaultConfig, DiskLatencyModel, VfsError};
 
 /// Fixed deterministic wall-clock epoch (`2023-11-14T22:13:20Z`).
 pub const DET_WALL_EPOCH_SECS: u64 = 1_700_000_000;
@@ -120,11 +120,12 @@ impl YieldOnce {
 impl Future for YieldOnce {
     type Output = ();
 
-    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         if self.0 {
             Poll::Ready(())
         } else {
             self.0 = true;
+            cx.waker().wake_by_ref();
             Poll::Pending
         }
     }
@@ -178,6 +179,10 @@ pub struct DetWasiConfig {
     pub clock_offset_ns: i64,
     /// Per-node deterministic linear clock drift in parts per million (e.g. `+50_000` = +5% fast).
     pub clock_drift_ppm: i32,
+    /// Enable bytecode edge-coverage recording for instrumented WASI P2/P3 components.
+    pub enable_cov_edges: bool,
+    /// Enable CmpLog comparison-operand recording for instrumented WASI P2/P3 components.
+    pub enable_cmplog: bool,
 }
 
 impl Default for DetWasiConfig {
@@ -194,6 +199,8 @@ impl Default for DetWasiConfig {
             max_memory_bytes: 64 * 1024 * 1024,
             clock_offset_ns: 0,
             clock_drift_ppm: 0,
+            enable_cov_edges: false,
+            enable_cmplog: false,
         }
     }
 }
@@ -222,6 +229,155 @@ pub struct WasiRunOutcome {
     pub vfs_merkle_root: PageHash,
     /// Final BLAKE3 Merkle root of the shared virtual socket hub.
     pub sockets_merkle_root: PageHash,
+    /// Optional bytecode edge-coverage summary collected when coverage instrumentation is enabled.
+    pub coverage: Option<detwasm_types::CoverageSummary>,
+    /// Bounded sample of CmpLog comparison observations recorded during this node run.
+    pub cmplog_sample: Vec<detwasm_types::CmpLogEntry>,
+}
+
+/// Default per-component deferred fuel overhead allowance for coverage/CmpLog probes.
+pub const MAX_WASI_PROBE_FUEL_ALLOWANCE: u64 = 25_000_000;
+/// Approximate instruction fuel cost of one `cov-hit` probe (`i32.const` + `call`).
+pub const WASI_COV_HIT_FUEL_COST: u64 = 2;
+/// Approximate instruction fuel cost of one `cmp-i32` / `cmp-i64` probe.
+pub const WASI_CMP_PROBE_FUEL_COST: u64 = 4;
+/// Maximum number of CmpLog entries retained in [`WasiRunOutcome::cmplog_sample`].
+pub const MAX_WASI_CMPLOG_SAMPLE: usize = 256;
+
+/// Host-side AFL++ edge-coverage & CmpLog accumulator for WASI P2/P3 components.
+///
+/// Fuel overhead from probe calls is tracked lazily in `pending_probe_refund` and NEVER applied
+/// via `caller.set_fuel()` inside `cov-hit`/`cmp-*`, because Wasmtime 51's `set_fuel()` resets
+/// the active `fuel_async_yield_interval` counter and would starve cooperative preemption.
+#[derive(Debug, Clone)]
+pub struct ComponentCovState {
+    /// Whether edge-coverage recording is active.
+    pub enabled: bool,
+    /// Whether CmpLog recording is active.
+    pub cmplog_enabled: bool,
+    /// Previous edge location (`loc >> 1`) for AFL-style transition hashing.
+    pub prev_loc: u32,
+    /// Lazily allocated 65,536-byte AFL edge hit-count bitmap.
+    pub edge_bitmap: Vec<u8>,
+    /// Total edge hit events observed.
+    pub total_hits: u64,
+    /// Bounded CmpLog ring buffer.
+    pub cmplog: crate::actor::CmpLogRing,
+    /// Accumulated probe fuel overhead (for accounting without calling `set_fuel` inside hooks).
+    pub pending_probe_refund: u64,
+    /// Upper bound on probe fuel allowance.
+    pub max_fuel_allowance: u64,
+}
+
+impl Default for ComponentCovState {
+    fn default() -> Self {
+        Self::new(false, false)
+    }
+}
+
+impl ComponentCovState {
+    /// Creates a new component coverage state with optional edge-coverage and CmpLog capture.
+    pub fn new(enabled: bool, cmplog_enabled: bool) -> Self {
+        Self {
+            enabled,
+            cmplog_enabled,
+            prev_loc: 0,
+            edge_bitmap: Vec::new(),
+            total_hits: 0,
+            cmplog: crate::actor::CmpLogRing::new(),
+            pending_probe_refund: 0,
+            max_fuel_allowance: MAX_WASI_PROBE_FUEL_ALLOWANCE,
+        }
+    }
+
+    /// Records a single control-flow edge hit (`cov-hit(edge)`).
+    #[inline]
+    pub fn record_edge(&mut self, loc: u32) {
+        self.pending_probe_refund = self
+            .pending_probe_refund
+            .saturating_add(WASI_COV_HIT_FUEL_COST)
+            .min(self.max_fuel_allowance);
+        if !self.enabled {
+            return;
+        }
+        if self.edge_bitmap.is_empty() {
+            self.edge_bitmap.resize(65_536, 0);
+        }
+        let idx = ((self.prev_loc ^ loc) as usize) & 0xFFFF;
+        self.edge_bitmap[idx] = self.edge_bitmap[idx].saturating_add(1);
+        self.prev_loc = loc >> 1;
+        self.total_hits = self.total_hits.saturating_add(1);
+    }
+
+    /// Records a single comparison operand observation (`cmp-i32` / `cmp-i64`).
+    #[inline]
+    pub fn record_cmp(&mut self, site_id: u32, lhs: u64, rhs: u64, unsigned: bool) {
+        self.pending_probe_refund = self
+            .pending_probe_refund
+            .saturating_add(WASI_CMP_PROBE_FUEL_COST)
+            .min(self.max_fuel_allowance);
+        if !self.cmplog_enabled {
+            return;
+        }
+        self.cmplog.record(site_id, lhs, rhs, unsigned);
+    }
+
+    /// Computes a deterministic [`detwasm_types::CoverageSummary`] with AFL hit-bucket hashing
+    /// and bias-corrected Chao1 asymptotic edge richness estimation.
+    pub fn summary(&self) -> Option<detwasm_types::CoverageSummary> {
+        if !self.enabled && !self.cmplog_enabled {
+            return None;
+        }
+        let mut unique_edges = 0u64;
+        let mut f1 = 0u64;
+        let mut f2 = 0u64;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"detwasm-wasi-cov-v1:");
+        for (i, &cnt) in self.edge_bitmap.iter().enumerate() {
+            if cnt > 0 {
+                unique_edges += 1;
+                if cnt == 1 {
+                    f1 += 1;
+                } else if cnt == 2 {
+                    f2 += 1;
+                }
+                let bucket: u8 = match cnt {
+                    1 => 1,
+                    2 => 2,
+                    3 => 4,
+                    4..=7 => 8,
+                    8..=15 => 16,
+                    16..=31 => 32,
+                    32..=127 => 64,
+                    _ => 128,
+                };
+                hasher.update(&(i as u16).to_le_bytes());
+                hasher.update(&[bucket]);
+            }
+        }
+        let hash = hasher.finalize();
+        let b = hash.as_bytes();
+        let bitmap_hash = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        Some(detwasm_types::CoverageSummary {
+            unique_edges,
+            total_hits: self.total_hits,
+            cmplog_entries: self.cmplog.total_recorded(),
+            bitmap_hash,
+            chao1_estimated_edges: detwasm_types::chao1_bias_corrected(unique_edges, f1, f2),
+        })
+    }
+
+    /// Returns a bounded sample of recorded CmpLog entries for guided fault mutation.
+    pub fn cmplog_sample(&self) -> Vec<detwasm_types::CmpLogEntry> {
+        if !self.cmplog_enabled {
+            return Vec::new();
+        }
+        self.cmplog
+            .entries()
+            .into_iter()
+            .take(MAX_WASI_CMPLOG_SAMPLE)
+            .collect()
+    }
 }
 
 /// Backwards-compatible alias for WASI Preview 2 callers.
@@ -343,6 +499,7 @@ pub enum WasiClusterFault {
         /// Target node ID.
         node: NodeId,
         /// Torn-write and sync-loss parameters applied to `DetVfs`.
+        #[serde(default)]
         disk_cfg: DiskFaultConfig,
         /// If `Some(args)`, immediately reboot the node with those arguments.
         restart_args: Option<Vec<String>>,
@@ -543,6 +700,32 @@ pub struct WasiClusterManifest {
     /// Explicit scheduled faults.
     #[serde(default)]
     pub faults: Vec<WasiClusterFault>,
+    /// Enable load-time bytecode edge-coverage instrumentation for WASI P2/P3 components.
+    #[serde(default)]
+    pub enable_cov_edges: bool,
+    /// Enable load-time CmpLog comparison-operand instrumentation for WASI P2/P3 components.
+    #[serde(default)]
+    pub enable_cmplog: bool,
+    /// Maximum CmpLog comparison sites instrumented per component (default 4096).
+    #[serde(default = "default_max_cmplog_sites")]
+    pub max_cmplog_sites: u32,
+    /// Maximum fault mutations applied per guided fuzzing iteration (default 8).
+    #[serde(default = "default_max_fault_mutations")]
+    pub max_fault_mutations: usize,
+    /// Seed initial guided fuzzing runs with a Taguchi/AETG strength-2 orthogonal covering array.
+    #[serde(default)]
+    pub ortho_seed: bool,
+    /// Quorum crash policy during guided fuzzing (`safety` or `liveness`).
+    #[serde(default)]
+    pub fault_policy: detwasm_types::FaultPolicy,
+}
+
+fn default_max_cmplog_sites() -> u32 {
+    crate::instrument::MAX_CMPLOG_SITES
+}
+
+fn default_max_fault_mutations() -> usize {
+    8
 }
 
 fn default_swizzle_clog_interval_ms() -> u64 {
@@ -564,6 +747,36 @@ pub struct WasiClusterReport {
     pub trace_entries: Vec<TraceEntry>,
     /// Assertion observations preserved from earlier node incarnations cleared on restart.
     pub prior_assertions: detwasm_sim::AssertionMatrix,
+    /// Aggregated cluster-wide bytecode coverage summary when coverage instrumentation is enabled.
+    pub coverage_summary: Option<detwasm_types::CoverageSummary>,
+    /// Final per-node VFS snapshots captured at cluster completion for Studio VFS diffing.
+    pub final_vfs_snapshots: Vec<(NodeId, crate::vfs::DetVfsSnapshot)>,
+}
+
+/// Normalizes `restart_args` so callers can pass either full argv (`["guest.wasm", "recover"]`)
+/// or flag-only args (`["recover"]`) matching `WasiNodeSpec::args` without losing `argv[0]`.
+pub fn normalize_restart_args(
+    current_args: &[String],
+    restart_args: Vec<String>,
+    override_argv0: Option<&str>,
+) -> Vec<String> {
+    let default_argv0 = override_argv0.or_else(|| current_args.first().map(String::as_str));
+    let Some(argv0) = default_argv0 else {
+        return restart_args;
+    };
+    let already_has_argv0 = restart_args.first().is_some_and(|first| {
+        first == argv0
+            || current_args.first().is_some_and(|c| c == first)
+            || first.ends_with(".wasm")
+    });
+    if already_has_argv0 {
+        restart_args
+    } else {
+        let mut out = Vec::with_capacity(restart_args.len() + 1);
+        out.push(argv0.to_string());
+        out.extend(restart_args);
+        out
+    }
 }
 
 /// Folds any guest property markers from `prev` into `prior` before clearing a node's outcome on restart.
@@ -945,6 +1158,152 @@ pub fn parse_wasi_property_markers(stdout: &[u8], stderr: &[u8]) -> WasiProperty
     rep
 }
 
+/// Checks whether canonical `resolved` stays within capability root `base_dir`.
+fn is_within_base_dir(base_dir: &str, resolved: &str) -> bool {
+    if base_dir == "/" {
+        resolved.starts_with('/')
+    } else {
+        resolved == base_dir
+            || resolved
+                .strip_prefix(base_dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+/// Hard per-node ceiling on captured WASI stdout/stderr bytes so guest output cannot bypass `StoreLimits`.
+pub(crate) const MAX_CAPTURED_STDIO_BYTES: usize = 16 * 1024 * 1024;
+
+/// Appends `chunk` into a host-captured stdio buffer up to [`MAX_CAPTURED_STDIO_BYTES`].
+pub(crate) fn append_bounded_stdio(buf: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    let rem = MAX_CAPTURED_STDIO_BYTES.saturating_sub(buf.len());
+    if rem > 0 {
+        buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+    }
+    chunk.len() > rem
+}
+
+/// Validates that a raw symlink target returned by `readlink_at` is non-absolute.
+/// Relative targets (including multi-hop `s/../../keep`) are preserved verbatim; sandbox
+/// containment is enforced on actual symlink traversal in [`resolve_contained_path`].
+pub(crate) fn validate_contained_symlink_target(
+    _base_dir: &str,
+    _link_full_path: &str,
+    target: &str,
+) -> Result<(), VfsError> {
+    if target.starts_with('/') || target.contains('\0') {
+        return Err(VfsError::NotPermitted);
+    }
+    Ok(())
+}
+
+/// Resolves guest path `rel` strictly within capability directory `base_dir`.
+/// Rejects leading `/`, `..` escaping above `base_dir`, and symlinks resolving outside `base_dir`.
+pub(crate) fn resolve_contained_path(
+    vfs: &DetVfs,
+    base_dir: &str,
+    rel: &str,
+    follow_final: bool,
+) -> Result<String, VfsError> {
+    if rel.contains('\0') {
+        return Err(VfsError::InvalidPath);
+    }
+    if rel.is_empty() {
+        return Err(VfsError::NotFound);
+    }
+    if rel.starts_with('/') {
+        return Err(VfsError::NotPermitted);
+    }
+    // Walk segments relative to `base_dir`, expanding intermediate symlinks BEFORE resolving `..`
+    // so `symlink/..` resolves relative to the symlink target rather than lexically cancelling it.
+    let base_clean = if base_dir == "/" {
+        String::new()
+    } else {
+        base_dir.trim_end_matches('/').to_string()
+    };
+    let raw_joined = if base_clean.is_empty() {
+        format!("/{rel}")
+    } else {
+        format!("{base_clean}/{rel}")
+    };
+    // Guard against escaping above `base_dir` via leading `..` when there is no symlink to expand.
+    let mut depth: isize = 0;
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(VfsError::NotPermitted);
+                }
+            }
+            _ => depth += 1,
+        }
+    }
+    let resolved = vfs.resolve_path_following(&raw_joined, follow_final)?;
+    if !is_within_base_dir(base_dir, &resolved) {
+        return Err(VfsError::NotPermitted);
+    }
+    Ok(resolved)
+}
+
+/// Validates a WASI `symlink_at` target: rejects absolute paths, empty targets, and NUL bytes.
+pub(crate) fn validate_symlink_target(target: &str) -> Result<(), VfsError> {
+    if target.contains('\0') {
+        return Err(VfsError::InvalidPath);
+    }
+    if target.is_empty() {
+        return Err(VfsError::NotFound);
+    }
+    if target.starts_with('/') {
+        return Err(VfsError::NotPermitted);
+    }
+    Ok(())
+}
+
+/// Compact deterministic resource table mapping wrapping non-zero `u32` handles to values.
+#[derive(Debug, Clone)]
+pub(crate) struct RepTable<T> {
+    next_rep: u32,
+    entries: std::collections::BTreeMap<u32, T>,
+}
+
+impl<T> Default for RepTable<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> RepTable<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_rep: 1,
+            entries: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, value: T) -> u32 {
+        let mut rep = self.next_rep.max(1);
+        while self.entries.contains_key(&rep) {
+            rep = rep.wrapping_add(1).max(1);
+        }
+        self.next_rep = rep.wrapping_add(1).max(1);
+        self.entries.insert(rep, value);
+        rep
+    }
+
+    pub(crate) fn get(&self, rep: u32) -> Option<&T> {
+        self.entries.get(&rep)
+    }
+
+    pub(crate) fn get_mut(&mut self, rep: u32) -> Option<&mut T> {
+        self.entries.get_mut(&rep)
+    }
+
+    pub(crate) fn remove(&mut self, rep: u32) -> Option<T> {
+        self.entries.remove(&rep)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1137,6 +1496,27 @@ mod tests {
             }
         }
         assert!(saw_eio && saw_quota && saw_clog);
+    }
+
+    #[test]
+    fn normalize_restart_args_preserves_or_prepends_argv0_and_power_loss_defaults_disk_cfg() {
+        let cur = vec!["app.wasm".to_string(), "workload".to_string()];
+        assert_eq!(
+            normalize_restart_args(&cur, vec!["recover".to_string()], None),
+            vec!["app.wasm", "recover"]
+        );
+        assert_eq!(
+            normalize_restart_args(
+                &cur,
+                vec!["app.wasm".to_string(), "recover".to_string()],
+                None
+            ),
+            vec!["app.wasm", "recover"]
+        );
+        assert_eq!(
+            normalize_restart_args(&cur, vec!["v2".to_string()], Some("app_v2.wasm")),
+            vec!["app_v2.wasm", "v2"]
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //! - [`SnapshotStore`] retains multi-node [`ClusterSnapshot`]s in a deterministic
 //!   `BTreeMap` with explicit reference-counted pruning.
 
-/// High-density `XorDelta4K`, SIMD page diffing, `CasSlabArena`, `SpinBitstate`, and `Revolve`.
+/// SIMD page diffing, `SpinBitstate`, and Griewank/Braid checkpoint scheduling.
 pub mod delta;
 /// Persistent 4 KiB canonical Merkle page tree.
 pub mod page_tree;
@@ -22,15 +22,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use delta::{
-    CasSlabArena, DEFAULT_SPIN_BITSTATE_BYTES, DeltaError, DeltaPageHeader, PageId, RevolveAction,
-    SLAB_CHUNK_BYTES, SLAB_CLASS_SIZES, SpinBitstate, XOR_DELTA_MAX_LEN, braid_recency_keep_steps,
-    revolve_beta, revolve_binomial_split, revolve_min_sweeps, revolve_reverse_schedule,
-    simd_page_is_zero_4k, simd_pages_equal_4k, xor_delta_apply_inplace, xor_delta_encode,
-    xor_delta_reconstruct,
+    DEFAULT_SPIN_BITSTATE_BYTES, SpinBitstate, braid_recency_keep_steps, revolve_beta,
+    revolve_binomial_split, revolve_min_sweeps, simd_page_is_zero_4k, simd_pages_equal_4k,
 };
 use detwasm_types::{
     DetRngState, DetVal, IncarnationId, NodeId, PageHash, RngVersion, SimTimeNs, SnapshotId,
 };
+use page_tree::TrieNode;
 pub use page_tree::{MAX_PAGE_TREE_BYTES, PageTree, SNAP_PAGE_SIZE, zobrist_mix128};
 pub use tracked_region::{
     DirtyBackendTier, SMALL_HEAP_THRESHOLD, TrackedRegion, host_os_page_size,
@@ -258,10 +256,6 @@ struct SnapshotEntry<S> {
     tag: PurgeTag,
     meta_bytes: usize,
     recipe: Option<EliteRecipe>,
-    /// Per-node sorted `(page_idx, PageId)` handles owned in [`SnapshotStore::slab`].
-    slab_pages: Vec<Vec<(usize, PageId)>>,
-    /// Number of pages stored as Depth-1 `XorDelta4K` entries in this snapshot.
-    delta_page_count: usize,
 }
 
 /// Queries the current process Resident Set Size (RSS) in bytes via `/proc/self/statm` on Linux.
@@ -327,23 +321,22 @@ pub const DEFAULT_CGROUP_HIGH_WATER_RATIO: f64 = 0.82;
 const MAX_EVICTED_RECIPES: usize = 65_536;
 
 /// Deterministic `BTreeMap`-backed CoW snapshot store with refcounted pruning,
-/// Doom [`PurgeTag`] tiers, [`EliteRecipe`] eviction survival, `BudgetDAG-GC`,
-/// and an embedded 256-bit BLAKE3-deduplicated Depth-1 `XorDelta4K` [`CasSlabArena`].
+/// Doom [`PurgeTag`] tiers, [`EliteRecipe`] eviction survival, and `BudgetDAG-GC`.
 pub struct SnapshotStore<S> {
     next_id: u64,
     entries: BTreeMap<SnapshotId, SnapshotEntry<S>>,
     evicted_recipes: BTreeMap<SnapshotId, EliteRecipe>,
     /// Live child counts per snapshot so eviction always prunes DAG leaves before ancestors.
     child_counts: BTreeMap<SnapshotId, usize>,
-    /// Refcounts of unique non-zero 4 KiB `PageTree` leaf `Arc`s (keyed by pointer address).
+    /// Refcounts of unique internal `TrieNode::Branch` `Arc`s so `insert`/`release` prune
+    /// shared subtrees in O(1) instead of walking all live pages.
+    branch_refcounts: BTreeMap<usize, u32>,
+    /// Refcounts of unique non-zero 4 KiB `PageTree` leaf data `Arc`s (keyed by pointer address).
     page_refcounts: BTreeMap<usize, u32>,
     meta_bytes: usize,
     tracked_bytes: usize,
     memory_budget_bytes: Option<usize>,
     cgroup_high_water_ratio: Option<f64>,
-    slab: CasSlabArena,
-    slab_enabled: bool,
-    total_delta_pages: usize,
 }
 
 impl<S> Default for SnapshotStore<S> {
@@ -354,35 +347,19 @@ impl<S> Default for SnapshotStore<S> {
 
 impl<S> SnapshotStore<S> {
     /// Creates an empty snapshot store starting IDs at `SnapshotId(1)`.
-    ///
-    /// By default, the secondary [`CasSlabArena`] is disabled to avoid duplicating `PageTree`
-    /// pages and re-hashing with BLAKE3 when restores go directly through [`PageTree`]. Use
-    /// [`Self::with_slab_arena`] to opt into Depth-1 `XorDelta4K` slab storage.
     pub fn new() -> Self {
         Self {
             next_id: 1,
             entries: BTreeMap::new(),
             evicted_recipes: BTreeMap::new(),
             child_counts: BTreeMap::new(),
+            branch_refcounts: BTreeMap::new(),
             page_refcounts: BTreeMap::new(),
             meta_bytes: 0,
             tracked_bytes: 0,
             memory_budget_bytes: None,
             cgroup_high_water_ratio: None,
-            slab: CasSlabArena::new(),
-            slab_enabled: false,
-            total_delta_pages: 0,
         }
-    }
-
-    /// Creates an empty snapshot store with the Depth-1 `XorDelta4K` [`CasSlabArena`] enabled.
-    ///
-    /// Leaf buffers are offloaded into `CasSlabArena` without retaining duplicate 4 KiB
-    /// `PageTree` leaves, falling back to `PageTree` automatically if slab allocation hits OOM.
-    pub fn with_slab_arena() -> Self {
-        let mut store = Self::new();
-        store.slab_enabled = true;
-        store
     }
 
     /// Configures a soft/hard memory budget in bytes for `BudgetDAG-GC` eviction.
@@ -442,10 +419,8 @@ impl<S> SnapshotStore<S> {
 
     #[inline]
     fn recompute_tracked_bytes(&mut self) {
-        self.tracked_bytes = self
-            .meta_bytes
-            .saturating_add(self.slab.live_bytes())
-            .saturating_add(self.page_refcounts.len().saturating_mul(SNAP_PAGE_SIZE));
+        let unique_page_bytes = self.page_refcounts.len().saturating_mul(SNAP_PAGE_SIZE);
+        self.tracked_bytes = self.meta_bytes.saturating_add(unique_page_bytes);
     }
 
     #[inline]
@@ -453,26 +428,74 @@ impl<S> SnapshotStore<S> {
         self.child_counts.get(&id).copied().unwrap_or(0) == 0
     }
 
-    fn retain_page_tree_refs(&mut self, nodes: &[NodeSnapshot]) {
-        for node in nodes {
-            node.memory.for_each_non_zero_page_arc(|_, arc| {
-                let key = Arc::as_ptr(arc) as usize;
-                *self.page_refcounts.entry(key).or_insert(0) += 1;
-            });
+    fn retain_trie_node(&mut self, node: &Arc<TrieNode>) {
+        match node.as_ref() {
+            TrieNode::Zero(_) => {}
+            TrieNode::Leaf(leaf) => {
+                let key = Arc::as_ptr(&leaf.data) as usize;
+                let prc = self.page_refcounts.entry(key).or_insert(0);
+                *prc = prc.saturating_add(1);
+            }
+            TrieNode::Branch(br) => {
+                let key = Arc::as_ptr(node) as usize;
+                let rc = self.branch_refcounts.entry(key).or_insert(0);
+                *rc = rc.saturating_add(1);
+                if *rc == 1 {
+                    for child in br.children.iter() {
+                        if !child.is_zero() {
+                            self.retain_trie_node(child);
+                        }
+                    }
+                }
+            }
         }
     }
 
-    fn release_page_tree_refs(&mut self, nodes: &[NodeSnapshot]) {
-        for node in nodes {
-            node.memory.for_each_non_zero_page_arc(|_, arc| {
-                let key = Arc::as_ptr(arc) as usize;
+    fn release_trie_node(&mut self, node: &Arc<TrieNode>) {
+        match node.as_ref() {
+            TrieNode::Zero(_) => {}
+            TrieNode::Leaf(leaf) => {
+                let key = Arc::as_ptr(&leaf.data) as usize;
                 if let Some(rc) = self.page_refcounts.get_mut(&key) {
                     *rc = rc.saturating_sub(1);
                     if *rc == 0 {
                         self.page_refcounts.remove(&key);
                     }
                 }
-            });
+            }
+            TrieNode::Branch(br) => {
+                let key = Arc::as_ptr(node) as usize;
+                let became_zero = if let Some(rc) = self.branch_refcounts.get_mut(&key) {
+                    *rc = rc.saturating_sub(1);
+                    if *rc == 0 {
+                        self.branch_refcounts.remove(&key);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if became_zero {
+                    for child in br.children.iter() {
+                        if !child.is_zero() {
+                            self.release_trie_node(child);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn retain_page_tree_refs(&mut self, nodes: &[NodeSnapshot]) {
+        for node in nodes {
+            self.retain_trie_node(node.memory.root_node());
+        }
+    }
+
+    fn release_page_tree_refs(&mut self, nodes: &[NodeSnapshot]) {
+        for node in nodes {
+            self.release_trie_node(node.memory.root_node());
         }
     }
 
@@ -495,15 +518,11 @@ impl<S> SnapshotStore<S> {
         &mut self,
         parent: Option<SnapshotId>,
         now: SimTimeNs,
-        mut nodes: Vec<NodeSnapshot>,
+        nodes: Vec<NodeSnapshot>,
         sim_state: S,
         tag: PurgeTag,
         mut recipe: Option<EliteRecipe>,
     ) -> SnapshotId {
-        assert!(
-            nodes.iter().all(|n| !n.memory.is_stripped()),
-            "cannot insert stripped PageTree into SnapshotStore; reconstruct leaves first"
-        );
         let id = SnapshotId(self.next_id);
         self.next_id += 1;
         if let Some(r) = recipe.as_mut() {
@@ -514,97 +533,7 @@ impl<S> SnapshotStore<S> {
         }
         let cluster_hash = ClusterSnapshot::<S>::compute_cluster_hash(now, &nodes);
         let zobrist_hash = ClusterSnapshot::<S>::compute_cluster_zobrist(now, &nodes);
-
-        let mut slab_pages: Vec<Vec<(usize, PageId)>> = Vec::new();
-        let mut delta_page_count = 0usize;
-        let mut slab_stored = false;
-
-        if self.slab_enabled {
-            slab_pages.reserve(nodes.len());
-            let mut oom = false;
-            for (node_idx, node) in nodes.iter().enumerate() {
-                let parent_info = parent.and_then(|pid| self.entries.get(&pid)).and_then(|e| {
-                    let pnode = e.snapshot.nodes.get(node_idx)?;
-                    let phandles = e.slab_pages.get(node_idx)?;
-                    Some((
-                        pnode.memory.byte_len,
-                        pnode.memory.root_hash,
-                        phandles.clone(),
-                    ))
-                });
-
-                let mut node_handles = Vec::new();
-                if let Some((p_len, p_hash, phandles)) = parent_info {
-                    if p_len == node.memory.byte_len && p_hash == node.memory.root_hash {
-                        node_handles.reserve(phandles.len());
-                        for &(p_idx, p_pid) in &phandles {
-                            self.slab.retain(p_pid);
-                            if p_pid.is_delta() {
-                                delta_page_count += 1;
-                            }
-                            node_handles.push((p_idx, p_pid));
-                        }
-                    } else {
-                        node.memory.for_each_non_zero_page(|page_idx, page_bytes| {
-                            if oom {
-                                return;
-                            }
-                            let res = if let Ok(pos) =
-                                phandles.binary_search_by_key(&page_idx, |(idx, _)| *idx)
-                            {
-                                self.slab
-                                    .store_delta_or_keyframe(phandles[pos].1, page_bytes)
-                                    .or_else(|_| self.slab.try_store_keyframe(page_bytes))
-                            } else {
-                                self.slab.try_store_keyframe(page_bytes)
-                            };
-                            match res {
-                                Ok(pid) => {
-                                    if pid.is_delta() {
-                                        delta_page_count += 1;
-                                    }
-                                    node_handles.push((page_idx, pid));
-                                }
-                                Err(_) => oom = true,
-                            }
-                        });
-                    }
-                } else {
-                    node.memory.for_each_non_zero_page(|page_idx, page_bytes| {
-                        if oom {
-                            return;
-                        }
-                        match self.slab.try_store_keyframe(page_bytes) {
-                            Ok(pid) => node_handles.push((page_idx, pid)),
-                            Err(_) => oom = true,
-                        }
-                    });
-                }
-                slab_pages.push(node_handles);
-                if oom {
-                    break;
-                }
-            }
-            if oom {
-                for node_handles in &slab_pages {
-                    for &(_, pid) in node_handles {
-                        self.slab.release(pid);
-                    }
-                }
-                slab_pages.clear();
-                delta_page_count = 0;
-            } else {
-                // Drop duplicate 4 KiB PageTree leaves now that CasSlabArena owns the payloads.
-                for node in &mut nodes {
-                    node.memory.strip_leaves_preserving_hashes();
-                }
-                slab_stored = true;
-            }
-        }
-
-        if !slab_stored {
-            self.retain_page_tree_refs(&nodes);
-        }
+        self.retain_page_tree_refs(&nodes);
 
         let meta_bytes = 512usize.saturating_add(
             nodes
@@ -627,7 +556,6 @@ impl<S> SnapshotStore<S> {
             *self.child_counts.entry(pid).or_insert(0) += 1;
         }
         self.meta_bytes = self.meta_bytes.saturating_add(meta_bytes);
-        self.total_delta_pages = self.total_delta_pages.saturating_add(delta_page_count);
         self.entries.insert(
             id,
             SnapshotEntry {
@@ -636,8 +564,6 @@ impl<S> SnapshotStore<S> {
                 tag,
                 meta_bytes,
                 recipe,
-                slab_pages,
-                delta_page_count,
             },
         );
         self.recompute_tracked_bytes();
@@ -652,133 +578,43 @@ impl<S> SnapshotStore<S> {
         id
     }
 
-    /// Reconstructs a full [`PageTree`] for `(snap_id, node_idx)` from [`CasSlabArena`]
-    /// when leaf buffers were offloaded to the slab, or clones the retained [`PageTree`].
+    /// Clones the retained [`PageTree`] for `(snap_id, node_idx)`.
     pub fn reconstruct_node_page_tree(
         &self,
         snap_id: SnapshotId,
         node_idx: usize,
     ) -> Option<PageTree> {
-        let entry = self.entries.get(&snap_id)?;
-        let node = entry.snapshot.nodes.get(node_idx)?;
-        if !node.memory.is_stripped() {
-            return Some(node.memory.clone());
-        }
-        let handles = entry.slab_pages.get(node_idx)?;
-        let mut updates: Vec<(usize, Option<Arc<[u8; SNAP_PAGE_SIZE]>>)> =
-            Vec::with_capacity(handles.len());
-        for &(page_idx, pid) in handles {
-            let mut buf = [0u8; SNAP_PAGE_SIZE];
-            self.slab.resolve_page(pid, &mut buf).ok()?;
-            updates.push((page_idx, Some(Arc::new(buf))));
-        }
-        let rebuilt =
-            PageTree::empty(node.memory.byte_len).apply_dirty_batch(node.memory.byte_len, &updates);
-        if rebuilt.root_hash != node.memory.root_hash {
-            return None;
-        }
-        Some(rebuilt)
+        Some(
+            self.entries
+                .get(&snap_id)?
+                .snapshot
+                .nodes
+                .get(node_idx)?
+                .memory
+                .clone(),
+        )
     }
 
-    /// Computes a [`NodeStateDiff`] between two stored snapshots for `node_idx`, automatically
-    /// reconstructing stripped slab-backed [`PageTree`]s before diffing.
+    /// Computes a [`NodeStateDiff`] between two stored snapshots for `node_idx`.
     pub fn diff_node_snapshots_by_id(
         &self,
-        left_snap: SnapshotId,
-        right_snap: SnapshotId,
+        left_id: SnapshotId,
+        right_id: SnapshotId,
         node_idx: usize,
         max_byte_spans: usize,
     ) -> Option<NodeStateDiff> {
-        let left_node = self.entries.get(&left_snap)?.snapshot.nodes.get(node_idx)?;
-        let right_node = self
-            .entries
-            .get(&right_snap)?
-            .snapshot
-            .nodes
-            .get(node_idx)?;
-        let mut left_owned;
-        let left_ref = if left_node.memory.is_stripped() {
-            left_owned = left_node.clone();
-            left_owned.memory = self.reconstruct_node_page_tree(left_snap, node_idx)?;
-            &left_owned
-        } else {
-            left_node
-        };
-        let mut right_owned;
-        let right_ref = if right_node.memory.is_stripped() {
-            right_owned = right_node.clone();
-            right_owned.memory = self.reconstruct_node_page_tree(right_snap, node_idx)?;
-            &right_owned
-        } else {
-            right_node
-        };
-        Some(diff_node_snapshots(left_ref, right_ref, max_byte_spans))
+        let left_node = self.entries.get(&left_id)?.snapshot.nodes.get(node_idx)?;
+        let right_node = self.entries.get(&right_id)?.snapshot.nodes.get(node_idx)?;
+        Some(diff_node_snapshots(left_node, right_node, max_byte_spans))
     }
 
-    /// Returns total live bytes occupied inside the embedded [`CasSlabArena`].
-    pub fn slab_live_bytes(&self) -> usize {
-        self.slab.live_bytes()
-    }
-
-    /// Returns the number of unique 256-bit BLAKE3-deduplicated keyframes in [`CasSlabArena`].
-    pub fn slab_unique_keyframes(&self) -> usize {
-        self.slab.unique_keyframes()
-    }
-
-    /// Returns the number of 2 MiB slab chunks currently empty (and `MADV_DONTNEED`-reclaimed on Linux).
-    pub fn slab_empty_chunks(&self) -> usize {
-        self.slab.empty_chunks()
-    }
-
-    /// Returns the total number of live Depth-1 `XorDelta4K` page entries stored across retained snapshots.
-    pub fn slab_delta_page_count(&self) -> usize {
-        self.total_delta_pages
-    }
-
-    /// Looks up the packed [`PageId`] inside [`CasSlabArena`] for `(snap_id, node_idx, page_idx)`.
-    pub fn slab_page_id(
-        &self,
-        snap_id: SnapshotId,
-        node_idx: usize,
-        page_idx: usize,
-    ) -> Option<PageId> {
-        let entry = self.entries.get(&snap_id)?;
-        let handles = entry.slab_pages.get(node_idx)?;
-        handles
-            .binary_search_by_key(&page_idx, |(idx, _)| *idx)
-            .ok()
-            .map(|pos| handles[pos].1)
-    }
-
-    /// Attempts an in-place Depth-1 `XorDelta4K` page transition directly on `live_page`
-    /// between `resident_snap` and `target_snap` without copying a full 4 KiB page.
-    pub fn try_restore_page_inplace(
-        &self,
-        resident_snap: SnapshotId,
-        target_snap: SnapshotId,
-        node_idx: usize,
-        page_idx: usize,
-        live_page: &mut [u8; SNAP_PAGE_SIZE],
-    ) -> Result<bool, DeltaError> {
-        let (Some(res_pid), Some(tgt_pid)) = (
-            self.slab_page_id(resident_snap, node_idx, page_idx),
-            self.slab_page_id(target_snap, node_idx, page_idx),
-        ) else {
-            return Ok(false);
-        };
-        self.slab
-            .try_apply_inplace_between(res_pid, tgt_pid, live_page)
-    }
-
-    /// Restores a live [`TrackedRegion`] for `node_idx` to `target_snap`, automatically taking
-    /// the [`CasSlabArena`] Depth-1 `XorDelta4K` in-place fast path when `resident_snap` is known
-    /// and a page has not been dirtied since `resident_snap`.
+    /// Restores live `region` memory in-place to `target_snap` for `node_idx`.
     /// # Safety
     /// Caller must guarantee the Wasm store owning `region` is quiescent (no concurrent guest or
     /// host memory access during in-place restoration).
     pub unsafe fn restore_node_memory(
         &self,
-        resident_snap: Option<SnapshotId>,
+        _resident_snap: Option<SnapshotId>,
         target_snap: SnapshotId,
         node_idx: usize,
         current_tree: &PageTree,
@@ -794,31 +630,7 @@ impl<S> SnapshotStore<S> {
                     format!("target snapshot {target_snap:?} / node {node_idx} not found"),
                 )
             })?;
-        let reconstructed = if target_node.memory.is_stripped() {
-            Some(
-                self.reconstruct_node_page_tree(target_snap, node_idx)
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!(
-                                "failed to reconstruct slab PageTree for {target_snap:?} / node {node_idx}"
-                            ),
-                        )
-                    })?,
-            )
-        } else {
-            None
-        };
-        let target_mem = reconstructed.as_ref().unwrap_or(&target_node.memory);
-        unsafe {
-            region.restore_in_place_with_delta(current_tree, target_mem, |page_idx, live| {
-                let Some(res_id) = resident_snap else {
-                    return false;
-                };
-                self.try_restore_page_inplace(res_id, target_snap, node_idx, page_idx, live)
-                    .unwrap_or(false)
-            })
-        }
+        unsafe { region.restore_in_place(current_tree, &target_node.memory) }
     }
 
     /// Updates the Doom [`PurgeTag`] for an existing snapshot.
@@ -876,24 +688,31 @@ impl<S> SnapshotStore<S> {
         exclude_id: Option<SnapshotId>,
     ) -> Vec<SnapshotId> {
         let mut evicted = Vec::new();
-        loop {
-            let victim = self
-                .entries
-                .iter()
-                .find(|(id, e)| {
-                    e.tag == PurgeTag::Cache
-                        && e.refcount <= 1
-                        && exclude_id != Some(**id)
-                        && self.is_leaf(**id)
-                })
-                .map(|(id, _)| *id);
-            let Some(id) = victim else {
-                break;
-            };
+        let mut ready: std::collections::BTreeSet<SnapshotId> = self
+            .entries
+            .iter()
+            .filter(|(id, e)| {
+                e.tag == PurgeTag::Cache
+                    && e.refcount <= 1
+                    && exclude_id != Some(**id)
+                    && self.is_leaf(**id)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        while let Some(id) = ready.pop_first() {
+            let parent = self.entries.get(&id).and_then(|e| e.snapshot.parent);
             if self.evict_entry(id) {
                 evicted.push(id);
-            } else {
-                break;
+                if let Some(pid) = parent
+                    && exclude_id != Some(pid)
+                    && self.is_leaf(pid)
+                    && self
+                        .entries
+                        .get(&pid)
+                        .is_some_and(|e| e.tag == PurgeTag::Cache && e.refcount <= 1)
+                {
+                    ready.insert(pid);
+                }
             }
         }
         evicted
@@ -918,26 +737,37 @@ impl<S> SnapshotStore<S> {
     ) -> Vec<SnapshotId> {
         let mut evicted = Vec::new();
         for tier in [PurgeTag::Cache, PurgeTag::Frontier] {
+            if self.tracked_bytes <= target_bytes {
+                break;
+            }
+            let mut ready: std::collections::BTreeSet<SnapshotId> = self
+                .entries
+                .iter()
+                .filter(|(id, e)| {
+                    e.tag == tier
+                        && e.refcount <= 1
+                        && exclude_id != Some(**id)
+                        && self.is_leaf(**id)
+                })
+                .map(|(id, _)| *id)
+                .collect();
             while self.tracked_bytes > target_bytes {
-                // Evict DAG leaves first so active ancestors (and EliteRecipe::ancestor_id targets)
-                // are never pruned while descendants still live.
-                let victim = self
-                    .entries
-                    .iter()
-                    .find(|(id, e)| {
-                        e.tag == tier
-                            && e.refcount <= 1
-                            && exclude_id != Some(**id)
-                            && self.is_leaf(**id)
-                    })
-                    .map(|(id, _)| *id);
-                let Some(id) = victim else {
+                let Some(id) = ready.pop_first() else {
                     break;
                 };
+                let parent = self.entries.get(&id).and_then(|e| e.snapshot.parent);
                 if self.evict_entry(id) {
                     evicted.push(id);
-                } else {
-                    break;
+                    if let Some(pid) = parent
+                        && exclude_id != Some(pid)
+                        && self.is_leaf(pid)
+                        && self
+                            .entries
+                            .get(&pid)
+                            .is_some_and(|e| e.tag == tier && e.refcount <= 1)
+                    {
+                        ready.insert(pid);
+                    }
                 }
             }
         }
@@ -946,18 +776,7 @@ impl<S> SnapshotStore<S> {
 
     fn release_entry_resources(&mut self, id: SnapshotId, entry: &SnapshotEntry<S>) {
         self.meta_bytes = self.meta_bytes.saturating_sub(entry.meta_bytes);
-        self.total_delta_pages = self
-            .total_delta_pages
-            .saturating_sub(entry.delta_page_count);
-        if entry.slab_pages.is_empty() {
-            self.release_page_tree_refs(&entry.snapshot.nodes);
-        } else {
-            for node_handles in &entry.slab_pages {
-                for &(_, pid) in node_handles {
-                    self.slab.release(pid);
-                }
-            }
-        }
+        self.release_page_tree_refs(&entry.snapshot.nodes);
         if let Some(pid) = entry.snapshot.parent
             && let Some(cnt) = self.child_counts.get_mut(&pid)
         {
@@ -1099,10 +918,6 @@ pub fn diff_node_snapshots(
     right: &NodeSnapshot,
     max_byte_spans: usize,
 ) -> NodeStateDiff {
-    assert!(
-        !left.memory.is_stripped() && !right.memory.is_stripped(),
-        "cannot diff stripped NodeSnapshot(s); use SnapshotStore::diff_node_snapshots_by_id or reconstruct leaves first"
-    );
     let mut global_diffs = Vec::new();
     let mut keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for k in left.globals.keys() {
@@ -1492,52 +1307,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_store_wires_cas_slab_arena_xor_delta_and_reclaims_on_release() {
-        let mut store: SnapshotStore<u64> = SnapshotStore::with_slab_arena();
-        let mut base_page = [0x11u8; SNAP_PAGE_SIZE];
-        let t0 = PageTree::empty(SNAP_PAGE_SIZE)
-            .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(base_page)))]);
-        let mut n0 = sample_node(0, 0, 1);
-        n0.memory = t0;
-        let s0 = store.insert(None, SimTimeNs(0), vec![n0], 0);
-        assert_eq!(store.slab_unique_keyframes(), 1);
-        assert_eq!(store.slab_delta_page_count(), 0);
-        assert_eq!(store.slab_live_bytes(), SNAP_PAGE_SIZE);
-
-        // Mutate 32 bytes in child snapshot -> stored as Depth-1 XorDelta4K in 64B slab slot!
-        let mut child_page = base_page;
-        for b in &mut child_page[256..288] {
-            *b ^= 0x5A;
-        }
-        let t1 = PageTree::empty(SNAP_PAGE_SIZE)
-            .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(child_page)))]);
-        let mut n1 = sample_node(0, 0, 2);
-        n1.memory = t1;
-        let s1 = store.insert(Some(s0), SimTimeNs(10), vec![n1], 1);
-        assert_eq!(store.slab_unique_keyframes(), 1);
-        assert_eq!(store.slab_delta_page_count(), 1);
-        assert_eq!(store.slab_live_bytes(), SNAP_PAGE_SIZE + 64);
-
-        // In-place rewind from s1 back to s0 using CasSlabArena XOR delta!
-        let mut live = child_page;
-        let applied = store
-            .try_restore_page_inplace(s1, s0, 0, 0, &mut live)
-            .unwrap();
-        assert!(applied);
-        assert_eq!(live, base_page);
-
-        // Releasing both snapshots reclaims all slab slots and empties chunks.
-        assert!(store.release(s1));
-        assert_eq!(store.slab_delta_page_count(), 0);
-        assert!(store.release(s0));
-        assert_eq!(store.slab_live_bytes(), 0);
-        assert_eq!(store.slab_unique_keyframes(), 0);
-        assert!(store.slab_empty_chunks() >= 2);
-        base_page[0] = 0x22;
-        assert_ne!(base_page, child_page);
-    }
-
-    #[test]
     fn node_hash_includes_rng_version_and_zobrist_includes_non_memory_state() {
         let mem = PageTree::empty(SNAP_PAGE_SIZE);
         let globals = BTreeMap::new();
@@ -1635,51 +1404,6 @@ mod tests {
             "retained s1 must survive evict_cache_tier"
         );
         assert!(store.get(s2).is_none());
-    }
-
-    #[test]
-    fn snapshot_store_restore_node_memory_uses_xor_delta_and_avoids_counting_shared_pages() {
-        let ps = host_os_page_size();
-        let region =
-            TrackedRegion::new_with_tier(2 * ps, 4 * ps, 0, DirtyBackendTier::SimdPageDiff)
-                .unwrap();
-        let mut store: SnapshotStore<u64> = SnapshotStore::with_slab_arena();
-
-        // Populate 2 non-zero pages in live memory and capture s0.
-        unsafe {
-            std::ptr::write_bytes(region.base_ptr(), 0x11, SNAP_PAGE_SIZE);
-            std::ptr::write_bytes(region.base_ptr().add(ps), 0x22, SNAP_PAGE_SIZE);
-        }
-        let empty = PageTree::empty(2 * ps);
-        let (t0, _) = unsafe { region.snapshot_into_tree(&empty) }.unwrap();
-        let mut n0 = sample_node(0, 0, 1);
-        n0.memory = t0.clone();
-        let s0 = store.insert(None, SimTimeNs(0), vec![n0], 0);
-        let bytes_after_s0 = store.tracked_bytes();
-
-        // Mutate only 16 bytes in page 0 (page 1 remains shared with parent).
-        unsafe {
-            for i in 64..80 {
-                *region.base_ptr().add(i) ^= 0x5A;
-            }
-        }
-        let (t1, _) = unsafe { region.snapshot_into_tree(&t0) }.unwrap();
-        let mut n1 = sample_node(0, 0, 2);
-        n1.memory = t1.clone();
-        let s1 = store.insert(Some(s0), SimTimeNs(10), vec![n1], 1);
-        let delta_tracked = store.tracked_bytes() - bytes_after_s0;
-        // Incremental tracked bytes must NOT include the shared 4096 B page 1!
-        assert!(
-            delta_tracked < SNAP_PAGE_SIZE,
-            "shared parent page should not be counted in incremental_slab_bytes (got {delta_tracked})"
-        );
-
-        // Restore live region from s1 -> s0 through SnapshotStore::restore_node_memory (XOR delta fast path).
-        let restored = unsafe { store.restore_node_memory(Some(s1), s0, 0, &t1, &region) }.unwrap();
-        assert_eq!(restored, 1);
-        let (t_check, d_check) = unsafe { region.snapshot_into_tree(&t0) }.unwrap();
-        assert_eq!(d_check, 0);
-        assert_eq!(t_check.root_hash, t0.root_hash);
     }
 
     #[test]
@@ -1807,25 +1531,6 @@ mod tests {
     }
 
     #[test]
-    fn slab_enabled_store_does_not_duplicate_page_tree_leaf_arcs() {
-        let mut store: SnapshotStore<u64> = SnapshotStore::with_slab_arena();
-        let leaf = Arc::new([0x77u8; SNAP_PAGE_SIZE]);
-        let tree = PageTree::empty(SNAP_PAGE_SIZE)
-            .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::clone(&leaf)))]);
-        let mut node = sample_node(0, 0, 1);
-        node.memory = tree;
-        let s0 = store.insert(None, SimTimeNs(0), vec![node], 0);
-        // After insert, only our local `leaf` Arc remains (SnapshotStore offloaded it to CasSlabArena).
-        assert_eq!(
-            Arc::strong_count(&leaf),
-            1,
-            "SnapshotStore::with_slab_arena must not retain duplicate PageTree leaf Arcs"
-        );
-        let rebuilt = store.reconstruct_node_page_tree(s0, 0).unwrap();
-        assert_eq!(rebuilt.get_page(0).unwrap(), leaf.as_ref());
-    }
-
-    #[test]
     fn diff_node_snapshots_does_not_split_large_contiguous_diff_across_spans() {
         let mut page_l = [0u8; SNAP_PAGE_SIZE];
         let mut page_r = [0u8; SNAP_PAGE_SIZE];
@@ -1851,27 +1556,6 @@ mod tests {
         assert_eq!(diff.memory_diffs[0].right.len(), 16);
         assert_eq!(diff.memory_diffs[1].byte_offset, 200);
         assert_eq!(diff.memory_diffs[1].right, vec![0x22; 4]);
-    }
-
-    #[test]
-    fn reconstruct_node_page_tree_verifies_root_hash() {
-        let mut store: SnapshotStore<u64> = SnapshotStore::with_slab_arena();
-        let leaf = Arc::new([0x5Au8; SNAP_PAGE_SIZE]);
-        let mut node = sample_node(0, 0, 1);
-        node.memory =
-            PageTree::empty(SNAP_PAGE_SIZE).apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(leaf))]);
-        let s0 = store.insert(None, SimTimeNs(0), vec![node], 0);
-        assert!(store.reconstruct_node_page_tree(s0, 0).is_some());
-
-        // Corrupt expected root hash on the stripped snapshot; reconstruction must reject it.
-        let entry = store.entries.get_mut(&s0).unwrap();
-        let mut nodes = (*entry.snapshot.nodes).clone();
-        nodes[0].memory.root_hash.0[0] ^= 0xFF;
-        entry.snapshot.nodes = Arc::new(nodes);
-        assert!(
-            store.reconstruct_node_page_tree(s0, 0).is_none(),
-            "reconstruct_node_page_tree must return None on root_hash mismatch"
-        );
     }
 
     #[test]
@@ -1904,88 +1588,53 @@ mod tests {
     }
 
     #[test]
-    fn stripped_page_tree_rejects_silent_zero_reads_diffs_and_mutations() {
-        let mut leaf = [0u8; SNAP_PAGE_SIZE];
-        leaf[42] = 0xAB;
-        let mut tree = PageTree::empty(SNAP_PAGE_SIZE * 2)
-            .apply_dirty_batch(SNAP_PAGE_SIZE * 2, &[(0, Some(Arc::new(leaf)))]);
-        tree.strip_leaves_preserving_hashes();
-        assert!(tree.is_stripped());
+    fn a4_snapshot_store_incremental_trie_refcounting_exact_under_out_of_order_release() {
+        let mut store = SnapshotStore::<u32>::new();
+        let mut p1 = PageTree::empty(128 * SNAP_PAGE_SIZE);
+        let mut batch = Vec::new();
+        for i in 0..80usize {
+            let mut buf = [0u8; SNAP_PAGE_SIZE];
+            buf[0] = (i + 1) as u8;
+            batch.push((i, Some(Arc::new(buf))));
+        }
+        p1 = p1.apply_dirty_batch(128 * SNAP_PAGE_SIZE, &batch);
 
-        assert!(std::panic::catch_unwind(|| tree.get_page(0)).is_err());
-        assert!(std::panic::catch_unwind(|| tree.get_page_arc(0)).is_err());
-        assert!(std::panic::catch_unwind(|| tree.for_each_non_zero_page(|_, _| {})).is_err());
-        assert!(std::panic::catch_unwind(|| tree.for_each_non_zero_page_arc(|_, _| {})).is_err());
-        let other = PageTree::empty(SNAP_PAGE_SIZE * 2);
-        assert!(
-            std::panic::catch_unwind(|| {
-                let mut out = Vec::new();
-                tree.diff_to(&other, &mut out);
-            })
-            .is_err()
-        );
-        assert!(
-            std::panic::catch_unwind(|| {
-                let mut out = Vec::new();
-                other.diff_to(&tree, &mut out);
-            })
-            .is_err()
-        );
+        // Child modifies 1 page out of 80; sibling modifies a different page.
+        let mut mod_a = [0u8; SNAP_PAGE_SIZE];
+        mod_a[0] = 0xAA;
+        let p2 = p1.apply_dirty_batch(128 * SNAP_PAGE_SIZE, &[(0, Some(Arc::new(mod_a)))]);
+        let mut mod_b = [0u8; SNAP_PAGE_SIZE];
+        mod_b[0] = 0xBB;
+        let p3 = p1.apply_dirty_batch(128 * SNAP_PAGE_SIZE, &[(79, Some(Arc::new(mod_b)))]);
 
-        let err = tree
-            .try_apply_dirty_batch(SNAP_PAGE_SIZE * 2, &[])
-            .err()
-            .expect("try_apply_dirty_batch must reject stripped PageTree");
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    }
+        let make_node = |mem: PageTree| {
+            let mut n = sample_node(0, 0, 1);
+            n.memory = mem;
+            n
+        };
 
-    #[test]
-    fn slab_store_rejects_stripped_reinsert_and_diffs_via_reconstruct() {
-        let mut store: SnapshotStore<u64> = SnapshotStore::with_slab_arena();
-        let mut leaf_a = [0u8; SNAP_PAGE_SIZE];
-        leaf_a[16] = 0x11;
-        let mut leaf_b = leaf_a;
-        leaf_b[16] = 0x22;
+        let s1 = store.insert(None, SimTimeNs(1), vec![make_node(p1)], 1);
+        assert_eq!(store.page_refcounts.len(), 80);
 
-        let mut node_a = sample_node(0, 0, 1);
-        node_a.memory = PageTree::empty(SNAP_PAGE_SIZE)
-            .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(leaf_a)))]);
-        let mut node_b = sample_node(0, 0, 1);
-        node_b.memory = PageTree::empty(SNAP_PAGE_SIZE)
-            .apply_dirty_batch(SNAP_PAGE_SIZE, &[(0, Some(Arc::new(leaf_b)))]);
+        let s2 = store.insert(Some(s1), SimTimeNs(2), vec![make_node(p2)], 2);
+        assert_eq!(store.page_refcounts.len(), 81);
 
-        let s0 = store.insert(None, SimTimeNs(0), vec![node_a], 0);
-        let s1 = store.insert(Some(s0), SimTimeNs(10), vec![node_b], 1);
-        assert!(store.get(s0).unwrap().nodes[0].memory.is_stripped());
-        assert!(store.get(s1).unwrap().nodes[0].memory.is_stripped());
+        let s3 = store.insert(Some(s1), SimTimeNs(3), vec![make_node(p3)], 3);
+        assert_eq!(store.page_refcounts.len(), 82);
 
-        // Direct diff_node_snapshots on stripped snapshots must panic instead of reporting identical.
-        let n0 = store.get(s0).unwrap().nodes[0].clone();
-        let n1 = store.get(s1).unwrap().nodes[0].clone();
-        assert!(std::panic::catch_unwind(|| diff_node_snapshots(&n0, &n1, 4)).is_err());
+        // Release parent s1 first (out of order): shared pages stay alive; page 0 & 79 from s1
+        // are still referenced by s3 (page 0) and s2 (page 79), so all 82 unique pages remain!
+        assert!(store.release(s1));
+        assert_eq!(store.page_refcounts.len(), 82);
 
-        // Re-inserting a stripped NodeSnapshot must panic instead of silently storing zero pages.
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                store.insert(None, SimTimeNs(20), vec![n0], 2);
-            }))
-            .is_err()
-        );
+        // Release s2: page 0's mod_a is freed (82 -> 81), and page 79 from s1 is freed (81 -> 80).
+        assert!(store.release(s2));
+        assert_eq!(store.page_refcounts.len(), 80);
 
-        // Store-aware diff reconstructs stripped leaves and reports the exact byte change.
-        let diff = store
-            .diff_node_snapshots_by_id(s0, s1, 0, 4)
-            .expect("diff_node_snapshots_by_id should succeed");
-        assert!(!diff.is_identical());
-        assert_eq!(diff.total_differing_pages, 1);
-        assert_eq!(diff.memory_diffs.len(), 1);
-        assert_eq!(diff.memory_diffs[0].byte_offset, 16);
-        assert_eq!(diff.memory_diffs[0].left, vec![0x11]);
-        assert_eq!(diff.memory_diffs[0].right, vec![0x22]);
-
-        let same = store
-            .diff_node_snapshots_by_id(s0, s0, 0, 4)
-            .expect("self-diff should succeed");
-        assert!(same.is_identical());
+        // Release s3: all pages and branch refcounts return to 0.
+        assert!(store.release(s3));
+        assert_eq!(store.page_refcounts.len(), 0);
+        assert_eq!(store.branch_refcounts.len(), 0);
+        assert_eq!(store.tracked_bytes(), 0);
     }
 }
